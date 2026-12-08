@@ -108,7 +108,7 @@ jobs:
         if: matrix.settings.target
         uses: taiki-e/install-action@v2
         with:
-          tool: wasmtime@49.0.2
+          tool: wasmtime@51.0.1
       - name: Clippy
         run: cargo clippy --all-targets -p pixel-simd ${{ matrix.settings.target && format('--target {0}', matrix.settings.target) || '' }} -- -D warnings
       - name: Test
