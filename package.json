@@ -76,16 +76,16 @@
     "@oxc-node/cli": "^1.0.0",
     "@oxc-node/core": "^1.0.0",
     "@taplo/cli": "^0.7.0",
-    "@tybys/wasm-util": "^0.10.4",
+    "@tybys/wasm-util": "^0.11.0",
     "@types/node": "^26.5.1",
     "ava": "^8.0.1",
     "chalk": "^6.0.0",
     "emnapi": "^2.0.0-alpha.5",
     "husky": "^9.1.7",
     "lint-staged": "^17.5.1",
-    "mediabunny": "1.66.5",
+    "mediabunny": "1.66.7",
     "npm-run-all2": "^9.0.3",
-    "oxfmt": "^0.81.0",
+    "oxfmt": "^0.82.0",
     "oxlint": "^1.83.0",
     "oxlint-tsgolint": "^7.0.2001",
     "prettier": "^3.9.6",
@@ -118,7 +118,7 @@
       "armv7-unknown-linux-gnueabihf"
     ]
   },
-  "packageManager": "pnpm@12.26.0",
+  "packageManager": "pnpm@12.29.0",
   "ava": {
     "environmentVariables": {
       "TS_NODE_PROJECT": "./tsconfig.json"
