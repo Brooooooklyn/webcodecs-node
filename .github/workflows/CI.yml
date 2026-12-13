@@ -3,7 +3,10 @@ env:
   DEBUG: napi:*
   WEBCODECS_LOG: 'info'
   APP_NAME: webcodecs
-  MACOSX_DEPLOYMENT_TARGET: '10.13'
+  # Must stay >= 10.14.4: with the macOS 27 SDK, a lower deployment target makes
+  # ld64 resolve -framework CoreMedia to @rpath/libswiftCoreMedia.dylib on x86_64,
+  # which fails to load at runtime.
+  MACOSX_DEPLOYMENT_TARGET: '10.15'
   CARGO_INCREMENTAL: '1'
 permissions: {}
 'on':
@@ -123,7 +126,9 @@ jobs:
       matrix:
         settings:
           # macOS - FFmpeg auto-downloaded by build.rs
-          - host: macos-15-intel
+          # x86_64 is cross-built on the arm64 runner: Rust and the Apple
+          # toolchain cross-compile to x86_64-apple-darwin natively.
+          - host: macos-latest
             target: x86_64-apple-darwin
             build: |
               clang --version

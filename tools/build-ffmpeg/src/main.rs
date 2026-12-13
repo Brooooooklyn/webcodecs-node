@@ -738,6 +738,12 @@ Cflags: -I${{includedir}}{}
           "-DCMAKE_OSX_DEPLOYMENT_TARGET={}",
           deployment_target
         ));
+        // When cross-compiling (e.g. x86_64 from an arm64 host), CMake defaults
+        // CMAKE_OSX_ARCHITECTURES to the host arch, which would build arm64
+        // objects regardless of the compiler's -arch flag.
+        if !self.is_native_build() {
+          args.push(format!("-DCMAKE_OSX_ARCHITECTURES={}", cross.arch));
+        }
       }
     }
     args
@@ -1144,6 +1150,15 @@ Cflags: -I${{includedir}}{}
         .replace(
           "cmake_minimum_required(VERSION 2.8.8)",
           "cmake_minimum_required(VERSION 3.10)",
+        )
+        // Apple clang reports CMAKE_CXX_COMPILER_ID "AppleClang", so x265's
+        // STREQUAL "Clang" check misses it, leaves CLANG/GCC unset, and
+        // silently drops the x86 SIMD intrinsic sources (vec/dct-*.cpp),
+        // leaving setupIntrinsic* symbols undefined. Match it as a substring
+        // so AppleClang is treated like Clang.
+        .replace(
+          "if(${CMAKE_CXX_COMPILER_ID} STREQUAL \"Clang\")",
+          "if(${CMAKE_CXX_COMPILER_ID} MATCHES \"Clang\")",
         );
       fs::write(&cmake_lists, patched)?;
     }
