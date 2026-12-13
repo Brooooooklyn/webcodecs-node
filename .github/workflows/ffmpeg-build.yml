@@ -1072,16 +1072,18 @@ jobs:
           if-no-files-found: error
 
   # Build macOS x64 FFmpeg from source
+  # Cross-built on the arm64 runner with `-arch x86_64` compilers: Apple clang
+  # cross-compiles natively, and configure test binaries run under Rosetta.
   build-ffmpeg-macos-x64:
     name: Build x86_64-apple-darwin
-    runs-on: macos-26-intel
+    runs-on: macos-latest
     permissions:
       id-token: write
       attestations: write
       contents: read
 
     env:
-      MACOSX_DEPLOYMENT_TARGET: '10.13'
+      MACOSX_DEPLOYMENT_TARGET: '10.15'
 
     steps:
       - uses: actions/checkout@v7
@@ -1104,8 +1106,12 @@ jobs:
 
       - name: Build FFmpeg
         env:
-          CC: clang
-          CXX: clang++
+          # Apple clang, not the Homebrew llvm@20 clang from PATH: Homebrew
+          # clang 21+ miscompiles Highway's `#pragma clang attribute push`
+          # target functions when cross-compiling x86_64 from an arm64 host
+          # (libjxl build fails). Apple clang cross-compiles cleanly.
+          CC: /usr/bin/clang -arch x86_64
+          CXX: /usr/bin/clang++ -arch x86_64
         run: |
           cargo build --release -p build-ffmpeg
           ./target/release/build-ffmpeg \
