@@ -1015,7 +1015,7 @@ pub(crate) use demuxer_members;
 // Helper Functions
 // ============================================================================
 
-fn panic_payload_message(payload: &(dyn Any + Send)) -> String {
+pub(crate) fn panic_payload_message(payload: &(dyn Any + Send)) -> String {
   if let Some(message) = payload.downcast_ref::<&str>() {
     (*message).to_string()
   } else if let Some(message) = payload.downcast_ref::<String>() {

@@ -18,7 +18,8 @@ use super::CodecState;
 use super::codec_object::{
   CodecInit, CodecObject, Wake, call, new_promise, reject, report, thrown_value, wake_js,
 };
-use super::codec_queue::{CodecQueue, Item, Output};
+use super::codec_queue::{CodecQueue, Item, Output, Wakeups};
+use super::demuxer_base::panic_payload_message;
 use super::env_workers;
 use super::error::{
   abort_error, dom_exception_for_rejection, error_as_dom_exception, invalid_state_error,
@@ -193,10 +194,11 @@ impl<W: CodecWork> Codec<W> {
   }
 
   fn start_worker(&self, env: &Env) -> Result<ThreadId> {
-    let worker = Worker::<W> {
+    let wake = self.wake.clone();
+    let worker = Worker::<W, _> {
       generation: self.js.queue.generation(),
       queue: self.js.queue.clone(),
-      wake: self.wake.clone(),
+      wake: move |wakeups| wake_js(&wake, wakeups),
     };
     let queue = self.js.queue.clone();
     env_workers::spawn(
@@ -402,16 +404,18 @@ impl<W: CodecWork> JsSide<W> {
 
 /// A worker thread. It ends when its generation is over: the codec was reset, closed or collected,
 /// or its env ended. It also ends when the codec fails, which leaves nothing for it to do.
-struct Worker<W: CodecWork> {
+struct Worker<W: CodecWork, F> {
   generation: u64,
   queue: Queue<W>,
-  wake: Arc<Wake>,
+  wake: F,
 }
 
-impl<W: CodecWork> Worker<W> {
+impl<W: CodecWork, F: Fn(Wakeups)> Worker<W, F> {
+  /// A panic is an error of the codec like any other.
   fn run(&self) {
-    if catch_unwind(AssertUnwindSafe(|| self.work())).is_err() {
-      let message = "The codec's thread panicked".into();
+    if let Err(panic) = catch_unwind(AssertUnwindSafe(|| self.work())) {
+      let reason = panic_payload_message(panic.as_ref());
+      let message = format!("The {} thread panicked: {reason}", W::NAME);
       self.send(false, Some(Item::Error(message)));
     }
   }
@@ -439,26 +443,107 @@ impl<W: CodecWork> Worker<W> {
         return;
       }
       self.send(outputs.dequeue, done);
-      wake_js(&self.wake, self.queue.finish(self.generation));
+      (self.wake)(self.queue.finish(self.generation));
     }
   }
 
   fn send(&self, dequeued: bool, item: Option<Item>) {
-    wake_js(&self.wake, self.queue.send(self.generation, dequeued, item));
+    (self.wake)(self.queue.send(self.generation, dequeued, item));
   }
 }
 
 /// Sends the outputs of a command to JS.
-struct Outputs<'a, W: CodecWork> {
-  worker: &'a Worker<W>,
+struct Outputs<'a, W: CodecWork, F> {
+  worker: &'a Worker<W, F>,
   /// The command still counts in the queue size. It leaves the queue before its first output, as
   /// programs look at the size in the output callback.
   dequeue: bool,
 }
 
-impl<W: CodecWork> Sink<Output> for Outputs<'_, W> {
+impl<W: CodecWork, F: Fn(Wakeups)> Sink<Output> for Outputs<'_, W, F> {
   fn push(&mut self, output: Output) {
     let dequeued = std::mem::take(&mut self.dequeue);
     self.worker.send(dequeued, Some(Item::Output(output)));
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[derive(Default)]
+  struct Fails;
+
+  impl CodecWork for Fails {
+    const NAME: &'static str = "Test";
+    type Config = ();
+    type Input = &'static str;
+
+    fn configure(
+      &mut self,
+      _config: std::result::Result<(), String>,
+      _outputs: &mut dyn Sink<Output>,
+    ) -> std::result::Result<(), String> {
+      Ok(())
+    }
+
+    fn process(
+      &mut self,
+      input: &'static str,
+      outputs: &mut dyn Sink<Output>,
+    ) -> std::result::Result<(), String> {
+      outputs.push(Output::new(1, ()));
+      match input {
+        "fine" => Ok(()),
+        "error" => Err("OperationError: wrong input".into()),
+        _ => panic!("no {input}"),
+      }
+    }
+
+    fn flush(&mut self, _outputs: &mut dyn Sink<Output>) -> std::result::Result<(), String> {
+      Ok(())
+    }
+  }
+
+  /// What JS gets of these inputs and a flush
+  fn items(inputs: &[&'static str]) -> Vec<String> {
+    let queue = Queue::<Fails>::default();
+    for input in inputs {
+      queue.add(Command::Process(*input), true);
+    }
+    queue.add(Command::Flush, false);
+    queue.release();
+    Worker {
+      generation: 0,
+      queue: queue.clone(),
+      wake: |_| {},
+    }
+    .run();
+    std::iter::from_fn(|| queue.next())
+      .map(|next| match next.item {
+        Item::Output(_) => "output".into(),
+        Item::Dequeue => "dequeue".into(),
+        Item::Flushed => "flushed".into(),
+        Item::Error(message) => message,
+      })
+      .collect()
+  }
+
+  #[test]
+  fn the_worker_ends_with_an_error() {
+    let error = "OperationError: wrong input";
+    assert_eq!(
+      items(&["fine", "error", "fine"]),
+      ["output", "output", error]
+    );
+  }
+
+  #[test]
+  fn a_panic_is_an_error_of_the_codec() {
+    let error = "The Test thread panicked: no luck";
+    assert_eq!(
+      items(&["fine", "luck", "fine"]),
+      ["output", "output", error]
+    );
   }
 }
