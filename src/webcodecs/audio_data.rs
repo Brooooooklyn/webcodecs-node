@@ -5,7 +5,7 @@
 
 use crate::codec::Frame;
 use crate::ffi::AVSampleFormat;
-use crate::webcodecs::buffer_source::{self, BufferSource, TransferList};
+use crate::webcodecs::buffer_source::{self, BufferSource, RawBufferSource, TransferList};
 use crate::webcodecs::error::{invalid_state_error, native_range_error, throw_invalid_state_error};
 use crate::webcodecs::webidl::{
   Dictionary, FromDictionary, dictionary_arguments, enforced_long_long, enforced_unsigned_long,
@@ -252,8 +252,9 @@ pub struct AudioDataInit {
   pub number_of_channels: u32,
   /// Timestamp in microseconds (required)
   pub timestamp: i64,
-  /// Raw audio sample data (required) - BufferSource per spec
-  pub data: Vec<u8>,
+  /// Raw audio sample data (required) - BufferSource per spec. The constructor copies it to its
+  /// frame before JS runs again.
+  data: RawBufferSource,
   /// Buffers to detach, once nothing can fail any more
   transfer: Option<TransferList>,
 }
@@ -275,7 +276,7 @@ impl FromDictionary<'_> for AudioDataInit {
       number_of_frames,
       number_of_channels,
       timestamp,
-      data: data.copy()?,
+      data: data.locate()?,
       transfer,
     })
   }
@@ -386,7 +387,6 @@ impl AudioData {
     }
 
     let av_format = init.format.to_av_format();
-    let data = &init.data;
     // Convert sample_rate from f64 to u32 for FFmpeg (internally uses integer)
     let sample_rate_u32 = init.sample_rate as u32;
 
@@ -405,13 +405,15 @@ impl AudioData {
     })?;
 
     // Copy data into the frame
-    Self::copy_data_to_frame(
-      &mut frame,
-      data,
-      init.format,
-      init.number_of_frames,
-      init.number_of_channels,
-    )?;
+    init.data.read(|data| {
+      Self::copy_data_to_frame(
+        &mut frame,
+        data,
+        init.format,
+        init.number_of_frames,
+        init.number_of_channels,
+      )
+    })?;
 
     // Set timestamps
     frame.set_pts(init.timestamp);
