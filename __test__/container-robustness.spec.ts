@@ -43,7 +43,8 @@ function remux(Muxer: MuxerClass, options: object, video: Demuxed | undefined, a
       muxer.addVideoTrack({ codec, width: codedWidth ?? 0, height: codedHeight ?? 0, description })
     }
     if (audio?.audioConfig) muxer.addAudioTrack(audio.audioConfig)
-    for (const chunk of video?.video ?? []) muxer.addVideoChunk(chunk)
+    const decoderConfig = video?.videoConfig ?? undefined
+    for (const chunk of video?.video ?? []) muxer.addVideoChunk(chunk, { decoderConfig })
     for (const chunk of audio?.audio ?? []) muxer.addAudioChunk(chunk)
     return muxer.finalize()
   } finally {
@@ -178,7 +179,9 @@ async function use({ Demuxer, Muxer }: Sample, data: Uint8Array): Promise<Error 
   read.videoConfig = demuxer.videoDecoderConfig
   read.audioConfig = demuxer.audioDecoderConfig
   await attempt(iterate)
-  for (const time of [0, (read.duration ?? 0) / 2, Number.MAX_SAFE_INTEGER, -1]) {
+  // Damaged files can claim a duration that no integer holds exactly, and seek() refuses it
+  const middle = Math.min((read.duration ?? 0) / 2, Number.MAX_SAFE_INTEGER)
+  for (const time of [0, middle, Number.MAX_SAFE_INTEGER, -1]) {
     await attempt(async () => {
       demuxer.seek(Math.trunc(time))
       await iterate()
