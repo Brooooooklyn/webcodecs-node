@@ -6,10 +6,10 @@ This directory contains tests ported from the [W3C Web Platform Tests](https://g
 
 | Status      | Count |
 | ----------- | ----- |
-| **Passing** | 724   |
-| **Skipped** | 0     |
-| **Failing** | 0     |
-| **Total**   | 724   |
+| **Passing** | 1277  |
+| **Skipped** | 6     |
+| **Failing** | 4     |
+| **Total**   | 1287  |
 
 ## Test Files Overview
 
@@ -56,7 +56,7 @@ This directory contains tests ported from the [W3C Web Platform Tests](https://g
 
 | File                     | Tests      | Status       | Notes                 |
 | ------------------------ | ---------- | ------------ | --------------------- |
-| `audio-data-wpt.spec.ts` | 38 passing | **Complete** | All formats supported |
+| `audio-data-wpt.spec.ts` | 67 passing | **Complete** | All formats supported |
 
 **Supported Audio Formats:**
 
@@ -67,13 +67,13 @@ This directory contains tests ported from the [W3C Web Platform Tests](https://g
 
 | File                        | Tests      | Status       | Notes                                |
 | --------------------------- | ---------- | ------------ | ------------------------------------ |
-| `encoded-chunk-wpt.spec.ts` | 20 passing | **Complete** | EncodedVideoChunk, EncodedAudioChunk |
+| `encoded-chunk-wpt.spec.ts` | 51 passing | **Complete** | EncodedVideoChunk, EncodedAudioChunk |
 
 ### ImageDecoder Tests
 
 | File                        | Tests      | Status       | Notes                                                                                        |
 | --------------------------- | ---------- | ------------ | -------------------------------------------------------------------------------------------- |
-| `image-decoder-wpt.spec.ts` | 15 passing | **Complete** | PNG, JPEG, GIF, WebP, AVIF                                                                   |
+| `image-decoder-wpt.spec.ts` | 33 passing | **Complete** | PNG, JPEG, GIF, WebP, AVIF                                                                   |
 | `image-decoder.spec.ts`     | 31 passing | **Complete** | Options: desiredWidth/Height (JPEG only, like Chrome), preferAnimation, colorSpaceConversion |
 
 ### VideoEncoder Tests
@@ -102,7 +102,7 @@ This directory contains tests ported from the [W3C Web Platform Tests](https://g
 | `video-decoder-config.spec.ts`         | 42 passing  | `video-decoder.https.any.js`                                                   |
 | `video-decoder-codec-specific.spec.ts` | 186 passing | `videoDecoder-codec-specific`, `-orientation`, `-h264-sei`, `-interlaced-h264` |
 | `video-decoder-behavior.spec.ts`       | 18 passing  | Decode, flush, reset, callbacks                                                |
-| `codec-specific-decoder.spec.ts`       | 32 passing  | Codec strings, and the audio codecs                                            |
+| `codec-specific-decoder.spec.ts`       | 25 passing  | Codec strings, and the audio codecs                                            |
 
 Every assertion of the first two is ported, for AV1, VP8, VP9, H.264 and H.265 (AVC/HEVC and Annex B), except:
 
@@ -112,8 +112,8 @@ Every assertion of the first two is ported, for AV1, VP8, VP9, H.264 and H.265 (
 
 | File                             | Tests      | Status       | Notes                        |
 | -------------------------------- | ---------- | ------------ | ---------------------------- |
-| `audio-encoder-behavior.spec.ts` | 10 passing | **Complete** | Encode, flush, callbacks     |
-| `audio-encoder-config.spec.ts`   | 18 passing | **Complete** | isConfigSupported, configure |
+| `audio-encoder-behavior.spec.ts` | 35 passing | **Complete** | Encode, flush, callbacks     |
+| `audio-encoder-config.spec.ts`   | 71 passing | **Complete** | isConfigSupported, configure |
 
 **Supported Audio Codecs (Encoding):**
 
@@ -126,14 +126,14 @@ Every assertion of the first two is ported, for AV1, VP8, VP9, H.264 and H.265 (
 
 | File                             | Tests      | Status       | Notes                        |
 | -------------------------------- | ---------- | ------------ | ---------------------------- |
-| `audio-decoder-behavior.spec.ts` | 12 passing | **Complete** | Decode, flush, callbacks     |
-| `audio-decoder-config.spec.ts`   | 18 passing | **Complete** | isConfigSupported, configure |
+| `audio-decoder-behavior.spec.ts` | 20 passing | **Complete** | Decode, flush, callbacks     |
+| `audio-decoder-config.spec.ts`   | 42 passing | **Complete** | isConfigSupported, configure |
 
 ### VideoColorSpace Tests
 
 | File                        | Tests      | Status       | Notes               |
 | --------------------------- | ---------- | ------------ | ------------------- |
-| `video-color-space.spec.ts` | 19 passing | **Complete** | Constructor, toJSON |
+| `video-color-space.spec.ts` | 58 passing | **Complete** | Constructor, toJSON |
 
 ### Full Cycle Tests (Encode/Decode Roundtrip)
 
