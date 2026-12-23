@@ -19,8 +19,8 @@ const turn = () => new Promise((resolve) => setImmediate(resolve))
 /** `replace` makes the new property of the old value. Returns what undoes it. */
 function patchPromise(key, replace) {
   const old = Object.getOwnPropertyDescriptor(Promise.prototype, key)
-  Object.defineProperty(Promise.prototype, key, { configurable: true, ...replace(old.value) })
-  return () => Object.defineProperty(Promise.prototype, key, old)
+  void Object.defineProperty(Promise.prototype, key, { configurable: true, ...replace(old.value) })
+  return () => void Object.defineProperty(Promise.prototype, key, old)
 }
 
 /** Each calls `run` whenever JS can run in that way. Returns what ends that. */
