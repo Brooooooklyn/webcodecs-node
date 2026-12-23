@@ -1,5 +1,5 @@
 /**
- * WPT's tests of the classes that hold data, unmodified: upstream/ holds copies of the files at
+ * WPT's tests of the data classes and of the codecs, unmodified: upstream/ holds copies of the files at
  * https://github.com/web-platform-tests/wpt/tree/146d8da75992b51c71af28aedcd679e6bb26761c/webcodecs
  */
 
@@ -45,3 +45,29 @@ runUpstream('videoFrame-orientation.any.js', {
   // Compared with drawImage() of the frame
   skip: ['Test oriented VideoFrame from ArrayBuffer', 'Test orientation of wrapped VideoFrame'],
 })
+
+runUpstream('video-encoder.https.any.js')
+
+for (const variant of ['?av1', '?vp8', '?h264_avc']) {
+  runUpstream('video-encoder-flush.https.any.js', { variant })
+}
+
+const ambiguous = 'the short name "vp9" is accepted'
+runUpstream('video-decoder.https.any.js', {
+  differs: {
+    "Test that VideoDecoder.isConfigSupported() doesn't support config: Ambiguous codec": ambiguous,
+    "Test that VideoDecoder.configure() doesn't support config: Ambiguous codec": ambiguous,
+  },
+})
+
+const converts = 'the encoder converts audio that differs from its config'
+runUpstream('audio-encoder.https.any.js', {
+  differs: Object.fromEntries(
+    [
+      ...[1, 2].map((channels) => `Channel number variation: ${channels}`),
+      ...[3, 13, 23, 33, 43, 53, 63, 73, 83, 93].map((kHz) => `Sample rate variation: ${kHz}000`),
+    ].map((name) => [name, converts]),
+  ),
+})
+
+runUpstream('audio-decoder.https.any.js')

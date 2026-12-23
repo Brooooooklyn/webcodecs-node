@@ -15,18 +15,22 @@ This directory contains tests ported from the [W3C Web Platform Tests](https://g
 
 ### VideoFrame Tests
 
-| File                                 | Tests                             | Notes                                                |
-| ------------------------------------ | --------------------------------- | ---------------------------------------------------- |
-| `upstream.spec.ts`                   | 190 passing, 4 failing, 6 skipped | WPT's own files, unmodified (see below)              |
-| `video-frame-wpt.spec.ts`            | 128 passing                       | All pixel formats, format conversion, security (WPT) |
-| `../video-frame-orientation.spec.ts` | 30 passing                        | Rotation, flip properties and combinations           |
+| File                                 | Tests                              | Notes                                                |
+| ------------------------------------ | ---------------------------------- | ---------------------------------------------------- |
+| `upstream.spec.ts`                   | 256 passing, 18 failing, 6 skipped | WPT's own files, unmodified (see below)              |
+| `video-frame-wpt.spec.ts`            | 128 passing                        | All pixel formats, format conversion, security (WPT) |
+| `../video-frame-orientation.spec.ts` | 30 passing                         | Rotation, flip properties and combinations           |
 
 `upstream.spec.ts` runs the files in `upstream/` with the part of testharness.js in `../helpers/testharness.ts`:
-`encoded-video-chunk`, `encoded-audio-chunk`, `audio-data`, `transfering`, `videoFrame-construction`,
-`videoFrame-copyTo`, `videoFrame-copyTo-rgb`, `videoFrame-odd-size` and `videoFrame-orientation`. To update them, copy the files again and change the commit in the spec.
+`encoded-video-chunk`, `encoded-audio-chunk`, `audio-data`, `transfering`, `videoFrame-construction`, `videoFrame-copyTo`,
+`videoFrame-copyTo-rgb`, `videoFrame-odd-size`, `videoFrame-orientation`, `video-encoder`, `video-encoder-flush`,
+`video-decoder`, `audio-encoder` and `audio-decoder`. To update them, copy the files again and change the commit in the
+spec.
 
 - **Failing:** `I420AP12`, `I422AP12` and `I444AP12` are not supported. A frame made from data keeps the coded size it is
   given; WPT expects the size of `visibleRect`, because Chrome copies only that part (the spec allows both).
+  The codec string `vp9` is accepted, which WPT wants refused as ambiguous. AudioEncoder converts input that differs from
+  its config, see [below](#audioencoder-input-unlike-its-config).
 - **Skipped:** tests that compare with `drawImage()` of a VideoFrame, close an ImageBitmap, or need an empty canvas.
 
 **Format Conversion (WPT `videoFrame-copyTo-rgb.any.js`):**
@@ -246,60 +250,9 @@ npx ava __test__/wpt/*.spec.ts --match='*VideoEncoder*'
 
 This section documents intentional deviations from browser-based W3C Web Platform Tests behavior due to Node.js/FFmpeg implementation characteristics.
 
-### AudioEncoder Error Handling Timing
+### AudioEncoder input unlike its config
 
-**Tests affected:** `audio-encoder-behavior.spec.ts` - channel number variation, sample rate variation
-
-**W3C WPT expectation:**
-
-```javascript
-encoder.encode(bad_data)
-await promise_rejects_dom(t, 'EncodingError', encoder.flush())
-```
-
-The spec expects `flush()` to reject with `EncodingError` when encoding fails.
-
-**Our implementation:**
-Due to FFmpeg worker thread timing differences, the error callback may fire and close the encoder before `flush()` can reject with the proper error. When this happens, `flush()` throws `InvalidStateError: Cannot flush a closed codec` instead of `EncodingError`.
-
-**Test adaptation:**
-
-```javascript
-encoder.encode(badData)
-await new Promise((resolve) => setTimeout(resolve, 50)) // Allow error callback to fire
-
-if (encoder.state === 'closed') {
-  // Error callback already closed the encoder - verify error was received
-  t.is(errorCount, 1)
-} else {
-  // Encoder still open - flush should throw
-  await t.throwsAsync(encoder.flush(), {
-    message: /EncodingError|InvalidStateError/,
-  })
-}
-```
-
-**Core behaviors still verified:**
-
-- Error callback fires correctly with encoding error
-- Encoder enters `closed` state after error
-- Invalid data (mismatched channels/sample rate) is rejected
-
-### AudioDecoder Configuration Error Timing
-
-**Tests affected:** `audio-decoder.spec.ts` - FLAC codec requires description
-
-**Issue:** The decoder state transitions to `closed` before the error callback fires via `ThreadsafeFunction`.
-
-**Test adaptation:**
-
-```javascript
-// Wait for BOTH decoder to close AND error callback to fire
-while ((decoder.state !== 'closed' || errors.length === 0) && elapsed < maxWait) {
-  await new Promise((resolve) => setTimeout(resolve, pollInterval))
-  elapsed += pollInterval
-}
-```
+WPT's "Channel number variation" and "Sample rate variation" tests expect an `EncodingError` for `AudioData` whose sample rate or channel count is not that of the config. This encoder converts such input, so `upstream.spec.ts` lists those tests as failing and `audio-encoder-behavior.spec.ts` tests the conversion.
 
 ---
 

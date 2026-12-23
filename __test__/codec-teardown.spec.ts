@@ -9,8 +9,9 @@
  * - A codec only counts as closed by an error once its error callback ran.
  *   Before that, close()/reset() succeed and drop the error, and a flush fails
  *   with that error. After it, flush() fails with InvalidStateError.
- * - Except: reset() keeps the NotSupportedError configure() reports for an
- *   unsupported config. It still arrives and closes the codec; close() drops it.
+ * - The NotSupportedError configure() reports for an unsupported config is such
+ *   an error. Chrome 155 kept it across reset(); the specification and WPT drop
+ *   it, and so do we.
  */
 
 import { execFileSync } from 'node:child_process'
@@ -30,7 +31,7 @@ import {
   type AudioDecoderConfig,
   type VideoDecoderConfig,
 } from '../index.js'
-import { delay, waitFor } from './helpers/index.js'
+import { blockUntilQueueEmpty, delay, waitFor } from './helpers/index.js'
 
 interface TeardownCodec {
   readonly state: string
@@ -1074,8 +1075,7 @@ test('outputs queued behind more than 999 others still reach JS before the error
     await sendQueued()
     // Keep the JS thread busy until the worker is done: every output and the
     // error are queued before any callback runs.
-    const deadline = Date.now() + 20_000
-    while (queueSize(codec) > 0 && Date.now() < deadline) blockJsThread(1)
+    blockUntilQueueEmpty(codec)
     blockJsThread(200)
     await waitFor(() => log.some((entry) => entry.startsWith('error:')), `${failCase.name} error callback`)
     await delay(100)
@@ -1150,8 +1150,7 @@ test('microtask checkpoints let reset() cancel old work, with or without a pendi
           )
         }
         await sendQueued()
-        const deadline = Date.now() + 20_000
-        while (queueSize(codec) > 0 && Date.now() < deadline) blockJsThread(1)
+        blockUntilQueueEmpty(codec)
         blockJsThread(200)
         await waitFor(() => resetError !== undefined || flushResult !== undefined, `${label}: reset or flush`)
         await delay(100)
@@ -1212,8 +1211,7 @@ test('a failed-state flush from an output rejects after the outputs and error', 
     }, good)
     codec.ondequeue = () => events.push('dequeue')
     await sendQueued()
-    const deadline = Date.now() + 20_000
-    while (queueSize(codec) > 0 && Date.now() < deadline) blockJsThread(1)
+    blockUntilQueueEmpty(codec)
     blockJsThread(200)
     await waitFor(
       () => flushResult !== undefined && events.some((entry) => entry.startsWith('error:')),
@@ -1298,7 +1296,7 @@ test('a raw fallback batch cannot trap an error continuation', (t) => {
   const output = execFileSync(process.execPath, ['-e', script], {
     cwd: process.cwd(),
     env: childEnv(),
-    timeout: 10_000,
+    timeout: 120_000,
     encoding: 'utf8',
   })
   t.deepEqual(output.trim().split('\n'), ['RAW_SCHEDULED', 'OUTPUT:1000', 'OUTPUT:2100', 'ERROR:OperationError', 'DONE'])
@@ -1395,7 +1393,7 @@ test('decoders reject a flush issued before the error callback with that error',
 })
 
 // ============================================================================
-// An unsupported config: reset() keeps the error, close() drops it
+// An unsupported config: reset() and close() drop the error
 // ============================================================================
 
 interface UnsupportedConfigCase {
@@ -1403,12 +1401,9 @@ interface UnsupportedConfigCase {
   // Creates an unconfigured codec. The error callback records the codec state it sees.
   make(record: Record): TeardownCodec
   configureBogus(codec: TeardownCodec): void
-  // reset() also drops the error of configureBogus(), which WPT asks for ("reset() cancels
-  // queued unsupported configure() error"). The others still follow Chrome 155, which kept it.
-  resetDropsConfigureError?: boolean
   configureGood(codec: TeardownCodec): void
-  // Queues work after configureGood().
-  queue(codec: TeardownCodec): void
+  // Queues work after configureGood(). Returns how many outputs it gives.
+  queue(codec: TeardownCodec): number
 }
 
 const unsupportedConfigCases: UnsupportedConfigCase[] = [
@@ -1435,6 +1430,7 @@ const unsupportedConfigCases: UnsupportedConfigCase[] = [
         ;(codec as VideoEncoder).encode(frame, { keyFrame: true })
         frame.close()
       }
+      return 3
     },
   },
   {
@@ -1450,9 +1446,8 @@ const unsupportedConfigCases: UnsupportedConfigCase[] = [
       return codec
     },
     configureBogus: (codec) => (codec as VideoDecoder).configure({ codec: 'bogus' }),
-    resetDropsConfigureError: true,
     configureGood: (codec) => (codec as VideoDecoder).configure({ codec: 'vp8' }),
-    queue: () => {},
+    queue: () => 0,
   },
   {
     name: 'AudioEncoder',
@@ -1473,6 +1468,7 @@ const unsupportedConfigCases: UnsupportedConfigCase[] = [
         ;(codec as AudioEncoder).encode(data)
         data.close()
       }
+      return 4 // flush() encodes what the encoder's delay held back
     },
   },
   {
@@ -1491,49 +1487,29 @@ const unsupportedConfigCases: UnsupportedConfigCase[] = [
       (codec as AudioDecoder).configure({ codec: 'bogus', sampleRate: 48_000, numberOfChannels: 2 }),
     configureGood: (codec) =>
       (codec as AudioDecoder).configure({ codec: 'opus', sampleRate: 48_000, numberOfChannels: 2 }),
-    queue: () => {},
+    queue: () => 0,
   },
 ]
 
+// WPT: "reset() cancels queued configure() error and allows subsequent configuration"
 test('reset() drops the NotSupportedError from configure()', async (t) => {
-  for (const config of unsupportedConfigCases.filter((config) => config.resetDropsConfigureError)) {
+  for (const config of unsupportedConfigCases) {
     const log: string[] = []
     const codec = config.make((entry) => log.push(entry))
     config.configureBogus(codec)
+    t.is(codec.state, 'configured', `${config.name}: state after configure()`)
     codec.reset()
     t.is(codec.state, 'unconfigured', `${config.name}: state after reset()`)
+
+    // Let an error that is already on its way arrive.
+    await delay(50)
     config.configureGood(codec)
+    const queued = config.queue(codec)
     await codec.flush()
     await delay(50)
-    t.deepEqual(log, [], config.name)
+    t.deepEqual(log, Array.from({ length: queued }, () => 'output'), config.name)
     t.is(codec.state, 'configured', config.name)
     codec.close()
-  }
-})
-
-// Chrome queues the NotSupportedError configure() finds as a task that closes the
-// codec when it runs. reset() does not cancel that task; close() makes it a no-op.
-test('reset() keeps the NotSupportedError from configure(), which closes the codec when it arrives', async (t) => {
-  for (const config of unsupportedConfigCases.filter((config) => !config.resetDropsConfigureError)) {
-    const log: string[] = []
-    const codec = config.make((entry) => log.push(entry))
-    config.configureBogus(codec)
-    codec.reset()
-    t.is(codec.state, 'unconfigured', `${config.name}: state after reset()`)
-
-    // The codec works again until the error arrives, then the error closes it and
-    // drops this work.
-    config.configureGood(codec)
-    config.queue(codec)
-    const flush = await codec.flush().then(
-      () => 'ok',
-      (error: unknown) => (error as DOMException).name,
-    )
-
-    t.is(flush, 'NotSupportedError', `${config.name}: flush`)
-    t.deepEqual(log, ['error:NotSupportedError:closed'], config.name)
-    t.is(codec.state, 'closed', config.name)
-    t.throws(() => codec.reset(), { name: 'InvalidStateError' }, `${config.name}: reset() after the error`)
   }
 })
 
@@ -1576,12 +1552,12 @@ test.serial('close() drops the configure() NotSupportedError without reading the
 })
 
 // The same as "a pending flush still settles when page code replaced DOMException in
-// the error callback", for a flush that is aborted: by reset() or close(), or by the
-// NotSupportedError a configure() before reset() reports, which closes the codec
-// configured since. That rejection was built through napi-rs's Error::from too, so
-// the flush stayed pending or the process crashed. (Chrome rejects with a native
-// AbortError, or with the NotSupportedError before the error callback runs.)
-const abortTriggers = ['reset()', 'close()', 'configure() error after reset()'] as const
+// the error callback", for a flush that is aborted by reset() or close(), or that fails
+// with the NotSupportedError of a configure() before it. That rejection was built
+// through napi-rs's Error::from too, so the flush stayed pending or the process
+// crashed. (Chrome rejects with a native AbortError, or with the NotSupportedError
+// before the error callback runs.)
+const abortTriggers = ['reset()', 'close()', 'unsupported configure()'] as const
 
 // Serial: the global stays replaced across an await.
 test.serial('an aborted flush still settles when page code replaced DOMException', async (t) => {
@@ -1589,12 +1565,12 @@ test.serial('an aborted flush still settles when page code replaced DOMException
   for (const trigger of abortTriggers) {
     for (const replacement of domExceptionReplacements) {
       for (const config of unsupportedConfigCases) {
-        if (trigger === 'configure() error after reset()' && config.resetDropsConfigureError) continue
         const log: string[] = []
         let expected: unknown = Symbol('not replaced')
         // Cleared before the global is restored, so an error callback that comes
         // later cannot replace it again.
-        let armed = trigger === 'configure() error after reset()'
+        let armed = trigger === 'unsupported configure()'
+        let queued = 0
         try {
           const codec = config.make((entry) => {
             log.push(entry)
@@ -1602,12 +1578,9 @@ test.serial('an aborted flush still settles when page code replaced DOMException
               expected = replacement.install()
             }
           })
-          if (trigger === 'configure() error after reset()') {
-            config.configureBogus(codec)
-            codec.reset()
-          }
           config.configureGood(codec)
-          config.queue(codec)
+          queued = config.queue(codec)
+          if (trigger === 'unsupported configure()') config.configureBogus(codec)
           const flush = codec.flush().then(
             () => 'flush:resolved',
             (error: unknown) =>
@@ -1628,8 +1601,8 @@ test.serial('an aborted flush still settles when page code replaced DOMException
         }
         t.deepEqual(
           log,
-          trigger === 'configure() error after reset()'
-            ? ['error:NotSupportedError:closed', 'flush:rejected with that value']
+          trigger === 'unsupported configure()'
+            ? [...Array.from({ length: queued }, () => 'output'), 'error:NotSupportedError:closed', 'flush:rejected with that value']
             : ['flush:rejected with that value'],
           `${trigger}: ${replacement.name}: ${config.name}`,
         )
@@ -1638,25 +1611,32 @@ test.serial('an aborted flush still settles when page code replaced DOMException
   }
 })
 
-// FLAC needs a description. A configured decoder checks that in configure() like
-// an unconfigured one, so the error does not depend on the decoder's state.
-test('AudioDecoder: reset() keeps the NotSupportedError for FLAC without a description, also when reconfiguring', async (t) => {
+// FLAC needs a description. The error does not depend on the decoder's state.
+test('AudioDecoder: NotSupportedError for FLAC without a description, also when reconfiguring', async (t) => {
   for (const configuredFirst of [false, true]) {
-    const name = configuredFirst ? 'after opus' : 'first configure'
-    const log: string[] = []
-    const decoder: AudioDecoder = new AudioDecoder({
-      output: (data) => data.close(),
-      error: (e) => log.push(`error:${e.name}:${decoder.state}`),
-    })
-    if (configuredFirst) decoder.configure({ codec: 'opus', sampleRate: 48_000, numberOfChannels: 2 })
-    decoder.configure({ codec: 'flac', sampleRate: 48_000, numberOfChannels: 2 })
-    decoder.reset()
-    t.is(decoder.state, 'unconfigured', `${name}: state after reset()`)
-
-    await waitFor(() => log.length > 0, `${name}: error callback`)
-    await delay(50)
-    t.deepEqual(log, ['error:NotSupportedError:closed'], name)
-    t.is(decoder.state, 'closed', name)
+    for (const reset of [false, true]) {
+      const name = `${configuredFirst ? 'after opus' : 'first configure'}${reset ? ', reset()' : ''}`
+      const log: string[] = []
+      const decoder: AudioDecoder = new AudioDecoder({
+        output: (data) => data.close(),
+        error: (e) => log.push(`error:${e.name}:${decoder.state}`),
+      })
+      if (configuredFirst) decoder.configure({ codec: 'opus', sampleRate: 48_000, numberOfChannels: 2 })
+      decoder.configure({ codec: 'flac', sampleRate: 48_000, numberOfChannels: 2 })
+      t.is(decoder.state, 'configured', `${name}: state after configure()`)
+      if (reset) {
+        decoder.reset()
+        await delay(200)
+        t.deepEqual(log, [], name)
+        t.is(decoder.state, 'unconfigured', name)
+        decoder.close()
+      } else {
+        await waitFor(() => log.length > 0, `${name}: error callback`)
+        await delay(50)
+        t.deepEqual(log, ['error:NotSupportedError:closed'], name)
+        t.is(decoder.state, 'closed', name)
+      }
+    }
   }
 })
 

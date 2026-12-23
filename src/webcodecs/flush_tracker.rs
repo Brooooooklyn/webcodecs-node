@@ -1,32 +1,18 @@
 use crossbeam::channel::Sender;
 use napi::bindgen_prelude::{Error, Result, Status};
 use std::sync::{
-  Arc, OnceLock,
+  Arc,
   atomic::{AtomicBool, Ordering},
 };
 
-use super::error::DOMExceptionName;
-
-/// Set when a pending flush is cancelled, with the error it rejects with.
+/// Set when close() or reset() cancels a pending flush, which then rejects with
+/// an AbortError.
 #[derive(Default)]
-pub(crate) struct FlushAbort {
-  aborted: AtomicBool,
-  /// The error that closed the codec. Unset when close() or reset() aborted
-  /// the flush.
-  failure: OnceLock<DOMExceptionName>,
-}
+pub(crate) struct FlushAbort(AtomicBool);
 
 impl FlushAbort {
   pub(crate) fn is_aborted(&self) -> bool {
-    self.aborted.load(Ordering::SeqCst)
-  }
-
-  /// The DOMException name and message an aborted flush rejects with.
-  pub(crate) fn rejection(&self) -> (DOMExceptionName, &'static str) {
-    match self.failure.get() {
-      Some(name) => (*name, "The codec was closed by an error"),
-      None => (DOMExceptionName::AbortError, "The operation was aborted"),
-    }
+    self.0.load(Ordering::SeqCst)
   }
 }
 
@@ -92,37 +78,17 @@ impl FlushTracker {
     self.buffering_count != 0
   }
 
-  /// close() or reset(): every pending flush rejects with AbortError.
+  /// close() or reset(): every pending flush rejects with an AbortError.
   pub(crate) fn abort_all(&mut self) {
-    self.cancel_all(None);
-  }
-
-  /// An error closed the codec: every pending flush rejects with `name`.
-  pub(crate) fn fail_all(&mut self, name: DOMExceptionName) {
-    self.cancel_all(Some(name));
-  }
-
-  fn cancel_all(&mut self, failure: Option<DOMExceptionName>) {
     self.buffering_count = 0;
     for flush in self.pending.drain(..) {
-      if let Some(name) = failure {
-        let _ = flush.abort.failure.set(name);
-      }
-      flush.abort.aborted.store(true, Ordering::SeqCst);
-      let (name, message) = flush.abort.rejection();
-      // The worker may already have filled this bounded channel. Never block
-      // the main thread; the abort flag still makes the resolver reject if
-      // the success response won the race.
-      let _ = flush.response_sender.try_send(Err(Error::new(
-        Status::GenericFailure,
-        format!("{}: {}", name.as_str(), message),
-      )));
+      flush.abort.0.store(true, Ordering::SeqCst);
+      // Only wakes the resolver, which looks at the abort flag. The worker may
+      // already have filled this bounded channel: never block the JS thread.
+      let _ = flush
+        .response_sender
+        .try_send(Err(Error::from_status(Status::Cancelled)));
     }
-  }
-
-  pub(crate) fn clear(&mut self) {
-    self.pending.clear();
-    self.buffering_count = 0;
   }
 }
 
@@ -157,25 +123,8 @@ mod tests {
 
     assert!(flag_a.is_aborted());
     assert!(flag_b.is_aborted());
-    assert_eq!(flag_a.rejection().0.as_str(), "AbortError");
     assert!(receiver_a.recv().unwrap().is_err());
     assert!(receiver_b.recv().unwrap().is_err());
-    assert!(tracker.pending.is_empty());
-  }
-
-  #[test]
-  fn fails_every_pending_flush_with_the_codec_error() {
-    let mut tracker = FlushTracker::default();
-    let (sender, receiver) = channel::bounded(1);
-    let abort = Arc::new(FlushAbort::default());
-    tracker.register(sender, abort.clone());
-
-    tracker.fail_all(DOMExceptionName::NotSupportedError);
-
-    assert!(abort.is_aborted());
-    assert_eq!(abort.rejection().0.as_str(), "NotSupportedError");
-    let error = receiver.recv().unwrap().unwrap_err();
-    assert!(error.reason.starts_with("NotSupportedError:"));
     assert!(tracker.pending.is_empty());
   }
 

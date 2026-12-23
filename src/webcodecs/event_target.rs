@@ -139,9 +139,10 @@ pub struct CodecEventState {
   /// The codec's anchor holder (see [`AnchorStore`]).
   holder: HolderRef,
   next_listener_id: u64,
-  /// Registered once-listeners not yet fired. While >0 the dispatcher TSFN is
-  /// ref'd (strong) so Node cannot exit before they run — matching the
-  /// historical strong-TSF semantics for once listeners.
+  /// Registered once-listeners not yet fired. While there are any and a dequeue
+  /// event is still to come, the dispatcher TSFN is ref'd (strong) so Node
+  /// cannot exit before they run. An idle or closed codec must not keep the
+  /// process alive: its event may never come.
   once_pending: usize,
   /// Weak ref to the codec's JS object (`this`), captured lazily on the first
   /// event-related call so dispatched events expose it as target/currentTarget.
@@ -152,10 +153,13 @@ pub struct CodecEventState {
   /// after addEventListener must run it after earlier registrations.
   ondequeue: Option<usize>,
   ondequeue_id: u64,
+  /// encodeQueueSize or decodeQueueSize: queued work items the worker has not
+  /// taken yet.
+  queue_size: usize,
   /// Enqueued work items whose dequeue dispatch has not been delivered (or
   /// discarded) yet. While >0 the codec_obj ref is held strong so a queued
   /// dispatch always finds a live event target — the codec cannot be GC'd
-  /// between the worker's fire() and delivery on the JS thread. Returns to
+  /// between the worker's dequeue and delivery on the JS thread. Returns to
   /// weak when the count drains to zero.
   outstanding: usize,
   /// WebCodecs "schedule dequeue event": true while a dequeue dispatch is
@@ -172,7 +176,7 @@ pub struct CodecEventState {
   /// own, whose listeners must see a smaller queue. `None` between events.
   size_during_event: Option<usize>,
   /// Errors sent to the codec's error callback that have not run yet (see
-  /// [`Self::report_error`]). While >0 a scheduled dequeue event waits, and
+  /// [`Self::track_error`]). While >0 a scheduled dequeue event waits, and
   /// is queued after the error callback returns.
   errors_pending: usize,
   /// Single dispatcher invoked from the worker thread; runs the whole
@@ -227,7 +231,7 @@ impl CodecEventState {
   fn create_dispatcher(env: &Env) -> Result<DispatcherTsf> {
     // The closure captures no state: each dispatch payload carries ownership
     // of a strong Arc<RwLock<CodecEventState>> (leaked via Arc::into_raw in
-    // fire()), so a queued dispatch keeps the state alive until it runs —
+    // queue_dispatch()), so a queued dispatch keeps the state alive until it runs —
     // without the dispatcher retaining the state permanently.
     let dispatch_fn = env.create_function_from_closure(
       "codecDispatch",
@@ -331,7 +335,7 @@ impl CodecEventState {
         state.making_dispatcher = state.making_dispatcher.saturating_sub(1);
         let unused = state.install_dispatcher(dispatcher);
         // Queue the event of dequeues that waited for this dispatcher. One that
-        // waits for an error callback is queued after it (see report_error).
+        // waits for an error callback is queued after it (see track_error).
         if unused.is_none()
           && state.dequeue_scheduled
           && state.errors_pending == 0
@@ -393,31 +397,36 @@ impl CodecEventState {
   /// JS thread: a work item was enqueued, so a dequeue dispatch will follow.
   /// Retains the codec object strongly until that dispatch is delivered so
   /// listeners observe a live target/currentTarget/this.
-  pub fn note_enqueue(&mut self, env: &Env) {
-    if self.outstanding == 0 {
-      self.set_codec_strong(env, true);
+  pub fn note_enqueue(shared: &RwLock<Self>, env: &Env) -> Result<()> {
+    let mut state = write_state(shared)?;
+    state.queue_size += 1;
+    state.outstanding += 1;
+    if state.outstanding == 1 {
+      state.set_codec_strong(env, true);
+      state.sync_once_ref(env);
     }
-    self.outstanding += 1;
-    if let Some(size) = self.size_during_event.as_mut() {
+    if let Some(size) = state.size_during_event.as_mut() {
       *size += 1;
     }
+    Ok(())
   }
 
-  /// JS thread: the queue size to show JS. `current` is the codec's own count,
-  /// which its worker lowers at any time (see [`Self::size_during_event`]).
-  pub fn visible_queue_size(shared: &RwLock<Self>, current: u32) -> u32 {
-    let during_event = shared.read().ok().and_then(|state| state.size_during_event);
-    during_event.map_or(current, |size| size as u32)
+  /// JS thread: the queue size to show JS (see [`Self::size_during_event`]).
+  pub fn visible_queue_size(shared: &RwLock<Self>) -> Result<u32> {
+    let state = shared
+      .read()
+      .map_err(|_| Error::new(Status::GenericFailure, "Lock poisoned"))?;
+    Ok(state.size_during_event.unwrap_or(state.queue_size) as u32)
   }
 
-  /// JS thread: queued work was discarded without dequeue dispatches
-  /// (configure(), or close()/reset() with no dispatcher; see
-  /// [`Self::clear_queue`]). `cleared` is the number of dropped items; items
+  /// JS thread: queued work was discarded without dequeue dispatches, because
+  /// there is no dispatcher. `cleared` is the number of dropped items; items
   /// already fired but undelivered stay outstanding until delivered.
-  pub fn note_queue_cleared(&mut self, env: &Env, cleared: usize) {
+  fn note_queue_cleared(&mut self, env: &Env, cleared: usize) {
     self.outstanding = self.outstanding.saturating_sub(cleared);
     if self.outstanding == 0 {
       self.set_codec_strong(env, false);
+      self.sync_once_ref(env);
     }
   }
 
@@ -438,6 +447,7 @@ impl CodecEventState {
     self.outstanding = self.outstanding.saturating_sub(items);
     if self.outstanding == 0 {
       self.set_codec_strong(env, false);
+      self.sync_once_ref(env);
     }
   }
 
@@ -455,12 +465,12 @@ impl CodecEventState {
     }
   }
 
-  /// Toggle the dispatcher TSFN's ref on 0↔1 transitions of once_pending.
-  /// JS thread only.
+  /// Ref the dispatcher TSFN while a once-listener waits for an event that will
+  /// come (see `once_pending`). JS thread only.
   fn sync_once_ref(&mut self, env: &Env) {
     if let Some(ref dispatcher) = self.dispatcher {
       unsafe {
-        if self.once_pending > 0 {
+        if self.once_pending > 0 && self.outstanding > 0 {
           sys::napi_ref_threadsafe_function(env.raw(), dispatcher.handle.get_raw());
         } else {
           sys::napi_unref_threadsafe_function(env.raw(), dispatcher.handle.get_raw());
@@ -596,50 +606,66 @@ impl CodecEventState {
     Ok(())
   }
 
-  /// The current ondequeue handler's weak ref, for the property getter.
-  pub fn ondequeue(&self) -> Option<usize> {
-    self.ondequeue
+  /// The codec's `ondequeue` getter (JS thread).
+  pub fn ondequeue_handler<'env>(
+    shared: &RwLock<Self>,
+    env: &'env Env,
+  ) -> Result<Option<Function<'env, Unknown<'static>, UnknownReturnValue>>> {
+    let state = shared
+      .read()
+      .map_err(|_| Error::new(Status::GenericFailure, "Lock poisoned"))?;
+    match state.ondequeue {
+      Some(refr) => upgrade_ref(env, refr)?
+        .map(|handler| unsafe { handler.cast() })
+        .transpose(),
+      None => Ok(None),
+    }
   }
 
-  /// Fire the dequeue event for one dequeued item (see [`Self::fire_n`]).
-  pub fn fire(shared: &Arc<RwLock<CodecEventState>>) {
-    Self::fire_n(shared, 1);
-  }
-
-  /// Worker: empty a codec's queue counter in one step and fire one dequeue
-  /// for everything it held. Used when an error closes the codec, and when
-  /// queued work reaches a codec that is no longer configured — in both cases
-  /// every queued item is dropped, which Chrome reports with one event.
-  pub fn dequeue_all(shared: &Arc<RwLock<CodecEventState>>, queue_size: &mut u32) {
-    let dropped = std::mem::take(queue_size) as usize;
-    Self::fire_n(shared, dropped);
-  }
-
-  /// JS thread: close()/reset() dropped `cleared` queued items. Chrome keeps
-  /// one dequeue event pending at a time and does not cancel it: a dequeue
-  /// event that is scheduled and has not started still runs after close() or
-  /// reset(), and the dropped items join it. Otherwise one dequeue event
-  /// follows when anything was dropped.
-  pub fn clear_queue(shared: &Arc<RwLock<CodecEventState>>, env: &Env, cleared: usize) {
+  /// Worker: it took one item off the queue; fire the dequeue event for it
+  /// (see [`Self::fire_n`]).
+  pub fn dequeue_one(shared: &Arc<RwLock<CodecEventState>>) {
     if let Ok(mut state) = shared.write()
-      && let Some(size) = state.size_during_event.as_mut()
+      && state.queue_size > 0
     {
+      state.queue_size -= 1;
+      state.fire_n(shared, 1);
+    }
+  }
+
+  /// Worker: empty the queue in one step and fire one dequeue for everything
+  /// it held. Used when an error closes the codec, and when queued work
+  /// reaches a codec that an error closed — in both cases every queued item is
+  /// dropped, which Chrome reports with one event.
+  pub fn dequeue_all(shared: &Arc<RwLock<CodecEventState>>) {
+    if let Ok(mut state) = shared.write() {
+      let dropped = std::mem::take(&mut state.queue_size);
+      state.fire_n(shared, dropped);
+    }
+  }
+
+  /// JS thread: close(), reset() or an error drops the queued items. Chrome
+  /// keeps one dequeue event pending at a time and does not cancel it: a
+  /// dequeue event that is scheduled and has not started still runs after
+  /// close() or reset(), and the dropped items join it. Otherwise one dequeue
+  /// event follows when anything was dropped.
+  pub fn clear_queue(shared: &Arc<RwLock<CodecEventState>>, env: &Env) {
+    let Ok(mut state) = shared.write() else {
+      return;
+    };
+    if let Some(size) = state.size_during_event.as_mut() {
       *size = 0;
     }
+    let cleared = std::mem::take(&mut state.queue_size);
     if cleared == 0 {
       return;
     }
-    {
-      let Ok(mut state) = shared.write() else {
-        return;
-      };
-      if state.dispatcher.is_none() {
-        // No dispatcher, so no listener to tell: only unpin the codec.
-        state.note_queue_cleared(env, cleared);
-        return;
-      }
+    if state.dispatcher.is_none() {
+      // No dispatcher, so no listener to tell: only unpin the codec.
+      state.note_queue_cleared(env, cleared);
+    } else {
+      state.fire_n(shared, cleared);
     }
-    Self::fire_n(shared, cleared);
   }
 
   /// Schedule the dequeue event for `items` dequeued items (any thread,
@@ -648,35 +674,33 @@ impl CodecEventState {
   /// queued. A strong Arc is leaked into the payload and reclaimed by the JS
   /// callback, so a queued dispatch keeps the state (and its listeners) alive
   /// even if the codec wrapper and worker are gone by the time it runs.
-  pub fn fire_n(shared: &Arc<RwLock<CodecEventState>>, items: usize) {
+  /// `self` is the state `shared` holds.
+  fn fire_n(&mut self, shared: &Arc<RwLock<CodecEventState>>, items: usize) {
     if items == 0 {
       return;
     }
-    let Ok(mut state) = shared.write() else {
-      return;
-    };
-    let Some(dispatcher) = state.dispatcher.clone() else {
-      if state.making_dispatcher > 0 {
+    let Some(dispatcher) = self.dispatcher.clone() else {
+      if self.making_dispatcher > 0 {
         // A listener is being added and its dispatcher is being made, with the
         // lock released (see lock_for_registration). Schedule the items: the
         // event is queued once that dispatcher is installed.
-        state.dequeue_scheduled = true;
-        state.scheduled_items += items;
+        self.dequeue_scheduled = true;
+        self.scheduled_items += items;
         return;
       }
       // No dispatcher: the items completed without a dispatch. Drain them so
       // a listener registered later doesn't see a stale outstanding count —
       // with no dispatcher there is no codec ref to unpin anyway.
-      state.note_undelivered(items);
+      self.note_undelivered(items);
       return;
     };
-    if state.dequeue_scheduled {
-      state.scheduled_items += items;
+    if self.dequeue_scheduled {
+      self.scheduled_items += items;
       return;
     }
-    state.dequeue_scheduled = true;
-    state.scheduled_items = items;
-    state.queue_dispatch(shared, &dispatcher);
+    self.dequeue_scheduled = true;
+    self.scheduled_items = items;
+    self.queue_dispatch(shared, &dispatcher);
   }
 
   /// Queue the dispatch payload for the scheduled dequeue event. The call
@@ -712,7 +736,7 @@ impl CodecEventState {
   }
 
   /// JS thread: run the scheduled dequeue event, unless it waits for an error
-  /// callback, or already ran after one (see report_error).
+  /// callback, or already ran after one (see track_error).
   fn deliver_scheduled(env: &Env, shared: &Arc<RwLock<CodecEventState>>) {
     let covered = match shared.write() {
       Ok(mut state) if state.errors_pending == 0 && state.dequeue_scheduled => {
@@ -743,6 +767,13 @@ impl CodecEventState {
 pub(crate) struct ErrorDelivery(Option<Arc<RwLock<CodecEventState>>>);
 
 impl ErrorDelivery {
+  /// JS thread, before the error callback: the error drops all queued work.
+  pub(crate) fn clear_queue(&self, env: &Env) {
+    if let Some(shared) = &self.0 {
+      CodecEventState::clear_queue(shared, env);
+    }
+  }
+
   /// JS thread, after the error callback: queue a waiting dequeue event when
   /// this was the last pending error.
   pub(crate) fn delivered(mut self) {
@@ -1366,12 +1397,15 @@ fn anchor_key(env: &Env, id: u64) -> Result<sys::napi_value> {
   Ok(env.create_string(id.to_string())?.raw())
 }
 
-/// Per-env store that keeps registered callbacks (codec event listeners and
-/// VideoFrame close observers) alive through a GC-traceable edge from their
-/// owner object, with nothing visible on that object.
+/// Per-env store that keeps registered callbacks (codec event listeners,
+/// VideoFrame close observers and the output and error callbacks of codecs)
+/// alive through a GC-traceable edge from their owner object, with nothing
+/// visible on that object.
 ///
 /// It is a `WeakMap<owner, holder>`, where each holder is a plain object with
-/// one own property per callback. A WeakMap entry keeps its value alive only
+/// one own property per callback. The output and error callbacks have a map of
+/// their own, because a codec links their holder when it is made and the one of
+/// its listeners when it gets the first. A WeakMap entry keeps its value alive only
 /// while its key is alive, so a callback that captures its owner is collected
 /// with it, and the native side only keeps weak refs to the callbacks.
 ///
@@ -1393,8 +1427,10 @@ fn anchor_key(env: &Env, id: u64) -> Result<sys::napi_value> {
 /// collected. If the store cannot be created at load (no usable `WeakMap`),
 /// callbacks fall back to strong refs: no missed events, but a callback that
 /// captures its owner is not collected.
+#[derive(Clone, Copy)]
 struct AnchorStore {
   map: sys::napi_ref,
+  codec_callbacks: sys::napi_ref,
   set: sys::napi_ref,
 }
 
@@ -1431,7 +1467,7 @@ pub(crate) fn install_callback_anchor_store(env: &Env) {
     let _ = ANCHOR_STORES.try_with(|stores| stores.borrow_mut().remove(&key));
   });
   if forget.is_err() {
-    for r in [store.map, store.set] {
+    for r in [store.map, store.codec_callbacks, store.set] {
       unsafe { sys::napi_delete_reference(env.raw(), r) };
     }
     return;
@@ -1454,37 +1490,35 @@ fn create_anchor_store(env: &Env) -> Result<AnchorStore> {
         return Err(Error::new(Status::FunctionExpected, "WeakMap is unusable"));
       }
     }
-    let mut map = ptr::null_mut();
-    check_status!(sys::napi_new_instance(
-      env_raw,
-      ctor,
-      0,
-      ptr::null(),
-      &mut map
-    ))?;
-    let mut refs = [ptr::null_mut(); 2];
-    for (slot, value) in refs.iter_mut().zip([map, set]) {
+    let mut values = [ptr::null_mut(), ptr::null_mut(), set];
+    for map in &mut values[..2] {
+      check_status!(sys::napi_new_instance(env_raw, ctor, 0, ptr::null(), map))?;
+    }
+    let mut refs = [ptr::null_mut(); 3];
+    for (slot, value) in refs.iter_mut().zip(values) {
       check_status!(sys::napi_create_reference(env_raw, value, 1, slot))?;
     }
+    let [map, codec_callbacks, set] = refs;
     Ok(AnchorStore {
-      map: refs[0],
-      set: refs[1],
+      map,
+      codec_callbacks,
+      set,
     })
   }
 }
 
-/// `(map, set)` of this env's anchor store, fetched in the caller's handle
-/// scope. None when the module runs without a store.
-fn anchor_store(env: &Env) -> Option<[sys::napi_value; 2]> {
-  let refs = ANCHOR_STORES
-    .try_with(|stores| {
-      stores
-        .borrow()
-        .get(&(env.raw() as usize))
-        .map(|store| [store.map, store.set])
-    })
+/// The map `which` picks from this env's anchor store and the `set` function,
+/// fetched in the caller's handle scope. None when the module runs without a
+/// store.
+fn anchor_store(
+  env: &Env,
+  which: fn(&AnchorStore) -> sys::napi_ref,
+) -> Option<[sys::napi_value; 2]> {
+  let store = ANCHOR_STORES
+    .try_with(|stores| stores.borrow().get(&(env.raw() as usize)).copied())
     .ok()
     .flatten()?;
+  let refs = [which(&store), store.set];
   let mut values = [ptr::null_mut(); 2];
   for (value, r) in values.iter_mut().zip(refs) {
     let status = unsafe { sys::napi_get_reference_value(env.raw(), r, value) };
@@ -1521,7 +1555,20 @@ impl HolderRef {
   /// The holder to anchor in, made and recorded first if there is none. Runs
   /// no JS. None when the module runs without a store.
   pub(crate) fn prepare(&mut self, env: &Env) -> Result<Option<Anchor>> {
-    let Some(store) = anchor_store(env) else {
+    self.prepare_in(env, |store| store.map)
+  }
+
+  /// [`Self::prepare`] for the output and error callbacks of a codec.
+  pub(crate) fn prepare_codec_callbacks(&mut self, env: &Env) -> Result<Option<Anchor>> {
+    self.prepare_in(env, |store| store.codec_callbacks)
+  }
+
+  fn prepare_in(
+    &mut self,
+    env: &Env,
+    map: fn(&AnchorStore) -> sys::napi_ref,
+  ) -> Result<Option<Anchor>> {
+    let Some(store) = anchor_store(env, map) else {
       return Ok(None);
     };
     if let Some(holder) = self.get(env) {

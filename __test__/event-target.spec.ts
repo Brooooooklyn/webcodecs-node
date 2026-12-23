@@ -1329,6 +1329,26 @@ test('VideoEncoder: once listener for a non-emitted type does not pin the proces
   t.true(output.includes('REGISTERED'), 'process must exit without waiting')
 })
 
+test('a once dequeue listener does not pin the process when no dequeue will come', (t) => {
+  // An idle codec, a closed one and one that an error closed
+  const script = `
+    const { VideoEncoder } = require('./index.js');
+    for (const end of ['idle', 'close', 'error']) {
+      const enc = new VideoEncoder({ output: () => {}, error: () => console.log(end) });
+      enc.addEventListener('dequeue', () => {}, { once: true });
+      if (end === 'close') enc.close();
+      if (end === 'error') enc.configure({ codec: 'bogus', width: 64, height: 64 });
+    }
+    setTimeout(() => console.log('LAST'), 200);
+  `
+  const output = execFileSync(process.execPath, ['-e', script], {
+    cwd: process.cwd(),
+    timeout: 20_000,
+    encoding: 'utf8',
+  })
+  t.deepEqual(output.trim().split('\n'), ['error', 'LAST'])
+})
+
 test('VideoEncoder: extracted event accessors stay valid after event GC', (t) => {
   // Getter/wrapper functions extracted via getOwnPropertyDescriptor can
   // outlive the event; they must keep working (function-anchored lifetimes).
