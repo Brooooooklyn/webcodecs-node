@@ -139,9 +139,10 @@ pub struct CodecEventState {
   /// The codec's anchor holder (see [`AnchorStore`]).
   holder: HolderRef,
   next_listener_id: u64,
-  /// Registered once-listeners not yet fired. While >0 the dispatcher TSFN is
-  /// ref'd (strong) so Node cannot exit before they run — matching the
-  /// historical strong-TSF semantics for once listeners.
+  /// Registered once-listeners not yet fired. While there are any and a dequeue
+  /// event is still to come, the dispatcher TSFN is ref'd (strong) so Node
+  /// cannot exit before they run. An idle or closed codec must not keep the
+  /// process alive: its event may never come.
   once_pending: usize,
   /// Weak ref to the codec's JS object (`this`), captured lazily on the first
   /// event-related call so dispatched events expose it as target/currentTarget.
@@ -402,6 +403,7 @@ impl CodecEventState {
     state.outstanding += 1;
     if state.outstanding == 1 {
       state.set_codec_strong(env, true);
+      state.sync_once_ref(env);
     }
     if let Some(size) = state.size_during_event.as_mut() {
       *size += 1;
@@ -424,6 +426,7 @@ impl CodecEventState {
     self.outstanding = self.outstanding.saturating_sub(cleared);
     if self.outstanding == 0 {
       self.set_codec_strong(env, false);
+      self.sync_once_ref(env);
     }
   }
 
@@ -444,6 +447,7 @@ impl CodecEventState {
     self.outstanding = self.outstanding.saturating_sub(items);
     if self.outstanding == 0 {
       self.set_codec_strong(env, false);
+      self.sync_once_ref(env);
     }
   }
 
@@ -461,12 +465,12 @@ impl CodecEventState {
     }
   }
 
-  /// Toggle the dispatcher TSFN's ref on 0↔1 transitions of once_pending.
-  /// JS thread only.
+  /// Ref the dispatcher TSFN while a once-listener waits for an event that will
+  /// come (see `once_pending`). JS thread only.
   fn sync_once_ref(&mut self, env: &Env) {
     if let Some(ref dispatcher) = self.dispatcher {
       unsafe {
-        if self.once_pending > 0 {
+        if self.once_pending > 0 && self.outstanding > 0 {
           sys::napi_ref_threadsafe_function(env.raw(), dispatcher.handle.get_raw());
         } else {
           sys::napi_unref_threadsafe_function(env.raw(), dispatcher.handle.get_raw());
