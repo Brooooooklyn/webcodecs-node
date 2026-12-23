@@ -268,19 +268,50 @@ for (const name of ['H.264', 'HEVC', 'VP9', 'AV1'] as const) {
   })
 }
 
-/** libvpx has 64 quantizers for the 256 q indexes. Chrome rounds up to the next one. */
-const libvpxQIndex = (q: number) => (q <= 244 ? Math.ceil(q / 4) * 4 : q <= 249 ? 249 : 255)
+/**
+ * libvpx has 64 quantizers for the 256 q indexes. Chrome rounds up to the next one. Without our
+ * patches libvpx cannot be told to go above 220, or 219 in key frames.
+ */
+function libvpxQIndex(quantizer: number, isKey: boolean): number {
+  if (!hasPatchedEncoders() && quantizer > 216) return isKey ? 219 : 220
+  return quantizer <= 244 ? Math.ceil(quantizer / 4) * 4 : quantizer <= 249 ? 249 : 255
+}
 
 test('VP9: the quantizer of each frame is the q index in the bitstream', async (t) => {
-  const quantizers = [80, 255, 1, 133, 180, 20, 246]
-  const handle = await encodeMovingFrames(
-    configOf('VP9', { bitrateMode: 'quantizer', bitrate: undefined }),
-    quantizers.length,
-    (i) => ({ vp9: { quantizer: quantizers[i] } }),
-  )
-  assertNoErrors(t, handle)
-  const found = handle.outputs.map((output) => parseVp9(output.data).baseQIndex)
-  t.deepEqual(found, quantizers.map(libvpxQIndex))
+  const jumps = [80, 255, 1, 133, 180, 20, 246, 0, 128, 220, 16, 60, 240, 224, 4, 217, 96, 232, 32, 248]
+  for (const latencyMode of ['realtime', 'quality'] as const) {
+    const config = configOf('VP9', { latencyMode, bitrateMode: 'quantizer', bitrate: undefined })
+    const quantizerOf = (i: number) => jumps[i % jumps.length]
+    const handle = await encodeMovingFrames(config, 50, (i) => ({
+      keyFrame: i % 11 === 5,
+      vp9: { quantizer: quantizerOf(i) },
+    }))
+    assertNoErrors(t, handle)
+    const frames = handle.outputs.map((output) => parseVp9(output.data))
+    t.deepEqual(
+      frames.map(({ baseQIndex }) => baseQIndex),
+      frames.map(({ isKey }, i) => libvpxQIndex(quantizerOf(i), isKey)),
+      latencyMode,
+    )
+  }
+})
+
+test('VP9: a larger quantizer never takes more bytes', async (t) => {
+  for (const latencyMode of ['realtime', 'quality'] as const) {
+    const config = configOf('VP9', { latencyMode, bitrateMode: 'quantizer', bitrate: undefined })
+    let last: { key: number; all: number } | undefined
+    for (const quantizer of [100, 184, 216, 220, 230, 240, 250, 255]) {
+      const handle = await encodeMovingFrames(config, 26, (i) => ({ keyFrame: i === 17, vp9: { quantizer } }))
+      assertNoErrors(t, handle)
+      const { outputs } = handle
+      t.is(typesOf(outputs), `K${'.'.repeat(16)}K${'.'.repeat(8)}`)
+      const size = { key: bytesOf(outputs.filter(({ type }) => type === 'key')), all: bytesOf(outputs) }
+      const label = `${latencyMode} ${quantizer}: ${JSON.stringify(size)} after ${JSON.stringify(last)}`
+      // A coarser picture can leave a little more for the frames after it.
+      if (last) t.true(size.key <= last.key && size.all <= 1.05 * last.all, label)
+      last = size
+    }
+  }
 })
 
 test('a per-frame quantizer has no effect outside bitrateMode quantizer', async (t) => {

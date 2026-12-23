@@ -641,10 +641,7 @@ impl OpenEncoder {
         frame.add_quantizer_offset(quantizer - ROI_BASE_QP, range)?;
       }
       FrameQuantizer::MaxQuantizer => unsafe {
-        ffctx_set_qmax(
-          self.context.as_mut_ptr(),
-          vp9_quantizer_for_q_index(quantizer),
-        );
+        ffctx_set_qmax(self.context.as_mut_ptr(), vp9_max_quantizer(quantizer));
       },
       FrameQuantizer::Unsupported => {}
     }
@@ -767,14 +764,13 @@ fn temporal_layer_at(index: usize, layers: u8) -> u8 {
   pattern[index % pattern.len()]
 }
 
-/// The libvpx quantizer (0 to 63) for a q index, rounded up like in Chromium. libvpx turns it
-/// into the q indexes 0, 4, 8 and so on to 244, then 249 and 255.
-fn vp9_quantizer_for_q_index(q_index: i32) -> i32 {
-  match q_index {
-    ..=244 => (q_index + 3) / 4,
-    245..=249 => 62,
-    _ => 63,
-  }
+/// The maximum quantizer of libvpx, in steps of 4 q indexes, that makes it use this q index,
+/// rounded up like in Chromium.
+///
+/// libvpx only follows it up to 220. From a larger maximum it goes down again, in key frames as
+/// far as 184: more bytes for a larger quantizer.
+fn vp9_max_quantizer(q_index: i32) -> i32 {
+  (q_index.min(220) + 3) / 4
 }
 
 /// Give a VAAPI encoder, which only reads surfaces of its device, a pool of them to upload into.
@@ -1044,8 +1040,8 @@ mod tests {
 
   #[test]
   fn quantizers_map_to_libvpx_like_in_chromium() {
-    let mapped = [0, 1, 4, 5, 244, 245, 249, 250, 255].map(vp9_quantizer_for_q_index);
-    assert_eq!(mapped, [0, 1, 1, 2, 61, 62, 62, 63, 63]);
+    let mapped = [0, 1, 4, 5, 216, 217, 220, 221, 255].map(vp9_max_quantizer);
+    assert_eq!(mapped, [0, 1, 1, 2, 54, 55, 55, 55, 55]);
   }
 
   #[derive(Default)]

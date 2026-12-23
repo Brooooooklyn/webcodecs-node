@@ -12,6 +12,7 @@ import { createRequire } from 'node:module'
 import '../../index.js'
 
 let binary: Buffer | undefined
+const answers = new Map<string, boolean>()
 
 /** Texts of FFmpeg and the codec libraries that are in the addon only if the part they belong to is. */
 function addonHas(text: string): boolean {
@@ -20,7 +21,9 @@ function addonHas(text: string): boolean {
     if (!addon) throw new Error('the addon is not loaded')
     binary = readFileSync(addon)
   }
-  return binary.includes(text)
+  const answer = answers.get(text) ?? binary.includes(text)
+  answers.set(text, answer)
+  return answer
 }
 
 /** Whether libx264 here has temporal layers. Other patched options depend on the encoder as well. */
