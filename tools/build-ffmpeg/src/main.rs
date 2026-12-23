@@ -16,9 +16,10 @@ use std::process::{Command, Stdio};
 // Version constants
 const DEFAULT_FFMPEG_VERSION: &str = "n9.0.2";
 const X264_REPO: &str = "https://code.videolan.org/videolan/x264.git";
-/// x264 has no tags. This is the commit that vcpkg builds for Windows. 0480cb05 holds a constant bit
-/// rate better with the slices of `tune=zerolatency`, and has 10-bit SIMD code for arm64.
-const X264_COMMIT: &str = "31e19f92f00c7003fa115047ce50978bc98c3a0d";
+/// x264 has no tags. This is the master branch, as in the archives up to `ffmpeg-n9.0.2-brotli111`.
+/// The older 31e19f92, which vcpkg builds for Windows, holds a constant bit rate less well with the
+/// slices of `tune=zerolatency`, and has no 10-bit SIMD code for arm64.
+const X264_COMMIT: &str = "0480cb05fa188d37ae87e8f4fd8f1aea3711f7ee";
 const X265_REPO: &str = "https://bitbucket.org/multicoreware/x265_git.git";
 const X265_BRANCH: &str = "Release_4.1";
 const VPX_REPO: &str = "https://chromium.googlesource.com/webm/libvpx";

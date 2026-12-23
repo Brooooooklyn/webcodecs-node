@@ -5,14 +5,24 @@
       "file": "x264-COPYING.txt",
       "project": "x264",
       "upstream": "https://code.videolan.org/videolan/x264.git",
-      "revision": "31e19f92f00c7003fa115047ce50978bc98c3a0d",
-      "ref": "31e19f92f00c7003fa115047ce50978bc98c3a0d",
+      "revision": "0480cb05fa188d37ae87e8f4fd8f1aea3711f7ee",
+      "ref": "0480cb05fa188d37ae87e8f4fd8f1aea3711f7ee",
       "upstreamPath": "COPYING",
       "excerpt": false,
       "sha256": "32b1062f7da84967e7019d01ab805935caa7ab7321a7ced0e30ebe75e5df1670"
     },
     {
       "file": "x264-x264.h.txt",
+      "project": "x264",
+      "upstream": "https://code.videolan.org/videolan/x264.git",
+      "revision": "0480cb05fa188d37ae87e8f4fd8f1aea3711f7ee",
+      "ref": "0480cb05fa188d37ae87e8f4fd8f1aea3711f7ee",
+      "upstreamPath": "x264.h",
+      "excerpt": true,
+      "sha256": "05018277b750080545a1f504335f2f89b961e862e92780c0e6bdf7b618bc3765"
+    },
+    {
+      "file": "x264-windows-x264.h.txt",
       "project": "x264",
       "upstream": "https://code.videolan.org/videolan/x264.git",
       "revision": "31e19f92f00c7003fa115047ce50978bc98c3a0d",
