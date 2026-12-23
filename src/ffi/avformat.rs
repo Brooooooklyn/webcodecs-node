@@ -356,12 +356,6 @@ unsafe extern "C" {
     seek: Option<SeekFn>,
   ) -> *mut AVIOContext;
 
-  /// Free the AVIOContext
-  ///
-  /// # Safety
-  /// The internal buffer is NOT freed. Caller must free it separately.
-  pub fn avio_context_free(s: *mut *mut AVIOContext);
-
   /// Force flushing of buffered data to the output
   pub fn avio_flush(s: *mut AVIOContext);
 

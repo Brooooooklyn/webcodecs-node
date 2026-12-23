@@ -1097,6 +1097,14 @@ int ffcodecpar_get_level(const AVCodecParameters* par) {
  * AVIOContext Accessors
  * ============================================================================ */
 
+/* avio_context_free() does not free the buffer, which FFmpeg may have replaced */
+void fffio_free(AVIOContext** ctx) {
+    if (*ctx) {
+        av_freep(&(*ctx)->buffer);
+    }
+    avio_context_free(ctx);
+}
+
 int fffio_get_error(const AVIOContext* ctx) {
     return ctx->error;
 }

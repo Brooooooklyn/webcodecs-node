@@ -3,11 +3,11 @@
 use super::io_buffer::{InputStream, MemoryBuffer, StreamingBuffer};
 use crate::ffi::AVDictionary;
 use crate::ffi::accessors::{
-  fffio_get_error, fffio_get_opaque, fffio_set_seekable, fffmt_get_pb, fffmt_set_io_callbacks,
+  fffio_free, fffio_get_error, fffio_get_opaque, fffio_set_seekable, fffmt_get_pb,
+  fffmt_set_io_callbacks,
 };
 use crate::ffi::avformat::{
-  AVFormatContext, AVIOContext, avio_alloc_context, avio_context_free, avio_flag, avio_flush,
-  seek_whence,
+  AVFormatContext, AVIOContext, avio_alloc_context, avio_flag, avio_flush, seek_whence,
 };
 use crate::ffi::avutil::{av_free, av_malloc};
 use crate::ffi::error::{AVERROR_EINVAL, AVERROR_ENOMEM, AVERROR_EOF};
@@ -26,9 +26,16 @@ const AVERROR_EACCES: c_int = -13;
 
 /// What an AVIOContext reads or writes.
 enum IoTarget {
-  Input(Box<dyn InputStream>),
+  Input(Input),
   Memory(MemoryBuffer),
   Streaming(StreamingBuffer),
+}
+
+struct Input {
+  stream: Box<dyn InputStream>,
+  /// Where `stream` reads to. FFmpeg's own buffer may not be initialized, and
+  /// has to stay as it is at the end of the file: FFmpeg seeks back in it.
+  buffer: Box<[u8]>,
 }
 
 /// An AVIOContext and the target behind it.
@@ -42,7 +49,11 @@ impl CustomIOContext {
   /// Read from `input`.
   pub fn reader(input: impl InputStream + 'static) -> Result<Self, &'static str> {
     let seekable = input.is_seekable();
-    Self::new(IoTarget::Input(Box::new(input)), false, seekable)
+    let input = Input {
+      stream: Box::new(input),
+      buffer: vec![0; 2 * BUFFER_SIZE].into(),
+    };
+    Self::new(IoTarget::Input(input), false, seekable)
   }
 
   /// Write to memory. The muxer can seek back.
@@ -114,10 +125,10 @@ impl CustomIOContext {
   pub fn input_head(&mut self) -> Vec<u8> {
     let mut head = Vec::new();
     if let IoTarget::Input(input) = self.target()
-      && input.rewind().is_ok()
+      && input.stream.rewind().is_ok()
     {
       // Only used to explain an error that is already known
-      let _ = input.take(16).read_to_end(&mut head);
+      let _ = input.stream.as_mut().take(16).read_to_end(&mut head);
     }
     head
   }
@@ -155,8 +166,7 @@ impl Drop for CustomIOContext {
   fn drop(&mut self) {
     let mut ptr = self.ptr.as_ptr();
     unsafe {
-      // frees its buffer too
-      avio_context_free(&mut ptr);
+      fffio_free(&mut ptr);
       drop(Box::from_raw(self.target.as_ptr()));
     }
   }
@@ -229,16 +239,16 @@ unsafe extern "C" fn read_callback(opaque: *mut c_void, buf: *mut u8, buf_size: 
   let (Some(IoTarget::Input(input)), Ok(len @ 1..)) = (target, usize::try_from(buf_size)) else {
     return AVERROR_EINVAL;
   };
-  // SAFETY: FFmpeg gives a buffer of buf_size bytes. They may be uninitialized,
-  // which a read into plain bytes does not look at.
-  let buf = unsafe {
-    ptr::write_bytes(buf, 0, len);
-    std::slice::from_raw_parts_mut(buf, len)
-  };
+  let Input { stream, buffer } = input;
+  let len = len.min(buffer.len());
   loop {
-    match input.read(buf) {
+    match stream.read(&mut buffer[..len]) {
       Ok(0) => return AVERROR_EOF,
-      Ok(count) => return count as c_int,
+      Ok(count) => {
+        // SAFETY: FFmpeg gives a buffer of buf_size bytes, and count <= len
+        unsafe { ptr::copy_nonoverlapping(buffer.as_ptr(), buf, count.min(len)) };
+        return count.min(len) as c_int;
+      }
       Err(error) if error.kind() == ErrorKind::Interrupted => {}
       Err(error) => return error_code(&error),
     }
@@ -264,7 +274,7 @@ unsafe extern "C" fn write_callback(opaque: *mut c_void, buf: *const u8, buf_siz
 unsafe extern "C" fn seek_callback(opaque: *mut c_void, offset: i64, whence: c_int) -> i64 {
   // SAFETY: opaque is the IoTarget that `CustomIOContext::new` set
   let stream: &mut dyn InputStream = match unsafe { opaque.cast::<IoTarget>().as_mut() } {
-    Some(IoTarget::Input(input)) => input.as_mut(),
+    Some(IoTarget::Input(input)) => input.stream.as_mut(),
     Some(IoTarget::Memory(buffer)) => buffer,
     _ => return AVERROR_EINVAL.into(),
   };
@@ -299,6 +309,8 @@ mod tests {
       assert_eq!(read_callback(opaque, buf.as_mut_ptr(), 0), AVERROR_EINVAL);
       assert_eq!(read_callback(opaque, buf.as_mut_ptr(), 8), 3);
       assert_eq!(read_callback(opaque, buf.as_mut_ptr(), 8), AVERROR_EOF);
+      // FFmpeg still seeks back in it
+      assert_eq!(buf[..3], [1, 2, 3]);
       assert_eq!(write_callback(opaque, buf.as_ptr(), 8), AVERROR_EINVAL);
       assert_eq!(seek_callback(opaque, 0, seek_whence::AVSEEK_SIZE), 3);
       assert_eq!(seek_callback(opaque, 1, seek_whence::SEEK_SET), 1);

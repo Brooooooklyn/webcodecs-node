@@ -389,6 +389,7 @@ unsafe extern "C" {
   // AVIOContext Accessors
   // ========================================================================
 
+  pub fn fffio_free(ctx: *mut *mut AVIOContext);
   pub fn fffio_get_opaque(ctx: *mut AVIOContext) -> *mut c_void;
   pub fn fffio_get_error(ctx: *const AVIOContext) -> c_int;
   pub fn fffio_set_seekable(ctx: *mut AVIOContext, seekable: c_int);
