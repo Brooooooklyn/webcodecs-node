@@ -31,22 +31,18 @@ pub use layout::PlaneLayout;
 pub use pixel_format::VideoPixelFormat;
 pub use rgba16_float::{copy_video_frame_rgba16_float, create_video_frame_from_rgba16_float};
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 
 use crate::codec::Frame;
-use crate::webcodecs::error::{
-  invalid_state_error, throw_as_native_error, throw_invalid_state_error,
-};
-use crate::webcodecs::event_target;
+use crate::webcodecs::error::{invalid_state_error, throw_as_native_error};
 use crate::webcodecs::webidl::promise;
 
-use close_observers::CLOSE_OBSERVERS;
-use geometry::{MAX_CANVAS, MAX_DIMENSION, natural_size_for_display_aspect};
+use geometry::{Rect, is_display_size_within_limits, natural_size_for_display_aspect};
 use resource::VideoFrameResource;
 
 static NEXT_FRAME_ID: AtomicU64 = AtomicU64::new(1);
@@ -57,16 +53,13 @@ static NEXT_FRAME_ID: AtomicU64 = AtomicU64::new(1);
 #[derive(Debug, Clone, Default)]
 pub struct VideoFrameMetadata {}
 
-/// Internal state for VideoFrame
+/// What a VideoFrame has until it is closed.
+#[derive(Clone)]
 struct VideoFrameInner {
   resource: VideoFrameResource,
   timestamp_us: i64,
   duration_us: Option<i64>,
-  /// Visible rectangle internal slots per W3C spec
-  visible_left: u32,
-  visible_top: u32,
-  visible_width: u32,
-  visible_height: u32,
+  visible: Rect,
   /// Natural (unrotated) display size, like Chromium's natural_size().
   /// The displayWidth/displayHeight getters swap it for rotation 90/270.
   /// The spec text stores the display size already rotated instead.
@@ -79,13 +72,25 @@ struct VideoFrameInner {
   color_space: VideoColorSpace,
 }
 
+impl VideoFrameInner {
+  /// The size that displayWidth and displayHeight give.
+  fn rotated_display_size(&self) -> (u32, u32) {
+    if self.rotation == 90.0 || self.rotation == 270.0 {
+      (self.display_height, self.display_width)
+    } else {
+      (self.display_width, self.display_height)
+    }
+  }
+}
+
 /// VideoFrame - represents a frame of video
 ///
 /// This is a WebCodecs-compliant VideoFrame implementation backed by FFmpeg.
 #[napi]
 pub struct VideoFrame {
   observer_id: u64,
-  inner: Arc<Mutex<Option<VideoFrameInner>>>,
+  /// `None` once the frame is closed.
+  inner: Mutex<Option<VideoFrameInner>>,
   /// Frame metadata lives outside the detachable resource per WebCodecs.
   timestamp_us: i64,
   duration_us: Option<i64>,
@@ -98,7 +103,7 @@ impl VideoFrame {
       observer_id: NEXT_FRAME_ID.fetch_add(1, Ordering::Relaxed),
       timestamp_us: inner.timestamp_us,
       duration_us: inner.duration_us,
-      inner: Arc::new(Mutex::new(Some(inner))),
+      inner: Mutex::new(Some(inner)),
     }
   }
 
@@ -119,79 +124,35 @@ impl VideoFrame {
   /// Get the pixel format
   #[napi(getter)]
   pub fn format(&self) -> Result<Option<VideoPixelFormat>> {
-    let guard = self
-      .inner
-      .lock()
-      .map_err(|_| Error::new(Status::GenericFailure, "Lock poisoned"))?;
-
-    match guard.as_ref() {
-      Some(inner) => Ok(inner.resource.format()),
-      _ => Ok(None),
-    }
+    Ok(self.if_open(|inner| inner.resource.format()).flatten())
   }
 
   /// Get the coded width in pixels (returns 0 when closed per W3C spec)
   #[napi(getter)]
   pub fn coded_width(&self) -> Result<u32> {
-    let guard = self
-      .inner
-      .lock()
-      .map_err(|_| Error::new(Status::GenericFailure, "Lock poisoned"))?;
-
-    match guard.as_ref() {
-      Some(inner) => Ok(inner.resource.dimensions().0),
-      _ => Ok(0),
-    }
+    let size = self.if_open(|inner| inner.resource.dimensions());
+    Ok(size.map_or(0, |(width, _)| width))
   }
 
   /// Get the coded height in pixels (returns 0 when closed per W3C spec)
   #[napi(getter)]
   pub fn coded_height(&self) -> Result<u32> {
-    let guard = self
-      .inner
-      .lock()
-      .map_err(|_| Error::new(Status::GenericFailure, "Lock poisoned"))?;
-
-    match guard.as_ref() {
-      Some(inner) => Ok(inner.resource.dimensions().1),
-      _ => Ok(0),
-    }
+    let size = self.if_open(|inner| inner.resource.dimensions());
+    Ok(size.map_or(0, |(_, height)| height))
   }
 
   /// Get the display width in pixels (returns 0 when closed per W3C spec)
   #[napi(getter)]
   pub fn display_width(&self) -> Result<u32> {
-    let guard = self
-      .inner
-      .lock()
-      .map_err(|_| Error::new(Status::GenericFailure, "Lock poisoned"))?;
-
-    match guard.as_ref() {
-      Some(inner) => Ok(if inner.rotation == 90.0 || inner.rotation == 270.0 {
-        inner.display_height
-      } else {
-        inner.display_width
-      }),
-      _ => Ok(0),
-    }
+    let size = self.if_open(VideoFrameInner::rotated_display_size);
+    Ok(size.map_or(0, |(width, _)| width))
   }
 
   /// Get the display height in pixels (returns 0 when closed per W3C spec)
   #[napi(getter)]
   pub fn display_height(&self) -> Result<u32> {
-    let guard = self
-      .inner
-      .lock()
-      .map_err(|_| Error::new(Status::GenericFailure, "Lock poisoned"))?;
-
-    match guard.as_ref() {
-      Some(inner) => Ok(if inner.rotation == 90.0 || inner.rotation == 270.0 {
-        inner.display_width
-      } else {
-        inner.display_height
-      }),
-      _ => Ok(0),
-    }
+    let size = self.if_open(VideoFrameInner::rotated_display_size);
+    Ok(size.map_or(0, |(_, height)| height))
   }
 
   /// Get the coded rect (the region containing valid pixel data)
@@ -199,23 +160,7 @@ impl VideoFrame {
   /// Returns null after the resource is closed.
   #[napi(getter)]
   pub fn coded_rect(&self) -> Result<Option<DOMRectReadOnly>> {
-    let guard = self
-      .inner
-      .lock()
-      .map_err(|_| Error::new(Status::GenericFailure, "Lock poisoned"))?;
-
-    match guard.as_ref() {
-      Some(inner) => {
-        let (width, height) = inner.resource.dimensions();
-        Ok(Some(DOMRectReadOnly {
-          x: 0.0,
-          y: 0.0,
-          width: width as f64,
-          height: height as f64,
-        }))
-      }
-      _ => Ok(None),
-    }
+    Ok(self.if_open(|inner| Rect::of_size(inner.resource.dimensions()).into()))
   }
 
   /// Get the visible rect (the region of coded data that should be displayed)
@@ -223,20 +168,7 @@ impl VideoFrame {
   /// Returns null after the resource is closed.
   #[napi(getter)]
   pub fn visible_rect(&self) -> Result<Option<DOMRectReadOnly>> {
-    let guard = self
-      .inner
-      .lock()
-      .map_err(|_| Error::new(Status::GenericFailure, "Lock poisoned"))?;
-
-    match guard.as_ref() {
-      Some(inner) => Ok(Some(DOMRectReadOnly {
-        x: inner.visible_left as f64,
-        y: inner.visible_top as f64,
-        width: inner.visible_width as f64,
-        height: inner.visible_height as f64,
-      })),
-      _ => Ok(None),
-    }
+    Ok(self.if_open(|inner| inner.visible.into()))
   }
 
   /// Get the presentation timestamp in microseconds
@@ -258,25 +190,14 @@ impl VideoFrame {
   /// Get the color space parameters
   #[napi(getter)]
   pub fn color_space(&self) -> Result<VideoColorSpace> {
-    let guard = self
-      .inner
-      .lock()
-      .map_err(|_| Error::new(Status::GenericFailure, "Lock poisoned"))?;
-    Ok(match guard.as_ref() {
-      Some(inner) => inner.color_space.clone(),
-      None => VideoColorSpace::new(None),
-    })
+    let color_space = self.if_open(|inner| inner.color_space.clone());
+    Ok(color_space.unwrap_or_default())
   }
 
   /// Get whether this VideoFrame has been closed (W3C WebCodecs spec)
   #[napi(getter)]
   pub fn closed(&self) -> Result<bool> {
-    let guard = self
-      .inner
-      .lock()
-      .map_err(|_| Error::new(Status::GenericFailure, "Lock poisoned"))?;
-
-    Ok(guard.is_none())
+    Ok(self.inner.lock().is_none())
   }
 
   /// Get the number of planes in this VideoFrame (W3C WebCodecs spec)
@@ -287,43 +208,23 @@ impl VideoFrame {
   /// - I420A, I422A, I444A: 4 planes
   #[napi(getter)]
   pub fn number_of_planes(&self, env: Env) -> Result<u32> {
-    let guard = self
-      .inner
-      .lock()
-      .map_err(|_| Error::new(Status::GenericFailure, "Lock poisoned"))?;
-
-    match guard.as_ref() {
-      Some(inner) => Ok(
-        inner
-          .resource
-          .format()
-          .map(Self::get_number_of_planes)
-          .unwrap_or(1),
-      ),
-      _ => throw_invalid_state_error(&env, "VideoFrame is closed"),
-    }
+    self
+      .with_inner(|inner| Ok(inner.resource.format().map_or(1, layout::plane_count)))
+      .map_err(|error| throw_as_native_error(&env, error))
   }
 
   /// Get the rotation in degrees clockwise (0, 90, 180, 270) - W3C WebCodecs spec
   /// Returns 0 after close (Close VideoFrame resets [[rotation]]).
   #[napi(getter)]
   pub fn rotation(&self) -> Result<f64> {
-    let guard = self
-      .inner
-      .lock()
-      .map_err(|_| Error::new(Status::GenericFailure, "Lock poisoned"))?;
-    Ok(guard.as_ref().map_or(0.0, |inner| inner.rotation))
+    Ok(self.if_open(|inner| inner.rotation).unwrap_or(0.0))
   }
 
   /// Get whether horizontal flip is applied - W3C WebCodecs spec
   /// Returns false after close (Close VideoFrame resets [[flip]]).
   #[napi(getter)]
   pub fn flip(&self) -> Result<bool> {
-    let guard = self
-      .inner
-      .lock()
-      .map_err(|_| Error::new(Status::GenericFailure, "Lock poisoned"))?;
-    Ok(guard.as_ref().is_some_and(|inner| inner.flip))
+    Ok(self.if_open(|inner| inner.flip).unwrap_or(false))
   }
 
   /// Get the metadata associated with this VideoFrame - W3C WebCodecs spec
@@ -339,7 +240,7 @@ impl VideoFrame {
   #[napi(ts_args_type = "options?: VideoFrameCopyToOptions | undefined | null")]
   pub fn allocation_size(&self, env: Env, options: Unknown) -> Result<u32> {
     self
-      .allocation_size_of(&env, options)
+      .allocation_size_of(options)
       .map_err(|error| throw_as_native_error(&env, error))
   }
 
@@ -373,33 +274,10 @@ impl VideoFrame {
   /// Both frames will reference the same Arc<RwLock<Frame>>, so no pixel data is copied.
   #[napi(js_name = "clone")]
   pub fn clone_frame(&self, env: Env) -> Result<VideoFrame> {
-    // Check closed state and throw native DOMException
-    let guard = self
-      .inner
-      .lock()
-      .map_err(|_| Error::new(Status::GenericFailure, "Lock poisoned"))?;
-    let inner = match guard.as_ref() {
-      Some(inner) => inner,
-      _ => return throw_invalid_state_error(&env, "VideoFrame is closed"),
-    };
-
-    // Clone the Arc - shares the same underlying Frame (no pixel data copy)
-    let new_inner = VideoFrameInner {
-      resource: inner.resource.clone(),
-      timestamp_us: inner.timestamp_us,
-      duration_us: inner.duration_us,
-      visible_left: inner.visible_left,
-      visible_top: inner.visible_top,
-      visible_width: inner.visible_width,
-      visible_height: inner.visible_height,
-      display_width: inner.display_width,
-      display_height: inner.display_height,
-      rotation: inner.rotation,
-      flip: inner.flip,
-      color_space: inner.color_space.clone(),
-    };
-
-    Ok(VideoFrame::from_inner(new_inner))
+    let inner = self.with_inner(|inner| Ok(inner.clone()));
+    inner
+      .map(Self::from_inner)
+      .map_err(|error| throw_as_native_error(&env, error))
   }
 
   /// Close and release resources
@@ -411,59 +289,8 @@ impl VideoFrame {
   /// and callbacks registered with registerVideoFrameCloseObserver run synchronously.
   #[napi(ts_args_type = "")]
   pub fn close(&self, env: Env) -> Result<()> {
-    let mut guard = self
-      .inner
-      .lock()
-      .map_err(|_| Error::new(Status::GenericFailure, "Lock poisoned"))?;
-
-    // Detach and drop the resource immediately. Timestamp and duration are stored
-    // separately so their getters remain available after detachment.
-    *guard = None;
-    drop(guard);
-    // Expire consumers synchronously on explicit close. Garbage collection
-    // releases observer references without expiring independently owned images.
-    let observers =
-      CLOSE_OBSERVERS.with(|registry| registry.borrow_mut().remove(&self.observer_id));
-    let (holder, callbacks) = match observers {
-      Some(mut entry) => {
-        let holder = entry.holder.get(&env);
-        entry.holder.clear(env.raw());
-        (holder, std::mem::take(&mut entry.callbacks))
-      }
-      None => (None, Vec::new()),
-    };
-    let mut thrown = Vec::new();
-    for (id, reference) in callbacks {
-      let callback = event_target::upgrade_ref(&env, reference)?;
-      event_target::release_callback(&env, holder, id, reference);
-      let Some(callback) = callback else { continue };
-      let mut result = std::ptr::null_mut();
-      let mut receiver = std::ptr::null_mut();
-      unsafe { napi::sys::napi_get_undefined(env.raw(), &mut receiver) };
-      let status = unsafe {
-        napi::sys::napi_call_function(
-          env.raw(),
-          receiver,
-          callback.raw(),
-          0,
-          std::ptr::null(),
-          &mut result,
-        )
-      };
-      if status != napi::sys::Status::napi_ok {
-        let mut exception = std::ptr::null_mut();
-        if unsafe { napi::sys::napi_get_and_clear_last_exception(env.raw(), &mut exception) }
-          == napi::sys::Status::napi_ok
-          && !exception.is_null()
-        {
-          thrown.push(exception);
-        }
-      }
-    }
-    for exception in thrown {
-      event_target::report_exception(&env, exception);
-    }
-    Ok(())
+    *self.inner.lock() = None;
+    close_observers::notify(&env, self.observer_id)
   }
 
   // ========================================================================
@@ -475,7 +302,7 @@ impl VideoFrame {
   /// This is the preferred way to pass frame data to encoders/other consumers
   /// that need to share the frame without deep copying.
   pub(crate) fn frame_arc(&self) -> Result<Arc<RwLock<Frame>>> {
-    self.with_inner(|inner| Ok(inner.resource.software()?.0.clone()))
+    self.with_inner(|inner| Ok(inner.resource.software()?.clone()))
   }
 
   /// Applies a VideoDecoderConfig displayAspectWidth:displayAspectHeight to a decoded frame
@@ -484,30 +311,23 @@ impl VideoFrame {
   /// Fails when the grown size exceeds the media limits; Chromium's decoder reports an
   /// EncodingError then.
   pub(crate) fn apply_display_aspect(&self, aspect_width: u32, aspect_height: u32) -> Result<()> {
-    let mut guard = self
-      .inner
-      .lock()
-      .map_err(|_| Error::new(Status::GenericFailure, "Lock poisoned"))?;
+    let mut guard = self.inner.lock();
     let Some(inner) = guard.as_mut() else {
       return Ok(());
     };
     let Some((width, height)) = natural_size_for_display_aspect(
-      inner.visible_width,
-      inner.visible_height,
+      inner.visible.width,
+      inner.visible.height,
       aspect_width,
       aspect_height,
     ) else {
       return Ok(());
     };
-    if width > f64::from(MAX_DIMENSION)
-      || height > f64::from(MAX_DIMENSION)
-      || width * height > MAX_CANVAS as f64
-    {
+    if !is_display_size_within_limits(width, height) {
       return Err(Error::new(
         Status::GenericFailure,
         format!(
-          "Display size {}x{} for display aspect {}:{} exceeds implementation limit",
-          width, height, aspect_width, aspect_height
+          "Display size {width}x{height} for display aspect {aspect_width}:{aspect_height} exceeds implementation limit"
         ),
       ));
     }
@@ -516,32 +336,14 @@ impl VideoFrame {
     Ok(())
   }
 
-  /// Borrow internal frame for read access (crate internal use)
-  ///
-  /// Acquires a read lock on the internal frame and calls the closure with it.
-  #[allow(dead_code)]
-  pub(crate) fn with_frame<F, R>(&self, f: F) -> Result<R>
-  where
-    F: FnOnce(&Frame) -> R,
-  {
-    self.with_inner(|inner| {
-      let frame_guard = inner.resource.software()?.0.read();
-      Ok(f(&frame_guard))
-    })
+  /// What `read` gets from the frame. `None` when it is closed.
+  fn if_open<R>(&self, read: impl FnOnce(&VideoFrameInner) -> R) -> Option<R> {
+    self.inner.lock().as_ref().map(read)
   }
 
-  fn with_inner<F, R>(&self, f: F) -> Result<R>
-  where
-    F: FnOnce(&VideoFrameInner) -> Result<R>,
-  {
-    let guard = self
-      .inner
-      .lock()
-      .map_err(|_| Error::new(Status::GenericFailure, "Lock poisoned"))?;
-
-    match guard.as_ref() {
-      Some(inner) => f(inner),
-      _ => Err(invalid_state_error("VideoFrame is closed")),
-    }
+  /// Like `if_open`, for what is an InvalidStateError on a closed frame.
+  fn with_inner<R>(&self, read: impl FnOnce(&VideoFrameInner) -> Result<R>) -> Result<R> {
+    let closed = || Err(invalid_state_error("VideoFrame is closed"));
+    self.if_open(read).unwrap_or_else(closed)
   }
 }

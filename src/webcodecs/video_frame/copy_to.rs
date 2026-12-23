@@ -5,17 +5,15 @@ use napi_derive::napi;
 
 use crate::codec::{Frame, Scaler};
 use crate::webcodecs::buffer_source;
-use crate::webcodecs::error::{
-  invalid_state_error, not_supported_error, throw_invalid_state_error, throw_not_supported_error,
-  type_error,
-};
+use crate::webcodecs::error::{not_supported_error, type_error};
 use crate::webcodecs::webidl::{Dictionary, FromDictionary, enumeration, sequence, string};
 
 use super::buffer_flags::is_resizable;
 use super::color_space::rgb_copy_tags;
-use super::geometry::parse_visible_rect;
+use super::geometry::{Rect, parse_visible_rect};
+use super::layout::{layout_ranges, resolve_layout};
 use super::pixel_format::{format_describes_frame, get_subsampling_factors, plane_sample};
-use super::{DOMRectInit, PlaneLayout, VideoFrame, VideoPixelFormat};
+use super::{DOMRectInit, PlaneLayout, VideoFrame, VideoFrameInner, VideoPixelFormat};
 
 /// predefined RGB target color spaces.
 #[napi(string_enum)]
@@ -104,7 +102,7 @@ fn rgb_copy_bands(width: u32, height: u32) -> u32 {
 #[allow(clippy::too_many_arguments)]
 fn copy_rect_to_rgb_in_bands(
   src: &Frame,
-  rect: (u32, u32, u32, u32),
+  rect: Rect,
   tags: [i32; 4],
   target_p3: bool,
   bgr: bool,
@@ -113,7 +111,12 @@ fn copy_rect_to_rgb_in_bands(
   dst: &mut [u8],
   stride: usize,
 ) -> Result<()> {
-  let (x, y, width, height) = rect;
+  let Rect {
+    x,
+    y,
+    width,
+    height,
+  } = rect;
   let copy = |top: u32, rows: u32, band: &mut [u8]| {
     Scaler::copy_rect_to_rgb(
       src,
@@ -182,81 +185,60 @@ fn copy_rect_to_rgb_in_bands(
   })
 }
 
-impl VideoFrame {
-  pub(super) fn allocation_size_of(&self, env: &Env, options: Unknown) -> Result<u32> {
-    // Like Chrome, the options convert (and their getters run) before the closed check.
-    let CopyToOptions {
-      options,
-      unsupported_color_space,
-    } = CopyToOptions::convert(options)?;
-    let options = Some(options);
-    let guard = self
-      .inner
-      .lock()
-      .map_err(|_| Error::new(Status::GenericFailure, "Lock poisoned"))?;
-    let inner = match guard.as_ref() {
-      Some(inner) => inner,
-      _ => return throw_invalid_state_error(env, "VideoFrame is closed"),
-    };
+/// What a copy with some options is: the shared part of copyTo() and allocationSize().
+struct CopyPlan {
+  source_format: VideoPixelFormat,
+  format: VideoPixelFormat,
+  rect: Rect,
+  layout: Vec<PlaneLayout>,
+  size: usize,
+}
 
-    if inner.resource.format().is_none() {
-      return throw_not_supported_error(
-        env,
-        "Failed to execute 'allocationSize' on 'VideoFrame': Operation is not supported when format is null.",
-      );
-    }
-    if unsupported_color_space {
+impl CopyPlan {
+  fn new(frame: &VideoFrameInner, method: &str, options: &CopyToOptions) -> Result<Self> {
+    let Some(source_format) = frame.resource.format() else {
+      return Err(not_supported_error(&format!(
+        "Failed to execute '{method}' on 'VideoFrame': Operation is not supported when format is null."
+      )));
+    };
+    if options.unsupported_color_space {
       return Err(not_supported_error(UNSUPPORTED_COLOR_SPACE_MESSAGE));
     }
-
-    let (frame, original_format) = inner.resource.software()?;
-    let format = options
-      .as_ref()
-      .and_then(|o| o.format)
-      .unwrap_or(original_format);
-
-    // Check if format conversion is supported
-    // Per WPT: YUV→RGB and RGB→RGB work; RGB→YUV throws NotSupportedError
-    if format != original_format && !original_format.can_convert_to(format) {
-      return throw_not_supported_error(
-        env,
-        &format!(
-          "Format conversion from {:?} to {:?} is not supported",
-          original_format, format
-        ),
-      );
+    let options = &options.options;
+    let format = options.format.unwrap_or(source_format);
+    if !source_format.can_convert_to(format) {
+      return Err(not_supported_error(&format!(
+        "Format conversion from {source_format:?} to {format:?} is not supported"
+      )));
     }
+    // Conversion precedes cropping, so offsets follow the output format.
+    let mut rect = parse_visible_rect(
+      frame.visible,
+      options.rect.as_ref(),
+      frame.resource.dimensions(),
+      format,
+    )?;
+    let (layout, size) = resolve_layout(format, rect.width, rect.height, options.layout.clone())?;
+    // Chromium's YUV view starts at the common chroma-aligned origin.
+    let (h_factor, v_factor) = get_subsampling_factors(source_format);
+    rect.x = rect.x / h_factor * h_factor;
+    rect.y = rect.y / v_factor * v_factor;
+    Ok(Self {
+      source_format,
+      format,
+      rect,
+      layout,
+      size,
+    })
+  }
+}
 
-    // Use rect from options or default to visible rect
-    let (width, height) = if let Some(ref opts) = options {
-      if let Some(ref rect) = opts.rect {
-        // Parse and validate rect
-        let default_rect = (
-          inner.visible_left as f64,
-          inner.visible_top as f64,
-          inner.visible_width as f64,
-          inner.visible_height as f64,
-        );
-        // Conversion precedes cropping, so offsets follow the output format.
-        let frame_guard = frame.read();
-        let (_, _, w, h) = parse_visible_rect(
-          default_rect,
-          Some(rect),
-          frame_guard.width(),
-          frame_guard.height(),
-          format,
-        )?;
-        (w, h)
-      } else {
-        (inner.visible_width, inner.visible_height)
-      }
-    } else {
-      (inner.visible_width, inner.visible_height)
-    };
-
-    let layout = options.and_then(|options| options.layout);
-    let (_, size) = Self::resolve_layout(format, width, height, layout)?;
-    Ok(size as u32)
+impl VideoFrame {
+  pub(super) fn allocation_size_of(&self, options: Unknown) -> Result<u32> {
+    // Like Chrome, the options convert (and their getters run) before the closed check.
+    let options = CopyToOptions::convert(options)?;
+    let plan = self.with_inner(|inner| CopyPlan::new(inner, "allocationSize", &options))?;
+    Ok(plan.size as u32)
   }
 
   /// The synchronous body of copyTo. The destination bytes are looked up after every options
@@ -276,95 +258,21 @@ impl VideoFrame {
         "The provided ArrayBufferView value must not be resizable.",
       ));
     }
-    let CopyToOptions {
-      options,
-      unsupported_color_space,
-    } = CopyToOptions::convert(options)?;
-
-    // Get format, rect info and validate the options (brief lock)
-    let (
-      frame,
-      color_tags,
+    let options = CopyToOptions::convert(options)?;
+    let (plan, frame, color_tags) = self.with_inner(|inner| {
+      let plan = CopyPlan::new(inner, "copyTo", &options)?;
+      let frame = inner.resource.software()?;
+      // Color metadata belongs to the VideoFrame, not necessarily its AVFrame.
+      Ok((plan, frame.clone(), rgb_copy_tags(&inner.color_space)))
+    })?;
+    let CopyToOptions { options, .. } = options;
+    let CopyPlan {
+      source_format,
       format,
-      rect_x,
-      rect_y,
-      rect_width,
-      rect_height,
+      rect,
       layout,
       size,
-      original_format,
-      needs_conversion,
-    ) = {
-      let guard = self
-        .inner
-        .lock()
-        .map_err(|_| Error::new(Status::GenericFailure, "Lock poisoned"))?;
-
-      let inner = match guard.as_ref() {
-        Some(inner) => inner,
-        _ => return Err(invalid_state_error("VideoFrame is closed")),
-      };
-
-      if inner.resource.format().is_none() {
-        return Err(not_supported_error(
-          "Failed to execute 'copyTo' on 'VideoFrame': Operation is not supported when format is null.",
-        ));
-      }
-      if unsupported_color_space {
-        return Err(not_supported_error(UNSUPPORTED_COLOR_SPACE_MESSAGE));
-      }
-      let (frame, original_format) = inner.resource.software()?;
-      let format = options.format.unwrap_or(original_format);
-
-      // Check if format conversion is supported
-      // Per WPT: YUV→RGB and RGB→RGB work; RGB→YUV throws NotSupportedError
-      let needs_conversion = format != original_format;
-      if needs_conversion && !original_format.can_convert_to(format) {
-        return Err(not_supported_error(&format!(
-          "Format conversion from {:?} to {:?} is not supported",
-          original_format, format
-        )));
-      }
-
-      // Parse rect (default to visible rect)
-      // Conversion precedes cropping, so offsets follow the output format.
-      let default_rect = (
-        inner.visible_left as f64,
-        inner.visible_top as f64,
-        inner.visible_width as f64,
-        inner.visible_height as f64,
-      );
-      let frame_guard = frame.read();
-      let (rect_x, rect_y, rect_width, rect_height) = parse_visible_rect(
-        default_rect,
-        options.rect.as_ref(),
-        frame_guard.width(),
-        frame_guard.height(),
-        format,
-      )?;
-      drop(frame_guard);
-      // Chromium's YUV view starts at the common chroma-aligned origin.
-      let (h_factor, v_factor) = get_subsampling_factors(original_format);
-      let rect_x = rect_x / h_factor * h_factor;
-      let rect_y = rect_y / v_factor * v_factor;
-
-      let (layout, size) = Self::resolve_layout(format, rect_width, rect_height, options.layout)?;
-
-      (
-        frame.clone(),
-        // color metadata belongs to the VideoFrame, not necessarily its AVFrame.
-        rgb_copy_tags(&inner.color_space),
-        format,
-        rect_x,
-        rect_y,
-        rect_width,
-        rect_height,
-        layout,
-        size,
-        original_format,
-        needs_conversion,
-      )
-    };
+    } = plan;
 
     // No JS runs from here until the copy ends, so the destination cannot change under it.
     let destination = buffer_source::copy_to_destination(env.raw(), &destination)?;
@@ -373,8 +281,7 @@ impl VideoFrame {
     }
     if destination.len() < size {
       return Err(type_error(&format!(
-        "destination buffer too small: need {} bytes, got {}",
-        size,
+        "destination buffer too small: need {size} bytes, got {}",
         destination.len()
       )));
     }
@@ -389,127 +296,127 @@ impl VideoFrame {
       .format
       .map(|_| options.color_space.unwrap_or(PredefinedColorSpace::Srgb));
 
-    let ranges = || Self::layout_ranges(format, rect_width, rect_height, &layout);
+    let ranges = || layout_ranges(format, rect.width, rect.height, &layout);
     destination.write_ranges(size, ranges, |dest| {
       // Hold the frame's read lock for the duration of the copy
       let frame = frame.read();
-      let rect = (rect_x, rect_y, rect_width, rect_height);
-      if let Some(target) = target_color {
-        return copy_rect_to_rgb_in_bands(
-          &frame,
-          rect,
-          color_tags,
-          target == PredefinedColorSpace::DisplayP3,
-          matches!(format, VideoPixelFormat::BGRA | VideoPixelFormat::BGRX),
-          !needs_conversion,
-          matches!(
-            original_format,
-            VideoPixelFormat::RGBX | VideoPixelFormat::BGRX
-          ),
-          dest
-            .get_mut(layout[0].offset as usize..)
-            .unwrap_or_default(),
-          layout[0].stride as usize,
-        );
-      }
-      Self::copy_cropped_data(&frame, format, rect, dest, &layout)
+      let Some(target) = target_color else {
+        return copy_cropped_data(&frame, format, rect, dest, &layout);
+      };
+      copy_rect_to_rgb_in_bands(
+        &frame,
+        rect,
+        color_tags,
+        target == PredefinedColorSpace::DisplayP3,
+        matches!(format, VideoPixelFormat::BGRA | VideoPixelFormat::BGRX),
+        format == source_format,
+        matches!(
+          source_format,
+          VideoPixelFormat::RGBX | VideoPixelFormat::BGRX
+        ),
+        dest
+          .get_mut(layout[0].offset as usize..)
+          .unwrap_or_default(),
+        layout[0].stride as usize,
+      )
     })?;
     Ok(layout)
   }
+}
 
-  /// Copy cropped region from frame to buffer (row-by-row per plane)
-  fn copy_cropped_data(
-    frame: &Frame,
-    format: VideoPixelFormat,
-    (rect_x, rect_y, rect_width, rect_height): (u32, u32, u32, u32),
-    dest: &mut [u8],
-    layout: &[PlaneLayout],
-  ) -> Result<()> {
-    // The planes are read with `format`'s geometry, so it must be the frame's real layout.
-    if !format_describes_frame(format, frame) {
+/// Copy cropped region from frame to buffer (row-by-row per plane)
+fn copy_cropped_data(
+  frame: &Frame,
+  format: VideoPixelFormat,
+  rect: Rect,
+  dest: &mut [u8],
+  layout: &[PlaneLayout],
+) -> Result<()> {
+  // The planes are read with `format`'s geometry, so it must be the frame's real layout.
+  if !format_describes_frame(format, frame) {
+    return Err(Error::new(
+      Status::GenericFailure,
+      format!(
+        "VideoFrame format {:?} does not match its pixel data (FFmpeg pixel format {})",
+        format,
+        frame.format_raw()
+      ),
+    ));
+  }
+  for (plane_idx, plane) in (0u32..).zip(layout) {
+    let (plane_h_factor, plane_v_factor, plane_sample_bytes) = plane_sample(format, plane_idx);
+
+    // Calculate plane dimensions
+    let plane_src_x = rect.x / plane_h_factor;
+    let plane_src_y = rect.y / plane_v_factor;
+    let plane_width = rect.width.div_ceil(plane_h_factor);
+    let plane_height = rect.height.div_ceil(plane_v_factor);
+    let row_bytes = (plane_width * plane_sample_bytes) as usize;
+    let (dest_plane_offset, dest_stride) = (plane.offset as usize, plane.stride as usize);
+
+    // Get source plane data and stride (FFmpeg allows a negative stride)
+    let src_data = frame.data(plane_idx as usize);
+    let src_stride = frame.linesize(plane_idx as usize) as isize;
+
+    if src_data.is_null() {
+      return Err(Error::new(
+        Status::GenericFailure,
+        format!("Plane {} data is null", plane_idx),
+      ));
+    }
+
+    // Every row read must stay inside the plane: FFmpeg allocates `height` rows
+    // (subsampled sizes rounded up) of `|linesize|` bytes each.
+    let plane_rows = frame.height().div_ceil(plane_v_factor) as u64;
+    let src_row_start = (plane_src_x as usize) * (plane_sample_bytes as usize);
+    if plane_src_y as u64 + plane_height as u64 > plane_rows
+      || src_row_start + row_bytes > src_stride.unsigned_abs()
+    {
+      return Err(Error::new(
+        Status::GenericFailure,
+        format!("Copy region is outside plane {} of the frame", plane_idx),
+      ));
+    }
+    // Callers size `dest` from the same layout. Check anyway: `dest` can be JS memory.
+    if plane_height > 0
+      && (plane_height as usize - 1)
+        .checked_mul(dest_stride)
+        .and_then(|v| v.checked_add(dest_plane_offset))
+        .and_then(|v| v.checked_add(row_bytes))
+        .is_none_or(|end| end > dest.len())
+    {
       return Err(Error::new(
         Status::GenericFailure,
         format!(
-          "VideoFrame format {:?} does not match its pixel data (FFmpeg pixel format {})",
-          format,
-          frame.format_raw()
+          "Copy region does not fit the destination for plane {}",
+          plane_idx
         ),
       ));
     }
-    for (plane_idx, plane) in (0u32..).zip(layout) {
-      let (plane_h_factor, plane_v_factor, plane_sample_bytes) = plane_sample(format, plane_idx);
 
-      // Calculate plane dimensions
-      let plane_src_x = rect_x / plane_h_factor;
-      let plane_src_y = rect_y / plane_v_factor;
-      let plane_width = rect_width.div_ceil(plane_h_factor);
-      let plane_height = rect_height.div_ceil(plane_v_factor);
-      let row_bytes = (plane_width * plane_sample_bytes) as usize;
-      let (dest_plane_offset, dest_stride) = (plane.offset as usize, plane.stride as usize);
+    // Copy row by row
+    for row in 0..plane_height {
+      let dest_row_offset = dest_plane_offset + (row as usize) * dest_stride;
 
-      // Get source plane data and stride (FFmpeg allows a negative stride)
-      let src_data = frame.data(plane_idx as usize);
-      let src_stride = frame.linesize(plane_idx as usize) as isize;
-
-      if src_data.is_null() {
-        return Err(Error::new(
-          Status::GenericFailure,
-          format!("Plane {} data is null", plane_idx),
-        ));
-      }
-
-      // Every row read must stay inside the plane: FFmpeg allocates `height` rows
-      // (subsampled sizes rounded up) of `|linesize|` bytes each.
-      let plane_rows = frame.height().div_ceil(plane_v_factor) as u64;
-      let src_row_start = (plane_src_x as usize) * (plane_sample_bytes as usize);
-      if plane_src_y as u64 + plane_height as u64 > plane_rows
-        || src_row_start + row_bytes > src_stride.unsigned_abs()
-      {
-        return Err(Error::new(
-          Status::GenericFailure,
-          format!("Copy region is outside plane {} of the frame", plane_idx),
-        ));
-      }
-      // Callers size `dest` from the same layout. Check anyway: `dest` can be JS memory.
-      if plane_height > 0
-        && (plane_height as usize - 1)
-          .checked_mul(dest_stride)
-          .and_then(|v| v.checked_add(dest_plane_offset))
-          .and_then(|v| v.checked_add(row_bytes))
-          .is_none_or(|end| end > dest.len())
-      {
-        return Err(Error::new(
-          Status::GenericFailure,
-          format!(
-            "Copy region does not fit the destination for plane {}",
-            plane_idx
-          ),
-        ));
-      }
-
-      // Copy row by row
-      for row in 0..plane_height {
-        let dest_row_offset = dest_plane_offset + (row as usize) * dest_stride;
-
-        unsafe {
-          let src_row = src_data
-            .offset((plane_src_y + row) as isize * src_stride)
-            .add(src_row_start);
-          std::ptr::copy_nonoverlapping(
-            src_row,
-            dest.as_mut_ptr().add(dest_row_offset),
-            row_bytes, // Always copy the actual data width, not the padded stride
-          );
-        }
+      unsafe {
+        let src_row = src_data
+          .offset((plane_src_y + row) as isize * src_stride)
+          .add(src_row_start);
+        std::ptr::copy_nonoverlapping(
+          src_row,
+          dest.as_mut_ptr().add(dest_row_offset),
+          row_bytes, // Always copy the actual data width, not the padded stride
+        );
       }
     }
-
-    Ok(())
   }
+
+  Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+  use super::super::layout::packed_layout;
   use super::*;
   use crate::ffi::AVPixelFormat;
 
@@ -519,8 +426,20 @@ mod tests {
     rect: (u32, u32, u32, u32),
     dest: &mut [u8],
   ) -> Result<()> {
-    let layout = VideoFrame::get_plane_layouts(format, rect.2, rect.3);
-    VideoFrame::copy_cropped_data(frame, format, rect, dest, &layout)
+    let (x, y, width, height) = rect;
+    let rect = Rect {
+      x,
+      y,
+      width,
+      height,
+    };
+    copy_cropped_data(
+      frame,
+      format,
+      rect,
+      dest,
+      &packed_layout(format, width, height),
+    )
   }
 
   #[test]

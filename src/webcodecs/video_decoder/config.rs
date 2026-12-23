@@ -82,7 +82,7 @@ impl Presentation {
     timestamp: i64,
     duration: Option<i64>,
   ) -> Result<VideoFrame> {
-    let frame = VideoFrame::from_internal_with_orientation(
+    let frame = VideoFrame::from_decoded(
       frame,
       format,
       timestamp,

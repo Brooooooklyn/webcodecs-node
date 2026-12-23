@@ -112,27 +112,13 @@ dictionary_arguments!(VideoColorSpaceInit);
 
 impl ToNapiValue for VideoColorSpaceInit {
   unsafe fn to_napi_value(env: napi::sys::napi_env, val: Self) -> Result<napi::sys::napi_value> {
-    use napi::sys;
-
-    // Create empty object
-    let mut raw_obj: sys::napi_value = std::ptr::null_mut();
-    let status = unsafe { sys::napi_create_object(env, &mut raw_obj) };
-    if status != sys::Status::napi_ok {
-      return Err(Error::new(
-        Status::GenericFailure,
-        "Failed to create object",
-      ));
-    }
-
-    let mut obj = unsafe { Object::from_napi_value(env, raw_obj)? };
-
+    let mut object = Object::new(&Env::from_raw(env))?;
     // The members of the WebIDL dictionary default to null, so an unknown one is null, not absent.
-    obj.set("primaries", val.primaries)?;
-    obj.set("transfer", val.transfer)?;
-    obj.set("matrix", val.matrix)?;
-    obj.set("fullRange", val.full_range)?;
-
-    Ok(raw_obj)
+    object.set("primaries", val.primaries)?;
+    object.set("transfer", val.transfer)?;
+    object.set("matrix", val.matrix)?;
+    object.set("fullRange", val.full_range)?;
+    Ok(object.raw())
   }
 }
 
@@ -162,8 +148,7 @@ impl VideoColorSpace {
     }
   }
 
-  /// Create VideoColorSpace from individual components (internal use)
-  pub fn from_components(
+  fn from_components(
     primaries: Option<VideoColorPrimaries>,
     transfer: Option<VideoTransferCharacteristics>,
     matrix: Option<VideoMatrixCoefficients>,
@@ -236,65 +221,10 @@ impl VideoColorSpace {
   /// Per W3C spec, toJSON() returns explicit null for unset fields.
   #[napi(js_name = "toJSON")]
   pub fn to_json(&self, env: Env) -> Result<Object<'_>> {
-    use napi::sys;
-    let raw_env = env.raw();
-
-    // Create empty object
-    let mut raw_obj: sys::napi_value = std::ptr::null_mut();
-    let status = unsafe { sys::napi_create_object(raw_env, &mut raw_obj) };
-    if status != sys::Status::napi_ok {
-      return Err(Error::new(
-        Status::GenericFailure,
-        "Failed to create object",
-      ));
+    unsafe {
+      let object = VideoColorSpaceInit::to_napi_value(env.raw(), self.to_init())?;
+      Object::from_napi_value(env.raw(), object)
     }
-
-    // Get null value
-    let mut null_val: sys::napi_value = std::ptr::null_mut();
-    let status = unsafe { sys::napi_get_null(raw_env, &mut null_val) };
-    if status != sys::Status::napi_ok {
-      return Err(Error::new(Status::GenericFailure, "Failed to get null"));
-    }
-
-    let mut obj = unsafe { Object::from_napi_value(raw_env, raw_obj)? };
-
-    // Set primaries - null if not set
-    match &self.primaries {
-      Some(p) => obj.set("primaries", *p)?,
-      None => unsafe {
-        let key = std::ffi::CString::new("primaries").unwrap();
-        sys::napi_set_named_property(raw_env, raw_obj, key.as_ptr(), null_val);
-      },
-    };
-
-    // Set transfer - null if not set
-    match &self.transfer {
-      Some(t) => obj.set("transfer", *t)?,
-      None => unsafe {
-        let key = std::ffi::CString::new("transfer").unwrap();
-        sys::napi_set_named_property(raw_env, raw_obj, key.as_ptr(), null_val);
-      },
-    };
-
-    // Set matrix - null if not set
-    match &self.matrix {
-      Some(m) => obj.set("matrix", *m)?,
-      None => unsafe {
-        let key = std::ffi::CString::new("matrix").unwrap();
-        sys::napi_set_named_property(raw_env, raw_obj, key.as_ptr(), null_val);
-      },
-    };
-
-    // Set fullRange - null if not set
-    match &self.full_range {
-      Some(fr) => obj.set("fullRange", *fr)?,
-      None => unsafe {
-        let key = std::ffi::CString::new("fullRange").unwrap();
-        sys::napi_set_named_property(raw_env, raw_obj, key.as_ptr(), null_val);
-      },
-    };
-
-    Ok(obj)
   }
 }
 

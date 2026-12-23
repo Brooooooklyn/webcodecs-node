@@ -42,9 +42,9 @@ impl VideoFrameResource {
     }
   }
 
-  pub(super) fn software(&self) -> Result<(&Arc<RwLock<Frame>>, VideoPixelFormat)> {
+  pub(super) fn software(&self) -> Result<&Arc<RwLock<Frame>>> {
     match self {
-      Self::Software { frame, format } => Ok((frame, *format)),
+      Self::Software { frame, .. } => Ok(frame),
       Self::Rgba16Float { .. } => Err(not_supported_error(
         "opaque float image cannot be copied to a WebCodecs pixel format",
       )),

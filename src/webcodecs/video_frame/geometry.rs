@@ -5,19 +5,51 @@ use napi::bindgen_prelude::*;
 use crate::webcodecs::error::type_error;
 
 use super::pixel_format::get_subsampling_factors;
-use super::{DOMRectInit, VideoPixelFormat};
+use super::{DOMRectInit, DOMRectReadOnly, VideoPixelFormat};
 
-/// Per W3C spec: Parse Visible Rect algorithm
-/// Takes default rect, optional override rect, coded dimensions, and format
-/// Returns (left, top, width, height) or error
+/// A part of a picture, in pixels
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Rect {
+  pub(super) x: u32,
+  pub(super) y: u32,
+  pub(super) width: u32,
+  pub(super) height: u32,
+}
+
+impl Rect {
+  pub(super) fn of_size((width, height): (u32, u32)) -> Self {
+    Self {
+      x: 0,
+      y: 0,
+      width,
+      height,
+    }
+  }
+}
+
+impl From<Rect> for DOMRectReadOnly {
+  fn from(rect: Rect) -> Self {
+    let [x, y, width, height] = [rect.x, rect.y, rect.width, rect.height].map(f64::from);
+    Self {
+      x,
+      y,
+      width,
+      height,
+    }
+  }
+}
+
+/// "Parse Visible Rect" of the specification, for a picture of `coded_size`. `default_rect` is one
+/// that is known to fit.
 pub(super) fn parse_visible_rect(
-  default_rect: (f64, f64, f64, f64), // (x, y, width, height)
+  default_rect: Rect,
   override_rect: Option<&DOMRectInit>,
-  coded_width: u32,
-  coded_height: u32,
+  (coded_width, coded_height): (u32, u32),
   format: VideoPixelFormat,
-) -> Result<(u32, u32, u32, u32)> {
-  let (x, y, width, height) = override_rect.map_or(default_rect, DOMRectInit::values);
+) -> Result<Rect> {
+  let Some((x, y, width, height)) = override_rect.map(DOMRectInit::values) else {
+    return Ok(default_rect);
+  };
   let error = |message: String| Err(type_error(&message));
   if ![x, y, width, height].iter().all(|value| value.is_finite()) {
     return error("visibleRect values must be finite".into());
@@ -43,7 +75,12 @@ pub(super) fn parse_visible_rect(
     ));
   }
 
-  Ok((x as u32, y as u32, width as u32, height as u32))
+  Ok(Rect {
+    x: x as u32,
+    y: y as u32,
+    width: width as u32,
+    height: height as u32,
+  })
 }
 
 /// Parse rotation value per W3C spec algorithm
@@ -61,40 +98,37 @@ pub(super) fn parse_rotation(rotation: f64) -> f64 {
 }
 
 /// Chromium media::limits::kMaxDimension and kMaxCanvas (media/base/limits.h)
-pub(super) const MAX_DIMENSION: u32 = (1 << 15) - 1;
+const MAX_DIMENSION: u32 = (1 << 15) - 1;
 pub(super) const MAX_CANVAS: u64 = (1 << 29) - 1;
 
 /// Whether a display size fits Chromium's media::VideoFrame size limits.
-fn display_size_within_limits(width: u32, height: u32) -> bool {
-  width <= MAX_DIMENSION
-    && height <= MAX_DIMENSION
-    && u64::from(width) * u64::from(height) <= MAX_CANVAS
+pub(super) fn is_display_size_within_limits(width: f64, height: f64) -> bool {
+  let max = f64::from(MAX_DIMENSION);
+  width <= max && height <= max && width * height <= MAX_CANVAS as f64
 }
 
 /// Validates an explicit displayWidth/displayHeight pair like Chromium's
 /// ParseAndValidateDisplaySize: both or neither, nonzero, within media limits.
-/// Returns the TypeError message on failure.
 pub(super) fn parse_display_size(
   width: Option<u32>,
   height: Option<u32>,
-) -> std::result::Result<Option<(u32, u32)>, String> {
+) -> Result<Option<(u32, u32)>> {
   let (width, height) = match (width, height) {
     (None, None) => return Ok(None),
-    (None, Some(_)) => return Err("displayHeight specified without displayWidth.".into()),
-    (Some(_), None) => return Err("displayWidth specified without displayHeight.".into()),
+    (None, Some(_)) => return Err(type_error("displayHeight specified without displayWidth.")),
+    (Some(_), None) => return Err(type_error("displayWidth specified without displayHeight.")),
     (Some(width), Some(height)) => (width, height),
   };
   if width == 0 {
-    return Err("displayWidth must be nonzero.".into());
+    return Err(type_error("displayWidth must be nonzero."));
   }
   if height == 0 {
-    return Err("displayHeight must be nonzero.".into());
+    return Err(type_error("displayHeight must be nonzero."));
   }
-  if !display_size_within_limits(width, height) {
-    return Err(format!(
-      "Invalid display size ({}, {}); exceeds implementation limit.",
-      width, height
-    ));
+  if !is_display_size_within_limits(width.into(), height.into()) {
+    return Err(type_error(&format!(
+      "Invalid display size ({width}, {height}); exceeds implementation limit."
+    )));
   }
   Ok(Some((width, height)))
 }

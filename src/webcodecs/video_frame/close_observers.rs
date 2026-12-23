@@ -15,13 +15,13 @@ use super::VideoFrame;
 
 // Callbacks are weak native references kept alive by the per-env anchor store in
 // event_target.rs. This keeps a callback that captures its frame collectible with that frame.
-pub(super) struct FrameCloseObservers {
+struct FrameCloseObservers {
   env: napi::sys::napi_env,
   next_id: u64,
   // (listener map key, napi_ref) pairs
-  pub(super) callbacks: Vec<(u64, usize)>,
+  callbacks: Vec<(u64, usize)>,
   // The frame's anchor holder.
-  pub(super) holder: event_target::HolderRef,
+  holder: event_target::HolderRef,
 }
 
 impl FrameCloseObservers {
@@ -44,7 +44,54 @@ impl FrameCloseObservers {
 }
 
 thread_local! {
-  pub(super) static CLOSE_OBSERVERS: RefCell<HashMap<u64, FrameCloseObservers>> = RefCell::new(HashMap::new());
+  static CLOSE_OBSERVERS: RefCell<HashMap<u64, FrameCloseObservers>> = RefCell::new(HashMap::new());
+}
+
+/// Runs the callbacks of a frame that was closed.
+pub(super) fn notify(env: &Env, observer_id: u64) -> Result<()> {
+  // Expire consumers synchronously on explicit close. Garbage collection
+  // releases observer references without expiring independently owned images.
+  let observers = CLOSE_OBSERVERS.with(|registry| registry.borrow_mut().remove(&observer_id));
+  let (holder, callbacks) = match observers {
+    Some(mut entry) => {
+      let holder = entry.holder.get(env);
+      entry.holder.clear(env.raw());
+      (holder, std::mem::take(&mut entry.callbacks))
+    }
+    None => (None, Vec::new()),
+  };
+  let mut thrown = Vec::new();
+  for (id, reference) in callbacks {
+    let callback = event_target::upgrade_ref(env, reference)?;
+    event_target::release_callback(env, holder, id, reference);
+    let Some(callback) = callback else { continue };
+    let mut result = std::ptr::null_mut();
+    let mut receiver = std::ptr::null_mut();
+    unsafe { napi::sys::napi_get_undefined(env.raw(), &mut receiver) };
+    let status = unsafe {
+      napi::sys::napi_call_function(
+        env.raw(),
+        receiver,
+        callback.raw(),
+        0,
+        std::ptr::null(),
+        &mut result,
+      )
+    };
+    if status != napi::sys::Status::napi_ok {
+      let mut exception = std::ptr::null_mut();
+      if unsafe { napi::sys::napi_get_and_clear_last_exception(env.raw(), &mut exception) }
+        == napi::sys::Status::napi_ok
+        && !exception.is_null()
+      {
+        thrown.push(exception);
+      }
+    }
+  }
+  for exception in thrown {
+    event_target::report_exception(env, exception);
+  }
+  Ok(())
 }
 
 impl Drop for VideoFrame {

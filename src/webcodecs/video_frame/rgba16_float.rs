@@ -4,12 +4,10 @@ use napi::bindgen_prelude::*;
 use napi_derive::napi;
 
 use crate::webcodecs::encoded_video_chunk::AlphaOption;
-use crate::webcodecs::error::{
-  throw_as_native_error, throw_invalid_state_error, throw_not_supported_error, type_error,
-};
+use crate::webcodecs::error::{not_supported_error, throw_as_native_error, type_error};
 use crate::webcodecs::webidl::{Dictionary, FromDictionary, Instance, enumeration};
 
-use super::geometry::{parse_display_size, parse_rotation, parse_visible_rect};
+use super::geometry::{Rect, parse_display_size, parse_rotation, parse_visible_rect};
 use super::init::VideoFrameConstructorInit;
 use super::resource::VideoFrameResource;
 use super::{VideoColorSpace, VideoFrame, VideoFrameInner, VideoPixelFormat};
@@ -47,22 +45,19 @@ pub fn create_video_frame_from_rgba16_float(
   ts_args_type = "frame: VideoFrame"
 )]
 pub fn copy_video_frame_rgba16_float(env: Env, frame: Instance<VideoFrame>) -> Result<Uint16Array> {
-  frame.copy_rgba16_float(env)
+  frame
+    .copy_rgba16_float()
+    .map_err(|error| throw_as_native_error(&env, error))
 }
 
 impl VideoFrame {
   /// Native host interop for a retained rgba16float canvas image.
   /// Public WebCodecs pixel formats intentionally have no alias for this resource.
   fn from_rgba16_float(data: Uint16Array, init: VideoFrameConstructorInit) -> Result<Self> {
-    let width = init
-      .coded_width
-      .ok_or_else(|| type_error("codedWidth is required"))?;
-    let height = init
-      .coded_height
-      .ok_or_else(|| type_error("codedHeight is required"))?;
-    let timestamp = init
-      .timestamp
-      .ok_or_else(|| type_error("timestamp is required"))?;
+    let required = |name: &str| type_error(&format!("{name} is required"));
+    let width = init.coded_width.ok_or_else(|| required("codedWidth"))?;
+    let height = init.coded_height.ok_or_else(|| required("codedHeight"))?;
+    let timestamp = init.timestamp.ok_or_else(|| required("timestamp"))?;
     let expected = (width as usize)
       .checked_mul(height as usize)
       .and_then(|n| n.checked_mul(4))
@@ -78,27 +73,23 @@ impl VideoFrame {
         "rgba16float images do not use a public buffer format, layout or transfer list",
       ));
     }
-    let (visible_left, visible_top, visible_width, visible_height) = parse_visible_rect(
-      (0., 0., width as f64, height as f64),
+    let visible = parse_visible_rect(
+      Rect::of_size((width, height)),
       init.visible_rect.as_ref(),
-      width,
-      height,
+      (width, height),
       VideoPixelFormat::RGBA,
     )?;
     let (display_width, display_height) =
-      parse_display_size(init.display_width, init.display_height)
-        .map_err(|message| type_error(&message))?
-        .unwrap_or((visible_width, visible_height));
-    let mut pixels = data.to_vec();
-    if init.alpha == Some(AlphaOption::Discard) {
-      for alpha in pixels.iter_mut().skip(3).step_by(4) {
-        *alpha = 0x3c00;
-      }
-    }
+      parse_display_size(init.display_width, init.display_height)?
+        .unwrap_or((visible.width, visible.height));
     let resource = VideoFrameResource::Rgba16Float {
       width,
       height,
-      pixels: pixels.into(),
+      pixels: data.to_vec().into(),
+    };
+    let resource = match init.alpha {
+      Some(AlphaOption::Discard) => resource.discard_alpha()?,
+      _ => resource,
     };
     let color_space = match init.color_space {
       Some(color) => VideoColorSpace::new(Some(color)),
@@ -108,10 +99,7 @@ impl VideoFrame {
       resource,
       timestamp_us: timestamp,
       duration_us: init.duration,
-      visible_left,
-      visible_top,
-      visible_width,
-      visible_height,
+      visible,
       display_width,
       display_height,
       rotation: parse_rotation(init.rotation.unwrap_or(0.)),
@@ -121,18 +109,12 @@ impl VideoFrame {
   }
 
   /// Native consumer interop; returns an independent copy without changing public copyTo.
-  fn copy_rgba16_float(&self, env: Env) -> Result<Uint16Array> {
-    let guard = self
-      .inner
-      .lock()
-      .map_err(|_| Error::new(Status::GenericFailure, "Lock poisoned"))?;
-    let inner = match guard.as_ref() {
-      Some(inner) => inner,
-      None => return throw_invalid_state_error(&env, "VideoFrame is closed"),
-    };
-    match &inner.resource {
+  fn copy_rgba16_float(&self) -> Result<Uint16Array> {
+    self.with_inner(|inner| match &inner.resource {
       VideoFrameResource::Rgba16Float { pixels, .. } => Ok(Uint16Array::new(pixels.to_vec())),
-      _ => throw_not_supported_error(&env, "VideoFrame does not contain an rgba16float image"),
-    }
+      _ => Err(not_supported_error(
+        "VideoFrame does not contain an rgba16float image",
+      )),
+    })
   }
 }
