@@ -81,6 +81,10 @@ unsafe extern "C" {
   /// Must be called after setting hw_device_ctx but before avcodec_open2().
   pub fn ffctx_set_hw_get_format(ctx: *mut AVCodecContext, hw_pix_fmt: c_int);
 
+  /// What that callback chooses from the formats a decoder offers, a list that ends with
+  /// AV_PIX_FMT_NONE.
+  pub fn ff_choose_format(pix_fmts: *const c_int, hw_pix_fmt: c_int) -> c_int;
+
   // ========================================================================
   // AVCodecHWConfig Accessors
   // ========================================================================
@@ -415,14 +419,8 @@ unsafe extern "C" {
   pub fn ffcodec_supports_pix_fmt(codec: *const AVCodec, pix_fmt: c_int) -> c_int;
   /// Add a region of interest that covers the whole frame, with the given quantizer offset
   pub fn ffframe_add_full_roi(frame: *mut AVFrame, offset_num: c_int, offset_den: c_int) -> c_int;
-  /// Narrow the frame to a rect of itself without touching the samples
-  pub fn ffframe_crop(
-    frame: *mut AVFrame,
-    x: c_int,
-    y: c_int,
-    width: c_int,
-    height: c_int,
-  ) -> c_int;
+  /// Set the crop fields to a rect of the frame, for av_frame_apply_cropping()
+  pub fn ffframe_set_crop(frame: *mut AVFrame, x: c_int, y: c_int, width: c_int, height: c_int);
 }
 
 /// Encoder flag AV_CODEC_CAP_ENCODER_FLUSH: avcodec_flush_buffers() works on the encoder

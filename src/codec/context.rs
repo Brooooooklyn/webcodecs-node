@@ -110,21 +110,27 @@ impl CodecContext {
     Self::from_codec(codec, CodecType::Decoder)
   }
 
+  /// The format of the frames that FFmpeg's native decoder gives on a device of the type. `None`
+  /// when this build cannot decode the codec there.
+  pub fn hw_decoder_format(codec_id: AVCodecID, hw: AVHWDeviceType) -> Option<std::ffi::c_int> {
+    let codec = native_decoder(codec_id);
+    let format = unsafe { ffi::accessors::ff_codec_get_hw_pix_fmt(codec, hw.as_raw()) };
+    (format != AVPixelFormat::None.as_raw()).then_some(format)
+  }
+
   /// A decoder that runs on a hardware device: FFmpeg's native decoder with that device attached.
   /// Fails when the decoder has no support for the device type or the device cannot be opened.
   pub fn new_hw_decoder(codec_id: AVCodecID, hw: AVHWDeviceType) -> CodecResult<Self> {
-    let codec = native_decoder(codec_id);
-    if codec.is_null() {
-      return Err(CodecError::DecoderNotFound(codec_id));
-    }
-    let pix_fmt = unsafe { ffi::accessors::ff_codec_get_hw_pix_fmt(codec, hw.as_raw()) };
-    if pix_fmt == AVPixelFormat::None.as_raw() {
+    let Some(pix_fmt) = Self::hw_decoder_format(codec_id, hw) else {
       return Err(CodecError::HardwareError(format!(
         "{codec_id:?} cannot be decoded with {hw:?}"
       )));
+    };
+    if !HwDeviceContext::is_present(hw) {
+      return Err(CodecError::HardwareError(format!("No {hw:?} device")));
     }
     let device = HwDeviceContext::new(hw)?;
-    let mut ctx = Self::from_codec(codec, CodecType::Decoder)?;
+    let mut ctx = Self::from_codec(native_decoder(codec_id), CodecType::Decoder)?;
     ctx.set_hw_device(device);
     unsafe { ffi::accessors::ffctx_set_hw_get_format(ctx.as_mut_ptr(), pix_fmt) };
     Ok(ctx)
@@ -641,5 +647,32 @@ fn native_decoder(codec_id: AVCodecID) -> *const AVCodec {
   match codec_id {
     AVCodecID::Av1 => unsafe { avcodec_find_decoder_by_name(c"av1".as_ptr()) },
     _ => unsafe { avcodec_find_decoder(codec_id.as_raw()) },
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn a_hardware_decoder_falls_back_to_the_best_software_format() {
+    use AVPixelFormat as F;
+    let choose = |offered: &[F]| {
+      let offered: Vec<_> = offered
+        .iter()
+        .chain([&F::None])
+        .map(|format| format.as_raw())
+        .collect();
+      F::from_raw(unsafe { ffi::accessors::ff_choose_format(offered.as_ptr(), F::Cuda.as_raw()) })
+    };
+    assert_eq!(choose(&[F::Vaapi, F::Cuda, F::Yuv420p]), F::Cuda);
+    // The device refused the stream.
+    assert_eq!(choose(&[F::Vaapi, F::Yuv420p]), F::Yuv420p);
+    // HEVC with an alpha layer, which hardware would drop.
+    let alpha = [F::Vaapi, F::Cuda, F::Yuva420p, F::Yuv420p];
+    assert_eq!(choose(&alpha), F::Yuva420p);
+    // No software at all
+    assert_eq!(choose(&[F::Vaapi, F::Cuda]), F::Cuda);
+    assert_eq!(choose(&[F::Vaapi]), F::None);
   }
 }

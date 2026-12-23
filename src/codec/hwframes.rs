@@ -1,7 +1,7 @@
 //! Safe wrapper around FFmpeg hardware frames context
 //!
-//! Provides GPU frame pool management for zero-copy hardware encoding.
-//! Works with VideoToolbox (macOS), CUDA/NVENC (NVIDIA), VAAPI (Linux), etc.
+//! Copies frames from memory to a device and back: up for an encoder that only reads surfaces of
+//! its device (VAAPI), down for what a hardware decoder gives.
 
 use crate::ffi::{
   AVBufferRef, AVHWDeviceType, AVPixelFormat, FFmpegError,
@@ -48,8 +48,8 @@ impl Default for HwFrameConfig {
 
 /// Safe wrapper around FFmpeg hardware frames context
 ///
-/// Manages a pool of GPU-resident frames for zero-copy hardware encoding.
-/// Frames allocated from this context can be used directly with hardware encoders.
+/// Manages a pool of GPU-resident frames. An encoder reads them where they are, but a frame from
+/// memory has to be copied into one first.
 pub struct HwFrameContext {
   ptr: NonNull<AVBufferRef>,
   device_type: AVHWDeviceType,
@@ -160,10 +160,7 @@ impl HwFrameContext {
       )));
     }
 
-    // Copy metadata from source frame
-    hw_frame.set_pts(sw_frame.pts());
-    hw_frame.set_duration(sw_frame.duration());
-
+    hw_frame.copy_props_from(sw_frame)?;
     Ok(hw_frame)
   }
 
@@ -292,20 +289,16 @@ pub fn download_hw_frame(hw_frame: &Frame) -> CodecResult<Frame> {
     )));
   }
 
-  // Copy timestamp metadata from source frame
-  sw_frame.set_pts(hw_frame.pts());
-  sw_frame.set_duration(hw_frame.duration());
-  // Keep the chunk identity tag readable on the downloaded frame too
-  sw_frame.set_opaque(hw_frame.opaque());
-
-  // Copy color space metadata from source frame
-  sw_frame.set_color_primaries(hw_frame.color_primaries());
-  sw_frame.set_color_trc(hw_frame.color_trc());
-  sw_frame.set_colorspace(hw_frame.colorspace());
-  sw_frame.set_color_range(hw_frame.color_range());
-
+  complete_download(&mut sw_frame, hw_frame)?;
   tracing::debug!(target: "webcodecs", "download_hw_frame: success, format={:?}", sw_frame.format());
   Ok(sw_frame)
+}
+
+/// A transfer only copies samples. Times, colours, side data and the tag of the chunk follow here,
+/// and so does the cropping at the left and the top, which FFmpeg leaves undone on a surface.
+fn complete_download(sw_frame: &mut Frame, hw_frame: &Frame) -> CodecResult<()> {
+  sw_frame.copy_props_from(hw_frame)?;
+  sw_frame.apply_crop()
 }
 
 // Hardware frames contexts can be shared across threads
@@ -341,6 +334,7 @@ fn get_hw_pixel_format(device_type: AVHWDeviceType) -> AVPixelFormat {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::ffi::{AVColorRange, AVColorSpace};
 
   #[test]
   fn test_hwframe_config_default() {
@@ -379,6 +373,31 @@ mod tests {
     } else {
       println!("Hardware frames context creation failed (may not be supported)");
     }
+  }
+
+  #[test]
+  fn a_downloaded_frame_is_the_picture_of_its_surface() {
+    let mut surface = Frame::new_video(64, 48, AVPixelFormat::Nv12).unwrap();
+    surface.set_pts(7);
+    surface.set_duration(3);
+    surface.set_opaque(11);
+    surface.set_color_range(AVColorRange::Jpeg);
+    surface.set_colorspace(AVColorSpace::Bt709);
+    // What FFmpeg has not done for a surface when it gives it out.
+    surface.set_crop(4, 2, 60, 46);
+
+    let mut frame = Frame::new_video(64, 48, AVPixelFormat::Nv12).unwrap();
+    let (luma, chroma) = (frame.data(0), frame.data(1));
+    let (stride, chroma_stride) = (frame.linesize(0) as usize, frame.linesize(1) as usize);
+    complete_download(&mut frame, &surface).unwrap();
+
+    assert_eq!((frame.pts(), frame.duration(), frame.opaque()), (7, 3, 11));
+    assert_eq!(frame.color_range(), AVColorRange::Jpeg);
+    assert_eq!(frame.colorspace(), AVColorSpace::Bt709);
+    assert_eq!((frame.width(), frame.height()), (60, 46));
+    assert_eq!(frame.data(0) as usize - luma as usize, 2 * stride + 4);
+    let chroma_offset = frame.data(1) as usize - chroma as usize;
+    assert_eq!(chroma_offset, chroma_stride + 4);
   }
 
   #[test]
