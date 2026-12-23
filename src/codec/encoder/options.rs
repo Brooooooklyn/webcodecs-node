@@ -143,9 +143,10 @@ fn key_frame_interval(options: &mut Options, settings: &VideoEncoderSettings) {
 
 fn x264(options: &mut Options, encoder: &EncoderCandidate, settings: &VideoEncoderSettings) {
   options.set("preset", "superfast");
-  if settings.is_low_delay() {
-    options.set("tune", "zerolatency");
-  }
+  // In both latency modes: Chrome's H.264 streams never have B-frames, and applications hand
+  // the chunks to muxers that need ascending timestamps. Without B-frames, lookahead and frame
+  // threads would only add delay.
+  options.set("tune", "zerolatency");
   // x264 picks its own number of threads from the cores and the picture height.
   options.set("threads", 0);
   options.set("forced-idr", 1);
@@ -723,7 +724,7 @@ mod tests {
     settings.realtime = false;
     let given = Given::new(encoder(EncoderBackend::X264, STOCK), &settings);
     assert_eq!(given.get("level"), Some("1b"));
-    assert_eq!(given.get("tune"), None);
+    assert_eq!(given.get("tune"), Some("zerolatency"));
   }
 
   #[test]

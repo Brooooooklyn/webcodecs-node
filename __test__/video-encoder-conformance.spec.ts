@@ -148,17 +148,15 @@ for (const name of CODEC_NAMES) {
   })
 }
 
-test('quality mode keeps the lookahead and B-frames of x264 and x265', async (t) => {
-  for (const name of ['H.264', 'HEVC'] as const) {
+test('quality mode reorders frames in HEVC only, and has no early periodic key frames', async (t) => {
+  for (const name of CODEC_NAMES) {
     const handle = await encodeMovingFrames(configOf(name, { latencyMode: 'quality' }), 40)
     assertNoErrors(t, handle)
     const order = handle.outputs.map((output) => output.timestamp)
-    t.notDeepEqual(
-      order,
-      order.toSorted((a, b) => a - b),
-      `${name} reorders frames`,
-    )
-    t.is(typesOf(handle.outputs), `K${'.'.repeat(39)}`, `${name} has no periodic key frames within 40 frames`)
+    const ascending = order.toSorted((a, b) => a - b)
+    if (name === 'HEVC') t.notDeepEqual(order, ascending, name)
+    else t.deepEqual(order, ascending, name)
+    t.is(typesOf(handle.outputs), `K${'.'.repeat(39)}`, name)
   }
 })
 
@@ -193,7 +191,7 @@ test('x264 receives the rate control, latency and profile of the config', async 
   t.is(constant.bframes, '0')
   const variable = await settings({ bitrateMode: 'variable', latencyMode: 'quality', bitrate: 500_000 })
   t.is(variable.rc, 'abr')
-  t.true(Number(variable.bframes) > 0)
+  t.is(variable.bframes, '0')
 })
 
 test('a fractional frame rate reaches the encoder', async (t) => {

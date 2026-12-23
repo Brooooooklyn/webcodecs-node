@@ -805,7 +805,7 @@ mod tests {
 
   #[test]
   fn decode_times_rise_over_a_flush_of_reordered_frames() {
-    let mut settings = test_settings(VideoCodec::H264);
+    let mut settings = test_settings(VideoCodec::Hevc);
     settings.realtime = false;
     let mut session = EncoderSession::new(plan(settings));
     let mut out = encode_all(&mut session, 0..9);
