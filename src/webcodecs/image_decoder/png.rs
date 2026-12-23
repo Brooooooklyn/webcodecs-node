@@ -1,73 +1,119 @@
-//! The read of a PNG
+//! The frames of a PNG
 
-use super::init::ImageDecoderData;
-use super::layered::{
-  LayeredDraw, LayeredPlan, LayeredRead, PlannedFrame, kept_frame, layered_track,
+use super::ffmpeg::decode_still;
+use super::frame_cache::DecodedFrame;
+use super::frames::{Base, Drawn, ImageFrames, Outcome, Work, decode_drawn, timestamps};
+use super::pixels::{bgra_format, canvas, rows, tag_rgb};
+use super::read::{Read, Unread};
+use super::tracks::ImageTrackData;
+use crate::codec::Frame;
+use crate::ffi::{AVCodecID, AVPixelFormat};
+use crate::webcodecs::animation::{FrameLink, Rect};
+use crate::webcodecs::apng::{
+  Blend, CrcMemo, DataState, PngLayout, PngParse, Repetition, parse_with,
 };
-use super::state::{CachedFrame, ImageDecoderInner};
-use crate::webcodecs::apng::{self, PngParse};
+use crate::webcodecs::decoded_frame::{DecodedSource, decoded_frame_format};
 
-/// Read a PNG like Chrome (see `apng`), under the decoder's lock
+/// Read a PNG like Chrome (see `apng`). `crc`: the CRC checks that the reads before made.
 pub(super) fn read_png(
-  guard: &mut ImageDecoderInner,
+  data: &[u8],
+  crc: &mut CrcMemo,
   data_complete: bool,
   stream_ended: bool,
-) -> LayeredRead {
-  let ImageDecoderInner {
-    data,
-    layered,
-    cached_frames,
-    cache_epoch,
-    ..
-  } = guard;
-  let ImageDecoderData::Vec(data) = data else {
-    return LayeredRead::Wait;
-  };
-  let mut layout = match apng::parse_with(data, &mut layered.crc) {
-    // Chrome fails a header that the data ends before
-    PngParse::Incomplete if data_complete => return LayeredRead::RejectMetadata { at_end: true },
-    PngParse::Incomplete => return LayeredRead::Wait,
-    PngParse::Bad => {
-      return LayeredRead::RejectMetadata {
-        at_end: stream_ended,
-      };
-    }
+) -> Result<Read, Unread> {
+  let layout = match parse_with(data, crc) {
     PngParse::Ready(layout) => layout,
+    // Chrome fails a header that the data ends before
+    PngParse::Incomplete if data_complete => return Err(Unread::Rejected { at_end: true }),
+    PngParse::Incomplete => return Err(Unread::Incomplete),
+    PngParse::Bad => {
+      return Err(Unread::Rejected {
+        at_end: stream_ended,
+      });
+    }
   };
-  layout.resolve();
   let repetition = match layout.repetition {
-    apng::Repetition::None => None,
-    apng::Repetition::Once => Some(0.0),
-    apng::Repetition::Infinite => Some(f64::INFINITY),
-    apng::Repetition::Count(n) => Some(f64::from(n)),
+    Repetition::None => None,
+    Repetition::Once => Some(0.0),
+    Repetition::Infinite => Some(f64::INFINITY),
+    Repetition::Count(n) => Some(f64::from(n)),
   };
-  let mut frames: Vec<PlannedFrame> = Vec::with_capacity(layout.frames.len());
-  let failed = |frames: &[PlannedFrame], r: Option<usize>| {
-    r.filter(|&r| matches!(frames[r], PlannedFrame::Ready(CachedFrame::Failed { .. })))
+  let frames = PngFrames {
+    links: layout.links(),
+    timestamps: timestamps(
+      layout
+        .frames
+        .iter()
+        .map(|f| i64::from(f.duration_ms) * 1000),
+    ),
+    layout,
   };
-  for (i, frame) in layout.frames.iter().enumerate() {
-    let required = failed(&frames, frame.required);
-    let planned = match frame.state {
-      apng::DataState::Failed => CachedFrame::Failed { required },
-      apng::DataState::Incomplete if data_complete => CachedFrame::Failed { required },
-      apng::DataState::Incomplete => CachedFrame::Pending,
-      apng::DataState::Complete => match kept_frame(cached_frames.as_ref(), i) {
-        Some(kept) => kept,
-        // drawn on a frame that fails: it fails too
-        None if required.is_some() => CachedFrame::Failed { required },
-        None => {
-          frames.push(PlannedFrame::Decode(layout.still_png(data, i)));
-          continue;
-        }
-      },
-    };
-    frames.push(PlannedFrame::Ready(planned));
+  let track = ImageTrackData::new(frames.links.len(), repetition);
+  Ok((track, Box::new(frames)))
+}
+
+struct PngFrames {
+  layout: PngLayout,
+  links: Vec<FrameLink>,
+  timestamps: Vec<i64>,
+}
+
+impl ImageFrames for PngFrames {
+  fn decode(&self, work: &Work, index: usize) -> Outcome {
+    let layout = &self.layout;
+    if layout.frames[index].state == DataState::Incomplete && !work.complete() {
+      return Outcome::Pending;
+    }
+    let canvas_bytes = layout.width as usize * layout.height as usize * 4;
+    decode_drawn(work, index, &self.links, canvas_bytes, |i, base| {
+      if layout.frames[i].state == DataState::Complete {
+        self.draw(work, i, base).into()
+      } else {
+        Drawn::Failed
+      }
+    })
   }
-  LayeredRead::Frames(LayeredPlan {
-    epoch: *cache_epoch,
-    data_len: data.len(),
-    track: layered_track(layout.frames.len(), repetition),
-    frames,
-    draw: LayeredDraw::Png(layout),
-  })
+}
+
+impl PngFrames {
+  fn draw(&self, work: &Work, i: usize, base: Option<&Base>) -> Option<DecodedFrame> {
+    let layout = &self.layout;
+    let source = DecodedSource::Image {
+      codec: AVCodecID::Png,
+      alpha: Some(layout.header.alpha),
+      yuv: None,
+      pixels: layout.header.pixels,
+    };
+    let still = decode_still(AVCodecID::Png, &layout.still_png(work.data(), i)).ok()?;
+    let (picture, _) = decoded_frame_format(still, source).ok()?;
+    let info = &layout.frames[i];
+    if (picture.width(), picture.height()) != (info.rect.width(), info.rect.height()) {
+      return None;
+    }
+    let has_alpha = self.links[i].has_alpha;
+    let covers = info.rect == Rect::new(layout.width, layout.height)
+      && (info.blend == Blend::Source || !has_alpha);
+    let mut frame = if covers && picture.format() == AVPixelFormat::Bgra {
+      picture
+    } else {
+      self.compose(i, base, &picture)?
+    };
+    frame.set_pts(self.timestamps[i]);
+    frame.set_duration(0);
+    tag_rgb(&mut frame);
+    let duration =
+      (layout.repetition != Repetition::None).then(|| i64::from(info.duration_ms) * 1000);
+    let format = bgra_format(has_alpha);
+    Some(DecodedFrame::new(frame, format, duration))
+  }
+
+  fn compose(&self, i: usize, base: Option<&Base>, picture: &Frame) -> Option<Frame> {
+    let mut frame = canvas(self.layout.width, self.layout.height, base)?;
+    frame.copy_props_from(picture).ok()?;
+    let stride = frame.linesize(0) as usize;
+    let has_alpha = self.links[i].has_alpha;
+    let (to, from) = (frame.plane_data_mut(0)?, rows(picture)?);
+    self.layout.draw(i, has_alpha, to, stride, from);
+    Some(frame)
+  }
 }

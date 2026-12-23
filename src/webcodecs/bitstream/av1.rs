@@ -317,6 +317,24 @@ pub(super) fn is_key_frame(data: &[u8]) -> bool {
   false
 }
 
+/// Whether a decoder can start at this temporal unit and then gives every frame like one that read
+/// the units before it: a sequence header, then a KEY_FRAME that is shown, which resets the rest of
+/// the decoder's state (AV1 specification, 7.20).
+pub fn starts_sequence(data: &[u8]) -> bool {
+  let mut units = obus(data);
+  let header = units.find(|obu| obu.kind() == OBU_SEQUENCE_HEADER);
+  let Some(&header) = header.as_ref().and_then(|header| header.payload.first()) else {
+    return false;
+  };
+  let frame = units.find(|obu| matches!(obu.kind(), OBU_FRAME_HEADER | OBU_FRAME));
+  let Some(&frame) = frame.as_ref().and_then(|frame| frame.payload.first()) else {
+    return false;
+  };
+  // reduced_still_picture_header: always a shown key frame. Else show_existing_frame (0),
+  // frame_type (KEY_FRAME) and show_frame (1).
+  header & 0x08 != 0 || frame >> 4 == 0b0001
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -389,5 +407,24 @@ mod tests {
     }
     assert_eq!(Av1Config::from_record(&[0x81, 0]), None);
     assert_eq!(Av1Config::from_record(&HEADER), None);
+  }
+
+  #[test]
+  fn a_shown_key_frame_with_its_sequence_header_starts_a_sequence() {
+    let sequence = |header: u8, frame: u8| {
+      starts_sequence(&[&DELIMITER[..], &[0x0a, 1, header], &[0x32, 1, frame]].concat())
+    };
+    assert!(sequence(0, 0x10));
+    // reduced_still_picture_header
+    assert!(sequence(0x18, 0x00));
+    // a key frame that is not shown, an inter frame, one that is shown again
+    assert!(!sequence(0, 0x00));
+    assert!(!sequence(0, 0x30));
+    assert!(!sequence(0, 0x90));
+    // no sequence header, one that comes too late, no frame
+    assert!(!starts_sequence(&[0x32, 1, 0x10]));
+    assert!(!starts_sequence(&[0x32, 1, 0x10, 0x0a, 1, 0]));
+    assert!(!starts_sequence(&HEADER));
+    assert!(!starts_sequence(&[]));
   }
 }

@@ -144,12 +144,31 @@ for (const [name, expected] of Object.entries(chrome)) {
         }
         // the last frame is never whole, but for the boxes after it
         const last = await decode(decoder, expected.frames.length - 1)
-        t.true(['EncodingError', 'InvalidStateError'].includes(last as string), `cut at ${length}: ${last}`)
+        t.true(['EncodingError', 'InvalidStateError'].includes(last as string), `cut at ${length}: ${String(last)}`)
         t.true(decoder.closed)
       }
     }
   })
 }
+
+test('a stream gives the frames whose data has come', async (t) => {
+  const { frames } = chrome['anim-alpha.jxl']
+  const data = file('anim-alpha.jxl')
+  let controller!: ReadableStreamDefaultController<Uint8Array>
+  const decoder = new ImageDecoder({
+    data: new ReadableStream<Uint8Array>({ start: (c) => void (controller = c) }),
+    type,
+  })
+  const [first, last] = [decode(decoder, 0), decode(decoder, frames.length - 1)]
+  controller.enqueue(data.subarray(0, data.length - 1))
+  await decoder.tracks.ready
+  t.deepEqual(await first, frames[0])
+  controller.enqueue(data.subarray(data.length - 1))
+  controller.close()
+  t.deepEqual(await last, frames.at(-1))
+  await decoder.completed
+  decoder.close()
+})
 
 test('data that is no image settles', async (t) => {
   const container = file('anim-boxes-loop3.jxl').subarray(0, 12)
@@ -168,8 +187,8 @@ test('data that is no image settles', async (t) => {
   ]) {
     const decoder = new ImageDecoder({ data: new Uint8Array(data), type })
     const decoded = decode(decoder, 0)
-    await t.throwsAsync(decoder.tracks.ready, { name: 'InvalidStateError' }, `${data}`)
-    t.is(await decoded, 'EncodingError', `${data}`)
+    await t.throwsAsync(decoder.tracks.ready, { name: 'InvalidStateError' }, data.join(' '))
+    t.is(await decoded, 'EncodingError', data.join(' '))
     t.true(decoder.closed)
   }
 })

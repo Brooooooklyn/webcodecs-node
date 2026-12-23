@@ -197,29 +197,24 @@ test('ImageDecoder GIF throws for out-of-bounds frame_index', async (t) => {
 // Reset and Close Tests
 // ============================================================================
 
-test('ImageDecoder reset() clears cache and frame_count', async (t) => {
+test('ImageDecoder reset() keeps the track, like Chrome', async (t) => {
   const data = readFileSync(join(__dirname, 'fixtures/animated.gif'))
   const decoder = new ImageDecoder({ data, type: 'image/gif' })
 
-  // Decode to populate cache
   const result1 = await decoder.decode()
   result1.image.close()
-  const frameCountAfterDecode = decoder.tracks.selectedTrack!.frameCount
-  t.true(frameCountAfterDecode > 0)
+  const track = decoder.tracks.selectedTrack!
+  t.is(track.frameCount, 3)
 
-  // Reset
   decoder.reset()
+  t.is(decoder.tracks.selectedTrack!.frameCount, 3)
+  t.true(track.animated)
 
-  // Frame count should be reset to 0 for animated formats
-  t.is(decoder.tracks.selectedTrack!.frameCount, 0)
-
-  // Should be able to decode again
-  const result2 = await decoder.decode()
+  // It can decode again
+  const result2 = await decoder.decode({ frameIndex: 2 })
   t.true(result2.complete)
   result2.image.close()
-
-  // Frame count should be repopulated
-  t.is(decoder.tracks.selectedTrack!.frameCount, frameCountAfterDecode)
+  t.is(decoder.tracks.selectedTrack!.frameCount, 3)
 
   decoder.close()
 })

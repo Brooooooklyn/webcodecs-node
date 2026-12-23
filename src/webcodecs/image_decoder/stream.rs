@@ -1,16 +1,14 @@
 //! What reads a ReadableStream into the decoder, and how it ends
 
-use super::decode::{FrameCall, cache_decoded_frames};
 use super::failure::frame_failure_pending;
 use super::failure::{
   close_if_metadata_failed, closed_on_failure, closed_on_frame_failure, frame_failed,
   take_frame_failure,
 };
-use super::init::ImageDecoderData;
 use super::jpeg_stream::{JpegChunkReader, JpegItem, JpegRefs, release_jpeg_refs};
 use super::jpeg_tries::{JpegRetries, jpeg_try_wanted};
-use super::layered::layered_codec;
 use super::promises::clear_pending_exception;
+use super::read::{FrameCall, read_data, reads_every_chunk};
 use super::state::ImageDecoderInner;
 use super::state::wait_until;
 use super::tracks::signal_tracks_ready;
@@ -52,21 +50,13 @@ async fn read_all(
   let mut next_probe_size = 1usize;
   let jpeg = matches!(reader, ChunkReader::Jpeg(_));
   let mut retries = JpegRetries::default();
-  // A PNG or a WebP is read again for every chunk: like Chrome, which reads each chunk, its
-  // header and each frame count once the read of the chunk that brings their bytes is done
-  // (see `layered_frames`).
-  let layered = layered_codec(codec_id);
-  let watch_failure = layered
-    || matches!(
-      codec_id,
-      Some(AVCodecID::Gif | AVCodecID::Bmp | AVCodecID::Av1)
-    );
+  let every_chunk = reads_every_chunk(codec_id);
 
   loop {
-    // Like Chrome's close, a GIF, BMP, PNG, WebP or AVIF decoder that a failure closed (a
-    // decode() of a frame that fails it) stops reading at once, and `completed` rejects
-    // while the data is not complete.
-    let item = if watch_failure {
+    // Like Chrome's close, a decoder that a failure closed (a decode() of a frame that fails it)
+    // stops reading at once, and `completed` rejects while the data is not complete. For a JPEG,
+    // that comes in the order of the stream's results (`StreamItem::Failed`).
+    let item = if !jpeg {
       match select(
         std::pin::pin!(reader.next()),
         std::pin::pin!(wait_until(
@@ -109,7 +99,7 @@ async fn read_all(
         if jpeg_try_wanted(&inner, epoch) && retries.run(&inner, epoch) {
           let decode_inner = inner.clone();
           let tried = spawn_blocking(move || {
-            cache_decoded_frames(&decode_inner, FrameCall::Arrival(epoch), false, false)
+            read_data(&decode_inner, FrameCall::Arrival(epoch), false, false)
           })
           .await;
           // A rejected metadata closes the decoder here, as for a probe.
@@ -141,7 +131,7 @@ async fn read_all(
         // `completed`, and the stream is no longer read.
         if close_if_metadata_failed(&inner)
           || closed_on_failure(&inner)
-          || (layered && closed_on_frame_failure(&inner))
+          || (every_chunk && closed_on_frame_failure(&inner))
         {
           return Ok(StreamEnd::Aborted(!data_complete.load(Ordering::Acquire)));
         }
@@ -152,16 +142,14 @@ async fn read_all(
         // decides (`end_with_frame_failure`).
         let pending = begin_terminal_refresh(&inner);
         let final_inner = inner.clone();
-        let _ =
-          spawn_blocking(move || cache_decoded_frames(&final_inner, FrameCall::Probe, true, true))
-            .await;
+        let _ = spawn_blocking(move || read_data(&final_inner, FrameCall::Probe, true, true)).await;
         // A metadata that this refresh rejects closes the decoder, and `completed` rejects
         // with the error. So does a close on a failure that a decode() made meanwhile,
         // unless the failure was pending: the JS thread decides. A frame failure that the
         // refresh finds is only recorded (see `ImageDecoderInner::frame_failed`).
         if close_if_metadata_failed(&inner)
           || (!pending && closed_on_failure(&inner))
-          || (layered && closed_on_frame_failure(&inner))
+          || (every_chunk && closed_on_frame_failure(&inner))
         {
           return Err(error);
         }
@@ -183,29 +171,22 @@ async fn read_all(
       let mut inner_guard = inner
         .lock()
         .map_err(|_| Error::new(Status::GenericFailure, "Lock poisoned"))?;
-      match &mut inner_guard.data {
-        ImageDecoderData::Vec(data) => data.extend_from_slice(&chunk),
-        _ => inner_guard.data = ImageDecoderData::Vec(chunk.into_vec()),
-      }
-      match &inner_guard.data {
-        ImageDecoderData::Vec(data) => data.len(),
-        _ => 0,
-      }
+      let data = Arc::make_mut(&mut inner_guard.data);
+      data.extend_from_slice(&chunk);
+      data.len()
     };
 
     // A chunk that came to an idle JPEG stream while a decode() waits is decoded now,
     // before the reader sees what came with it (the close, say), as Chrome does, unless
     // the try can only give what the last one gave (`JpegRetries`).
-    let probe = buffered_len >= next_probe_size || layered;
+    let probe = buffered_len >= next_probe_size || every_chunk;
     if probe || arrival.is_some() {
       let call = arrival.map_or(FrameCall::Probe, FrameCall::Arrival);
       let probe_inner = inner.clone();
-      let tried =
-        spawn_blocking(move || cache_decoded_frames(&probe_inner, call, false, false)).await;
+      let tried = spawn_blocking(move || read_data(&probe_inner, call, false, false)).await;
       // A rejected metadata closes the decoder at once. A frame failure does not (see
-      // `StreamItem::Decode`): a decode() that waits wakes and applies it. A PNG or a WebP
-      // has drawn the whole frames of the chunk by now, and stored them with the track.
-      if close_if_metadata_failed(&inner) || (layered && closed_on_frame_failure(&inner)) {
+      // `StreamItem::Decode`): a decode() that waits wakes and applies it.
+      if close_if_metadata_failed(&inner) || (every_chunk && closed_on_frame_failure(&inner)) {
         return Ok(StreamEnd::Aborted(!data_complete.load(Ordering::Acquire)));
       }
       if matches!(tried, Ok(Ok(()))) || frame_failed(&inner) {
@@ -220,16 +201,15 @@ async fn read_all(
   // Refresh once at EOF so animated images include frames that arrived
   // after an early successful probe. Like Chrome, the data is complete only
   // once it is decoded: a metadata rejected here still rejects `completed`
-  // (not for an AVIF that lacks a box, see `cache_decoded_frames`).
+  // (not for an AVIF that lacks a box, see `read_data`).
   // A JPEG frame failure found before the end that a decode() has not applied yet comes
   // first, as Chrome's failed decode does: the JS thread decides (`end_with_frame_failure`).
   let pending = begin_terminal_refresh(&inner);
   let final_inner = inner.clone();
-  let _ =
-    spawn_blocking(move || cache_decoded_frames(&final_inner, FrameCall::Probe, true, true)).await;
+  let _ = spawn_blocking(move || read_data(&final_inner, FrameCall::Probe, true, true)).await;
   if close_if_metadata_failed(&inner)
     || closed_on_failure(&inner)
-    || (layered && closed_on_frame_failure(&inner))
+    || (every_chunk && closed_on_frame_failure(&inner))
   {
     return Ok(StreamEnd::Aborted(!data_complete.load(Ordering::Acquire)));
   }
@@ -252,7 +232,6 @@ async fn read_all(
 pub(super) fn begin_terminal_refresh(inner: &Arc<Mutex<ImageDecoderInner>>) -> bool {
   inner.lock().is_ok_and(|mut guard| {
     guard.all_data = true;
-    guard.terminal_stream = true;
     frame_failure_pending(&guard)
   })
 }
@@ -372,7 +351,7 @@ impl ChunkReader {
 
 #[cfg(test)]
 mod tests {
-  use super::super::decode::decode_cached_frame;
+  use super::super::decode::decode_frame;
   use super::super::failure::apply_frame_failure;
   use super::super::state::ImageDecoderInner;
   use super::super::testing::{TWELVE_BIT_JPEG, failed_open_jpeg_stream, reset};
@@ -402,21 +381,21 @@ mod tests {
     for end_first in [true, false] {
       let inner = failed_ended_jpeg_stream(TWELVE_BIT_JPEG);
       // The decode() waits for the end
-      assert!(matches!(decode_cached_frame(&inner, 0, 0), Ok(None)));
+      assert!(matches!(decode_frame(&inner, 0, 0), Ok(None)));
       take_the_end(&inner);
       let aborted = if end_first {
         // No reset() since the try: Chrome's failed decode comes before its end, so the decoder
         // closes, and `completed` rejects
         let aborted = end_with_frame_failure(&inner);
         assert!(inner.lock().unwrap().closed);
-        let error = decode_cached_frame(&inner, 0, 0).err().unwrap();
+        let error = decode_frame(&inner, 0, 0).err().unwrap();
         assert_eq!(
           apply_frame_failure(&inner, 0, 0, error).reason,
           "Failed to decode frame at index 0"
         );
         aborted
       } else {
-        let error = decode_cached_frame(&inner, 0, 0).err().unwrap();
+        let error = decode_frame(&inner, 0, 0).err().unwrap();
         assert_eq!(
           apply_frame_failure(&inner, 0, 0, error).reason,
           "Failed to decode frame at index 0"
@@ -435,7 +414,7 @@ mod tests {
       let inner = failed_ended_jpeg_stream(TWELVE_BIT_JPEG);
       reset(&inner);
       // A decode() made after the reset() and the end waits for the end
-      assert!(matches!(decode_cached_frame(&inner, 0, 1), Ok(None)));
+      assert!(matches!(decode_frame(&inner, 0, 1), Ok(None)));
       take_the_end(&inner);
       // The reset() dropped the failure, like Chrome's: the data is complete and `completed`
       // settles as at any end, then the decode() fails and closes the decoder on the JS thread.
@@ -443,11 +422,11 @@ mod tests {
       let aborted = if end_first {
         let aborted = end_with_frame_failure(&inner);
         assert!(!inner.lock().unwrap().closed);
-        let error = decode_cached_frame(&inner, 0, 1).err().unwrap();
+        let error = decode_frame(&inner, 0, 1).err().unwrap();
         apply_frame_failure(&inner, 1, 0, error);
         aborted
       } else {
-        let error = decode_cached_frame(&inner, 0, 1).err().unwrap();
+        let error = decode_frame(&inner, 0, 1).err().unwrap();
         assert_eq!(
           apply_frame_failure(&inner, 1, 0, error).reason,
           "Failed to decode frame at index 0"

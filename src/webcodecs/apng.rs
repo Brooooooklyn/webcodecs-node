@@ -16,9 +16,9 @@
 //! - a frame starts from a clear canvas or from the frame it requires (Skia's
 //!   setAlphaAndRequiredFrame); blending over is Skia's blendRow, in floats, unpremultiplied
 //!
-//! Frames are unpremultiplied BGRA. `PngFrame::has_alpha` says whether Chrome labels the frame
-//! BGRA (true) or BGRX (false).
+//! Frames are unpremultiplied BGRA.
 
+use super::animation::{Dispose, FrameLink, Rect, Rows, SkiaFrames};
 use crate::webcodecs::image_hints::{ImageHeader, PixelHint};
 use std::collections::HashMap;
 
@@ -26,52 +26,11 @@ const SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
 /// Skia's and Blink's limit on each side (SkPngRustCodec CreateEncodedInfo)
 const MAX_SIDE: u32 = 1_000_000;
 
-/// What a frame does to the canvas once it has been shown (APNG dispose_op)
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Dispose {
-  None,
-  Background,
-  Previous,
-}
-
 /// How a frame goes onto the canvas (APNG blend_op). Skia draws frame 0 as `Source`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Blend {
   Source,
   Over,
-}
-
-/// Rect with exclusive right and bottom edges
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Rect {
-  pub(crate) x0: u32,
-  pub(crate) y0: u32,
-  pub(crate) x1: u32,
-  pub(crate) y1: u32,
-}
-
-impl Rect {
-  fn is_empty(self) -> bool {
-    self.x0 >= self.x1 || self.y0 >= self.y1
-  }
-
-  /// SkIRect::contains: false when either rect is empty
-  fn contains(self, r: Rect) -> bool {
-    !r.is_empty()
-      && !self.is_empty()
-      && self.x0 <= r.x0
-      && self.y0 <= r.y0
-      && self.x1 >= r.x1
-      && self.y1 >= r.y1
-  }
-
-  fn width(self) -> u32 {
-    self.x1 - self.x0
-  }
-
-  fn height(self) -> u32 {
-    self.y1 - self.y0
-  }
 }
 
 /// Where a frame's data stands
@@ -106,10 +65,6 @@ pub(crate) struct PngFrame {
   pub(crate) duration_ms: u32,
   pub(crate) dispose: Dispose,
   pub(crate) blend: Blend,
-  /// Chrome labels the frame BGRA when true, BGRX when false
-  pub(crate) has_alpha: bool,
-  /// The frame this one is drawn on (Skia's fRequiredFrame), None for a clear canvas
-  pub(crate) required: Option<usize>,
   /// Where its compressed data is: the data of its IDAT chunks, or of its fdAT chunks after
   /// their sequence numbers
   data: Vec<(usize, usize)>,
@@ -591,7 +546,7 @@ fn read_fctl(payload: &[u8], info: &Ihdr, have_idat: bool) -> Option<Fctl> {
   let delay_num = u16::from_be_bytes([payload[20], payload[21]]);
   let delay_den = u16::from_be_bytes([payload[22], payload[23]]);
   let dispose = match payload[24] {
-    0 => Dispose::None,
+    0 => Dispose::Keep,
     1 => Dispose::Background,
     2 => Dispose::Previous,
     _ => return None,
@@ -715,7 +670,7 @@ fn make_layout(
         },
         delay_num: 0,
         delay_den: 0,
-        dispose: Dispose::None,
+        dispose: Dispose::Keep,
         blend: Blend::Source,
       },
     };
@@ -735,29 +690,21 @@ fn frame_from(fc: Fctl, index: usize) -> PngFrame {
     dispose: fc.dispose,
     // Skia draws frame 0 as Source: the two are the same there
     blend: if index == 0 { Blend::Source } else { fc.blend },
-    has_alpha: false,
-    required: None,
     data: Vec::new(),
     state: DataState::Incomplete,
   }
 }
 
 impl PngLayout {
-  /// Fill in each frame's alpha and required frame (Skia's setAlphaAndRequiredFrame, run as
-  /// each frame is listed)
-  pub(crate) fn resolve(&mut self) {
-    let screen = Rect {
-      x0: 0,
-      y0: 0,
-      x1: self.width,
-      y1: self.height,
-    };
-    for i in 0..self.frames.len() {
-      let (has_alpha, required) =
-        alpha_and_required_frame(&self.frames, i, screen, self.header.alpha);
-      self.frames[i].has_alpha = has_alpha;
-      self.frames[i].required = required;
+  /// What each frame is drawn on. Every PNG frame reports the image's alpha (SkPngRustCodec's
+  /// PngFrame).
+  pub(crate) fn links(&self) -> Vec<FrameLink> {
+    let mut links = SkiaFrames::new(self.width, self.height);
+    for frame in &self.frames {
+      let blend = frame.blend == Blend::Over;
+      links.push(frame.rect, frame.dispose, self.header.alpha, blend);
     }
+    links.into_links()
   }
 
   /// Frame `i` as a still PNG of its own: IHDR with the frame's size, the kept chunks, its data
@@ -780,43 +727,26 @@ impl PngLayout {
     out
   }
 
-  /// The canvas frame `i` starts from (Blink SkiaImageDecoderBase::Decode, SkCodec
-  /// handleFrameIndex): clear when it requires no frame; else a copy of `base`, the canvas of
-  /// `base_index` (the required frame, or a later decoded frame that is not restore-previous),
-  /// with the required frame's rect cleared when that frame restores the background and is the
-  /// base.
-  pub(crate) fn start(&self, i: usize, base: Option<(usize, &[u8])>) -> Vec<u8> {
-    let size = self.width as usize * self.height as usize * 4;
-    let frame = &self.frames[i];
-    let (Some(required), Some((base_index, base))) = (frame.required, base) else {
-      return vec![0; size];
-    };
-    let mut canvas = base.to_vec();
-    let prior = &self.frames[required];
-    if base_index == required && prior.dispose == Dispose::Background {
-      let stride = self.width as usize * 4;
-      let r = prior.rect;
-      for y in r.y0..r.y1 {
-        let row = y as usize * stride;
-        canvas[row + r.x0 as usize * 4..row + r.x1 as usize * 4].fill(0);
-      }
-    }
-    canvas
-  }
-
-  /// Draw frame `i` on `canvas`. `pixels`: the frame's own BGRA rows, `stride` bytes apart.
-  pub(crate) fn draw(&self, i: usize, canvas: &mut [u8], pixels: &[u8], stride: usize) {
+  /// Draw frame `i` (its own rows are `pixels`) on `canvas`, in rows `canvas_stride` bytes apart.
+  /// `has_alpha`: see `FrameLink`.
+  pub(crate) fn draw(
+    &self,
+    i: usize,
+    has_alpha: bool,
+    canvas: &mut [u8],
+    canvas_stride: usize,
+    pixels: Rows,
+  ) {
     let frame = &self.frames[i];
     let r = frame.rect;
-    let canvas_stride = self.width as usize * 4;
     let row_bytes = r.width() as usize * 4;
     for y in 0..r.height() as usize {
-      let src = &pixels[y * stride..y * stride + row_bytes];
+      let src = &pixels.pixels[y * pixels.stride..][..row_bytes];
       let at = (r.y0 as usize + y) * canvas_stride + r.x0 as usize * 4;
       let dst = &mut canvas[at..at + row_bytes];
       // Blending needs an unpremultiplied destination: a frame Chrome decodes as opaque
       // (has_alpha false) blends with no premul steps, which leaves an opaque source as it is.
-      if frame.blend == Blend::Source || !frame.has_alpha {
+      if frame.blend == Blend::Source || !has_alpha {
         dst.copy_from_slice(src);
       } else {
         for (d, s) in dst
@@ -852,62 +782,6 @@ pub(crate) fn blend_over(dst: [u8; 4], src: [u8; 4]) -> [u8; 4] {
   }
   out[3] = unorm(a);
   out
-}
-
-/// Skia's SkFrameHolder::setAlphaAndRequiredFrame (src/codec/SkCodec.cpp) for frame `i`:
-/// whether it has alpha, and the frame it is drawn on. The branch names are Skia's. Every
-/// PNG frame reports the image's alpha (SkPngRustCodec's PngFrame).
-fn alpha_and_required_frame(
-  frames: &[PngFrame],
-  i: usize,
-  screen: Rect,
-  reports_alpha: bool,
-) -> (bool, Option<usize>) {
-  let frame = &frames[i];
-  let rect = frame.rect;
-  // IND1: the first frame
-  if i == 0 {
-    return (reports_alpha || rect != screen, None);
-  }
-  let blend_with_prev = frame.blend == Blend::Over;
-  // IND2
-  if (!reports_alpha || !blend_with_prev) && rect == screen {
-    return (reports_alpha, None);
-  }
-  let mut prev = i - 1;
-  while frames[prev].dispose == Dispose::Previous {
-    // IND3
-    if prev == 0 {
-      return (true, None);
-    }
-    prev -= 1;
-  }
-  let clear_prev = frames[prev].dispose == Dispose::Background;
-  let mut prev_rect = frames[prev].rect;
-  // IND4
-  if clear_prev && (prev_rect == screen || frames[prev].required.is_none()) {
-    return (true, None);
-  }
-  // DEP5
-  if reports_alpha && blend_with_prev {
-    return (frames[prev].has_alpha || clear_prev, Some(prev));
-  }
-  while rect.contains(prev_rect) {
-    // IND6
-    let Some(required) = frames[prev].required else {
-      return (true, None);
-    };
-    prev = required;
-    prev_rect = frames[prev].rect;
-  }
-  // DEP7
-  if frames[prev].dispose == Dispose::Background {
-    return (true, Some(prev));
-  }
-  (
-    frames[prev].has_alpha || (reports_alpha && !blend_with_prev),
-    Some(prev),
-  )
 }
 
 fn write_chunk(out: &mut Vec<u8>, kind: &[u8; 4], parts: &[&[u8]]) {
@@ -1001,10 +875,7 @@ mod tests {
 
   fn ready(data: &[u8]) -> PngLayout {
     match parse(data) {
-      PngParse::Ready(mut layout) => {
-        layout.resolve();
-        layout
-      }
+      PngParse::Ready(layout) => layout,
       other => panic!("not ready: {other:?}"),
     }
   }
@@ -1419,26 +1290,20 @@ mod tests {
       duration_ms: 0,
       dispose,
       blend,
-      has_alpha: false,
-      required: None,
       data: Vec::new(),
       state: DataState::Complete,
     }
   }
 
-  fn resolve(mut frames: Vec<PngFrame>, alpha: bool) -> Vec<(bool, Option<usize>)> {
-    let screen = Rect {
-      x0: 0,
-      y0: 0,
-      x1: 10,
-      y1: 10,
-    };
-    for i in 0..frames.len() {
-      let (a, r) = alpha_and_required_frame(&frames, i, screen, alpha);
-      frames[i].has_alpha = a;
-      frames[i].required = r;
-    }
-    frames.iter().map(|f| (f.has_alpha, f.required)).collect()
+  fn resolve(frames: Vec<PngFrame>, alpha: bool) -> Vec<(bool, Option<usize>)> {
+    let mut layout = ready(&file(&[ihdr(10, 10, 8, 6), chunk(b"IDAT", b"abc")]));
+    layout.header.alpha = alpha;
+    layout.frames = frames;
+    let links = layout.links();
+    links
+      .iter()
+      .map(|link| (link.has_alpha, link.required))
+      .collect()
   }
 
   #[test]
@@ -1450,38 +1315,38 @@ mod tests {
     // IND1, then IND2 (opaque or Source over the whole screen)
     assert_eq!(
       resolve(
-        vec![frame(part, None, Source), frame(full, None, Over)],
+        vec![frame(part, Keep, Source), frame(full, Keep, Over)],
         false
       ),
-      [(true, Option::None), (false, Option::None)]
+      [(true, None), (false, None)]
     );
     assert_eq!(
       resolve(
-        vec![frame(full, None, Source), frame(full, None, Source)],
+        vec![frame(full, Keep, Source), frame(full, Keep, Source)],
         true
       ),
-      [(true, Option::None), (true, Option::None)]
+      [(true, None), (true, None)]
     );
     // IND3: restore-previous back to frame 0
     assert_eq!(
       resolve(
-        vec![frame(full, Previous, Source), frame(part, None, Over)],
+        vec![frame(full, Previous, Source), frame(part, Keep, Over)],
         false
       )[1],
-      (true, Option::None)
+      (true, None)
     );
     // IND4: the frame before clears the whole screen
     assert_eq!(
       resolve(
-        vec![frame(full, Background, Source), frame(part, None, Over)],
+        vec![frame(full, Background, Source), frame(part, Keep, Over)],
         false
       )[1],
-      (true, Option::None)
+      (true, None)
     );
     // DEP5: alpha and Over
     assert_eq!(
       resolve(
-        vec![frame(full, None, Source), frame(part, None, Over)],
+        vec![frame(full, Keep, Source), frame(part, Keep, Over)],
         true
       )[1],
       (true, Some(0))
@@ -1489,7 +1354,7 @@ mod tests {
     // DEP7: opaque, on the frame before
     assert_eq!(
       resolve(
-        vec![frame(full, None, Source), frame(part, None, Over)],
+        vec![frame(full, Keep, Source), frame(part, Keep, Over)],
         false
       )[1],
       (false, Some(0))
@@ -1497,7 +1362,7 @@ mod tests {
     // DEP7 with Source and alpha: the frame's own alpha counts
     assert_eq!(
       resolve(
-        vec![frame(full, None, Source), frame(part, None, Source)],
+        vec![frame(full, Keep, Source), frame(part, Keep, Source)],
         true
       )[1],
       (true, Some(0))
@@ -1506,14 +1371,14 @@ mod tests {
     assert_eq!(
       resolve(
         vec![
-          frame(full, None, Source),
+          frame(full, Keep, Source),
           frame([0, 0, 10, 10], Background, Source),
-          frame(part, None, Source),
-          frame([1, 1, 6, 6], None, Source),
+          frame(part, Keep, Source),
+          frame([1, 1, 6, 6], Keep, Source),
         ],
         false
       )[3],
-      (true, Option::None)
+      (true, None)
     );
   }
 }

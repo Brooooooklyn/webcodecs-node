@@ -1,32 +1,58 @@
-//! The read of a WebP
+//! The frames of a WebP
 
-use super::init::ImageDecoderData;
-use super::layered::{
-  LayeredDraw, LayeredPlan, LayeredRead, PlannedFrame, kept_frame, layered_track,
-};
-use super::state::{CachedFrame, ImageDecoderInner, WebpHeader, WebpState};
-use crate::webcodecs::webp::{self, DemuxState};
+use super::ffmpeg::decode_still;
+use super::frame_cache::DecodedFrame;
+use super::frames::{Base, Drawn, ImageFrames, Outcome, Work, decode_drawn, timestamps};
+use super::pixels::{bgra_format, canvas, rows, tag_rgb};
+use super::read::{Read, Unread};
+use super::tracks::ImageTrackData;
+use crate::codec::Frame;
+use crate::ffi::AVCodecID;
+use crate::webcodecs::animation::FrameLink;
+use crate::webcodecs::decoded_frame::{DecodedSource, decoded_frame_format};
+use crate::webcodecs::image_hints::PixelHint;
+use crate::webcodecs::webp::{self, ALPHA_FLAG, ANIMATION_FLAG, Demux, DemuxState};
 
-/// Read a WebP like Chrome (Blink's WEBPImageDecoder::UpdateDemuxer over `webp::demux`), under
-/// the decoder's lock
-pub(super) fn read_webp(guard: &mut ImageDecoderInner, data_complete: bool) -> LayeredRead {
-  let rgb_decode = guard.rgb_decode;
-  let ImageDecoderInner {
-    data,
-    layered,
-    cached_frames,
-    cache_epoch,
-    ..
-  } = guard;
-  let ImageDecoderData::Vec(data) = data else {
-    return LayeredRead::Wait;
-  };
-  let state = &mut layered.webp;
-  let fail = |state: &WebpState| match state.header {
-    None => LayeredRead::RejectMetadata { at_end: true },
-    Some(_) => LayeredRead::FailDecoder,
-  };
+/// What Blink's WEBPImageDecoder keeps between two reads of the data (UpdateDemuxer)
+#[derive(Debug, Default)]
+pub(super) struct WebpState {
+  /// Read once the demuxer has a frame (IsDecodedSizeAvailable): then fixed
+  header: Option<WebpHeader>,
+  /// The last read found no demuxer (an error). Blink then reads the data again at its end
+  /// (`consolidated_data_` is reset), and fails if it still finds none. Until then its frame
+  /// count is 0 for a decode() (`Unread::Lost`).
+  lost: bool,
+  /// The data length of the last read. A read of the same data only reads it again when the
+  /// last one was lost: Blink fails a file cut short only on a read of new data with all the
+  /// data (`truncated_file`).
+  parsed_len: usize,
+}
+
+/// A WebP header as Blink reads it, once
+#[derive(Clone, Copy, Debug)]
+pub(super) struct WebpHeader {
+  /// The demuxer's format flags (WEBP_FF_FORMAT_FLAGS)
+  flags: u32,
+  /// The track's repetition count (Infinity, n, or 0 for kAnimationLoopOnce and
+  /// kAnimationNone), or None for a still image
+  repetition: Option<f64>,
+  /// A simple lossy file (first chunk VP8): Chrome decodes it to YUV planes once all the data is
+  /// here (IsSimpleLossyWebPImage)
+  simple_lossy: bool,
+}
+
+/// Read a WebP like Chrome (Blink's WEBPImageDecoder::UpdateDemuxer over `webp::demux`)
+pub(super) fn read_webp(
+  data: &[u8],
+  state: &mut WebpState,
+  data_complete: bool,
+) -> Result<Read, Unread> {
   let (demux, demux_state) = webp::demux(data);
+  // A file that ends too early
+  let cut_short = |state: &WebpState| match state.header {
+    None => Unread::Rejected { at_end: true },
+    Some(_) => Unread::DecoderFailed,
+  };
   // A bare bitstream can be valid with fewer than 20 bytes; RIFF and raw chunks still wait for
   // their header and chunk header.
   if data.len() < 20
@@ -34,11 +60,11 @@ pub(super) fn read_webp(guard: &mut ImageDecoderInner, data_complete: bool) -> L
       .as_ref()
       .is_some_and(|demux| webp::bare_bitstream(data, demux))
   {
-    return if data_complete {
-      fail(state)
+    return Err(if data_complete {
+      cut_short(state)
     } else {
-      LayeredRead::Wait
-    };
+      Unread::Incomplete
+    });
   }
   let fresh = data.len() != state.parsed_len || state.lost;
   state.parsed_len = data.len();
@@ -47,129 +73,197 @@ pub(super) fn read_webp(guard: &mut ImageDecoderInner, data_complete: bool) -> L
     Some(demux) if demux_state >= DemuxState::ParsedHeader && !truncated => demux,
     demux => {
       state.lost = demux.is_none();
-      if truncated {
-        return fail(state);
-      }
-      // ImageDecoderCore: no header once all the data is here fails the metadata
-      if state.header.is_none() && data_complete {
-        return LayeredRead::RejectMetadata { at_end: true };
-      }
-      return if state.header.is_some() {
-        LayeredRead::Keep
-      } else {
-        LayeredRead::Wait
-      };
+      return Err(match state.header {
+        // ImageDecoderCore: no header once all the data is here fails the metadata
+        _ if truncated => cut_short(state),
+        None if data_complete => cut_short(state),
+        None => Unread::Incomplete,
+        Some(_) if state.lost => Unread::Lost,
+        Some(_) => Unread::Unchanged,
+      });
     }
   };
   state.lost = false;
-  state.unnumbered = false;
   if demux.frames.is_empty() {
     // the frame data has not arrived
-    if state.header.is_none() && data_complete {
-      return LayeredRead::RejectMetadata { at_end: true };
-    }
-    return LayeredRead::Wait;
-  }
-  let (width, height) = (demux.canvas_width as u32, demux.canvas_height as u32);
-  let header = match state.header {
-    Some(header) => header,
-    None => {
-      // ImageDecoder::SetSize: 4 bytes a pixel must fit an int32
-      if u64::from(width) * u64::from(height) * 4 > i32::MAX as u64 {
-        return LayeredRead::RejectMetadata {
-          at_end: data_complete,
-        };
-      }
-      let flags = demux.flags;
-      let repetition = (flags & webp::ANIMATION_FLAG != 0).then(|| match demux.loop_count {
-        0 => f64::INFINITY,
-        n => f64::from(n - 1),
-      });
-      // a still image without alpha: the features of the data so far must read
-      if flags & (webp::ANIMATION_FLAG | webp::ALPHA_FLAG) == 0 && webp::features(data).is_err() {
-        return LayeredRead::RejectMetadata {
-          at_end: data_complete,
-        };
-      }
-      let header = WebpHeader {
-        flags,
-        repetition,
-        simple_lossy: webp_is_simple_lossy(data),
-      };
-      state.header = Some(header);
-      header
-    }
-  };
-  let count = demux.frames.len();
-  let track = layered_track(count, header.repetition);
-  let epoch = *cache_epoch;
-  let data_len = data.len();
-  // Blink fails the decode of the last frame once all the data is here and the file is cut short
-  // (WEBPImageDecoder::Decode), but not on its YUV path
-  let truncated_last = data_complete && demux_state != DemuxState::Done;
-  if header.flags & webp::ANIMATION_FLAG == 0 {
-    let yuv = header.simple_lossy && !rgb_decode;
-    let frame = &demux.frames[0];
-    let planned = if frame.frame_num == 0 && !data_complete {
-      // The image chunk header only: Blink finds no frame 1 in the demuxer (WebPDemuxGetFrame),
-      // and fails a decode() made now (`WebpState::unnumbered`). The frame waits for more data.
-      state.unnumbered = true;
-      PlannedFrame::Ready(CachedFrame::Pending)
-    } else if frame.frame_num == 0 || (truncated_last && !yuv) {
-      PlannedFrame::Ready(CachedFrame::Failed { required: None })
-    } else if webp::image_complete(data, &demux, data_complete) {
-      match kept_frame(cached_frames.as_ref(), 0) {
-        Some(kept) => PlannedFrame::Ready(kept),
-        None => PlannedFrame::Decode(webp::image_still(data, &demux)),
-      }
-    } else if data_complete {
-      PlannedFrame::Ready(CachedFrame::Failed { required: None })
+    return Err(if state.header.is_none() && data_complete {
+      cut_short(state)
     } else {
-      PlannedFrame::Ready(CachedFrame::Pending)
-    };
-    return LayeredRead::Frames(LayeredPlan {
-      epoch,
-      data_len,
-      track,
-      frames: vec![planned],
-      draw: LayeredDraw::WebpStill {
-        alpha: header.flags & webp::ALPHA_FLAG != 0,
-        yuv,
-      },
+      Unread::Incomplete
     });
   }
-  let anim = webp::anim_frames(&demux);
-  let alpha = webp::frame_alpha(&anim, header.flags, width, height);
-  let mut frames: Vec<PlannedFrame> = Vec::with_capacity(count);
-  for (i, frame) in demux.frames.iter().enumerate() {
-    let required = anim[i]
-      .required
-      .filter(|&r| matches!(frames[r], PlannedFrame::Ready(CachedFrame::Failed { .. })));
-    let planned = if (truncated_last && i + 1 == count) || !frame.complete {
-      // Blink fails a counted frame whose data is not complete (WebPIUpdate)
-      CachedFrame::Failed { required }
-    } else if let Some(kept) = kept_frame(cached_frames.as_ref(), i) {
-      kept
-    } else if required.is_some() {
-      CachedFrame::Failed { required }
-    } else {
-      frames.push(PlannedFrame::Decode(webp::frame_still(data, frame)));
-      continue;
+  let header = match state.header {
+    Some(header) => header,
+    None => read_header(data, &demux).ok_or(Unread::Rejected {
+      at_end: data_complete,
+    })?,
+  };
+  state.header = Some(header);
+  let track = ImageTrackData::new(demux.frames.len(), header.repetition);
+  // Blink fails the decode of the last frame once all the data is here and the file is cut short
+  // (WEBPImageDecoder::Decode), but not on its YUV path
+  let truncated = data_complete && demux_state != DemuxState::Done;
+  if header.flags & ANIMATION_FLAG == 0 {
+    let still = WebpStill {
+      demux,
+      header,
+      truncated,
     };
-    frames.push(PlannedFrame::Ready(planned));
+    return Ok((track, Box::new(still)));
   }
-  LayeredRead::Frames(LayeredPlan {
-    epoch,
-    data_len,
-    track,
-    frames,
-    draw: LayeredDraw::WebpAnim {
-      width,
-      height,
-      frames: anim,
-      alpha,
-    },
+  let frames = WebpAnimation {
+    links: webp::links(&demux, header.flags),
+    timestamps: timestamps(demux.frames.iter().map(|f| i64::from(f.duration) * 1000)),
+    demux,
+    truncated,
+  };
+  Ok((track, Box::new(frames)))
+}
+
+/// None where Chrome fails the metadata
+fn read_header(data: &[u8], demux: &Demux) -> Option<WebpHeader> {
+  // ImageDecoder::SetSize: 4 bytes a pixel must fit an int32
+  if demux.canvas_width * demux.canvas_height * 4 > i64::from(i32::MAX) {
+    return None;
+  }
+  let flags = demux.flags;
+  // a still image without alpha: the features of the data so far must read
+  if flags & (ANIMATION_FLAG | ALPHA_FLAG) == 0 && webp::features(data).is_err() {
+    return None;
+  }
+  Some(WebpHeader {
+    flags,
+    repetition: (flags & ANIMATION_FLAG != 0).then(|| match demux.loop_count {
+      0 => f64::INFINITY,
+      n => f64::from(n - 1),
+    }),
+    simple_lossy: webp_is_simple_lossy(data),
   })
+}
+
+struct WebpStill {
+  demux: Demux,
+  header: WebpHeader,
+  /// All the data is here, and the file is cut short
+  truncated: bool,
+}
+
+impl ImageFrames for WebpStill {
+  fn decode(&self, work: &Work, _: usize) -> Outcome {
+    let complete = work.complete();
+    // YUV planes, unless a decode() tried the frame while its data was not all here: like Chrome,
+    // it is RGB from then on, also after a reset() (image_decoder_core.cc
+    // have_completed_rgb_decode_).
+    let Some(mut decoder) = work.decoder() else {
+      return Outcome::Stopped;
+    };
+    let simple_lossy = self.header.simple_lossy;
+    decoder.rgb_decode |= simple_lossy && !decoder.all_data;
+    let yuv = simple_lossy && !decoder.rgb_decode;
+    drop(decoder);
+    // With the header of its image chunk only, libwebp's demuxer has the frame with number 0, so
+    // Blink finds no frame 1 (WebPDemuxGetFrame) and fails a decode() made now. One made when
+    // more data has come decodes.
+    if self.demux.frames[0].frame_num == 0 || (self.truncated && !yuv) {
+      return Outcome::DecoderFailed;
+    }
+    if !webp::image_complete(work.data(), &self.demux, complete) {
+      return if complete {
+        Outcome::DecoderFailed
+      } else {
+        Outcome::Pending
+      };
+    }
+    let source = DecodedSource::Image {
+      codec: AVCodecID::Webp,
+      alpha: Some(self.header.flags & ALPHA_FLAG != 0),
+      yuv: Some(yuv),
+      pixels: PixelHint::None,
+    };
+    let still = webp::image_still(work.data(), &self.demux);
+    let decoded = decode_still(AVCodecID::Webp, &still)
+      .ok()
+      .and_then(|frame| decoded_frame_format(frame, source).ok());
+    let Some((mut frame, format)) = decoded else {
+      return Outcome::DecoderFailed;
+    };
+    frame.set_pts(0);
+    work.only_frame(DecodedFrame::new(frame, format, None))
+  }
+}
+
+struct WebpAnimation {
+  demux: Demux,
+  links: Vec<FrameLink>,
+  timestamps: Vec<i64>,
+  /// All the data is here, and the file is cut short
+  truncated: bool,
+}
+
+impl ImageFrames for WebpAnimation {
+  fn decode(&self, work: &Work, index: usize) -> Outcome {
+    let canvas_bytes = (self.demux.canvas_width * self.demux.canvas_height * 4) as usize;
+    let last = self.links.len() - 1;
+    let outcome = decode_drawn(work, index, &self.links, canvas_bytes, |i, base| {
+      // Blink fails a counted frame whose data is not complete (WebPIUpdate)
+      if (self.truncated && i == last) || !self.demux.frames[i].complete {
+        Drawn::Failed
+      } else {
+        self.draw(work, i, base).into()
+      }
+    });
+    match outcome {
+      // Like Chrome, a frame that fails fails the decoder
+      Outcome::Failed(_) => Outcome::DecoderFailed,
+      outcome => outcome,
+    }
+  }
+}
+
+impl WebpAnimation {
+  fn draw(&self, work: &Work, i: usize, base: Option<&Base>) -> Option<DecodedFrame> {
+    // every frame's own alpha (an ALPH chunk, or VP8L's), blended by Blink
+    let source = DecodedSource::Image {
+      codec: AVCodecID::Webp,
+      alpha: Some(true),
+      yuv: Some(false),
+      pixels: PixelHint::None,
+    };
+    let info = &self.demux.frames[i];
+    let still = decode_still(AVCodecID::Webp, &webp::frame_still(work.data(), info)).ok()?;
+    let (picture, _) = decoded_frame_format(still, source).ok()?;
+    if (picture.width(), picture.height()) != (info.width, info.height) {
+      return None;
+    }
+    let mut frame = self.compose(i, base, &picture)?;
+    frame.set_pts(self.timestamps[i]);
+    frame.set_duration(0);
+    tag_rgb(&mut frame);
+    let duration = i64::from(info.duration) * 1000;
+    let format = bgra_format(self.links[i].has_alpha);
+    Some(DecodedFrame::new(frame, format, Some(duration)))
+  }
+
+  fn compose(&self, i: usize, base: Option<&Base>, picture: &Frame) -> Option<Frame> {
+    let (width, height) = (self.demux.canvas_width, self.demux.canvas_height);
+    let mut frame = canvas(width as u32, height as u32, base)?;
+    frame.copy_props_from(picture).ok()?;
+    let stride = frame.linesize(0) as usize;
+    let below = base.map(|base| (base.frame.frame.read(), base.cleared));
+    let below = match &below {
+      Some((below, cleared)) => Some((rows(below)?, *cleared)),
+      None => None,
+    };
+    let info = &self.demux.frames[i];
+    webp::draw(
+      info,
+      frame.plane_data_mut(0)?,
+      stride,
+      rows(picture)?,
+      below,
+    );
+    Some(frame)
+  }
 }
 
 /// Whether a WebP is simple lossy: its first chunk is VP8, so it has no VP8X header (Blink's
@@ -180,10 +274,9 @@ pub(super) fn webp_is_simple_lossy(data: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-  use super::super::decode::{FrameCall, cache_decoded_frames};
-  use super::super::init::ImageDecoderData;
+  use super::super::read::{FrameCall, read_data};
   use super::super::state::ImageDecoderInner;
-  use super::super::testing::{decode_elsewhere, layered_decoder, reason, track_of};
+  use super::super::testing::{decode_elsewhere, reason, track_of, unread_decoder};
   use super::webp_is_simple_lossy;
   use crate::ffi::AVCodecID;
   use std::sync::atomic::Ordering;
@@ -217,9 +310,9 @@ mod tests {
 
   /// A WebP decoder on an open stream that has given the first `cut` bytes of `data`, read
   fn webp_stream_at(data: &[u8], cut: usize) -> Arc<Mutex<ImageDecoderInner>> {
-    let inner = layered_decoder(&data[..cut], AVCodecID::Webp, true);
+    let inner = unread_decoder(&data[..cut], AVCodecID::Webp, true);
     assert_eq!(
-      reason(cache_decoded_frames(&inner, FrameCall::Probe, false, false)),
+      reason(read_data(&inner, FrameCall::Probe, false, false)),
       "ok"
     );
     inner
@@ -235,16 +328,16 @@ mod tests {
         // the rest, then the end of the stream
         {
           let mut guard = inner.lock().unwrap();
-          guard.data = ImageDecoderData::Vec(data.to_vec());
+          guard.data = Arc::new(data.to_vec());
           guard.all_data = true;
         }
         assert_eq!(
-          reason(cache_decoded_frames(&inner, FrameCall::Probe, false, false)),
+          reason(read_data(&inner, FrameCall::Probe, false, false)),
           "ok",
           "{label}"
         );
         assert_eq!(
-          reason(cache_decoded_frames(&inner, FrameCall::Probe, true, true)),
+          reason(read_data(&inner, FrameCall::Probe, true, true)),
           "ok",
           "{label}"
         );

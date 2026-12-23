@@ -22,6 +22,16 @@ pub(super) struct ImageTrackData {
 }
 
 impl ImageTrackData {
+  /// What Chrome reports for a track: animated when it has more than one frame or a repetition
+  /// (ImageTrack), and its repetition count
+  pub(super) fn new(frame_count: usize, repetition: Option<f64>) -> Self {
+    Self {
+      animated: frame_count > 1 || repetition.is_some(),
+      frame_count: frame_count as u32,
+      repetition_count: repetition.unwrap_or(0.0),
+    }
+  }
+
   /// The track before its metadata is known
   pub(super) fn initial(codec_id: Option<AVCodecID>) -> Self {
     // Determine if this is an animated format
@@ -264,19 +274,14 @@ pub(super) async fn wait_for_flag(flag: &AtomicBool, notify: &Notify) {
 }
 
 pub(super) fn signal_tracks_ready(inner: &Arc<Mutex<ImageDecoderInner>>) {
-  if let Ok(inner_guard) = inner.lock() {
-    set_tracks_ready(&inner_guard);
+  if let Ok(inner) = inner.lock() {
+    inner.tracks.ready.store(true, Ordering::Release);
+    // notify_waiters wakes listeners that are already registered, while
+    // notify_one stores a permit for the narrow interval between the atomic
+    // recheck and the first poll of a Notified future.
+    inner.tracks.ready_notify.notify_waiters();
+    inner.tracks.ready_notify.notify_one();
     // The decode() calls that wait for data or a frame look again
-    inner_guard.decode_notify.notify_waiters();
+    inner.decode_notify.notify_waiters();
   }
-}
-
-/// Set `tracks.ready`, under the decoder's lock, and wake what waits for it
-pub(super) fn set_tracks_ready(inner: &ImageDecoderInner) {
-  inner.tracks.ready.store(true, Ordering::Release);
-  // notify_waiters wakes listeners that are already registered, while
-  // notify_one stores a permit for the narrow interval between the atomic
-  // recheck and the first poll of a Notified future.
-  inner.tracks.ready_notify.notify_waiters();
-  inner.tracks.ready_notify.notify_one();
 }

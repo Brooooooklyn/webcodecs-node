@@ -1,48 +1,59 @@
 //! BGRA frames
 
+use super::frames::Base;
 use crate::codec::Frame;
-use crate::ffi::avutil::{av_frame_copy_props, av_image_check_size};
+use crate::ffi::avutil::av_image_check_size;
 use crate::ffi::{AVColorRange, AVColorSpace, AVPixelFormat};
+use crate::webcodecs::VideoPixelFormat;
+use crate::webcodecs::animation::Rows;
 
-/// The rows of a BGRA frame, packed
-pub(super) fn canvas_bytes(frame: &Frame) -> Vec<u8> {
-  let (row, stride) = (frame.width() as usize * 4, frame.linesize(0) as usize);
-  let mut out = Vec::with_capacity(row * frame.height() as usize);
-  if let Some(data) = frame.plane_data(0) {
-    for line in data.chunks(stride).take(frame.height() as usize) {
-      out.extend_from_slice(&line[..row]);
-    }
-  }
-  out
+/// The rows of a BGRA frame, `stride` bytes apart
+pub(super) fn rows(frame: &Frame) -> Option<Rows<'_>> {
+  Some(Rows {
+    pixels: frame.plane_data(0)?,
+    stride: frame.linesize(0) as usize,
+  })
 }
 
-/// A BGRA frame of `width` x `height` with the packed rows of `canvas`, the properties of the
-/// decoded frame `props` (colour tags, side data), and `pts`. None without memory for it.
-pub(super) fn canvas_frame(
-  width: u32,
-  height: u32,
-  canvas: &[u8],
-  props: &Frame,
-  pts: i64,
-) -> Option<Frame> {
+/// A BGRA frame to draw on: the frame that it is drawn on, or transparent. None without memory
+/// for it.
+pub(super) fn canvas(width: u32, height: u32, base: Option<&Base>) -> Option<Frame> {
   let mut frame = Frame::new_video(width, height, AVPixelFormat::Bgra).ok()?;
-  // SAFETY: both frames are valid
-  if unsafe { av_frame_copy_props(frame.as_mut_ptr(), props.as_ptr()) } < 0 {
-    return None;
-  }
   let (row, stride) = (width as usize * 4, frame.linesize(0) as usize);
-  let rows = frame.plane_data_mut(0)?.chunks_mut(stride);
-  for (to, from) in rows.zip(canvas.chunks_exact(row)) {
-    to[..row].copy_from_slice(from);
+  let to = frame.plane_data_mut(0)?;
+  let Some(base) = base else {
+    to.fill(0);
+    return Some(frame);
+  };
+  let below = base.frame.frame.read();
+  let below = rows(&below)?;
+  for (to, from) in to.chunks_mut(stride).zip(below.pixels.chunks(below.stride)) {
+    to[..row].copy_from_slice(&from[..row]);
   }
-  frame.set_pts(pts);
-  frame.set_duration(0);
-  frame.set_colorspace(AVColorSpace::Rgb);
-  frame.set_color_range(AVColorRange::Jpeg);
+  if let Some(rect) = base.cleared {
+    for y in rect.y0 as usize..rect.y1 as usize {
+      to[y * stride..][rect.x0 as usize * 4..rect.x1 as usize * 4].fill(0);
+    }
+  }
   Some(frame)
 }
 
-/// Whether `bgra_frame` can make a frame of this size. av_frame_get_buffer fails a frame that
+/// Chrome's label for its 4-byte pixels
+pub(super) fn bgra_format(has_alpha: bool) -> VideoPixelFormat {
+  if has_alpha {
+    VideoPixelFormat::BGRA
+  } else {
+    VideoPixelFormat::BGRX
+  }
+}
+
+/// Tag a BGRA frame like the images FFmpeg decodes to RGB: RGB matrix, full range
+pub(super) fn tag_rgb(frame: &mut Frame) {
+  frame.set_colorspace(AVColorSpace::Rgb);
+  frame.set_color_range(AVColorRange::Jpeg);
+}
+
+/// Whether FFmpeg makes a frame of this size. av_frame_get_buffer fails a frame that
 /// av_image_check_size rejects ((8 * width + 1024) * (height + 128) must stay under 2^31 - 1), so
 /// the decode of a larger GIF or BMP fails whatever its data holds. Their decoders then only
 /// check the data, for the same outcome: decoding it first made up to 2 GiB of canvas from a file
@@ -52,17 +63,15 @@ pub(super) fn frame_fits(width: u32, height: u32) -> bool {
   unsafe { av_image_check_size(width, height, 0, std::ptr::null_mut()) >= 0 }
 }
 
-/// A BGRA frame with the rows of `pixels`, tagged RGB matrix and full range like the images
-/// FFmpeg decodes to RGB. None without memory for it.
-pub(super) fn bgra_frame(width: u32, height: u32, pixels: &[u8], pts: i64) -> Option<Frame> {
+/// A BGRA frame with the rows of `pixels` (see `tag_rgb`). None without memory for it.
+pub(super) fn bgra_frame(width: u32, height: u32, pixels: &[u8]) -> Option<Frame> {
   let mut frame = Frame::new_video(width, height, AVPixelFormat::Bgra).ok()?;
   let (row, stride) = (width as usize * 4, frame.linesize(0) as usize);
   let rows = frame.plane_data_mut(0)?.chunks_mut(stride);
   for (to, from) in rows.zip(pixels.chunks_exact(row)) {
     to[..row].copy_from_slice(from);
   }
-  frame.set_pts(pts);
-  frame.set_colorspace(AVColorSpace::Rgb);
-  frame.set_color_range(AVColorRange::Jpeg);
+  frame.set_pts(0);
+  tag_rgb(&mut frame);
   Some(frame)
 }

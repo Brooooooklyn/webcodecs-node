@@ -50,6 +50,15 @@ pub(crate) struct AvifImage {
   pub nclx: Option<Nclx>,
   /// Ticks per second of the sample durations ('mdhd'), 0 for an item
   pub timescale: u32,
+  /// How often a track plays after the first time (see `Track::repetition`), 0 for an item
+  pub repetition: f64,
+}
+
+impl AvifImage {
+  /// The samples of the colour image, then those of the alpha image
+  pub fn samples(&self) -> impl Iterator<Item = &AvifSamples> {
+    std::iter::once(&self.color).chain(&self.alpha)
+  }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -777,6 +786,7 @@ fn item_image(meta: &Meta) -> Option<AvifImage> {
       .is_some_and(|alpha| meta.references.contains(&(*b"prem", meta.primary, alpha))),
     nclx,
     timescale: 0,
+    repetition: 0.0,
   })
 }
 
@@ -787,6 +797,9 @@ struct Track<'a> {
   width: u32,
   height: u32,
   timescale: u32,
+  /// How often it plays after the first time, as its edit list says. Chrome repeats a track
+  /// without an edit list for ever.
+  repetition: f64,
   /// 'tref' auxl: the track this one is an auxiliary image of
   aux_for: Option<u32>,
   /// 'tref' prem: the track that premultiplied this one
@@ -826,27 +839,36 @@ fn parse_moov(mut r: Reader) -> Option<Vec<Track>> {
 
 fn parse_trak(mut r: Reader) -> Option<Track> {
   let mut track = Track::default();
-  let mut tkhd = false;
+  let mut tkhd = None;
+  let mut edits = None;
   while r.remaining() > 0 {
     let (kind, mut body) = r.child()?;
     match &kind {
-      b"tkhd" if !tkhd => {
-        tkhd = true;
-        // creation and modification times, then reserved and duration after the id
-        let (times, rest) = match body.full()?.0 {
-          0 => (8, 8),
-          1 => (16, 12),
+      b"tkhd" if tkhd.is_none() => {
+        let version = body.full()?.0;
+        // creation and modification times
+        body.skip(match version {
+          0 => 8,
+          1 => 16,
           _ => return None,
-        };
-        body.skip(times)?;
+        })?;
         track.id = body.u32()?;
-        // rest, reserved, layer, alternate group, volume, reserved, matrix
-        body.skip(rest + 8 + 8 + 36)?;
+        // reserved
+        body.skip(4)?;
+        // all ones: the duration is not known
+        tkhd = Some(match version {
+          0 => Some(body.u32()?).filter(|&d| d != u32::MAX).map(u64::from),
+          _ => Some(body.u64()?).filter(|&d| d != u64::MAX),
+        });
+        // reserved, layer, alternate group, volume, reserved, matrix
+        body.skip(8 + 8 + 36)?;
         // 16.16 fixed point
         track.width = body.u32()? >> 16;
         track.height = body.u32()? >> 16;
       }
       b"tkhd" => return None,
+      b"edts" if edits.is_none() => edits = Some(parse_edts(body)?),
+      b"edts" => return None,
       b"tref" => {
         while body.remaining() > 0 {
           let (kind, mut ids) = body.child()?;
@@ -890,7 +912,49 @@ fn parse_trak(mut r: Reader) -> Option<Track> {
       _ => {}
     }
   }
-  tkhd.then_some(track)
+  track.repetition = match (edits, tkhd?) {
+    (None, _) | (Some(Some(_)), None) => f64::INFINITY,
+    (Some(None), _) => 0.0,
+    (Some(Some(_)), Some(0)) => return None,
+    (Some(Some(edit)), Some(duration)) => match duration.div_ceil(edit) - 1 {
+      n if n > i32::MAX as u64 => f64::INFINITY,
+      n => n as f64,
+    },
+  };
+  Some(track)
+}
+
+/// How long the one edit of a repeated track is, None when the track is not repeated
+/// (ISO/IEC 23008-12, 7.7.1 and 9.6.1)
+fn parse_edts(mut r: Reader) -> Option<Option<u64>> {
+  let mut edits = None;
+  while r.remaining() > 0 {
+    let (kind, mut elst) = r.child()?;
+    if &kind != b"elst" {
+      continue;
+    }
+    if edits.is_some() {
+      return None;
+    }
+    let (version, flags) = elst.full()?;
+    edits = Some(if flags & 1 == 0 {
+      None
+    } else {
+      if elst.u32()? != 1 {
+        return None;
+      }
+      let duration = match version {
+        0 => elst.u32()?.into(),
+        1 => elst.u64()?,
+        _ => return None,
+      };
+      if duration == 0 {
+        return None;
+      }
+      Some(duration)
+    });
+  }
+  edits
 }
 
 fn parse_stbl(mut r: Reader) -> Option<SampleTable> {
@@ -1129,6 +1193,7 @@ fn track_image(tracks: &[Track], size_hint: u64) -> Avif {
     premultiplied: alpha.is_some_and(|alpha| color.prem_by == Some(alpha.id)),
     nclx: None,
     timescale: color.timescale,
+    repetition: color.repetition,
   })
 }
 

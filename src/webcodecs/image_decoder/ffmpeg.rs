@@ -1,63 +1,27 @@
 //! Images that FFmpeg decodes
 
-use crate::codec::demuxer::{DemuxerContext, InputContainer, MediaType};
-use crate::codec::{CodecContext, CodecError, DecoderConfig, Frame, Packet};
+use super::frame_cache::DecodedFrame;
+use super::frames::{FrameReader, ImageFrames, Outcome, Work, decode_in_order};
+use super::read::{Read, Unread};
+use super::tracks::ImageTrackData;
+use crate::codec::demuxer::{DemuxerContext, InputContainer, MediaType, StreamInfo};
+use crate::codec::{CodecContext, DecoderConfig, Frame, Packet};
 use crate::ffi::avutil::{av_opt_set_int, av_rescale_q};
 use crate::ffi::{AV_NOPTS_VALUE, AVCodecID, AVRational};
-use crate::webcodecs::VideoPixelFormat;
 use crate::webcodecs::decoded_frame::{DecodedSource, decoded_frame_format};
 use crate::webcodecs::image_hints::PixelHint;
 use napi::bindgen_prelude::*;
+use std::fmt::Display;
 
-/// Decode an image with FFmpeg and give every frame a WebCodecs format, from what the file
-/// header says.
-pub(super) fn decode_frames(
-  codec_id: AVCodecID,
-  data_bytes: &[u8],
-  prefer_animation: Option<bool>,
-) -> Result<(CodecContext, Vec<(Frame, VideoPixelFormat)>)> {
-  // Demux and decode all frames.
-  let (context, mut frames) = decode_image_data(codec_id, data_bytes)?;
-  let still = frames.len() == 1;
-
-  // Apply preferAnimation: if false and format supports animation, only keep first frame
-  if prefer_animation == Some(false) && !frames.is_empty() {
-    frames.truncate(1);
-  }
-
-  // Give every frame a WebCodecs format that describes its bytes, converting the
-  // FFmpeg formats WebCodecs has no name for (rgb24, pal8, gray, argb, ...). PNG and WebP do
-  // not come here (see `layered_frames`).
-  let yuv = match codec_id {
-    // an AVIF that `avif::parse` declines: a single frame is a still image
-    AVCodecID::Av1 => Some(still),
-    _ => None,
-  };
-  let source = DecodedSource::Image {
-    codec: codec_id,
-    alpha: None,
-    yuv,
-    pixels: PixelHint::None,
-  };
-  let frames = frames
-    .into_iter()
-    .map(|frame| decoded_frame_format(frame, source))
-    .collect::<std::result::Result<Vec<_>, _>>()
-    .map_err(|e| {
-      Error::new(
-        Status::GenericFailure,
-        format!("Failed to convert decoded image: {}", e),
-      )
-    })?;
-  Ok((context, frames))
+fn decode_failed(error: impl Display) -> Error {
+  Error::new(Status::GenericFailure, format!("Decode failed: {error}"))
 }
 
 /// Decode a still image (a PNG or a WebP of one frame) with FFmpeg, on this thread. Any error,
 /// or anything but one frame, fails. A PNG whose image data ends early fails too, like the png
 /// crate (FFmpeg keeps an image with up to 95% of its rows missing by default).
 pub(super) fn decode_still(codec_id: AVCodecID, data: &[u8]) -> Result<Frame> {
-  let failed = |e: CodecError| Error::new(Status::GenericFailure, format!("Decode failed: {e}"));
-  let mut context = CodecContext::new_decoder(codec_id).map_err(failed)?;
+  let mut context = CodecContext::new_decoder(codec_id).map_err(decode_failed)?;
   context
     .configure_decoder(&DecoderConfig {
       codec_id,
@@ -67,7 +31,7 @@ pub(super) fn decode_still(codec_id: AVCodecID, data: &[u8]) -> Result<Frame> {
       width: None,
       height: None,
     })
-    .map_err(failed)?;
+    .map_err(decode_failed)?;
   if codec_id == AVCodecID::Png {
     // SAFETY: the context is a valid AVCodecContext that is not opened yet
     let set = unsafe {
@@ -85,20 +49,18 @@ pub(super) fn decode_still(codec_id: AVCodecID, data: &[u8]) -> Result<Frame> {
       ));
     }
   }
-  context.open().map_err(failed)?;
-  let mut packet = Packet::new().map_err(failed)?;
-  packet.copy_data_from(data).map_err(failed)?;
-  let mut frames = context.decode(Some(&packet)).map_err(failed)?;
-  frames.extend(context.flush_decoder().map_err(failed)?);
+  context.open().map_err(decode_failed)?;
+  let mut packet = Packet::new().map_err(decode_failed)?;
+  packet.copy_data_from(data).map_err(decode_failed)?;
+  let mut frames = context.decode(Some(&packet)).map_err(decode_failed)?;
+  frames.extend(context.flush_decoder().map_err(decode_failed)?);
   match <[Frame; 1]>::try_from(frames) {
     Ok([frame]) => Ok(frame),
-    Err(_) => Err(Error::new(
-      Status::GenericFailure,
-      "Decode failed: not one frame",
-    )),
+    Err(_) => Err(decode_failed("not one frame")),
   }
 }
 
+/// A decoder that gives each frame as soon as it has its packet
 pub(super) fn create_image_decoder(
   codec_id: AVCodecID,
   extradata: Option<Vec<u8>>,
@@ -115,7 +77,7 @@ pub(super) fn create_image_decoder(
       codec_id,
       thread_count: 0,
       extradata,
-      low_latency: false,
+      low_latency: true,
       width: None,
       height: None,
     })
@@ -134,117 +96,171 @@ pub(super) fn create_image_decoder(
   Ok(context)
 }
 
-/// Decode image data using FFmpeg. An AVIF is a container: it must be demuxed into per-frame
-/// packets before decoding.
-pub(super) fn decode_image_data(
-  codec_id: AVCodecID,
-  data: &[u8],
-) -> Result<(CodecContext, Vec<crate::codec::Frame>)> {
-  if codec_id == AVCodecID::Av1
-    && let Ok(mut demuxer) = DemuxerContext::open_buffer(data.to_vec(), InputContainer::IsoBmff)
-    && let Some(stream) = demuxer.find_best_stream(MediaType::Video).cloned()
-  {
-    if stream.codec_id != codec_id {
+/// Read an AVIF that `avif::parse` declines with FFmpeg's mov demuxer: a frame for each packet of
+/// its best video stream
+pub(super) fn read_demuxed(data: &[u8], data_complete: bool) -> std::result::Result<Read, Unread> {
+  let mut demuxed = Demuxed::open(data).map_err(|error| {
+    if data_complete {
+      Unread::Error(error)
+    } else {
+      Unread::Incomplete
+    }
+  })?;
+  let mut count = 0;
+  while let Ok(Some(_)) = demuxed.next_packet() {
+    count += 1;
+  }
+  if count == 0 {
+    return Err(if data_complete {
+      Unread::Error(decode_failed("no frame"))
+    } else {
+      Unread::Incomplete
+    });
+  }
+  Ok((
+    ImageTrackData::new(count, (count > 1).then_some(f64::INFINITY)),
+    Box::new(DemuxedFrames { count }),
+  ))
+}
+
+struct Demuxed {
+  demuxer: DemuxerContext,
+  stream: StreamInfo,
+}
+
+impl Demuxed {
+  fn open(data: &[u8]) -> Result<Self> {
+    let demuxer =
+      DemuxerContext::open_buffer(data.to_vec(), InputContainer::IsoBmff).map_err(decode_failed)?;
+    let stream = demuxer
+      .find_best_stream(MediaType::Video)
+      .cloned()
+      .ok_or_else(|| decode_failed("no picture"))?;
+    if stream.codec_id != AVCodecID::Av1 {
       return Err(Error::new(
         Status::InvalidArg,
         format!(
           "Image data codec {:?} does not match the declared MIME type codec {:?}",
-          stream.codec_id, codec_id
+          stream.codec_id,
+          AVCodecID::Av1
         ),
       ));
     }
-    let mut context = create_image_decoder(stream.codec_id, stream.extradata)?;
-    let mut frames = Vec::new();
+    Ok(Self { demuxer, stream })
+  }
 
-    while let Some((packet, stream_index)) = demuxer.read_packet().map_err(|e| {
-      Error::new(
-        Status::GenericFailure,
-        format!("Failed to demux image: {}", e),
-      )
-    })? {
-      if stream_index == stream.index {
-        frames.extend(
-          context
-            .decode(Some(&packet))
-            .map_err(|e| Error::new(Status::GenericFailure, format!("Decode failed: {}", e)))?,
-        );
+  /// The next packet of the stream
+  fn next_packet(&mut self) -> Result<Option<Packet>> {
+    while let Some((packet, stream)) = self.demuxer.read_packet().map_err(decode_failed)? {
+      if stream == self.stream.index {
+        return Ok(Some(packet));
       }
     }
-
-    frames.extend(context.flush_decoder().map_err(|e| {
-      Error::new(
-        Status::GenericFailure,
-        format!("Failed to flush image decoder: {}", e),
-      )
-    })?);
-
-    if !frames.is_empty() {
-      normalize_frame_timing(&mut frames, stream.time_base);
-      return Ok((context, frames));
-    }
+    Ok(None)
   }
-
-  // Fallback for raw elementary image bitstreams that libavformat cannot
-  // probe. Static formats still decode from a single packet as before.
-  let mut context = create_image_decoder(codec_id, None)?;
-  // Create a packet with the image data
-  let mut packet = Packet::new().map_err(|e| {
-    Error::new(
-      Status::GenericFailure,
-      format!("Failed to create packet: {}", e),
-    )
-  })?;
-
-  // Allocate and copy data to packet using safe wrapper
-  packet.copy_data_from(data).map_err(|e| {
-    Error::new(
-      Status::GenericFailure,
-      format!("Failed to copy packet data: {}", e),
-    )
-  })?;
-
-  // Decode
-  let frames = context
-    .decode(Some(&packet))
-    .map_err(|e| Error::new(Status::GenericFailure, format!("Decode failed: {}", e)))?;
-
-  // Flush to get any remaining frames
-  let mut all_frames = frames;
-  if let Ok(flushed) = context.flush_decoder() {
-    all_frames.extend(flushed);
-  }
-  // Raw elementary image packets have no container timestamp. FFmpeg commonly
-  // leaves AVFrame.pts at AV_NOPTS_VALUE; WebCodecs timestamps must never
-  // expose that sentinel to JavaScript.
-  for frame in &mut all_frames {
-    if frame.pts() == AV_NOPTS_VALUE {
-      frame.set_pts(0);
-    }
-  }
-
-  Ok((context, all_frames))
 }
 
-/// Convert container time-base ticks into the microseconds required by
-/// WebCodecs before frames enter the shared cache.
-pub(super) fn normalize_frame_timing(frames: &mut [Frame], time_base: (i32, i32)) {
+struct DemuxedFrames {
+  count: usize,
+}
+
+impl ImageFrames for DemuxedFrames {
+  fn decode(&self, work: &Work, index: usize) -> Outcome {
+    decode_in_order(
+      work,
+      index,
+      |_| false,
+      || {
+        let open = || {
+          let demuxed = Demuxed::open(work.data())?;
+          let extradata = demuxed.stream.extradata.clone();
+          Ok(Box::new(DemuxedReader {
+            decoder: create_image_decoder(AVCodecID::Av1, extradata)?,
+            demuxed,
+            still: self.count == 1,
+          }) as Box<dyn FrameReader>)
+        };
+        open().map_err(Outcome::Error)
+      },
+    )
+  }
+}
+
+struct DemuxedReader {
+  demuxed: Demuxed,
+  decoder: CodecContext,
+  /// The only frame
+  still: bool,
+}
+
+impl FrameReader for DemuxedReader {
+  fn takes_more_data(&self) -> bool {
+    false
+  }
+
+  fn read(&mut self, work: &Work, _: usize, wanted: &dyn Fn(u32, u32) -> bool) -> Option<Outcome> {
+    let frame = match self.next_frame() {
+      Ok(frame) => frame,
+      // the demuxer gives a sample as far as its data goes
+      Err(_) if !work.complete() => return Some(Outcome::Pending),
+      Err(error) => return Some(Outcome::Error(error)),
+    };
+    if !wanted(frame.width(), frame.height()) {
+      return None;
+    }
+    // Give the frame a WebCodecs format that describes its bytes
+    let source = DecodedSource::Image {
+      codec: AVCodecID::Av1,
+      alpha: None,
+      yuv: Some(self.still),
+      pixels: PixelHint::None,
+    };
+    Some(match decoded_frame_format(frame, source) {
+      Ok((mut frame, format)) => {
+        normalize_frame_timing(&mut frame, self.demuxed.stream.time_base);
+        let duration = (!self.still && frame.duration() > 0).then(|| frame.duration());
+        Outcome::Frame(DecodedFrame::new(frame, format, duration))
+      }
+      Err(error) => Outcome::Error(Error::new(
+        Status::GenericFailure,
+        format!("Failed to convert decoded image: {error}"),
+      )),
+    })
+  }
+}
+
+impl DemuxedReader {
+  fn next_frame(&mut self) -> Result<Frame> {
+    let packet = self.demuxed.next_packet()?;
+    let packet = packet.ok_or_else(|| decode_failed("no frame"))?;
+    let mut frames = self.decoder.decode(Some(&packet)).map_err(decode_failed)?;
+    if self.still {
+      frames.extend(self.decoder.flush_decoder().map_err(decode_failed)?);
+    }
+    match <[Frame; 1]>::try_from(frames) {
+      Ok([frame]) => Ok(frame),
+      Err(_) => Err(decode_failed("not one frame")),
+    }
+  }
+}
+
+/// Convert the container's time-base ticks into the microseconds of WebCodecs
+fn normalize_frame_timing(frame: &mut Frame, time_base: (i32, i32)) {
   let source = (time_base.0 > 0 && time_base.1 > 0).then_some(AVRational {
     num: time_base.0,
     den: time_base.1,
   });
-  for frame in frames {
-    let pts = frame.pts();
-    if pts == AV_NOPTS_VALUE {
-      frame.set_pts(0);
-    } else if let Some(source) = source {
-      frame.set_pts(unsafe { av_rescale_q(pts, source, AVRational::MICROSECONDS) });
-    }
-    let duration = frame.duration();
-    if duration > 0
-      && let Some(source) = source
-    {
-      frame.set_duration(unsafe { av_rescale_q(duration, source, AVRational::MICROSECONDS) });
-    }
+  let pts = frame.pts();
+  if pts == AV_NOPTS_VALUE {
+    frame.set_pts(0);
+  } else if let Some(source) = source {
+    frame.set_pts(unsafe { av_rescale_q(pts, source, AVRational::MICROSECONDS) });
+  }
+  let duration = frame.duration();
+  if duration > 0
+    && let Some(source) = source
+  {
+    frame.set_duration(unsafe { av_rescale_q(duration, source, AVRational::MICROSECONDS) });
   }
 }
 
@@ -258,21 +274,17 @@ mod tests {
   fn container_frame_without_pts_is_normalized_to_zero() {
     let mut frame = Frame::new().expect("allocate frame");
     frame.set_pts(AV_NOPTS_VALUE);
-    let mut frames = [frame];
+    normalize_frame_timing(&mut frame, (1, 1000));
 
-    normalize_frame_timing(&mut frames, (1, 1000));
-
-    assert_eq!(frames[0].pts(), 0);
+    assert_eq!(frame.pts(), 0);
   }
 
   #[test]
   fn missing_pts_is_normalized_even_with_invalid_container_time_base() {
     let mut frame = Frame::new().expect("allocate frame");
     frame.set_pts(AV_NOPTS_VALUE);
-    let mut frames = [frame];
+    normalize_frame_timing(&mut frame, (0, 0));
 
-    normalize_frame_timing(&mut frames, (0, 0));
-
-    assert_eq!(frames[0].pts(), 0);
+    assert_eq!(frame.pts(), 0);
   }
 }

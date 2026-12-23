@@ -23,15 +23,6 @@ pub enum ColorSpaceConversion {
   None,
 }
 
-/// Data source for ImageDecoder - stores the encoded image data
-pub enum ImageDecoderData {
-  /// Encoded bytes owned by the decoder: a copy of the BufferSource passed to
-  /// the constructor, or the stream chunks collected so far.
-  Vec(Vec<u8>),
-  /// Empty (data has been consumed or not yet available)
-  Empty,
-}
-
 /// ImageDecoder init options
 /// Per W3C spec, `data` can be either a BufferSource or a ReadableStream
 pub struct ImageDecoderInit<'env> {
@@ -131,29 +122,12 @@ impl FromDictionary<'_> for ImageDecodeOptions {
 }
 
 /// Image decode result
-/// Note: W3C spec defines this as a dictionary, but NAPI-RS doesn't support
-/// class instances in objects, so we use a class with the same properties.
-#[napi]
+#[napi(object, object_from_js = false)]
 pub struct ImageDecodeResult {
   /// The decoded image as a VideoFrame
-  pub(super) image: VideoFrame,
+  pub image: VideoFrame,
   /// Whether the image is fully decoded
-  pub(super) complete: bool,
-}
-
-#[napi]
-impl ImageDecodeResult {
-  /// Get the decoded image
-  #[napi(getter)]
-  pub fn image(&self, env: Env) -> Result<VideoFrame> {
-    self.image.clone_frame(env)
-  }
-
-  /// Get whether the decode is complete
-  #[napi(getter)]
-  pub fn complete(&self) -> bool {
-    self.complete
-  }
+  pub complete: bool,
 }
 
 /// Parse MIME type to FFmpeg codec ID

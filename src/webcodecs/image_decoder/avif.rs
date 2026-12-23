@@ -1,285 +1,180 @@
 //! The frames of an AVIF
 
-use super::ffmpeg::create_image_decoder;
-use crate::codec::{CodecContext, CodecError, Frame, Packet};
+use super::ffmpeg::{create_image_decoder, read_demuxed};
+use super::frame_cache::DecodedFrame;
+use super::frames::{FrameReader, ImageFrames, Outcome, Work, decode_in_order, timestamps};
+use super::read::{Read, Unread};
+use super::tracks::ImageTrackData;
+use crate::codec::{CodecContext, Frame, Packet};
 use crate::ffi::AVCodecID;
-use crate::webcodecs::VideoPixelFormat;
-use crate::webcodecs::avif::{AvifImage, AvifSamples};
+use crate::webcodecs::avif::{self, Avif, AvifImage, AvifSamples};
+use crate::webcodecs::bitstream::av1::starts_sequence;
 use crate::webcodecs::decoded_frame::avif_frame;
-use napi::bindgen_prelude::*;
+use std::sync::Arc;
 
-/// Decode an AVIF like Chrome (see `avif`): the colour samples with one AV1 decoder and the alpha
-/// samples with another, colour frame i with alpha frame i. While the data streams in, only the
-/// frames whose samples have all arrived. Timestamps and durations come from the track.
-pub(super) type AvifDecodeResult = (CodecContext, Vec<(Frame, VideoPixelFormat)>, Option<usize>);
-
-pub(super) fn decode_avif(data: &[u8], image: &AvifImage) -> Result<AvifDecodeResult> {
-  let arrived = |samples: &AvifSamples, i| samples.arrived(data.len(), i);
-  let count = (0..image.color.len())
-    .take_while(|&i| arrived(&image.color, i) && image.alpha.iter().all(|a| arrived(a, i)))
-    .count();
-  let (context, mut frames, color_bad) = decode_av1_samples(data, &image.color, count)?;
-  let (mut alpha, alpha_bad) = match &image.alpha {
-    Some(alpha) => {
-      let (_, frames, bad) = decode_av1_samples(data, alpha, color_bad.unwrap_or(count))?;
-      (frames, bad)
-    }
-    None => (Vec::new(), None),
+/// Chrome reads an AVIF with CrabbyAvif, and so does `avif`. FFmpeg's mov demuxer reads what it
+/// declines (a grid, ...).
+pub(super) fn read_avif(
+  data: &[u8],
+  prefer_animation: Option<bool>,
+  data_complete: bool,
+  stream_ended: bool,
+) -> Result<Read, Unread> {
+  // Chrome knows the size of a buffer, and not that of a stream, also once it ended
+  let size_hint = if data_complete && !stream_ended {
+    data.len() as u64
+  } else {
+    avif::STREAM_SIZE_HINT
   };
-  let bad_sample = match (color_bad, alpha_bad) {
-    (Some(color), Some(alpha)) => Some(color.min(alpha)),
-    (Some(index), None) | (None, Some(index)) => Some(index),
-    _ => None,
+  let image = match avif::parse(data, prefer_animation, size_hint) {
+    Avif::Image(image) => image,
+    // a track sample past the size hint (see `Avif::PastSizeHint`)
+    Avif::PastSizeHint => return Err(Unread::Rejected { at_end: false }),
+    // Chrome waits for the boxes the brands need, and fails the metadata when the data ends
+    // before them. At the end of a stream it marks the data complete first: `completed`
+    // resolves.
+    Avif::Incomplete if data_complete => return Err(Unread::Rejected { at_end: true }),
+    Avif::Incomplete => return Err(Unread::Incomplete),
+    Avif::Decline => return read_demuxed(data, data_complete),
   };
-  if let Some(index) = bad_sample {
-    frames.truncate(index);
-    alpha.truncate(index);
+  if image
+    .samples()
+    .any(|samples| samples.past_size_hint(size_hint))
+  {
+    return Err(Unread::Rejected { at_end: false });
   }
-  // A sample that produced no frame without an error still fails the decode.
-  if color_bad.is_none() && alpha_bad.is_none() && frames.len() != count {
-    return Err(Error::new(
-      Status::GenericFailure,
-      "Decode failed: an AV1 sample gave no frame",
-    ));
-  }
-  if color_bad.is_none() && alpha_bad.is_none() && image.alpha.is_some() && alpha.len() != count {
-    return Err(Error::new(
-      Status::GenericFailure,
-      "Decode failed: an AV1 sample gave no frame",
-    ));
-  }
+  let count = image.color.len();
+  let track = ImageTrackData::new(count, (count > 1).then_some(image.repetition));
   // Chrome's timing: CrabbyAvif's image_timing gives ticks / timescale seconds as an f64, or 0
   // when the timescale is 0 (an item's), and base::Seconds truncates it to microseconds, with
   // the f64 product (4099999 for 41 ticks at a timescale of 10). `as` truncates and saturates
   // like its saturated_cast.
-  let micros = |ticks: u64| match image.timescale {
+  let micros = |ticks: i64| match image.timescale {
     0 => 0,
     timescale => (ticks as f64 / f64::from(timescale) * 1_000_000.0) as i64,
   };
-  let mut ticks = 0;
-  for (i, frame) in frames.iter_mut().enumerate() {
-    let duration = u64::from(image.color.duration(i));
-    frame.set_pts(micros(ticks));
-    frame.set_duration(micros(duration));
-    ticks += duration;
-  }
-  let mut alpha = alpha.into_iter();
-  let frames = frames
-    .into_iter()
-    .enumerate()
-    .map(|(i, frame)| {
-      avif_frame(frame, alpha.next().as_ref(), image).map_err(|_| {
-        Error::new(
-          Status::GenericFailure,
-          format!("Failed to decode frame at index {i}"),
-        )
+  let ticks = (0..count).map(|i| i64::from(image.color.duration(i)));
+  let frames = AvifFrames(Arc::new(AvifSequence {
+    timestamps: timestamps(ticks.clone()).into_iter().map(micros).collect(),
+    durations: ticks.map(micros).collect(),
+    stream: stream_ended || !data_complete,
+    image,
+  }));
+  Ok((track, Box::new(frames)))
+}
+
+struct AvifSequence {
+  image: AvifImage,
+  timestamps: Vec<i64>,
+  durations: Vec<i64>,
+  /// Whether the data is a stream's
+  stream: bool,
+}
+
+struct AvifFrames(Arc<AvifSequence>);
+
+impl ImageFrames for AvifFrames {
+  fn decode(&self, work: &Work, index: usize) -> Outcome {
+    let sequence = &self.0;
+    if let Some(missing) = sequence.missing(work, index) {
+      return missing;
+    }
+    let starts_at = |i| {
+      sequence.image.samples().all(|samples| {
+        let parts = samples.sample(work.data(), i);
+        parts.is_some_and(|parts| parts.first().is_some_and(|sample| starts_sequence(sample)))
       })
-    })
-    .collect::<Result<_>>()?;
-  Ok((context, frames, bad_sample))
-}
-
-/// Decode the first `count` samples of an AVIF image with an AV1 decoder of their own.
-/// The optional index is the first corrupt sample; valid frames before it are kept.
-pub(super) fn decode_av1_samples(
-  data: &[u8],
-  samples: &AvifSamples,
-  count: usize,
-) -> Result<(CodecContext, Vec<Frame>, Option<usize>)> {
-  let (context, frames, bad) = decode_av1_samples_once(data, samples, count)?;
-  let required = bad.unwrap_or(count);
-  if frames.len() >= required {
-    return Ok((context, frames, bad));
-  }
-
-  // Delayed output and an earlier no-output failure can leave the prefix short even when a
-  // later packet has an explicit error. That error supplies the first known-deficient prefix.
-  let upper = bad.map_or(count, |index| index + 1);
-  let (bad, valid) = first_bad_prefix(upper, |prefix| {
-    let (context, frames, bad) = decode_av1_samples_once(data, samples, prefix)?;
-    Ok((bad.is_none() && frames.len() == prefix).then_some((context, frames)))
-  })?;
-  if let Some((valid_context, valid_frames)) = valid {
-    Ok((valid_context, valid_frames, Some(bad)))
-  } else {
-    Ok((context, frames, Some(bad)))
-  }
-}
-
-/// Find the first deficient sample and the result for the valid prefix before it. The full
-/// `count` prefix is already known deficient. Exponential and binary search use O(log count)
-/// probes, without recursion or a probe for every sample.
-pub(super) fn first_bad_prefix<T>(
-  count: usize,
-  mut probe: impl FnMut(usize) -> Result<Option<T>>,
-) -> Result<(usize, Option<T>)> {
-  debug_assert!(count > 0);
-  let mut low = 0;
-  let mut high = count;
-  let mut valid = None;
-  let mut next = 1;
-  while next < high {
-    match probe(next)? {
-      Some(result) => {
-        low = next;
-        valid = Some(result);
-        next = next.saturating_mul(2);
-      }
-      None => {
-        high = next;
-        break;
-      }
-    }
-  }
-  while high - low > 1 {
-    let middle = low + (high - low) / 2;
-    match probe(middle)? {
-      Some(result) => {
-        low = middle;
-        valid = Some(result);
-      }
-      None => high = middle,
-    }
-  }
-  Ok((high - 1, valid))
-}
-
-/// Make one decode pass and tag an explicit error without recursively repairing its prefix.
-pub(super) fn decode_av1_samples_once(
-  data: &[u8],
-  samples: &AvifSamples,
-  count: usize,
-) -> Result<(CodecContext, Vec<Frame>, Option<usize>)> {
-  let failed = |e: CodecError| Error::new(Status::GenericFailure, format!("Decode failed: {e}"));
-  let fail = |context: CodecContext, frames: Vec<Frame>, _error: CodecError, index: usize| {
-    Ok((context, frames, Some(index)))
-  };
-  let mut context = create_image_decoder(AVCodecID::Av1, Some(samples.config.clone()))?;
-  let mut frames = Vec::new();
-  for (index, parts) in (0..count).filter_map(|i| samples.sample(data, i).map(|parts| (i, parts))) {
-    let mut packet = match Packet::new() {
-      Ok(packet) => packet,
-      Err(error) => return fail(context, frames, error, index),
     };
-    if let Err(error) = packet.copy_parts_from(&parts) {
-      return fail(context, frames, error, index);
-    }
-    match context.decode(Some(&packet)) {
-      Ok(decoded) => frames.extend(decoded),
-      Err(error) => return fail(context, frames, error, index),
-    }
+    decode_in_order(work, index, starts_at, || {
+      let open = |samples: &AvifSamples| {
+        create_image_decoder(AVCodecID::Av1, Some(samples.config.clone())).map_err(Outcome::Error)
+      };
+      Ok(Box::new(AvifReader {
+        color: open(&sequence.image.color)?,
+        alpha: sequence.image.alpha.as_ref().map(open).transpose()?,
+        sequence: sequence.clone(),
+      }))
+    })
   }
-  match context.flush_decoder() {
-    Ok(decoded) => frames.extend(decoded),
-    Err(error) => {
-      if count == 0 {
-        return Err(failed(error));
-      }
-      return Ok((context, frames, Some(count - 1)));
-    }
-  }
-  Ok((context, frames, None))
 }
 
-#[cfg(test)]
-mod tests {
-  use super::super::decode::{FrameCall, cache_decoded_frames, decode_cached_frame};
-  use super::super::hooks::BEFORE_STORE_FRAMES;
-  use super::super::stream::begin_terminal_refresh;
-  use super::super::testing::{decoder, reason, reset};
-  use super::first_bad_prefix;
-  use crate::ffi::AVCodecID;
-  use std::sync::atomic::Ordering;
-
-  #[test]
-  fn avif_prefix_search_skips_valid_delayed_samples() {
-    // With libdav1d, all three packets can return no frame immediately. Their own flushes give
-    // one and two frames for the valid prefixes, but only two for all three samples.
-    let mut probes = Vec::new();
-    let (bad, valid) = first_bad_prefix(3, |prefix| {
-      probes.push(prefix);
-      let frames = if prefix < 3 { prefix } else { 2 };
-      Ok((frames == prefix).then_some(frames))
+impl AvifSequence {
+  /// What a decode() of frame `i` finds when its samples have not all arrived
+  fn missing(&self, work: &Work, i: usize) -> Option<Outcome> {
+    let len = work.data().len();
+    let samples = self.image.samples().find(|s| !s.arrived(len, i))?;
+    Some(if !work.complete() {
+      Outcome::Pending
+    } else if self.stream
+      && !samples.is_track()
+      && !samples.is_progressive()
+      && !samples.decode_error_on_truncation(len, i)
+    {
+      // Chrome's first read of the item is a short one, not one after the data
+      Outcome::UnexpectedEnd
+    } else {
+      Outcome::FrameFailed
     })
-    .unwrap();
-    assert_eq!(bad, 2);
-    assert_eq!(valid, Some(2));
-    assert_eq!(probes, [1, 2]);
+  }
+}
+
+/// Like Chrome (see `avif`): the colour samples with one AV1 decoder and the alpha samples with
+/// another, colour frame i with alpha frame i
+struct AvifReader {
+  sequence: Arc<AvifSequence>,
+  color: CodecContext,
+  alpha: Option<CodecContext>,
+}
+
+impl FrameReader for AvifReader {
+  fn takes_more_data(&self) -> bool {
+    true
   }
 
-  #[test]
-  fn avif_prefix_search_finds_every_first_deficient_sample() {
-    for count in 1..=65 {
-      for expected in 0..count {
-        let (bad, valid) =
-          first_bad_prefix(count, |prefix| Ok((prefix <= expected).then_some(prefix))).unwrap();
-        assert_eq!(bad, expected, "count {count}");
-        assert_eq!(valid, (expected > 0).then_some(expected), "count {count}");
-      }
+  fn read(&mut self, work: &Work, i: usize, wanted: &dyn Fn(u32, u32) -> bool) -> Option<Outcome> {
+    let sequence = &self.sequence;
+    if let Some(missing) = sequence.missing(work, i) {
+      return Some(missing);
     }
+    let image = &sequence.image;
+    let color = decode_sample(&mut self.color, &image.color, work.data(), i);
+    let alpha = match (&mut self.alpha, &image.alpha) {
+      (Some(decoder), Some(samples)) => decode_sample(decoder, samples, work.data(), i).map(Some),
+      _ => Some(None),
+    };
+    let (Some(color), Some(alpha)) = (color, alpha) else {
+      return Some(Outcome::FrameFailed);
+    };
+    if !wanted(color.width(), color.height()) {
+      return None;
+    }
+    let Ok((mut frame, format)) = avif_frame(color, alpha.as_ref(), image) else {
+      return Some(Outcome::FrameFailed);
+    };
+    frame.set_pts(sequence.timestamps[i]);
+    frame.set_duration(sequence.durations[i]);
+    // Chrome gives every frame of an animation its duration, also 0
+    let duration = (sequence.durations.len() > 1).then(|| sequence.durations[i]);
+    Some(Outcome::Frame(DecodedFrame::new(frame, format, duration)))
   }
+}
 
-  #[test]
-  fn avif_prefix_search_is_iterative_and_bounded() {
-    const COUNT: usize = 2_592_000;
-    let mut probes = 0;
-    let (bad, valid) = first_bad_prefix(COUNT, |prefix| {
-      probes += 1;
-      Ok((prefix < COUNT).then_some(prefix))
-    })
-    .unwrap();
-    assert_eq!(bad, COUNT - 1);
-    assert_eq!(valid, Some(COUNT - 1));
-    assert!(probes <= 2 * usize::BITS as usize, "{probes} probes");
+/// The one frame of a sample
+fn decode_sample(
+  decoder: &mut CodecContext,
+  samples: &AvifSamples,
+  data: &[u8],
+  i: usize,
+) -> Option<Frame> {
+  let mut packet = Packet::new().ok()?;
+  packet.copy_parts_from(&samples.sample(data, i)?).ok()?;
+  let mut frames = decoder.decode(Some(&packet)).ok()?;
+  if !samples.is_track() {
+    // the layers of a progressive item: the last one comes at the end
+    frames.extend(decoder.flush_decoder().ok()?);
   }
-
-  #[test]
-  fn a_reset_during_the_final_avif_probe_preserves_terminal_stream_rules() {
-    let data = include_bytes!("../../../__test__/fixtures/avif/anim8_420.avif");
-    let inner = decoder(&data[..2871], AVCodecID::Av1, "image/avif");
-    {
-      let mut guard = inner.lock().unwrap();
-      guard.all_data = false;
-      guard.complete.store(false, Ordering::Release);
-      assert_eq!(guard.declared_samples, None);
-    }
-    assert!(!begin_terminal_refresh(&inner));
-
-    // Reset after the final probe decoded its frames but before its cache commit. The stale
-    // commit must not be the only place that terminal-stream state survives.
-    let hook_inner = inner.clone();
-    BEFORE_STORE_FRAMES.with(|slot| {
-      *slot.borrow_mut() = Some(Box::new(move || reset(&hook_inner)));
-    });
-    let result = cache_decoded_frames(&inner, FrameCall::Probe, true, true);
-    BEFORE_STORE_FRAMES.with(|slot| *slot.borrow_mut() = None);
-    assert_eq!(reason(result), "ok");
-    {
-      let guard = inner.lock().unwrap();
-      assert!(guard.terminal_stream);
-      assert_eq!(guard.cache_epoch, 1);
-      assert!(guard.cached_frames.is_none());
-      assert_eq!(guard.declared_samples, None);
-    }
-
-    // The collector marks the data complete after the stale probe. A later decode must rebuild
-    // the two available frames with the stream size hint and retain the missing third sample.
-    inner
-      .lock()
-      .unwrap()
-      .complete
-      .store(true, Ordering::Release);
-    assert!(matches!(decode_cached_frame(&inner, 0, 1), Ok(Some(_))));
-    {
-      let guard = inner.lock().unwrap();
-      assert!(!guard.closed);
-      assert!(!guard.tracks.failed.load(Ordering::Acquire));
-      assert_eq!(guard.declared_samples, Some(3));
-      assert_eq!(guard.cached_frames.as_ref().map(Vec::len), Some(2));
-    }
-    assert_eq!(
-      reason(decode_cached_frame(&inner, 2, 1)),
-      "Failed to decode frame at index 2"
-    );
+  match <[Frame; 1]>::try_from(frames) {
+    Ok([frame]) => Some(frame),
+    Err(_) => None,
   }
 }

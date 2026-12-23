@@ -30,6 +30,16 @@ pub(super) fn frame_index_error(frame_index: usize, frame_count: usize) -> Error
   )
 }
 
+/// The RangeError of a decode() of a frame whose data never came.
+pub(super) fn unexpected_end(frame_index: usize) -> Error {
+  Error::new(
+    Status::InvalidArg,
+    format!(
+      "RangeError: Unexpected end of image. Request for frame index {frame_index} can't be satisfied."
+    ),
+  )
+}
+
 /// The error of a decode() that finds the decoder closed. When the decoder closed because its
 /// metadata was rejected, a frame failed (JPEG) or every frame failed (GIF, BMP), Chrome rejects
 /// the decodes still pending with EncodingError.
@@ -96,7 +106,7 @@ pub(super) fn frame_failure(frame_index: usize) -> Error {
 }
 
 /// On the JS thread, as a decode() made when `cache_epoch` was `epoch` rejects with `error`: a
-/// frame failure that left the decoder open (`decode_cached_frame`: a JPEG frame, or every frame
+/// frame failure that left the decoder open (`decode_frame`: a JPEG frame, or every frame
 /// of a GIF or BMP) closes it now. Chrome applies a failed decode the same way, on the main
 /// thread in a task of its own (ImageDecoderExternal::OnDecodeReady, SetFailed), so a reset()
 /// made in the meantime, even in the same task as the decode(), drops it: the call rejects with
@@ -161,10 +171,6 @@ pub(super) fn closed_on_failure(inner: &Arc<Mutex<ImageDecoderInner>>) -> bool {
   inner
     .lock()
     .is_ok_and(|guard| guard.closed && guard.failed())
-}
-
-pub(super) fn incomplete_data() -> Error {
-  Error::new(Status::GenericFailure, "Incomplete image data")
 }
 
 /// Whether the decoder closed on a metadata or frame failure

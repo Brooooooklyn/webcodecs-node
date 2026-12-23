@@ -4,6 +4,7 @@
 //! See: https://developer.mozilla.org/en-US/docs/Web/API/WebCodecs_API
 
 pub(crate) mod after_task;
+pub(crate) mod animation;
 mod apng;
 mod audio_config;
 mod audio_data;
