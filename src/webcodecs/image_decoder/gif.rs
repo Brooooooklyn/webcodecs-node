@@ -47,17 +47,22 @@ impl ImageFrames for GifFrames {
 }
 
 impl GifFrames {
-  fn draw(&self, work: &Work, i: usize, base: Option<&Base>) -> Drawn {
+  fn draw(&self, work: &Work, i: usize, base: Option<Base>) -> Drawn {
     let gif = &self.gif;
-    let pending = |error| error == gif_decoder::TRUNCATED && !work.complete();
-    // Only the last frame can be cut short. When no frame fits FFmpeg, that is all that is checked.
-    if !frame_fits(gif.width(), gif.height()) {
-      let last = i + 1 == gif.frames().len();
-      let error = last.then(|| gif.draw(work.data(), i, &mut [], 0).err());
-      return match error.flatten() {
-        Some(error) if pending(error) => Drawn::Pending,
-        _ => Drawn::Failed,
-      };
+    let failed = |error| match error {
+      gif_decoder::TRUNCATED if !work.complete() => Drawn::Pending,
+      _ => Drawn::Failed,
+    };
+    // A file that is small next to its canvas (35 bytes can declare 1 GiB) is checked before there
+    // is a canvas. That is all that is done for a canvas too large for a frame (see `frame_fits`).
+    let fits = frame_fits(gif.width(), gif.height());
+    let canvas_bytes = gif.width() as usize * gif.height() as usize * 4;
+    if !fits || canvas_bytes / 64 > work.data().len() {
+      match gif.draw(work.data(), i, &mut [], 0) {
+        Err(error) => return failed(error),
+        Ok(()) if !fits => return Drawn::Failed,
+        Ok(()) => {}
+      }
     }
     let Some(mut frame) = canvas(gif.width(), gif.height(), base) else {
       return Drawn::Failed;
@@ -66,10 +71,8 @@ impl GifFrames {
     let Some(pixels) = frame.plane_data_mut(0) else {
       return Drawn::Failed;
     };
-    match gif.draw(work.data(), i, pixels, row) {
-      Ok(()) => {}
-      Err(error) if pending(error) => return Drawn::Pending,
-      Err(_) => return Drawn::Failed,
+    if let Err(error) = gif.draw(work.data(), i, pixels, row) {
+      return failed(error);
     }
     frame.set_pts(self.timestamps[i]);
     tag_rgb(&mut frame);

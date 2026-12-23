@@ -51,6 +51,7 @@ pub(super) struct Work<'a> {
   epoch: u64,
   data: Arc<Vec<u8>>,
   data_len: usize,
+  frame_count: usize,
   complete: bool,
 }
 
@@ -66,6 +67,7 @@ impl<'a> Work<'a> {
       epoch: guard.cache_epoch,
       data: guard.data.clone(),
       data_len: image.data_len,
+      frame_count: image.frame_count,
       complete,
     }
   }
@@ -135,16 +137,19 @@ impl From<Option<DecodedFrame>> for Drawn {
 }
 
 /// Decode frame `index` of an animation whose frames are drawn on one another. It starts from the
-/// last frame before it that is kept, or that needs no other, and keeps each frame that it draws, as
-/// far as the budget goes. The frame that the next one starts from always stays, so decoding the
-/// frames in order draws each of them once. `canvas_bytes`: what a frame takes.
+/// last frame before it that is kept, or that needs no other, and keeps the last frames that it
+/// draws, as many as the budget has room for. The frame that the next one starts from always stays,
+/// so decoding the frames in order draws each of them once. A frame that is not kept becomes the
+/// next one: without a copy, a frame of a few pixels costs little on a canvas of any size.
+/// `canvas_bytes`: what a frame takes.
 pub(super) fn decode_drawn(
   work: &Work,
   index: usize,
   links: &[FrameLink],
   canvas_bytes: usize,
-  draw: impl Fn(usize, Option<&Base>) -> Drawn,
+  draw: impl Fn(usize, Option<Base>) -> Drawn,
 ) -> Outcome {
+  let next = links.get(index + 1).map_or(Some(index), |next| next.latest);
   // The frame, and the ones it needs that are not kept, the last one first
   let mut chain = vec![index];
   let mut i = index;
@@ -178,11 +183,14 @@ pub(super) fn decode_drawn(
   };
   while let Some(i) = chain.pop() {
     before_frame();
-    match work.decoder() {
-      Some(mut decoder) => decoder.frames.make_room(canvas_bytes, links[i].latest),
+    let budget = match work.decoder() {
+      Some(mut decoder) => {
+        decoder.frames.make_room(canvas_bytes, next);
+        decoder.frames.budget
+      }
       None => return Outcome::Stopped,
-    }
-    let frame = match draw(i, base.as_ref()) {
+    };
+    let frame = match draw(i, base.take()) {
       Drawn::Frame(frame) => frame,
       Drawn::Pending => return Outcome::Pending,
       Drawn::Failed => {
@@ -190,8 +198,9 @@ pub(super) fn decode_drawn(
         return Outcome::Failed(chain);
       }
     };
-    let keep = links.get(i + 1).map_or(Some(i), |next| next.latest);
-    work.keep(i, &frame, keep);
+    if Some(i) == next || canvas_bytes.saturating_mul(chain.len() + 1) <= budget {
+      work.keep(i, &frame, next);
+    }
     if chain.is_empty() {
       return Outcome::Frame(frame);
     }
@@ -281,7 +290,10 @@ pub(super) fn decode_in_order(
           Outcome::Pending if session.reader.takes_more_data() => {}
           _ => return outcome,
         }
-        if let Some(mut decoder) = work.decoder() {
+        // After the last frame it only holds memory and threads
+        if (session.next < work.frame_count || !work.complete())
+          && let Some(mut decoder) = work.decoder()
+        {
           decoder.session = Some(session);
         }
         return outcome;
@@ -296,6 +308,7 @@ mod tests {
   use super::super::decode::decode_frame;
   use super::super::failure::abort_if_reset;
   use super::super::frame_cache::DecodedFrame;
+  use super::super::pixels::canvas;
   use super::super::read::{FrameCall, read_data};
   use super::super::state::ImageDecoderInner;
   use super::super::testing::{
@@ -374,6 +387,7 @@ mod tests {
       epoch: guard.cache_epoch,
       data: guard.data.clone(),
       data_len: guard.data.len(),
+      frame_count: 22,
       complete: guard.complete.load(Ordering::Acquire),
     }
   }
@@ -588,7 +602,7 @@ mod tests {
         let get = |i: usize| {
           let kept = inner.lock().unwrap().frames.get(i);
           let frame = kept.unwrap_or_else(|| {
-            let draw = |i: usize, base: Option<&Base>| {
+            let draw = |i: usize, base: Option<Base>| {
               drawn.fetch_add(1, Ordering::Relaxed);
               let mut canvas = vec![0; (side * side) as usize];
               if let Some(base) = base {
@@ -622,6 +636,37 @@ mod tests {
   }
 
   #[test]
+  fn a_frame_that_is_not_kept_becomes_the_next_one() {
+    const SIDE: u32 = 64;
+    let mut skia = SkiaFrames::new(SIDE, SIDE);
+    for _ in 0..10 {
+      skia.push(Rect::new(1, 1), Dispose::Keep, true, true);
+    }
+    let links = skia.into_links();
+    let bytes = canvas(SIDE, SIDE, None).unwrap().byte_size();
+    for room in [1, 3, 10] {
+      let inner = any_decoder(room * bytes);
+      let buffers = RefCell::new(Vec::new());
+      let draw = |_: usize, base: Option<Base>| {
+        let mut frame = canvas(SIDE, SIDE, base).unwrap();
+        let pixels = frame.plane_data_mut(0).unwrap();
+        pixels[0] += 1;
+        buffers.borrow_mut().push(pixels.as_ptr());
+        Drawn::Frame(DecodedFrame::new(frame, VideoPixelFormat::BGRA, None))
+      };
+      let Outcome::Frame(frame) = decode_drawn(&work(&inner), 9, &links, bytes, draw) else {
+        panic!("no frame");
+      };
+      assert_eq!(frame.frame.read().plane_data(0).unwrap()[0], 10);
+      let mut buffers = buffers.into_inner();
+      buffers.dedup();
+      assert_eq!(buffers.len(), room);
+      let kept = inner.lock().unwrap().frames.indexes();
+      assert!(kept.into_iter().eq(10 - room..10));
+    }
+  }
+
+  #[test]
   fn a_frame_that_failed_is_not_decoded_again() {
     let rect = Rect::new(2, 2);
     let mut skia = SkiaFrames::new(4, 4);
@@ -632,7 +677,7 @@ mod tests {
     let inner = any_decoder(usize::MAX);
     let drawn = RefCell::new(Vec::new());
     let decode = |i: usize| {
-      let draw = |i: usize, _: Option<&Base>| {
+      let draw = |i: usize, _: Option<Base>| {
         drawn.borrow_mut().push(i);
         match i {
           3 => Drawn::Failed,
@@ -715,7 +760,11 @@ mod tests {
     // over a key frame, and right to one
     assert_eq!(decode(12, true, 99), "open 10 11 12");
     assert_eq!(decode(20, true, 99), "open 20");
+    // the last one ends the reader
+    let has_session = || inner.lock().unwrap().session.is_some();
+    assert!(has_session());
     assert_eq!(decode(21, true, 99), "21");
+    assert!(!has_session());
     // back
     assert_eq!(decode(9, true, 99), "open 0- 1- 2- 3- 4- 5- 6- 7 8 9");
     assert_eq!(decode(10, true, 99), "10");

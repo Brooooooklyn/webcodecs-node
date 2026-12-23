@@ -2,16 +2,22 @@
 
 use super::frame_cache::DecodedFrame;
 use super::frames::{FrameReader, ImageFrames, Outcome, Work, decode_in_order};
+use super::pixels::frame_fits;
 use super::read::{Read, Unread};
 use super::tracks::ImageTrackData;
 use crate::codec::demuxer::{DemuxerContext, InputContainer, MediaType, StreamInfo};
 use crate::codec::{CodecContext, DecoderConfig, Frame, Packet};
 use crate::ffi::avutil::{av_opt_set_int, av_rescale_q};
 use crate::ffi::{AV_NOPTS_VALUE, AVCodecID, AVRational};
+use crate::webcodecs::bitstream::av1::max_frame_sizes;
 use crate::webcodecs::decoded_frame::{DecodedSource, decoded_frame_format};
 use crate::webcodecs::image_hints::PixelHint;
 use napi::bindgen_prelude::*;
+use std::ffi::CStr;
 use std::fmt::Display;
+
+/// FFmpeg makes no larger frames (see `frame_fits`)
+const MAX_PIXELS: i64 = 1 << 28;
 
 fn decode_failed(error: impl Display) -> Error {
   Error::new(Status::GenericFailure, format!("Decode failed: {error}"))
@@ -33,21 +39,7 @@ pub(super) fn decode_still(codec_id: AVCodecID, data: &[u8]) -> Result<Frame> {
     })
     .map_err(decode_failed)?;
   if codec_id == AVCodecID::Png {
-    // SAFETY: the context is a valid AVCodecContext that is not opened yet
-    let set = unsafe {
-      av_opt_set_int(
-        context.as_mut_ptr().cast(),
-        c"discard_damaged_percentage".as_ptr(),
-        0,
-        0,
-      )
-    };
-    if set < 0 {
-      return Err(Error::new(
-        Status::GenericFailure,
-        "Failed to configure the PNG decoder",
-      ));
-    }
+    set_option(&mut context, c"discard_damaged_percentage", 0)?;
   }
   context.open().map_err(decode_failed)?;
   let mut packet = Packet::new().map_err(decode_failed)?;
@@ -58,6 +50,19 @@ pub(super) fn decode_still(codec_id: AVCodecID, data: &[u8]) -> Result<Frame> {
     Ok([frame]) => Ok(frame),
     Err(_) => Err(decode_failed("not one frame")),
   }
+}
+
+/// Set an integer option of a context that is not opened yet
+fn set_option(context: &mut CodecContext, name: &CStr, value: i64) -> Result<()> {
+  // SAFETY: the context is a valid AVCodecContext, and the name a C string
+  let set = unsafe { av_opt_set_int(context.as_mut_ptr().cast(), name.as_ptr(), value, 0) };
+  if set < 0 {
+    return Err(Error::new(
+      Status::GenericFailure,
+      "Failed to configure decoder",
+    ));
+  }
+  Ok(())
 }
 
 /// A decoder that gives each frame as soon as it has its packet
@@ -87,6 +92,8 @@ pub(super) fn create_image_decoder(
         format!("Failed to configure decoder: {}", e),
       )
     })?;
+  // dav1d takes the size of a frame header, which can be larger than the sequence header allows
+  set_option(&mut context, c"max_pixels", MAX_PIXELS)?;
   context.open().map_err(|e| {
     Error::new(
       Status::GenericFailure,
@@ -94,6 +101,18 @@ pub(super) fn create_image_decoder(
     )
   })?;
   Ok(context)
+}
+
+/// Decode a temporal unit. FFmpeg looks at the size of a frame once it is decoded, and a few hundred
+/// bytes can hold one of 65536x65536 pixels: a sequence header that allows frames too large for
+/// FFmpeg fails here, before the decoder allocates them.
+pub(super) fn decode_av1(decoder: &mut CodecContext, packet: &Packet) -> Result<Vec<Frame>> {
+  let fits =
+    |size: Option<(u32, u32)>| size.is_some_and(|(width, height)| frame_fits(width, height));
+  if !max_frame_sizes(packet.as_slice()).all(fits) {
+    return Err(decode_failed("the picture is too large"));
+  }
+  decoder.decode(Some(packet)).map_err(decode_failed)
 }
 
 /// Read an AVIF that `avif::parse` declines with FFmpeg's mov demuxer: a frame for each packet of
@@ -233,7 +252,7 @@ impl DemuxedReader {
   fn next_frame(&mut self) -> Result<Frame> {
     let packet = self.demuxed.next_packet()?;
     let packet = packet.ok_or_else(|| decode_failed("no frame"))?;
-    let mut frames = self.decoder.decode(Some(&packet)).map_err(decode_failed)?;
+    let mut frames = decode_av1(&mut self.decoder, &packet)?;
     if self.still {
       frames.extend(self.decoder.flush_decoder().map_err(decode_failed)?);
     }

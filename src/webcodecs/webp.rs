@@ -826,50 +826,38 @@ pub(crate) fn links(demux: &Demux, flags: u32) -> Vec<FrameLink> {
 
 /// Draw a frame of an animation (its own rows are `pixels`) on `canvas`, in rows `canvas_stride`
 /// bytes apart, like libwebp writes it and Blink blends it (WEBPImageDecoder::ApplyPostProcessing).
-/// `before`: the canvas of the frame that it is drawn on and the rect cleared of it (see
-/// `FrameLink`). `canvas` starts as that canvas with the rect cleared, or clear without one.
+/// `blend`: with what `canvas` holds, but not in the rect that was `cleared` (see `FrameLink`).
 pub(crate) fn draw(
   frame: &DemuxFrame,
   canvas: &mut [u8],
   canvas_stride: usize,
   pixels: Rows,
-  before: Option<(Rows, Option<Rect>)>,
+  blend: bool,
+  cleared: Option<Rect>,
 ) {
   let r = frame.rect();
-  let row_bytes = r.width() as usize * 4;
-  for y in 0..r.height() as usize {
-    let at = (r.y0 as usize + y) * canvas_stride + r.x0 as usize * 4;
-    let from = y * pixels.stride;
-    canvas[at..at + row_bytes].copy_from_slice(&pixels.pixels[from..from + row_bytes]);
-  }
-  let Some((before, cleared)) = before.filter(|_| !frame.no_blend) else {
-    return;
-  };
-  let mut blend_range = |y: u32, left: u32, right: u32| {
-    let bytes = |stride: usize| {
-      let row = y as usize * stride;
-      row + left as usize * 4..row + right as usize * 4
-    };
-    let below = before.pixels[bytes(before.stride)].as_chunks::<4>().0;
-    let row = canvas[bytes(canvas_stride)].as_chunks_mut::<4>().0;
-    for (pixel, below) in row.iter_mut().zip(below) {
-      if pixel[3] != 0xff {
-        *pixel = blend_non_premultiplied(*pixel, *below);
-      }
-    }
-  };
-  for y in r.y0..r.y1 {
+  let bytes = |x0: u32, x1: u32| x0 as usize * 4..x1 as usize * 4;
+  for (i, y) in (r.y0..r.y1).enumerate() {
+    let row = &mut canvas[y as usize * canvas_stride..][bytes(r.x0, r.x1)];
+    let source = &pixels.pixels[i * pixels.stride..][bytes(0, r.width())];
     // findBlendRangeAtRow: the parts of the row outside the cleared rect
-    match cleared {
+    let (left, right) = match cleared {
+      _ if !blend => (r.x0, r.x1),
       Some(p) if y >= p.y0 && y < p.y1 && r.x0 < p.x1 && r.x1 > p.x0 => {
-        if r.x0 < p.x0 {
-          blend_range(y, r.x0, p.x0);
-        }
-        if r.x1 > p.x1 {
-          blend_range(y, p.x1, r.x1);
-        }
+        (p.x0.max(r.x0), p.x1.min(r.x1))
       }
-      _ => blend_range(y, r.x0, r.x1),
+      _ => (r.x0, r.x0),
+    };
+    let copied = bytes(left - r.x0, right - r.x0);
+    row[copied.clone()].copy_from_slice(&source[copied]);
+    for x in [bytes(0, left - r.x0), bytes(right - r.x0, r.width())] {
+      let source = source[x.clone()].as_chunks::<4>().0;
+      for (pixel, &source) in row[x].as_chunks_mut::<4>().0.iter_mut().zip(source) {
+        *pixel = match source[3] {
+          0xff => source,
+          _ => blend_non_premultiplied(source, *pixel),
+        };
+      }
     }
   }
 }

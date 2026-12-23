@@ -10,6 +10,9 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
+/// CrabbyAvif's limits for the sides and the pixels of an image
+const MAX_SIDE: u32 = 32768;
+const MAX_PIXELS: u64 = 16384 * 16384;
 /// CrabbyAvif's image count limit: 12 hours at 60 frames per second
 const MAX_IMAGE_COUNT: usize = 12 * 3600 * 60;
 /// The size hint Chrome gives CrabbyAvif while the data streams in (kMaxAvifFileSize, 256 MB).
@@ -35,6 +38,9 @@ pub(crate) enum Avif {
   /// A track sample ends past the size hint. CrabbyAvif fails the metadata there
   /// (Tile::create_from_track), before it builds the samples after it.
   PastSizeHint,
+  /// An item or a track is larger than CrabbyAvif's limits, or has more images. That fails the
+  /// metadata.
+  TooLarge,
 }
 
 /// What Chrome decodes from an AVIF file
@@ -255,6 +261,14 @@ pub(crate) fn parse(data: &[u8], prefer_animation: Option<bool>, size_hint: u64)
       _ => return Avif::Incomplete,
     }
   };
+  if meta.as_ref().is_some_and(Meta::too_large)
+    || tracks
+      .iter()
+      .flatten()
+      .any(|track: &Track| track.is_video() && too_large(track.width, track.height))
+  {
+    return Avif::TooLarge;
+  }
   let from_tracks = prefer_animation.unwrap_or(match &ftyp.major {
     b"avis" => true,
     b"avif" => false,
@@ -269,6 +283,10 @@ pub(crate) fn parse(data: &[u8], prefer_animation: Option<bool>, size_hint: u64)
     .as_ref()
     .and_then(item_image)
     .map_or(Avif::Decline, Avif::Image)
+}
+
+fn too_large(width: u32, height: u32) -> bool {
+  width > MAX_SIDE || height > MAX_SIDE || u64::from(width) * u64::from(height) > MAX_PIXELS
 }
 
 struct Ftyp {
@@ -685,6 +703,27 @@ impl<'a> Meta<'a> {
         .any(|(property, essential)| essential && matches!(property, Property::Unknown))
   }
 
+  /// The first 'ispe' of an item
+  fn size(&self, item: u32) -> Option<(u32, u32)> {
+    self
+      .properties(item)
+      .find_map(|(property, _)| match property {
+        Property::Ispe(width, height) => Some((*width, *height)),
+        _ => None,
+      })
+  }
+
+  /// CrabbyAvif checks every item that it does not skip, not only the ones it decodes
+  /// (Item::harvest_ispe)
+  fn too_large(&self) -> bool {
+    self.item_types.keys().any(|&item| {
+      self
+        .size(item)
+        .is_some_and(|(width, height)| too_large(width, height))
+        && !self.skipped(item)
+    })
+  }
+
   fn is_alpha(&self, item: u32) -> bool {
     let aux = self
       .properties(item)
@@ -710,13 +749,8 @@ impl<'a> Meta<'a> {
     {
       return None;
     }
-    // an 'ispe' with a size
-    properties
-      .iter()
-      .find_map(|p| match p {
-        Property::Ispe(width, height) => Some((*width, *height)),
-        _ => None,
-      })
+    self
+      .size(item)
       .filter(|&(width, height)| width > 0 && height > 0)?;
     let (config, depth) = properties.iter().find_map(|p| match p {
       Property::Av1C { config, depth } => Some((*config, *depth)),
@@ -1091,8 +1125,11 @@ impl<'a> Track<'a> {
         per_chunk = be32(&entry[4..8]) as usize;
         next_entry = sample_to_chunk.next();
       }
-      if per_chunk == 0 || per_chunk > MAX_IMAGE_COUNT - samples.len() {
+      if per_chunk == 0 {
         return Err(NoSamples::Decline);
+      }
+      if per_chunk > MAX_IMAGE_COUNT - samples.len() {
+        return Err(NoSamples::TooMany);
       }
       let mut offset = match width {
         4 => be32(offset).into(),
@@ -1155,6 +1192,8 @@ enum NoSamples {
   Decline,
   /// `Avif::PastSizeHint`
   PastSizeHint,
+  /// `Avif::TooLarge`
+  TooMany,
 }
 
 /// The first colour track, its alpha track and their 'prem' link
@@ -1179,6 +1218,7 @@ fn track_image(tracks: &[Track], size_hint: u64) -> Avif {
     Ok(samples) => samples,
     Err(NoSamples::Decline) => return Avif::Decline,
     Err(NoSamples::PastSizeHint) => return Avif::PastSizeHint,
+    Err(NoSamples::TooMany) => return Avif::TooLarge,
   };
   // Chrome rejects an alpha track with another sample count
   if alpha_samples
@@ -1341,6 +1381,7 @@ mod tests {
       Avif::Incomplete => "incomplete",
       Avif::Decline => "decline",
       Avif::PastSizeHint => "past size hint",
+      Avif::TooLarge => "too large",
     }
   }
 
@@ -1547,12 +1588,40 @@ mod tests {
     assert_eq!(outcome_with(&data, STREAM_SIZE_HINT), "decline");
   }
 
+  #[test]
+  fn an_image_over_crabbyavifs_limits_is_too_large() {
+    let still = |width: u32, height: u32| {
+      let data = fixture("s8_420.avif");
+      let size = [width.to_be_bytes(), height.to_be_bytes()].concat();
+      outcome(&patch(&data, box_at(&data, b"ispe") + 12, &size), None)
+    };
+    // Chrome opens the first four, and rejects the others
+    assert_eq!(still(16384, 16384), "image");
+    assert_eq!(still(32768, 8192), "image");
+    assert_eq!(still(8192, 32768), "image");
+    assert_eq!(still(32768, 1), "image");
+    assert_eq!(still(16384, 16385), "too large");
+    assert_eq!(still(32769, 1), "too large");
+    assert_eq!(still(1, 32769), "too large");
+    assert_eq!(still(u32::MAX, u32::MAX), "too large");
+    // the size of a track, at the end of its 'tkhd'
+    let data = fixture("avis1_8_420.avif");
+    let end = box_at(&data, b"tkhd") + 92;
+    let track = |width: u16, height: u16| {
+      let size = [width, 0, height, 0].map(u16::to_be_bytes).concat();
+      outcome(&patch(&data, end - 8, &size), None)
+    };
+    assert_eq!(track(16384, 16384), "image");
+    assert_eq!(track(16384, 16385), "too large");
+  }
+
   fn outcome_with(data: &[u8], size_hint: u64) -> &'static str {
     match parse(data, None, size_hint) {
       Avif::Image(_) => "image",
       Avif::Incomplete => "incomplete",
       Avif::Decline => "decline",
       Avif::PastSizeHint => "past size hint",
+      Avif::TooLarge => "too large",
     }
   }
 
@@ -1851,10 +1920,10 @@ mod tests {
     let image = parsed(&patch(&data, per_chunk, &3u32.to_be_bytes()), None);
     assert_eq!(image.color.len(), 3);
     assert!(image.color.sample(&data, 1).is_none());
-    // more samples than CrabbyAvif allows
+    // more samples than CrabbyAvif allows: Chrome rejects it
     assert_eq!(
-      outcome(&patch(&data, per_chunk, &[0xFF; 4]), None),
-      "decline"
+      outcome(&patch(&data, per_chunk, &2_592_001u32.to_be_bytes()), None),
+      "too large"
     );
     // more chunk offsets than the box holds
     let count = box_at(&data, b"stco") + 12;

@@ -16,7 +16,7 @@ import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 
 import { ImageDecoder } from '../index.js'
-import { gif, png, pngChunk } from './helpers/image-files.js'
+import { bmp, gif, png, pngChunk } from './helpers/image-files.js'
 
 const fixtures = join(dirname(fileURLToPath(import.meta.url)), 'fixtures')
 const file = (name: string) => new Uint8Array(readFileSync(join(fixtures, name)))
@@ -37,6 +37,12 @@ const WHITE_ON_BLACK = [
   [0, 0, 0],
   [255, 255, 255],
 ]
+/** Set the interlace flag of a PNG */
+function interlaced(file: Uint8Array) {
+  const header = Buffer.from(file.subarray(16, 16 + 13))
+  header[12] = 1
+  return new Uint8Array(Buffer.concat([file.subarray(0, 8), pngChunk('IHDR', header), file.subarray(8 + 25)]))
+}
 const be32 = (...values: number[]) => values.flatMap((v) => [v >>> 24, (v >> 16) & 255, (v >> 8) & 255, v & 255])
 
 /** Black; frame i makes pixel i of the first row white */
@@ -148,6 +154,78 @@ for (const [name, type, make] of [
     for (const [i, row] of Object.entries(again)) t.is(row, rows[Number(i)], `frame ${i} again`)
   })
 }
+
+/** A gray AVIF of 256x256 pixels, 263 bytes: one tile whose blocks all skip */
+const GRAY_AVIF = Buffer.from('AAAAHGZ0eXBhdmlmAAAAAGF2aWZtaWYxbWlhZgAAANBtZXRhAAAAAAAAACFoZGxyAAAAAAAAAABwaWN0AAAAAAAAAAAAAAAAAAAAAA5waXRtAAAAAAABAAAAHmlsb2MAAAAARAAAAQABAAAAAQAAAPQAAAATAAAAI2lpbmYAAAAAAAEAAAAVaW5mZQIAAAAAAQAAYXYwMQAAAABUaXBycAAAADZpcGNvAAAAFGlzcGUAAAAAAAABAAAAAQAAAAAOcGl4aQAAAAABCAAAAAxhdjFDgR8cAAAAABZpcG1hAAAAAAAAAAEAAQMBAoMAAAAbbWRhdAoIH//AP8A/4FQyBxMgAAAA1Gg=', 'base64')
+
+function avifWith(change: (data: Buffer) => void) {
+  const data = Buffer.from(GRAY_AVIF)
+  change(data)
+  return data
+}
+
+/** `anim-loop3.avif` with `count` samples of 1 byte in its chunk */
+function avifWithSamples(count: number) {
+  const data = Buffer.from(file('avif/anim-loop3.avif'))
+  const at = (box: string) => data.indexOf(box) + 8
+  data.writeUInt32BE(count, at('stsc') + 8)
+  data.writeUInt32BE(1, at('stsz'))
+  return data
+}
+
+const HUGE = `
+const { ImageDecoder } = require('./index.js');
+(async () => {
+  const start = process.resourceUsage().maxRSS;
+  const seen = [];
+  for (const arg of process.argv.slice(1)) {
+    const [type, data] = arg.split(',');
+    const decoder = new ImageDecoder({ type, data: Buffer.from(data, 'base64') });
+    const ready = await decoder.tracks.ready.then(() => 'ready', (e) => e.name);
+    const decoded = await decoder.decode().then(({ image }) => 'frame', (e) => e.name);
+    seen.push([ready, decoded, Math.round((process.resourceUsage().maxRSS - start) / 1024)]);
+    decoder.close();
+  }
+  console.log('\\nRESULT ' + JSON.stringify(seen));
+})();`
+
+test('ImageDecoder: a small file that declares a huge image, or too many, fails before it takes the memory, like Chrome', async (t) => {
+  const ispe = GRAY_AVIF.indexOf('ispe') + 8
+  // the sequence header OBU: 16 bits for each side
+  const sequence = GRAY_AVIF.indexOf(Buffer.from([0x0a, 8, 0x1f, 0xff, 0xc0, 0x3f, 0xc0, 0x3f, 0xe0])) + 4
+  const size = (width: number, height: number) =>
+    avifWith((data) => data.writeUInt32BE(height, data.writeUInt32BE(width, ispe)))
+  const failed = ['ready', 'EncodingError']
+  // over Chrome's limit for the size of an AVIF
+  const rejected = ['InvalidStateError', 'InvalidStateError']
+  const wholeFrame = { x: 0, y: 0, width: 16000, height: 16000, indices: [1] }
+  const cases: [string, string, Uint8Array, string[]][] = [
+    ['PNG', 'image/png', png(16000, 16000, 6, 16, [[0]]), failed],
+    ['interlaced PNG', 'image/png', interlaced(png(16000, 16000, 6, 16, [[0]])), failed],
+    ['GIF', 'image/gif', gif(16000, 16000, WHITE_ON_BLACK, [wholeFrame]), failed],
+    ['BMP', 'image/bmp', bmp(16000, 16000, 32, [], { raw: [1, 2, 3, 4] }), failed],
+    ['AVIF', 'image/avif', GRAY_AVIF, ['ready', 'frame']],
+    ['AVIF of 16384x16385', 'image/avif', size(16384, 16385), rejected],
+    ['AVIF of 32769x1', 'image/avif', size(32769, 1), rejected],
+    // over the limit for its images, which take 70 bytes each
+    ['AVIF of 20000000 images', 'image/avif', avifWithSamples(20_000_000), rejected],
+    ['AV1 of 65536x65536', 'image/avif', avifWith((data) => data.fill(0xff, sequence, sequence + 4)), failed],
+  ]
+  const { stdout } = await promisify(execFile)(process.execPath, [
+    '-e',
+    HUGE,
+    ...cases.map(([, type, data]) => `${type},${Buffer.from(data).toString('base64')}`),
+  ])
+  const line = stdout.split('\n').find((l) => l.startsWith('RESULT '))!
+  const seen = JSON.parse(line.slice('RESULT '.length)) as [string, string, number][]
+  t.is(seen.length, cases.length)
+  for (const [i, [ready, decoded, grown]] of seen.entries()) {
+    const [name, , data, expected] = cases[i]
+    t.true(data.length < 2000, name)
+    t.deepEqual([ready, decoded], expected, name)
+    t.true(grown < 150, `${name}: ${grown} MiB`)
+  }
+})
 
 // ============================================================================
 // Order

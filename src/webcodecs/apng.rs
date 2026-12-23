@@ -283,7 +283,7 @@ pub(crate) fn parse_with(data: &[u8], memo: &mut CrcMemo) -> PngParse {
           if iccp {
             kept.retain(|&(at, _)| !matches!(&data[at + 4..at + 8], b"gAMA" | b"cHRM" | b"sRGB"));
           }
-          let made = make_layout(info, palette, trns, actl, fctl, &kept);
+          let made = make_layout(info, trns, actl, fctl, &kept);
           let Some(made) = made else {
             return PngParse::Bad;
           };
@@ -538,6 +538,20 @@ fn read_ihdr(payload: &[u8]) -> Option<Ihdr> {
   })
 }
 
+/// Whether `bytes` of deflate data are too few for a picture of this size. One bit for a length of
+/// 258 and one for its distance is the most that deflate packs.
+fn too_short(bytes: usize, width: u32, height: u32, ihdr: &[u8; 13]) -> bool {
+  let [depth, color_type] = [ihdr[8], ihdr[9]];
+  let samples = match color_type {
+    2 => 3,
+    4 => 2,
+    6 => 4,
+    _ => 1,
+  };
+  let bits = u64::from(width) * u64::from(height) * samples * u64::from(depth);
+  bits / 8 > bytes as u64 * 258 * 4
+}
+
 /// The png crate's parse_fctl (after the sequence number): None is an error
 fn read_fctl(payload: &[u8], info: &Ihdr, have_idat: bool) -> Option<Fctl> {
   let be32 =
@@ -608,13 +622,11 @@ fn read_trns(payload: &[u8], info: &Ihdr, palette: bool, have_idat: bool) -> Opt
 /// or None when Chrome fails the image
 fn make_layout(
   info: &Ihdr,
-  palette: bool,
   trns: Option<Trns>,
   actl: Option<(u32, u32)>,
   fctl: Option<Fctl>,
   kept: &[(usize, usize)],
 ) -> Option<(PngLayout, usize)> {
-  let _ = palette;
   // Skia's and Blink's size limits (CreateEncodedInfo, SkiaImageDecoderBase::SetSize,
   // ImageDecoder::SetSize: 4 bytes a pixel must fit an int32)
   if info.width > MAX_SIDE
@@ -708,10 +720,15 @@ impl PngLayout {
   }
 
   /// Frame `i` as a still PNG of its own: IHDR with the frame's size, the kept chunks, its data
-  /// as one IDAT chunk, and IEND. FFmpeg decodes it the way the png crate decodes the frame.
-  pub(crate) fn still_png(&self, data: &[u8], i: usize) -> Vec<u8> {
+  /// as one IDAT chunk, and IEND. FFmpeg decodes it the way the png crate decodes the frame. None
+  /// when it has too little data for its pixels: FFmpeg allocates them before it finds that, and a
+  /// file of 70 bytes can declare 2 GB of them.
+  pub(crate) fn still_png(&self, data: &[u8], i: usize) -> Option<Vec<u8>> {
     let frame = &self.frames[i];
     let size: usize = frame.data.iter().map(|(a, b)| b - a).sum();
+    if too_short(size, frame.rect.width(), frame.rect.height(), &self.ihdr) {
+      return None;
+    }
     let mut out = Vec::with_capacity(8 + 25 + size + 12 + 64);
     out.extend_from_slice(&SIGNATURE);
     let mut ihdr = self.ihdr;
@@ -724,7 +741,7 @@ impl PngLayout {
     let parts: Vec<&[u8]> = frame.data.iter().map(|&(a, b)| &data[a..b]).collect();
     write_chunk(&mut out, b"IDAT", &parts);
     write_chunk(&mut out, b"IEND", &[]);
-    out
+    Some(out)
   }
 
   /// Draw frame `i` (its own rows are `pixels`) on `canvas`, in rows `canvas_stride` bytes apart.
@@ -1250,13 +1267,39 @@ mod tests {
   fn a_frames_still_png_has_its_size_its_data_and_the_kept_chunks() {
     let data = three_frames(0);
     let layout = ready(&data);
-    let still = layout.still_png(&data, 1);
+    let still = layout.still_png(&data, 1).unwrap();
     let expected = file(&[
       ihdr(2, 2, 8, 6),
       chunk(b"IDAT", b"def"),
       chunk(b"IEND", b""),
     ]);
     assert_eq!(still, expected);
+  }
+
+  #[test]
+  fn a_frame_with_too_little_data_for_its_pixels_has_no_still_png() {
+    // 3 bytes make 3096 at most
+    for (side, fits) in [([27, 28], true), ([28, 28], false), ([5000, 5000], false)] {
+      let data = file(&[
+        ihdr(side[0], side[1], 8, 6),
+        chunk(b"IDAT", b"abc"),
+        chunk(b"IEND", b""),
+      ]);
+      assert_eq!(ready(&data).still_png(&data, 0).is_some(), fits, "{side:?}");
+    }
+    // 1 bit per pixel, and deflate's own best: 258 zeros from 2 bits
+    assert!(!too_short(
+      1000,
+      1 << 13,
+      1000,
+      &[0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0]
+    ));
+    assert!(too_short(
+      1000,
+      1 << 13,
+      1033,
+      &[0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0]
+    ));
   }
 
   #[test]

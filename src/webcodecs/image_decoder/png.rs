@@ -76,7 +76,7 @@ impl ImageFrames for PngFrames {
 }
 
 impl PngFrames {
-  fn draw(&self, work: &Work, i: usize, base: Option<&Base>) -> Option<DecodedFrame> {
+  fn draw(&self, work: &Work, i: usize, base: Option<Base>) -> Option<DecodedFrame> {
     let layout = &self.layout;
     let source = DecodedSource::Image {
       codec: AVCodecID::Png,
@@ -84,7 +84,7 @@ impl PngFrames {
       yuv: None,
       pixels: layout.header.pixels,
     };
-    let still = decode_still(AVCodecID::Png, &layout.still_png(work.data(), i)).ok()?;
+    let still = decode_still(AVCodecID::Png, &layout.still_png(work.data(), i)?).ok()?;
     let (picture, _) = decoded_frame_format(still, source).ok()?;
     let info = &layout.frames[i];
     if (picture.width(), picture.height()) != (info.rect.width(), info.rect.height()) {
@@ -107,9 +107,13 @@ impl PngFrames {
     Some(DecodedFrame::new(frame, format, duration))
   }
 
-  fn compose(&self, i: usize, base: Option<&Base>, picture: &Frame) -> Option<Frame> {
+  fn compose(&self, i: usize, base: Option<Base>, picture: &Frame) -> Option<Frame> {
+    let clear = base.is_none();
     let mut frame = canvas(self.layout.width, self.layout.height, base)?;
-    frame.copy_props_from(picture).ok()?;
+    // A frame below has them from its own picture
+    if clear {
+      frame.copy_props_from(picture).ok()?;
+    }
     let stride = frame.linesize(0) as usize;
     let has_alpha = self.links[i].has_alpha;
     let (to, from) = (frame.plane_data_mut(0)?, rows(picture)?);

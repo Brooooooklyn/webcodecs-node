@@ -221,7 +221,7 @@ impl ImageFrames for WebpAnimation {
 }
 
 impl WebpAnimation {
-  fn draw(&self, work: &Work, i: usize, base: Option<&Base>) -> Option<DecodedFrame> {
+  fn draw(&self, work: &Work, i: usize, base: Option<Base>) -> Option<DecodedFrame> {
     // every frame's own alpha (an ALPH chunk, or VP8L's), blended by Blink
     let source = DecodedSource::Image {
       codec: AVCodecID::Webp,
@@ -244,24 +244,15 @@ impl WebpAnimation {
     Some(DecodedFrame::new(frame, format, Some(duration)))
   }
 
-  fn compose(&self, i: usize, base: Option<&Base>, picture: &Frame) -> Option<Frame> {
+  fn compose(&self, i: usize, base: Option<Base>, picture: &Frame) -> Option<Frame> {
     let (width, height) = (self.demux.canvas_width, self.demux.canvas_height);
-    let mut frame = canvas(width as u32, height as u32, base)?;
-    frame.copy_props_from(picture).ok()?;
-    let stride = frame.linesize(0) as usize;
-    let below = base.map(|base| (base.frame.frame.read(), base.cleared));
-    let below = match &below {
-      Some((below, cleared)) => Some((rows(below)?, *cleared)),
-      None => None,
-    };
     let info = &self.demux.frames[i];
-    webp::draw(
-      info,
-      frame.plane_data_mut(0)?,
-      stride,
-      rows(picture)?,
-      below,
-    );
+    let blend = base.is_some() && !info.no_blend;
+    let cleared = base.as_ref().and_then(|base| base.cleared);
+    let mut frame = canvas(width as u32, height as u32, base)?;
+    let stride = frame.linesize(0) as usize;
+    let (to, from) = (frame.plane_data_mut(0)?, rows(picture)?);
+    webp::draw(info, to, stride, from, blend, cleared);
     Some(frame)
   }
 }

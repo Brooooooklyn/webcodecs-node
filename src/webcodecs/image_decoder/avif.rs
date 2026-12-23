@@ -1,6 +1,6 @@
 //! The frames of an AVIF
 
-use super::ffmpeg::{create_image_decoder, read_demuxed};
+use super::ffmpeg::{create_image_decoder, decode_av1, read_demuxed};
 use super::frame_cache::DecodedFrame;
 use super::frames::{FrameReader, ImageFrames, Outcome, Work, decode_in_order, timestamps};
 use super::read::{Read, Unread};
@@ -28,8 +28,7 @@ pub(super) fn read_avif(
   };
   let image = match avif::parse(data, prefer_animation, size_hint) {
     Avif::Image(image) => image,
-    // a track sample past the size hint (see `Avif::PastSizeHint`)
-    Avif::PastSizeHint => return Err(Unread::Rejected { at_end: false }),
+    Avif::PastSizeHint | Avif::TooLarge => return Err(Unread::Rejected { at_end: false }),
     // Chrome waits for the boxes the brands need, and fails the metadata when the data ends
     // before them. At the end of a stream it marks the data complete first: `completed`
     // resolves.
@@ -168,7 +167,7 @@ fn decode_sample(
 ) -> Option<Frame> {
   let mut packet = Packet::new().ok()?;
   packet.copy_parts_from(&samples.sample(data, i)?).ok()?;
-  let mut frames = decoder.decode(Some(&packet)).ok()?;
+  let mut frames = decode_av1(decoder, &packet).ok()?;
   if !samples.is_track() {
     // the layers of a progressive item: the last one comes at the end
     frames.extend(decoder.flush_decoder().ok()?);
