@@ -57,10 +57,12 @@ fn bitrate_in_range(rate: u32, settings: &VideoEncoderSettings) -> u32 {
   )
 }
 
-/// All options for opening `encoder` with `settings` for frames with the colour `color`.
+/// All options for opening `encoder` with `settings` for frames with the colour `color`. The
+/// description of the stream has the rates and the level of `declared`.
 pub fn options(
   encoder: &EncoderCandidate,
   settings: &VideoEncoderSettings,
+  declared: &VideoEncoderSettings,
   color: ColorTags,
   cores: usize,
 ) -> Vec<EncoderOption> {
@@ -80,12 +82,12 @@ pub fn options(
     .set("color_range", color.range as i32);
 
   match encoder.backend {
-    EncoderBackend::X264 => x264(&mut options, encoder, settings),
-    EncoderBackend::X265 => x265(&mut options, encoder, settings),
+    EncoderBackend::X264 => x264(&mut options, encoder, settings, declared),
+    EncoderBackend::X265 => x265(&mut options, encoder, settings, declared),
     EncoderBackend::Vpx8 => vpx8(&mut options, encoder, settings, cores),
     EncoderBackend::Vpx9 => vpx9(&mut options, encoder, settings, cores),
     EncoderBackend::Aom => aom(&mut options, encoder, settings, cores),
-    EncoderBackend::Rav1e => rav1e(&mut options, settings, cores),
+    EncoderBackend::Rav1e => rav1e(&mut options, settings, declared, cores),
     EncoderBackend::VideoToolbox
     | EncoderBackend::Nvenc
     | EncoderBackend::Vaapi
@@ -179,7 +181,12 @@ fn key_frame_interval(options: &mut Options, settings: &VideoEncoderSettings) {
   }
 }
 
-fn x264(options: &mut Options, encoder: &EncoderCandidate, settings: &VideoEncoderSettings) {
+fn x264(
+  options: &mut Options,
+  encoder: &EncoderCandidate,
+  settings: &VideoEncoderSettings,
+  declared: &VideoEncoderSettings,
+) {
   options.set("preset", "superfast");
   if !settings.realtime {
     // Up to 0.5 dB, and about 1 dB on screens, for 1.4 times the time (Baseline: 1.1 times and up to
@@ -200,7 +207,7 @@ fn x264(options: &mut Options, encoder: &EncoderCandidate, settings: &VideoEncod
   options.set("threads", 0);
   options.set("forced-idr", 1);
   options.set("profile", h264_profile_name(settings.profile));
-  if let Some(level) = level::h264_level(settings, settings.encoder_frame_rate().as_f64()) {
+  if let Some(level) = level::h264_level(declared, declared.encoder_frame_rate().as_f64()) {
     options.set("level", level);
   }
   key_frame_interval(options, settings);
@@ -262,7 +269,33 @@ fn cutree_fails(settings: &VideoEncoderSettings) -> bool {
   settings.width <= 48 || settings.width.div_ceil(16) * settings.height.div_ceil(16) > 3600
 }
 
-fn x265(options: &mut Options, encoder: &EncoderCandidate, settings: &VideoEncoderSettings) {
+/// Whether pictures come out in another order than they are shown in.
+fn x265_reorders(settings: &VideoEncoderSettings) -> bool {
+  // B-frames need the bits of a new page before it is sharp.
+  let shows_pages = settings.content == ContentHint::Screen && settings.holds_rate();
+  !settings.is_low_delay() && !shows_pages
+}
+
+/// Whether x265 writes the same parameter sets with both settings of a stream, apart from a level
+/// and the timing in the SPS, which it derives from the rates. No picture refers to these two.
+pub fn x265_describes_same(a: &VideoEncoderSettings, b: &VideoEncoderSettings) -> bool {
+  let decides = |settings: &VideoEncoderSettings| {
+    let has_quantizers = settings.rate_control == RateControl::Quantizer;
+    (
+      has_quantizers,
+      settings.is_low_delay(),
+      x265_reorders(settings),
+    )
+  };
+  decides(a) == decides(b)
+}
+
+fn x265(
+  options: &mut Options,
+  encoder: &EncoderCandidate,
+  settings: &VideoEncoderSettings,
+  declared: &VideoEncoderSettings,
+) {
   // x265 writes to stderr on its own; errors are the only thing worth that.
   // Its open GOPs start with a CRA picture, which is no key frame for WebCodecs.
   let mut params = vec!["log-level=error".to_string(), "open-gop=0".to_string()];
@@ -297,8 +330,9 @@ fn x265(options: &mut Options, encoder: &EncoderCandidate, settings: &VideoEncod
       FrameQuantizer::MaxQuantizer | FrameQuantizer::Unsupported => {}
     }
   } else {
-    // Not with quantizers: a level would add the rate buffer that overrides them.
-    let frame_rate = encoder.frame_rate(settings).as_f64();
+    // Not with quantizers: a level would add the rate buffer that overrides them. This is not the
+    // level of the first encoder, because x265 lowers the bit rate to what its level allows.
+    let frame_rate = encoder.frame_rate(settings, declared).as_f64();
     if let Some((level, high_tier)) = level::hevc_level(settings, frame_rate) {
       params.push(format!("level-idc={}", level / 3));
       params.push(format!("high-tier={}", i32::from(high_tier)));
@@ -308,8 +342,7 @@ fn x265(options: &mut Options, encoder: &EncoderCandidate, settings: &VideoEncod
         // It implies this qcomp, which gives the first pictures the bits that later ones build on.
         params.push("cutree=0:qcomp=1".into());
       }
-      if settings.content == ContentHint::Screen && settings.holds_rate() {
-        // B-frames need the bits of a new page before it is sharp.
+      if !x265_reorders(settings) {
         options.set("bf", 0);
       }
     }
@@ -570,15 +603,21 @@ fn av1_level(settings: &VideoEncoderSettings) -> Option<u8> {
   AV1_LEVELS.iter().find(fits).map(|(index, _)| *index)
 }
 
-fn rav1e(options: &mut Options, settings: &VideoEncoderSettings, cores: usize) {
+fn rav1e(
+  options: &mut Options,
+  settings: &VideoEncoderSettings,
+  declared: &VideoEncoderSettings,
+  cores: usize,
+) {
   let threads = settings.thread_count(cores);
   options
     .set("speed", if settings.realtime { 10 } else { 8 })
     .set("threads", threads)
     .set("tiles", threads);
   let mut params = Vec::new();
-  // rav1e writes the level without limits unless it is told one, which players may refuse.
-  if let Some(level) = av1_level(settings) {
+  // rav1e writes the level without limits unless it is told one, which players may refuse. Nothing
+  // else in the sequence header depends on the rates, and rav1e does not limit them to the level.
+  if let Some(level) = av1_level(declared) {
     params.push(format!("level={}.{}", level / 4 + 2, level % 4));
   }
   if settings.is_low_delay() {
@@ -677,7 +716,22 @@ mod tests {
 
   impl Given {
     pub fn new(encoder: EncoderCandidate, settings: &VideoEncoderSettings) -> Self {
-      Self(options(&encoder, settings, ColorTags::default(), 8))
+      Self::again(encoder, settings, settings)
+    }
+
+    /// For an encoder that is opened again in a stream that started with `declared`.
+    pub fn again(
+      encoder: EncoderCandidate,
+      settings: &VideoEncoderSettings,
+      declared: &VideoEncoderSettings,
+    ) -> Self {
+      Self(options(
+        &encoder,
+        settings,
+        declared,
+        ColorTags::default(),
+        8,
+      ))
     }
 
     /// The value that counts: the last one.
@@ -1065,6 +1119,7 @@ mod tests {
       let given = Given(options(
         &encoder(EncoderBackend::Aom, STOCK),
         &settings,
+        &settings,
         ColorTags::default(),
         4,
       ));
@@ -1115,6 +1170,26 @@ mod tests {
   }
 
   #[test]
+  fn an_encoder_that_is_opened_again_keeps_to_the_description() {
+    for (codec, backend, name) in [
+      (VideoCodec::H264, EncoderBackend::X264, "level"),
+      (VideoCodec::Av1, EncoderBackend::Rav1e, "rav1e-params"),
+    ] {
+      let mut first = test_settings(codec);
+      (first.width, first.height, first.realtime) = (1280, 720, false);
+      let encoder = encoder(backend, STOCK);
+      let level = Given::new(encoder, &first).get(name).unwrap().to_owned();
+      let mut faster = first.clone();
+      faster.frame_rate = Some(AVRational::new(240, 1));
+      faster.rate_control = RateControl::Variable(30_000_000);
+      assert_ne!(Given::new(encoder, &faster).get(name), Some(&*level));
+      let given = Given::again(encoder, &faster, &first);
+      assert_eq!(given.get(name), Some(&*level), "{backend:?}");
+      assert_eq!(given.get("b"), Some("30000000"));
+    }
+  }
+
+  #[test]
   fn rav1e_evens_out_a_constant_rate_over_a_second() {
     let mut settings = test_settings(VideoCodec::Av1);
     settings.realtime = false;
@@ -1161,6 +1236,7 @@ mod tests {
     let given = Given(options(
       &encoder(EncoderBackend::X264, STOCK),
       &settings,
+      &settings,
       color,
       8,
     ));
@@ -1198,7 +1274,7 @@ mod tests {
                 continue;
               };
               let mut context = CodecContext::new_encoder_by_name(encoder.name).unwrap();
-              let given = options(&encoder, &settings, ColorTags::default(), 4);
+              let given = options(&encoder, &settings, &settings, ColorTags::default(), 4);
               apply(&mut context, &encoder, &given).unwrap();
             }
           }
@@ -1232,7 +1308,7 @@ mod tests {
               };
               found += 1;
               let mut context = CodecContext::new_encoder_by_name(encoder.name).unwrap();
-              for option in options(&encoder, &settings, ColorTags::default(), 4) {
+              for option in options(&encoder, &settings, &settings, ColorTags::default(), 4) {
                 let set = set_option(&mut context, &option);
                 assert!(set.is_ok(), "{} {option:?}: {set:?}", encoder.name);
               }

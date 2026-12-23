@@ -93,17 +93,26 @@ pub(super) struct Trial {
   pub(super) draining: bool,
 }
 
+/// An encoder that was closed, for the next one of the same stream.
+pub(super) struct ClosedEncoder {
+  encoder: EncoderCandidate,
+  settings: VideoEncoderSettings,
+  stream: Arc<StreamInfo>,
+}
+
 pub(super) struct OpenEncoder {
   pub(super) encoder: EncoderCandidate,
   pub(super) context: CodecContext,
   /// The format of the frames the encoder, or its upload, takes.
   pub(super) input_format: AVPixelFormat,
   frames: Option<HwFrameContext>,
-  /// The frame rate it was opened with.
-  frame_rate: AVRational,
+  /// What it was opened with.
+  settings: VideoEncoderSettings,
   /// Only for x264 with a bit rate.
   x264_rate: Option<X264Rate>,
   pub(super) stream: Arc<StreamInfo>,
+  /// `stream` has the parameter sets of an encoder before this one.
+  continues_stream: bool,
   /// Packets since the last key frame, for encoders that do not tell the layer.
   layer_index: usize,
   pub(super) has_input: bool,
@@ -117,18 +126,44 @@ impl OpenEncoder {
     Some((self.encoder, self.trial?))
   }
 
+  pub(super) fn close(self) -> ClosedEncoder {
+    ClosedEncoder {
+      encoder: self.encoder,
+      settings: self.settings,
+      stream: self.stream,
+    }
+  }
+
+  /// Go on with the description of the encoder before this one if the pictures decode with it: a file
+  /// may have no place for another one.
+  ///
+  /// Only x265 needs this. It counts frames, so it has to know the real rates, and is left to put
+  /// them into parameter sets that nobody gets to see.
+  pub(super) fn continue_stream(&mut self, before: &ClosedEncoder) {
+    if self.encoder.backend == EncoderBackend::X265
+      && self.encoder == before.encoder
+      && self.stream.color == before.stream.color
+      && options::x265_describes_same(&before.settings, &self.settings)
+    {
+      self.stream = before.stream.clone();
+      self.continues_stream = true;
+    }
+  }
+
+  /// `declared` has the rates that the description of the stream says.
   pub(super) fn try_open(
     encoder: EncoderCandidate,
     settings: &VideoEncoderSettings,
+    declared: &VideoEncoderSettings,
     format: AVPixelFormat,
     color: ColorTags,
   ) -> CodecResult<Self> {
     // There is another encoder to try when this one does not open.
     let _quiet = encoder.backend.is_hardware().then(QuietLog::start);
-    let result = Self::try_open_with(encoder, settings, format, color, None);
+    let open = |more| Self::try_open_with(encoder, settings, declared, format, color, more);
+    let result = open(None);
     if result.is_err() && encoder.backend == EncoderBackend::Vaapi {
-      let low_power = Some(options::vaapi_low_power());
-      return Self::try_open_with(encoder, settings, format, color, low_power);
+      return open(Some(options::vaapi_low_power()));
     }
     result
   }
@@ -136,6 +171,7 @@ impl OpenEncoder {
   fn try_open_with(
     encoder: EncoderCandidate,
     settings: &VideoEncoderSettings,
+    declared: &VideoEncoderSettings,
     format: AVPixelFormat,
     color: ColorTags,
     more: Option<EncoderOption>,
@@ -143,7 +179,7 @@ impl OpenEncoder {
     let input_format = encoder.input_format(settings.pixel_format(), format);
 
     let mut context = CodecContext::new_encoder_by_name(encoder.name)?;
-    let rate = encoder.frame_rate(settings);
+    let rate = encoder.frame_rate(settings, declared);
     unsafe {
       let ctx = context.as_mut_ptr();
       ffctx_set_width(ctx, settings.width as i32);
@@ -154,7 +190,7 @@ impl OpenEncoder {
       ffctx_set_time_base(ctx, num, den);
     }
     let cores = std::thread::available_parallelism().map_or(1, usize::from);
-    let mut given = options::options(&encoder, settings, color, cores);
+    let mut given = options::options(&encoder, settings, declared, color, cores);
     given.extend(more);
     options::apply(&mut context, &encoder, &given)?;
     let frames = if encoder.backend == EncoderBackend::Vaapi {
@@ -185,8 +221,9 @@ impl OpenEncoder {
       context,
       input_format,
       frames,
-      frame_rate: settings.frame_rate_or_default(),
+      settings: settings.clone(),
       x264_rate,
+      continues_stream: false,
       layer_index: 0,
       has_input: false,
       trial: None,
@@ -196,13 +233,14 @@ impl OpenEncoder {
 
   /// Whether the frames come at another rate than this encoder counts with.
   pub(super) fn has_lost_pace(&self, timeline: &Timeline, settings: &VideoEncoderSettings) -> bool {
+    let expected = frame_time(self.settings.frame_rate_or_default());
     matches!(
       self.encoder.backend,
       EncoderBackend::X265 | EncoderBackend::Rav1e
     ) && settings.rate_control != RateControl::Quantizer
       && timeline
         .measured_duration()
-        .is_some_and(|duration| !is_close(duration, frame_time(self.frame_rate)))
+        .is_some_and(|duration| !is_close(duration, expected))
   }
 
   pub(super) fn set_rate(
@@ -216,8 +254,11 @@ impl OpenEncoder {
     {
       return Ok(());
     }
-    let rate = self.encoder.frame_rate(settings);
-    unsafe { ffctx_set_framerate(self.context.as_mut_ptr(), rate.num, rate.den) };
+    // The frames may have another rate than the application says, which the encoder knows already.
+    if old.frame_rate != settings.frame_rate {
+      let rate = self.encoder.frame_rate(settings, settings);
+      unsafe { ffctx_set_framerate(self.context.as_mut_ptr(), rate.num, rate.den) };
+    }
     options::apply(
       &mut self.context,
       &self.encoder,
@@ -382,6 +423,8 @@ impl OpenEncoder {
 
     if packet.is_key() {
       self.layer_index = 0;
+    }
+    if packet.is_key() && !self.continues_stream {
       // Some encoders only know their parameter sets now, or change them.
       let extradata = packet
         .new_extradata()

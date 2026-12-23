@@ -11,6 +11,7 @@ use crate::ffi::{AVCodec, AVHWDeviceType, AVPixelFormat, AVRational};
 
 use super::level;
 use super::settings::{RateControl, VideoCodec, VideoEncoderSettings};
+use super::timeline::{frame_time, is_close};
 
 const MIN_RAV1E_DIMENSION: u32 = 16;
 
@@ -320,15 +321,29 @@ impl EncoderCandidate {
     if nv12 { AVPixelFormat::Nv12 } else { planar }
   }
 
-  /// The frame rate this encoder is told. Some crash or abort the process when no level or no
-  /// number of tiles allows the samples per second.
-  pub fn frame_rate(&self, settings: &VideoEncoderSettings) -> AVRational {
+  /// The frame rate this encoder is told, when the frames come at the one of `settings` and the
+  /// description of the stream says the one of `declared`.
+  pub fn frame_rate(
+    &self,
+    settings: &VideoEncoderSettings,
+    declared: &VideoEncoderSettings,
+  ) -> AVRational {
     let rate = settings.encoder_frame_rate();
+    let declared = declared.encoder_frame_rate();
     let fastest = match self.backend {
       EncoderBackend::X265 => level::hevc_fastest(settings),
       EncoderBackend::Rav1e => rav1e_fastest(settings),
+      // They go by the times of the frames. x264 writes this rate into the SPS.
+      EncoderBackend::X264 | EncoderBackend::Vpx8 | EncoderBackend::Vpx9 | EncoderBackend::Aom => {
+        return declared;
+      }
+      // They count frames, and the SPS has the rate as well. A new description is worth it only
+      // when the bit rate would be far off.
+      _ if is_close(frame_time(rate), frame_time(declared)) => return declared,
       _ => return rate,
     };
+    // Some crash or abort the process when no level or no number of tiles allows the samples per
+    // second.
     if rate.as_f64() > fastest {
       AVRational::new(fastest as i32, 1)
     } else {
@@ -436,11 +451,14 @@ mod tests {
     settings.height = 15;
     assert!(rav1e.reason_against(&settings, &codec).is_some());
     settings.height = 16;
-    assert_eq!(rav1e.frame_rate(&settings), AVRational::new(30, 1));
+    assert_eq!(
+      rav1e.frame_rate(&settings, &settings),
+      AVRational::new(30, 1)
+    );
     settings.frame_rate = Some(AVRational::new(1_000_000_000, 1));
     for (width, height, fastest) in [(16, 16, 2_297_856), (320, 180, 39_962), (4096, 64, 2_244)] {
       (settings.width, settings.height) = (width, height);
-      assert_eq!(rav1e.frame_rate(&settings).num, fastest);
+      assert_eq!(rav1e.frame_rate(&settings, &settings).num, fastest);
     }
     (settings.width, settings.height) = (16, 16);
     settings.temporal_layers = 2;
@@ -448,6 +466,25 @@ mod tests {
     settings.temporal_layers = 1;
     settings.rate_control = RateControl::Quantizer;
     assert!(rav1e.reason_against(&settings, &codec).is_some());
+  }
+
+  #[test]
+  fn hardware_is_told_another_frame_rate_only_when_it_is_far_off() {
+    let declared = test_settings(VideoCodec::H264);
+    let told = |backend, num, den| {
+      let encoder = EncoderCandidate {
+        backend,
+        ..EncoderCandidate::software(&declared).unwrap()
+      };
+      let mut settings = declared.clone();
+      settings.frame_rate = Some(AVRational::new(num, den));
+      encoder.frame_rate(&settings, &declared)
+    };
+    let nvenc = EncoderBackend::Nvenc;
+    assert_eq!(told(nvenc, 1_000_000, 33_333), AVRational::new(30, 1));
+    assert_eq!(told(nvenc, 60, 1), AVRational::new(60, 1));
+    assert_eq!(told(EncoderBackend::X264, 60, 1), AVRational::new(30, 1));
+    assert_eq!(told(EncoderBackend::X265, 60, 1), AVRational::new(60, 1));
   }
 
   #[test]

@@ -6,7 +6,7 @@ use crate::codec::{CodecError, Frame, Packet, Sink};
 use crate::ffi::AVPixelFormat;
 
 use super::backend::EncoderCandidate;
-use super::open_encoder::{OpenEncoder, Trial};
+use super::open_encoder::{ClosedEncoder, OpenEncoder, Trial};
 use super::picture::{PictureConverter, is_rgb};
 use super::settings::{ColorTags, FrameParams, VideoCodec, VideoEncoderSettings};
 use super::timeline::Timeline;
@@ -100,6 +100,11 @@ pub enum SessionError {
 pub struct EncoderSession {
   plan: EncoderPlan,
   open: Option<OpenEncoder>,
+  /// What the first encoder of the stream was opened with. The description says some of it, and has
+  /// to stay the same as long as the application changes nothing that belongs there.
+  declared: Option<VideoEncoderSettings>,
+  /// The last encoder of the stream that was closed.
+  before: Option<ClosedEncoder>,
   timeline: Timeline,
   converter: PictureConverter,
   /// How many of the plan's hardware encoders are out: they refused its settings or failed.
@@ -112,6 +117,8 @@ impl EncoderSession {
     Self {
       plan,
       open: None,
+      declared: None,
+      before: None,
       timeline: Timeline::default(),
       converter: PictureConverter::default(),
       hardware_out: 0,
@@ -181,6 +188,10 @@ impl EncoderSession {
       return Ok(());
     }
     self.finish(out)?;
+    if !self.plan.settings.describes_same_stream(&plan.settings) {
+      self.declared = None;
+      self.before = None;
+    }
     self.plan = plan;
     self.hardware_out = 0;
     Ok(())
@@ -196,7 +207,9 @@ impl EncoderSession {
   }
 
   fn close(&mut self) {
-    self.open = None;
+    if let Some(open) = self.open.take() {
+      self.before = Some(open.close());
+    }
     self.timeline.restart();
   }
 
@@ -311,6 +324,7 @@ impl EncoderSession {
       ),
       ..self.plan.settings.clone()
     };
+    let declared = self.declared.get_or_insert_with(|| settings.clone());
     if let Some(hardware) = &self.plan.hardware {
       for (position, encoder) in hardware.encoders.iter().enumerate() {
         if position < self.hardware_out {
@@ -319,7 +333,7 @@ impl EncoderSession {
         let Some(permit) = hardware.gate.admit(encoder) else {
           continue;
         };
-        match OpenEncoder::try_open(*encoder, &settings, format, color) {
+        match OpenEncoder::try_open(*encoder, &settings, declared, format, color) {
           Ok(mut open) => {
             open.trial = Some(Trial {
               gate: hardware.gate.clone(),
@@ -341,10 +355,17 @@ impl EncoderSession {
       }
     }
     let software = self.plan.software;
-    OpenEncoder::try_open(software, &settings, format, color).map_err(|error| SessionError::Open {
-      encoder: software.name,
-      error,
-    })
+    let mut open =
+      OpenEncoder::try_open(software, &settings, declared, format, color).map_err(|error| {
+        SessionError::Open {
+          encoder: software.name,
+          error,
+        }
+      })?;
+    if let Some(before) = &self.before {
+      open.continue_stream(before);
+    }
+    Ok(open)
   }
 }
 
@@ -558,6 +579,33 @@ mod tests {
         assert_eq!(packet.stream.color, expected, "{codec:?}");
       }
     }
+  }
+
+  #[test]
+  fn x265_keeps_its_parameter_sets_until_the_application_asks_for_others() {
+    let mut settings = test_settings(VideoCodec::Hevc);
+    settings.frame_rate = None;
+    settings.level = None;
+    settings.global_header = true;
+    let mut session = EncoderSession::new(plan(settings.clone()));
+    let mut out = encode_all(&mut session, 0..4);
+    // As when the picture is turned.
+    session.finish(&mut out).unwrap();
+    out.extend(encode_all(&mut session, 4..8));
+    // Needs another level.
+    settings.rate_control = RateControl::Variable(30_000_000);
+    session
+      .reconfigure(plan(settings.clone()), &mut out)
+      .unwrap();
+    out.extend(encode_all(&mut session, 8..12));
+    settings.frame_rate = Some(AVRational::new(50, 1));
+    session.reconfigure(plan(settings), &mut out).unwrap();
+    out.extend(encode_all(&mut session, 12..16));
+    session.flush(&mut out).unwrap();
+    assert_eq!(keys(&out), [0, 4, 8, 12]);
+    let sets = |index: usize| out[index].stream.extradata.as_ref().unwrap();
+    assert!((1..12).all(|index| sets(index) == sets(0)));
+    assert_ne!(sets(12), sets(0));
   }
 
   #[test]
@@ -885,8 +933,14 @@ mod tests {
       matrix: AVColorSpace::Bt709,
       range: AVColorRange::Mpeg,
     };
-    let mut open =
-      OpenEncoder::try_open(software, &settings, AVPixelFormat::Yuv420p, color).unwrap();
+    let mut open = OpenEncoder::try_open(
+      software,
+      &settings,
+      &settings,
+      AVPixelFormat::Yuv420p,
+      color,
+    )
+    .unwrap();
     let mut uploaded = picture(0);
     let params = FrameParams {
       key_frame: true,
