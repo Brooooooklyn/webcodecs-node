@@ -464,8 +464,18 @@ fn rav1e(options: &mut Options, settings: &VideoEncoderSettings, cores: usize) {
     .set("speed", if settings.realtime { 10 } else { 8 })
     .set("threads", threads)
     .set("tiles", threads);
+  let mut params = Vec::new();
   if settings.is_low_delay() {
-    options.set("rav1e-params", "low_latency=true:rdo_lookahead_frames=1");
+    params.push("low_latency=true:rdo_lookahead_frames=1".to_string());
+  }
+  // rav1e has one rate mode, which evens out the rate over 240 frames. At a constant rate it gets
+  // the same second as the buffer of the others.
+  if matches!(settings.rate_control, RateControl::Constant(_)) {
+    let second = settings.encoder_frame_rate().as_f64().clamp(12.0, 240.0);
+    params.push(format!("reservoir_frame_delay={second:.0}"));
+  }
+  if !params.is_empty() {
+    options.set("rav1e-params", params.join(":"));
   }
   key_frame_interval(options, settings);
   rate(options, settings);
@@ -624,6 +634,7 @@ mod tests {
   use crate::codec::encoder::settings::test_settings;
   use crate::ffi::{
     AVColorPrimaries, AVColorRange, AVColorSpace, AVColorTransferCharacteristic, AVHWDeviceType,
+    AVRational,
   };
 
   const PATCHED: EncoderCapabilities = EncoderCapabilities {
@@ -874,6 +885,19 @@ mod tests {
     let given = Given::new(encoder(EncoderBackend::Rav1e, STOCK), &settings);
     assert_eq!(given.get("speed"), Some("8"));
     assert_eq!(given.get("rav1e-params"), None);
+  }
+
+  #[test]
+  fn rav1e_evens_out_a_constant_rate_over_a_second() {
+    let mut settings = test_settings(VideoCodec::Av1);
+    settings.realtime = false;
+    settings.rate_control = RateControl::Constant(1_000_000);
+    for (num, den, frames) in [(30, 1, 30), (30_000, 1001, 30), (1, 2, 12), (1000, 1, 240)] {
+      settings.frame_rate = Some(AVRational::new(num, den));
+      let given = Given::new(encoder(EncoderBackend::Rav1e, STOCK), &settings);
+      let expected = format!("reservoir_frame_delay={frames}");
+      assert_eq!(given.get("rav1e-params"), Some(expected.as_str()));
+    }
   }
 
   #[test]
