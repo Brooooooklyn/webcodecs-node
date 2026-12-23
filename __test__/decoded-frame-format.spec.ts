@@ -1832,6 +1832,23 @@ test('ImageDecoder: a grid AVIF whose tiles do not make its picture fails, like 
   }
 })
 
+test("ImageDecoder: an AVIF has the colour space of its nclx, with Chrome's defaults", async (t) => {
+  // colour type 'nclx', then 16-bit primaries, transfer and matrix, and the range
+  const still = (primaries: number, transfer: number, matrix: number, range: number) =>
+    patchedAvif('s8_420.avif', 'colr', 4, [0, primaries, 0, transfer, 0, matrix, range])
+  const srgb = 'iec61966-2-1'
+  for (const [label, data, primaries, transfer, matrix, fullRange] of [
+    ['BT.2100 PQ', still(9, 16, 9, 0), 'bt2020', 'pq', 'bt2020-ncl', false],
+    ['BT.709', still(1, 1, 1, 0x80), 'bt709', srgb, 'bt709', true],
+    ['unspecified', still(2, 2, 2, 0x80), 'bt709', srgb, 'smpte170m', true],
+    ['a grid with alpha', avifFixture('grid8_100x90a.avif'), 'smpte432', 'pq', 'rgb', true],
+  ] as const) {
+    const image = await decodeImage(data, 'image/avif')
+    t.like(image.colorSpace.toJSON(), { primaries, transfer, matrix, fullRange }, label)
+    image.close()
+  }
+})
+
 // ============================================================================
 // VideoDecoder: one lossless 16x16 keyframe each, so the decoded samples are known
 // ============================================================================

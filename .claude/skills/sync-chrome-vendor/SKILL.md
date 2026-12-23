@@ -76,6 +76,8 @@ table below follows one Chrome stable version: the `chrome:` line of
      `src/decoder/item.rs`: which item or track is decoded, and the limits for sizes and counts,
      in `src/webcodecs/avif.rs`; how the tiles of a grid make a picture, in `join_tiles` of
      `src/webcodecs/image_decoder/avif.rs`
+   - `third_party/blink/renderer/platform/image-decoders/avif`: the colour space of an AVIF, in
+     `avif_frame` of `src/webcodecs/decoded_frame.rs`
    - the libjpeg-turbo `BUILD.gn` (in the vendored revision): the `defines` of `libjpeg`,
      `libjpeg12`, `libjpeg16`, `simd` and `libjpeg_simd_config`, and the `simd_asm` flags.
      `build.rs` copies them by hand: `NO_GETENV` and `NO_PUTENV` on the decoder files,
