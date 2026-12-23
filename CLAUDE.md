@@ -32,7 +32,7 @@ src/
 ├── webcodecs/            # The classes that JS sees
 │   ├── webidl.rs         # Conversion of every argument and dictionary, as WebIDL defines it
 │   ├── buffer_source.rs  # Reads and writes ArrayBuffers and views safely
-│   ├── error.rs, event_target.rs, promise_reject.rs
+│   ├── error.rs, event_target.rs
 │   ├── codec_core.rs     # What the four codec classes share, see "Threads"
 │   ├── codec_object.rs, codec_queue.rs, env_workers.rs
 │   ├── video_encoder/, video_decoder.rs + video_decoder/, audio_encoder.rs, audio_decoder.rs
@@ -44,7 +44,7 @@ src/
 │   │                     # Image containers as Chrome reads and draws them
 │   ├── muxer_base.rs, muxer_config.rs, muxer_track.rs, muxer_extradata.rs, container_codec.rs
 │   ├── demuxer_base.rs   # {mp4,webm,mkv}_{muxer,demuxer}.rs only name their containers
-│   ├── hardware.rs, hw_fallback.rs, codec_pressure.rs   # Detection, failures, number of sessions
+│   ├── hardware.rs, hw_fallback.rs   # Detection and failures
 │   └── module_load.rs    # What runs when the package is loaded into an env
 └── lib.rs                # Logging setup, exports, rules checked by unit tests
 

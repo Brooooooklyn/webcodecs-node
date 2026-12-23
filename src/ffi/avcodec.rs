@@ -158,8 +158,3 @@ unsafe extern "C" {
   /// Pointer to newly allocated side data, or NULL on failure
   pub fn av_packet_new_side_data(pkt: *mut AVPacket, type_: c_int, size: usize) -> *mut u8;
 }
-
-unsafe extern "C" {
-  /// Of libx265 itself, as its wrapper does not tell it
-  pub static x265_version_str: *const c_char;
-}

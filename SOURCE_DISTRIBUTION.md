@@ -66,8 +66,9 @@ Before another release using this configuration:
    inputs, and build/install scripts. Include transitive components unless a
    documented exclusion applies; a directory of static `.a`/`.lib` files and
    headers is not Corresponding Source.
-3. Capture exact revisions and modifications. Unix x264 is unpinned; most
-   dependency clones reuse an existing directory without revision validation.
+3. Capture exact revisions and modifications. Unix x264 was an unpinned clone
+   in the archives up to `ffmpeg-n9.0.2-brotli111`; most dependency clones reuse
+   an existing directory without revision validation.
    LAME's archive has no input checksum. The build script modifies FFmpeg's
    generated `config.h` for Zig, emits compiler wrappers/toolchain files, and
    rewrites pkg-config files. Preserve those instructions and the actual
@@ -79,9 +80,9 @@ Before another release using this configuration:
    under the license of the files that they change (FFmpeg: LGPL 2.1 or later,
    and its wrappers for x264 and x265 link GPL libraries; x265: GPL 2 or
    later). FFmpeg reports the version `n9.0.2-webcodecs-node` if it is built
-   with them, and the version of x265 ends with `+flushfix`; the archives of the
-   releases `ffmpeg-n9.0.2` and `ffmpeg-n9.0.2-brotli111` are built without,
-   except for the CMake policy settings of x265 in the Unix archives.
+   with them; the archives of the releases `ffmpeg-n9.0.2` and
+   `ffmpeg-n9.0.2-brotli111` are built without, except for the CMake policy
+   settings of x265 in the Unix archives.
    The Corresponding Source needs the patches of the commit that built the
    archive, which its GitHub release names.
    libjpeg-turbo is vendored in `vendor/libjpeg-turbo` as an unmodified copy

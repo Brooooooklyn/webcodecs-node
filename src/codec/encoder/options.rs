@@ -263,13 +263,13 @@ fn x265(options: &mut Options, encoder: &EncoderCandidate, settings: &VideoEncod
   // Its open GOPs start with a CRA picture, which is no key frame for WebCodecs.
   let mut params = vec!["log-level=error".to_string(), "open-gop=0".to_string()];
 
-  options.set("preset", "ultrafast");
+  // One frame thread. More of them save about 10 % of the time on 4 cores, but the first pictures
+  // of a clip get 1 to 2 dB worse. x265 can also miss a wakeup then while it drains and wait for
+  // ever, once in some thousand flushes. Wavefronts still use the other cores.
+  options.set("preset", "ultrafast").set("threads", 1);
   if settings.is_low_delay() {
     options.set("tune", "zerolatency");
   }
-  // Frame threads each hold back one picture. Wavefronts still use the other cores.
-  let frame_threads = encoder.capabilities.drains_frame_threads && !settings.is_low_delay();
-  options.set("threads", if frame_threads { 0 } else { 1 });
   options.set("forced-idr", 1);
   key_frame_interval(options, settings);
   rate(options, settings);
@@ -642,7 +642,6 @@ mod tests {
     temporal_layers: TemporalLayers::Native,
     resumes_after_flush: true,
     flush_option: true,
-    drains_frame_threads: true,
   };
 
   pub const STOCK: EncoderCapabilities = EncoderCapabilities {
@@ -653,7 +652,6 @@ mod tests {
     temporal_layers: TemporalLayers::Unsupported,
     resumes_after_flush: false,
     flush_option: false,
-    drains_frame_threads: false,
   };
 
   pub fn encoder(backend: EncoderBackend, capabilities: EncoderCapabilities) -> EncoderCandidate {
@@ -822,17 +820,14 @@ mod tests {
   }
 
   #[test]
-  fn x265_has_no_frame_threads_that_could_wait_for_ever() {
+  fn x265_has_one_frame_thread() {
     let mut settings = test_settings(VideoCodec::Hevc);
-    for (capabilities, realtime, threads) in [
-      (STOCK, true, "1"),
-      (STOCK, false, "1"),
-      (PATCHED, true, "1"),
-      (PATCHED, false, "0"),
-    ] {
-      settings.realtime = realtime;
-      let given = Given::new(encoder(EncoderBackend::X265, capabilities), &settings);
-      assert_eq!(given.get("threads"), Some(threads), "{realtime}");
+    for capabilities in [STOCK, PATCHED] {
+      for realtime in [true, false] {
+        settings.realtime = realtime;
+        let given = Given::new(encoder(EncoderBackend::X265, capabilities), &settings);
+        assert_eq!(given.get("threads"), Some("1"));
+      }
     }
   }
 

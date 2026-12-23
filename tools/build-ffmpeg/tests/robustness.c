@@ -566,7 +566,58 @@ static void write_box(Boxes *boxes, const char *type, int word, int count) {
   close_box(boxes);
 }
 
+/* A picture with two rows of one tile, of which only the second has a size */
+static void write_image(Boxes *boxes, unsigned items) {
+  int64_t grid = avio_tell(boxes->pb) + 8;
+
+  open_box(boxes, "free");
+  write_words(boxes, 2, 0x100, 64 << 16 | 128);
+  close_box(boxes);
+
+  open_box(boxes, "meta");
+  avio_wb32(boxes->pb, 0);
+  open_box(boxes, "hdlr");
+  write_words(boxes, 2, 0, 0);
+  avio_write(boxes->pb, (const uint8_t *)"pict", 4);
+  write_words(boxes, 4, 0, 0, 0, 0);
+  close_box(boxes);
+  open_box(boxes, "iloc");
+  write_words(boxes, 2, 0, 0x44000003);
+  for (int id = 1; id <= 3; id++) {
+    avio_wb16(boxes->pb, id);
+    write_words(boxes, 3, 1, (unsigned)grid, 8);
+  }
+  close_box(boxes);
+  open_box(boxes, "iinf");
+  write_words(boxes, 2, 1 << 24, items);
+  for (int id = 1; id <= 3; id++) {
+    open_box(boxes, "infe");
+    write_words(boxes, 2, 2 << 24, id << 16);
+    avio_write(boxes->pb, (const uint8_t *)(id == 1 ? "grid" : "av01"), 5);
+    close_box(boxes);
+  }
+  close_box(boxes);
+  open_box(boxes, "iref");
+  avio_wb32(boxes->pb, 0);
+  open_box(boxes, "dimg");
+  write_words(boxes, 2, 1 << 16 | 2, 2 << 16 | 3);
+  close_box(boxes);
+  close_box(boxes);
+  open_box(boxes, "iprp");
+  open_box(boxes, "ipco");
+  open_box(boxes, "ispe");
+  write_words(boxes, 3, 0, 64, 64);
+  close_box(boxes);
+  close_box(boxes);
+  open_box(boxes, "ipma");
+  write_words(boxes, 3, 0, 1, 3 << 16 | 1 << 8 | 1);
+  close_box(boxes);
+  close_box(boxes);
+  close_box(boxes);
+}
+
 typedef struct Fragments {
+  int image;
   int tracks;
   unsigned second_id; /* of a track, 0 for 2 */
   int indexes;        /* sidx boxes, whose entries come between each other */
@@ -584,6 +635,8 @@ static int demux_fragments(Fragments file) {
   open_box(&boxes, "ftyp");
   avio_write(boxes.pb, (const uint8_t *)"isom\0\0\2\0isommp42", 16);
   close_box(&boxes);
+  if (file.image)
+    write_image(&boxes, 3);
 
   open_box(&boxes, "moov");
   for (int i = 0; i < file.tracks; i++) {
@@ -699,10 +752,29 @@ static void test_fragment_index(void) {
   report(1, "composition offsets that fall do not take minutes");
 }
 
+static void test_images(void) {
+  long before = peak_memory();
+  Boxes boxes = {0};
+  uint8_t *data;
+  int size;
+
+  current = "mov";
+  ENSURE(avio_open_dyn_buf(&boxes.pb) >= 0);
+  write_image(&boxes, INT_MAX / 8);
+  size = avio_close_dyn_buf(boxes.pb, &data);
+  report(!demux(data, size), "a file with only images has no streams");
+  report(peak_memory() - before < 500,
+         "the number of images in it does not take 2 GB");
+
+  report(demux_fragments((Fragments){.image = 1, .tracks = 1, .truns = 1}) == 1,
+         "an image next to a movie is not read");
+}
+
 int main(void) {
   void (*const tests[])(void) = {
       test_hevc_current_picture, test_jxl_truncated, test_jxl_exif,
-      test_opus_prediction,      test_muxer_gaps,    test_fragment_index,
+      test_opus_prediction,      test_muxer_gaps,    test_images,
+      test_fragment_index,
   };
 
   setvbuf(stdout, NULL, _IOLBF, 0);
