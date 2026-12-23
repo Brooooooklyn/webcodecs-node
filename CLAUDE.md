@@ -1,718 +1,169 @@
 # @napi-rs/webcodecs - Project Context
 
-## Overview
+The W3C WebCodecs API for Node.js: a native addon in Rust (napi-rs) with a statically linked FFmpeg. Behaviour follows the specification and, where that leaves room or Chrome differs, Chrome.
 
-WebCodecs API implementation for Node.js using FFmpeg, built with napi-rs (Rust → Node.js native addon). Provides W3C WebCodecs spec-compliant video/audio encoding/decoding with FFmpeg as the backend.
-
-**Package:** `@napi-rs/webcodecs` | **Version:** `0.0.0` | **Original source license:** MIT; native distribution: see `LICENSES.md`
-
-## Project Status
-
-**Status:** Feature-complete, production-ready
-
-| Component           | Status      | Notes                                                               |
-| ------------------- | ----------- | ------------------------------------------------------------------- |
-| VideoEncoder        | ✅ Complete | H.264, H.265 (with Alpha), VP8, VP9 (with Alpha), AV1 + EventTarget |
-| VideoDecoder        | ✅ Complete | All codecs + AV1 drain + EventTarget                                |
-| AudioEncoder        | ✅ Complete | AAC, Opus, MP3, FLAC + EventTarget                                  |
-| AudioDecoder        | ✅ Complete | All codecs with resampling + EventTarget                            |
-| VideoFrame          | ✅ Complete | All pixel formats, async copyTo, format conversion, Canvas support  |
-| AudioData           | ✅ Complete | All sample formats                                                  |
-| ImageDecoder        | ✅ Complete | JPEG, PNG, WebP, GIF, BMP, AVIF, JPEG XL                            |
-| Mp4Demuxer          | ✅ Complete | H.264, H.265, AV1, AAC, Opus                                        |
-| WebMDemuxer         | ✅ Complete | VP8, VP9, AV1, Opus, Vorbis                                         |
-| MkvDemuxer          | ✅ Complete | All codecs                                                          |
-| Mp4Muxer            | ✅ Complete | H.264, H.265, AV1 + AAC, Opus, MP3, FLAC                            |
-| WebMMuxer           | ✅ Complete | VP8, VP9, AV1 + Opus, Vorbis                                        |
-| MkvMuxer            | ✅ Complete | All codecs                                                          |
-| Threading           | ✅ Complete | Non-blocking Drop, proper lifecycle                                 |
-| W3C Spec Compliance | ✅ Complete | All APIs aligned                                                    |
-| Type Definitions    | ✅ Complete | ~1,100 lines in index.d.ts                                          |
-| Test Coverage       | ✅ Complete | 917 tests (34 files), all passing                                   |
-| Hardware Encoding   | ✅ Complete | Zero-copy GPU path, auto-tuning                                     |
-
-**Remaining Work:** None - All core features complete.
+- **For users**: [README.md](README.md) (API, examples, supported codecs and options, limits) and [docs/upgrading-from-1.5.md](docs/upgrading-from-1.5.md). Do not repeat their contents here; keep them right when behaviour changes. `__test__/readme.spec.ts` runs every TypeScript example of the README.
+- **FFmpeg build**: [tools/build-ffmpeg/README.md](tools/build-ffmpeg/README.md) (tool, patches, how to make a release and move the pins).
+- **Web Platform Tests**: [`__test__/wpt/README.md`](__test__/wpt/README.md) (results and known differences).
+- **Licences**: [LICENSES.md](LICENSES.md). The source is MIT; the published binaries contain GPL code.
 
 ## Architecture
 
-Three-layer design with clean separation of concerns:
+Three layers. Each knows only the ones below it.
 
 ```
 src/
-├── ffi/           # Low-level FFmpeg FFI bindings (hand-written, no bindgen)
-│   ├── types.rs       # AVCodecID, AVPixelFormat, AVRational, etc.
-│   ├── accessors.rs/c # Thin C library for FFmpeg struct field access
-│   ├── avcodec.rs     # Video codec functions
-│   ├── avutil.rs      # Utility functions (logging, options)
-│   ├── swscale.rs     # Video scaling/format conversion
-│   ├── swresample.rs  # Audio resampling
-│   └── hwaccel.rs     # Hardware acceleration
-├── codec/         # Mid-level RAII wrappers around FFmpeg
-│   ├── context.rs     # CodecContext (encoder/decoder)
-│   ├── frame.rs       # Frame handling
-│   ├── packet.rs      # Packet handling
-│   ├── audio_buffer.rs# Audio sample buffers
-│   ├── scaler.rs      # Video scaling
-│   ├── resampler.rs   # Audio resampling
-│   ├── hwdevice.rs    # Hardware device management
-│   └── hwframes.rs    # Hardware frame context (GPU frame pools)
-├── webcodecs/     # High-level WebCodecs API classes (NAPI)
-│   ├── video_encoder.rs    # VideoEncoder class
-│   ├── video_decoder.rs    # VideoDecoder class
-│   ├── audio_encoder.rs    # AudioEncoder class
-│   ├── audio_decoder.rs    # AudioDecoder class
-│   ├── video_frame.rs      # VideoFrame class
-│   ├── audio_data.rs       # AudioData class
-│   ├── encoded_video_chunk.rs
-│   ├── encoded_audio_chunk.rs
-│   ├── image_decoder.rs    # ImageDecoder class
-│   ├── demuxer_base.rs     # Shared demuxer implementation
-│   ├── muxer_base.rs       # Shared muxer implementation
-│   ├── mp4_demuxer.rs      # Mp4Demuxer class
-│   ├── mp4_muxer.rs        # Mp4Muxer class
-│   ├── webm_demuxer.rs     # WebMDemuxer class
-│   ├── webm_muxer.rs       # WebMMuxer class
-│   ├── mkv_demuxer.rs      # MkvDemuxer class
-│   ├── mkv_muxer.rs        # MkvMuxer class
-│   ├── codec_core.rs       # Worker, flush, reset and close of all four codecs
-│   ├── codec_string.rs     # Codec string parsing
-│   └── error.rs            # Native DOMException helpers
-└── lib.rs         # Crate root, module init, re-exports
+├── ffi/                  # FFmpeg bindings, written by hand (no bindgen). accessors.c reads struct fields
+├── codec/                # Safe wrappers and sessions, without knowledge of JS
+│   ├── context.rs        # CodecContext; frame.rs, packet.rs, scaler.rs, resampler.rs: RAII wrappers
+│   ├── encoder/          # Video encoding: an EncoderPlan goes into an EncoderSession
+│   │   ├── backend.rs        # The FFmpeg encoders and what each can really do (asked at run time)
+│   │   ├── settings.rs       # A resolved configuration
+│   │   ├── options.rs        # Settings to AVOptions, one pure function per encoder; options/hardware.rs
+│   │   ├── open_encoder.rs   # One open FFmpeg encoder
+│   │   ├── session.rs        # Frames in, packets out; opens, replaces and falls back between encoders
+│   │   ├── timeline.rs       # Timestamps of the application and of the encoder
+│   │   ├── picture.rs        # Size, format and sample range that the encoder takes
+│   │   └── level.rs, x264_rate.rs
+│   ├── audio/            # Audio encoding and decoding sessions; refusal.rs names the option at fault
+│   ├── muxer.rs, demuxer.rs, decode_order.rs, io_buffer.rs, avio_context.rs   # Containers
+│   ├── hwdevice.rs, hwframes.rs                                               # Hardware
+│   └── jpeg.rs           # Blink's JPEG decoder on Chrome's libjpeg-turbo (vendor/)
+├── webcodecs/            # The classes that JS sees
+│   ├── webidl.rs         # Conversion of every argument and dictionary, as WebIDL defines it
+│   ├── buffer_source.rs  # Reads and writes ArrayBuffers and views safely
+│   ├── error.rs, event_target.rs, promise_reject.rs
+│   ├── codec_core.rs     # What the four codec classes share, see "Threads"
+│   ├── codec_object.rs, codec_queue.rs, env_workers.rs
+│   ├── video_encoder/, video_decoder.rs + video_decoder/, audio_encoder.rs, audio_decoder.rs
+│   ├── video_frame.rs + video_frame/, audio_data.rs, encoded_video_chunk.rs, encoded_audio_chunk.rs
+│   ├── bitstream/        # Codec strings, avcC/hvcC/av1C, parameter sets, NAL units, key frames
+│   ├── decoded_frame.rs  # Which WebCodecs format a decoded AVFrame becomes
+│   ├── image_decoder/    # ImageDecoder, one file per topic and format
+│   ├── apng.rs, webp.rs, gif_decoder.rs, bmp_decoder.rs, avif.rs, avif_rgb.rs, jxl.rs, animation.rs
+│   │                     # Image containers as Chrome reads and draws them
+│   ├── muxer_base.rs, muxer_config.rs, muxer_track.rs, muxer_extradata.rs, container_codec.rs
+│   ├── demuxer_base.rs   # {mp4,webm,mkv}_{muxer,demuxer}.rs only name their containers
+│   ├── hardware.rs, hw_fallback.rs, codec_pressure.rs   # Detection, failures, number of sessions
+│   └── module_load.rs    # What runs when the package is loaded into an env
+└── lib.rs                # Logging setup, exports, rules checked by unit tests
 
-__test__/          # Test suite (ava)
-├── helpers/       # Test utilities (frame/audio generators, codec matrix)
-└── integration/   # Integration tests (roundtrip, lifecycle, performance)
+crates/pixel-simd/        # Pixel loops with SIMD paths
+tools/build-ffmpeg/       # Builds the FFmpeg archives: patches/, tests/, src/
+vendor/libjpeg-turbo/     # Chrome's version. The skill sync-chrome-vendor moves it and the ported rules
+__test__/                 # ava specs; helpers/, fixtures/, integration/, wpt/ (upstream/ is unmodified)
 ```
 
-## Build Commands
+`index.js` and `index.d.ts` are generated by the build and committed. `standard.d.ts` and `dts-header.d.ts` are written by hand.
+
+## Commands
 
 ```bash
-pnpm build         # Release build
-pnpm build:debug   # Debug build
-pnpm test          # Run tests (ava, 2 min timeout)
-pnpm bench         # Run benchmarks
-pnpm typecheck     # TypeScript type checking
-pnpm lint          # Run oxlint
-pnpm format        # Format code (prettier, rustfmt, taplo)
-cargo clippy       # Lint Rust code
+pnpm build             # Release build. Downloads the pinned FFmpeg archive unless FFMPEG_DIR is set
+pnpm build:debug
+pnpm test              # ava, about 3700 tests in 5 minutes on 4 cores
+cargo test --lib       # Rust unit tests
+pnpm typecheck
+pnpm lint              # oxlint
+pnpm format            # oxfmt and rustfmt
+cargo clippy --all-targets
+pnpm bench
 ```
+
+A quick release build for tests: `CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 pnpm build`.
+
+Known failures (`test.failing`) are listed in the output of ava: differences from the specification or Chrome that are deliberate or cannot be fixed here. A few depend on the FFmpeg archive.
+
+## FFmpeg
+
+Static linking only. `build.rs` takes, in this order: `FFMPEG_DIR`, `ffmpeg-<target>/` in the repository, the pinned release archive (tag and SHA-256 of all 9 targets are in `build.rs`), pkg-config, common paths.
+
+- **Patches**: `tools/build-ffmpeg/patches/{ffmpeg,x265}`. They add private options to the encoder wrappers (temporal layers, a quantizer per frame, live rate changes) and fix hangs and crashes on broken files.
+- **The code has to work with archives with and without the patches.** So capabilities are asked at run time (`codec/encoder/backend.rs`, `av_opt_find()`), never assumed. Tests ask `__test__/helpers/ffmpeg-archive.ts` what to expect, so that a feature that goes missing fails a test.
+- The archives up to `ffmpeg-n9.0.2-brotli111` have none of the patches, decode AV1 with libaom instead of dav1d, and have slow (unoptimized) libjxl, zlib, libogg and libvorbis on Linux and macOS. Hangs on truncated JPEG XL and on self-referencing HEVC are kept away from FFmpeg in Rust; a few slow MP4 files are only fixed in FFmpeg.
+
+| Target             | AV1 encoder | HEVC, H.264, VP8/9, audio, JPEG XL |
+| ------------------ | ----------- | ---------------------------------- |
+| Windows x64 (MSVC) | rav1e       | as everywhere                      |
+| the 8 others       | libaom      | x265, x264, libvpx, ...            |
+
+## Rules for the code
+
+### Values from JS
+
+- Every argument and every dictionary goes through `webidl.rs`: `FromDictionary` for dictionaries, `Instance` for objects of our classes. Members are read once, in the order of WebIDL (alphabetical). `__test__/webidl-conversions.spec.ts` compares with Chrome.
+- JS code runs in getters, `valueOf()`, and **whenever a promise is made or settled** (`then`, `constructor`). Hold no lock there, look up buffers after the last getter, and start work that others wait for before the promise is made. `__test__/reentrancy.spec.ts` calls every method from inside every other.
+- Buffers of JS are only touched through `buffer_source.rs`: inputs are copied at once, outputs are written before control returns to JS.
+- Every `#[napi]` function has `catch_unwind` (a unit test in `lib.rs` checks it), because a panic that leaves one ends the process. Every constructor calls `webidl::check_new()`, or throws `illegal_constructor()`.
+- Native objects have type tags with the version of the package: `build.ts` copies it from `package.json` into `Cargo.toml`.
+
+### Untrusted data
+
+Chunks, descriptions and files are hostile. Parsers in `bitstream/` and the image readers return `None` or an error, never read past the end, and refuse sizes and counts before they allocate. Sizes that go to FFmpeg as `int` are checked by `data_size()` in `codec/packet.rs`. After an FFmpeg call on a muxer or demuxer failed, its context is only freed (state `failed`).
+
+### Errors
+
+`DOMException`s with the names of the specification, `TypeError`s for wrong arguments, both made in `error.rs`. The text names the option at fault and what it may be. A configuration that is valid but not supported is `NotSupportedError` through the error callback, after the outputs of earlier work.
+
+## Threads
+
+Each codec object runs FFmpeg on a worker thread of its own. The four classes share `codec_core.rs`; each adds its checks and a `CodecWork`, which owns the FFmpeg state and lives on the worker.
+
+```
+JS thread: Codec                                Worker thread: Worker<W: CodecWork>
+  configure / encode / decode / flush
+    -> CodecQueue: commands ------------------>   takes one command after the other
+  one callback per wakeup
+    <- CodecQueue: outputs, errors, flush results, in one order
+```
+
+- **The JS thread never waits for FFmpeg**, except in `close()` (at most 1 s) and when the env ends (at most 5 s for all workers, so that no driver works on while the process exits). A thread that is left alone after that does no harm. The limits are in `env_workers.rs`.
+- **`state` belongs to the JS thread.** `configure()` sets it to `configured` also for a config that turns out to be unsupported. An error closes the codec right before its callback runs.
+- **`reset()`, `close()`, an error and the end of the env start a new generation** of the queue. Everything of an older one is dropped, including the `NotSupportedError` of a pending `configure()`.
+- **Outputs arrive while a `flush()` is pending**; it settles after the outputs before it. An exception in an output callback is an uncaught exception.
+- **Backpressure**: the worker waits while 32 MiB or more in at least 4 outputs have not reached JS.
+- **The queue size does not change during a dequeue event**, whatever the worker does meanwhile.
+- **Lifetime**: callbacks are weak refs that a WeakMap entry of the codec keeps alive, so a callback that refers to its codec does not leak it. While `CodecQueue::is_busy()`, the codec and the event loop are kept alive; an idle codec keeps neither. `Drop` runs in the garbage collector and does not join the worker.
+
+`VideoFrame.copyTo()` writes every byte on the JS thread before it returns, like Chrome. Conversions of 512K pixels or more are split over up to 4 scoped threads, for which it waits.
+
+`ImageDecoder` and the demuxers do their work on napi-rs' thread pool.
+
+## Encoders: what is not obvious
+
+- **Capabilities, not names**: `EncoderCapabilities::probe()` decides what is possible with the linked FFmpeg. A configuration that no encoder can honour is refused; nothing is ignored silently.
+- **Rates follow the timestamps** of the frames (`timeline.rs`), not `framerate`. x264 cannot do that itself, so `x264_rate.rs` sets the rate of every frame.
+- **Latency modes**: `realtime` has no lookahead, no B-frames and no periodic key frames. `quality` spends more time; only HEVC looks ahead and reorders.
+- **x265 has one frame thread.** More of them save about 10 % of the time on 4 cores, but make the first pictures of a clip 1 to 2 dB worse, and x265 can then wait for ever at the end of an encode.
+- **x264 with several threads is not deterministic** when it keeps a rate. Tests that compare bytes use pictures below 128 rows, or quantizers.
+- **Fallback**: an encoder that fails before its first packet is replaced by the next candidate, and its frames are encoded again (`session.rs`).
+- **Hardware**: frames live in system memory and are uploaded. `no-preference` uses hardware on macOS only. The paths for Linux and Windows are tested with substitutes, not with GPUs.
+
+## Decoders: what is not obvious
+
+- The first chunk after `configure()` or `flush()` has to be one that decoding can start from; `video_decoder/key_chunk.rs` looks into the bitstream like Chrome.
+- A chunk is one access unit. H.264 without announced reordering is held back as far as the level allows, unless `optimizeForLatency` is set.
+- Colours: a complete `colorSpace` in the config, else the stream, else BT.709 limited range.
+- VP8/VP9 alpha is a second stream (`alphaSideData`), decoded when its picture comes out.
+- Images: ported rules name the Chrome or library file that they follow. Frames are decoded on demand; at most 64 MiB of them are kept.
+
+## Containers: what is not obvious
+
+- Chunks go in with their timestamps in microseconds, in decode order. `decode_order.rs` makes up the decode times and refuses what the file cannot hold, before it changes anything.
+- Encoder delay of audio: files start at a negative time, as an edit list (MP4) or `CodecDelay` (Matroska).
+- States: muxer `configuring -> muxing -> finalized -> closed`, demuxer `unloaded -> ready -> demuxing -> ended -> closed`. `failed` is reached from any state in which FFmpeg is called, keeps the first error, and only `close()` leaves it.
+- Demuxers only accept their own container and never open URLs or other files (`container-security.spec.ts`).
 
 ## Logging
 
-Structured logging via Rust's `tracing` crate, configured through the `WEBCODECS_LOG` environment variable.
-
-### Environment Variable
-
-```bash
-# Format: WEBCODECS_LOG=<target>=<level>,<target>=<level>,...
-WEBCODECS_LOG=info                          # All targets at info
-WEBCODECS_LOG=ffmpeg=debug                  # FFmpeg logs at debug
-WEBCODECS_LOG=webcodecs=warn,ffmpeg=info    # Multiple targets
-WEBCODECS_LOG=trace                         # Everything at trace
-```
-
-### Log Targets
-
-| Target      | Description              | Example Locations                                              |
-| ----------- | ------------------------ | -------------------------------------------------------------- |
-| `ffmpeg`    | FFmpeg internal messages | Codec init, encode/decode operations                           |
-| `webcodecs` | WebCodecs API messages   | Codec errors (`video_encoder.rs:1714`, `audio_decoder.rs:660`) |
-
-### FFmpeg Log Level Mapping
-
-| FFmpeg Level | Tracing Level | Constant                  |
-| ------------ | ------------- | ------------------------- |
-| FATAL/ERROR  | `error`       | `log_level::ERROR` (16)   |
-| WARNING      | `warn`        | `log_level::WARNING` (24) |
-| INFO         | `info`        | `log_level::INFO` (32)    |
-| VERBOSE      | `debug`       | `log_level::VERBOSE` (40) |
-| DEBUG/TRACE  | `trace`       | `log_level::DEBUG` (48)   |
-
-### Implementation
-
-- **Callback**: `ffmpeg_log_callback()` in `src/lib.rs:29-95` intercepts FFmpeg logs
-- **Filter**: `Targets::from_str(&env_var)` parses `WEBCODECS_LOG` (lib.rs:118)
-- **Subscriber**: `tracing_subscriber::fmt::layer()` outputs formatted logs (lib.rs:121)
-
-Without `WEBCODECS_LOG` set, all logs are silently discarded.
-
-## FFmpeg Linking
-
-**Static linking only** (enforced in build.rs). Build will panic if static libs not found.
-
-Required static libraries:
-
-- `libavcodec.a`, `libavutil.a`, `libswscale.a`, `libswresample.a`
-- Codec libs: `libx264.a`, `libx265.a`, `libvpx.a`
-- AV1 libs (platform-specific):
-  - **Windows x64 MSVC:** `rav1e.lib` (encoder) + `dav1d.lib` (decoder)
-  - **Windows arm64 MSVC:** `aom.lib` (encoder) + `dav1d.lib` (decoder)
-  - **Other platforms:** `libaom.a` (encoder + decoder)
-- JPEG XL libs (all targets):
-  - `libjxl.a`, `libjxl_threads.a` - JPEG XL core and threading
-  - `libhwy.a` - Highway SIMD library
-  - `libbrotlienc.a`, `libbrotlidec.a`, `libbrotlicommon.a` - Brotli compression
-  - `liblcms2.a` - Little CMS 2 color management
-
-Detection order:
-
-1. `FFMPEG_DIR` environment variable
-2. Bundled in `ffmpeg-{target-triple}/` (or the older `ffmpeg/{platform}/`)
-3. Auto-download from GitHub Releases (all 9 targets, SHA-256 pinned in `build.rs`)
-4. pkg-config (Unix)
-5. Common paths (`/opt/homebrew`, `/usr/local`, etc.)
-
-## JPEG XL (libjxl) Build
-
-JPEG XL support requires libjxl v0.11.1 and its dependencies:
-
-| Library | Version | Purpose                          | Build System |
-| ------- | ------- | -------------------------------- | ------------ |
-| highway | 1.3.0   | SIMD library for vectorized ops  | CMake        |
-| brotli  | 1.1.1   | Compression (required by JXL)    | CMake        |
-| lcms2   | 2.16    | Little CMS 2 color management    | autotools    |
-| libjxl  | 0.11.1  | JPEG XL reference implementation | CMake        |
-
-**Build order matters:** highway → brotli → lcms2 → libjxl
-
-### Platform-Specific Build Details
-
-| Platform      | Method                                        | Notes                             |
-| ------------- | --------------------------------------------- | --------------------------------- |
-| macOS         | Pre-built static libs downloaded from release | Homebrew only provides .dylib     |
-| Windows x64   | vcpkg `libjxl:x64-windows-static`             | Built with MSVC                   |
-| Windows arm64 | vcpkg `libjxl:arm64-windows-static`           | Built with MSVC                   |
-| Linux (all)   | Built from source via `tools/build-ffmpeg`    | Uses zig cc for cross-compilation |
-
-### C++ Runtime Linking (Linux)
-
-libjxl and highway are C++ libraries, requiring careful C++ runtime handling:
-
-- **x64/arm64 glibc:** Links `libc++.a` and `libc++abi.a` statically
-- **arm64:** Also links `libclang_rt.builtins-aarch64.a` for LLVM outline atomics
-- **armv7/musl:** Falls back to `libstdc++` (GCC toolchain)
-
-The build system uses explicit full paths to static libraries to avoid dynamic linking conflicts with the NAPI-RS cross-compilation toolchain.
-
-## Implemented WebCodecs API
-
-### Video
-
-- **VideoFrame**: All pixel formats (I420, I420A, I422, I444, NV12, NV21, RGBA, RGBX, BGRA, BGRX)
-  - RGBA/RGBX/BGRA/BGRX formats default to sRGB colorSpace (BT.709 primaries, IEC 61966-2-1 transfer)
-  - Opaque RGBA16Float frames (`format === null`) via the module exports `createVideoFrameFromRGBA16Float`,
-    `copyVideoFrameRGBA16Float` (whole coded image, ignores visibleRect) and `registerVideoFrameCloseObserver`;
-    `allocationSize()` throws and `copyTo()` rejects with NotSupportedError, `encode()` fails with OperationError
-  - copyTo `rect` is validated against the output format; for YUV→RGB the read origin is aligned down to the
-    source chroma grid, as Chrome does
-- **EncodedVideoChunk**: Key/Delta types with copyTo()
-- **VideoEncoder**: Callback-based API, bitrateMode, latencyMode, scalabilityMode, keyFrame forcing, EventTarget
-- **VideoDecoder**: Full implementation with callback API, EventTarget interface
-- **VideoColorSpace**: Class with constructor and toJSON()
-- **DOMRectReadOnly**: For codedRect/visibleRect properties
-
-### Audio
-
-- **AudioData**: All sample formats (u8, s16, s32, f32, planar variants)
-- **EncodedAudioChunk**: Key/Delta types with copyTo()
-- **AudioEncoder**: Callback-based API, AAC/Opus/MP3/FLAC support, EventTarget interface
-- **AudioDecoder**: Full implementation with EventTarget interface
-
-### Image
-
-- **ImageDecoder**: JPEG, PNG, WebP, GIF, BMP, AVIF → VideoFrame
-  - Frame caching for efficient multi-frame access
-  - `frame_index` support for animated images (GIF/WebP)
-  - `frame_count` populated after first decode
-  - ReadableStream and Uint8Array data sources
-  - `closed` property (W3C spec compliant)
-- **ImageTrackList**: W3C spec compliant track list
-  - `ready` Promise property
-  - `item(index)` method for indexed access
-  - `selectedIndex` returns -1 when no track selected
-- **ImageTrack**: W3C spec compliant track with writable `selected` property
-
-### Hardware Acceleration
-
-**Detection API:**
-
-- `getHardwareAccelerators()` - List all known accelerators
-- `getAvailableHardwareAccelerators()` - List available on system
-- `getPreferredHardwareAccelerator()` - Platform-preferred
-- `isHardwareAcceleratorAvailable(name)` - Check specific
-
-**Hardware Encoding (Zero-Copy GPU Path):**
-
-- Automatic hardware encoder selection based on `hardwareAcceleration` config
-- Zero-copy GPU frame upload via `HwFrameContext` (when supported)
-- Automatic I420→NV12 conversion for hardware encoders
-- Platform-specific encoder options auto-applied based on `latencyMode`:
-  - **VideoToolbox (macOS):** `realtime` mode, `allow_sw` disabled
-  - **NVENC (NVIDIA):** Presets p1-p7, tune hq/ll, spatial-aq, rc-lookahead
-  - **VAAPI (Linux):** Quality 0-8 scale
-  - **QSV (Intel):** Presets veryfast-veryslow, look-ahead
-- Graceful fallback: GPU upload failure → CPU frames → software encoder
-
-### Supported Codecs
-
-- **Video**: H.264 (avc1), H.265 (hev1/hvc1 with Alpha support), VP8, VP9 (with Alpha support) (vp09, vp9), AV1 (av01, av1)
-- **Audio**: AAC (mp4a.40.2), Opus, MP3, FLAC, Vorbis, ALAC, PCM variants
-
-**Note:** Short form codec strings `vp9` and `av01`/`av1` are accepted for compatibility with browser implementations, though W3C WPT considers them ambiguous.
-
-## Key Files
-
-| File                             | Purpose                                      |
-| -------------------------------- | -------------------------------------------- |
-| `src/webcodecs/video_encoder.rs` | VideoEncoder with callback API               |
-| `src/webcodecs/video_decoder.rs` | VideoDecoder implementation                  |
-| `src/webcodecs/audio_encoder.rs` | AudioEncoder with callback API               |
-| `src/webcodecs/audio_decoder.rs` | AudioDecoder implementation                  |
-| `src/webcodecs/video_frame.rs`   | VideoFrame with constructor overloading      |
-| `src/webcodecs/audio_data.rs`    | AudioData with sync copyTo()                 |
-| `src/webcodecs/demuxer_base.rs`  | Shared demuxer implementation                |
-| `src/webcodecs/muxer_base.rs`    | Shared muxer implementation                  |
-| `src/webcodecs/mp4_demuxer.rs`   | Mp4Demuxer class                             |
-| `src/webcodecs/mp4_muxer.rs`     | Mp4Muxer class                               |
-| `src/webcodecs/webm_demuxer.rs`  | WebMDemuxer class                            |
-| `src/webcodecs/webm_muxer.rs`    | WebMMuxer class                              |
-| `src/webcodecs/mkv_demuxer.rs`   | MkvDemuxer class                             |
-| `src/webcodecs/mkv_muxer.rs`     | MkvMuxer class                               |
-| `src/webcodecs/error.rs`         | Native DOMException helpers                  |
-| `src/webcodecs/codec_string.rs`  | Codec string parser (avc1, vp09, av01, hev1) |
-| `src/codec/context.rs`           | FFmpeg encoder/decoder context wrapper       |
-| `src/codec/hwframes.rs`          | HwFrameContext for GPU frame pools           |
-| `src/codec/hwdevice.rs`          | HwDeviceContext for hardware devices         |
-| `src/lib.rs`                     | Module init, FFmpeg→tracing log redirect     |
-| `build.rs`                       | FFmpeg detection and static linking          |
-| `index.d.ts`                     | TypeScript type definitions (~1,100 lines)   |
-
-## Callback API Pattern (W3C Compliant)
-
-All encoders/decoders use W3C-compliant init dictionary constructors:
-
-```typescript
-// VideoEncoder - init dictionary with output and error callbacks
-const encoder = new VideoEncoder({
-  output: (chunk: EncodedVideoChunk, metadata?: EncodedVideoChunkMetadata) => {
-    // chunk is actual EncodedVideoChunk instance
-  },
-  error: (error: Error) => {
-    /* error callback */
-  },
-})
-
-// AudioEncoder - same pattern
-const audioEncoder = new AudioEncoder({
-  output: (chunk: EncodedAudioChunk, metadata?: EncodedAudioChunkMetadata) => {
-    // chunk is actual EncodedAudioChunk instance
-  },
-  error: (error: Error) => {
-    /* error callback */
-  },
-})
-
-// VideoDecoder
-const decoder = new VideoDecoder({
-  output: (frame: VideoFrame) => {
-    /* handle decoded frame */
-  },
-  error: (error: Error) => {
-    /* error callback */
-  },
-})
-
-// AudioDecoder
-const audioDecoder = new AudioDecoder({
-  output: (data: AudioData) => {
-    /* handle decoded audio */
-  },
-  error: (error: Error) => {
-    /* error callback */
-  },
-})
-```
-
-## AudioData Constructor (W3C Compliant)
-
-Data is INSIDE the init object per spec:
-
-```typescript
-const audioData = new AudioData({
-  data: new Uint8Array(samples), // data inside init
-  format: 'f32-planar',
-  sampleRate: 48000,
-  numberOfFrames: 1024,
-  numberOfChannels: 2,
-  timestamp: 0,
-})
-```
-
-## VideoFrame Constructors
-
-```typescript
-// From buffer data (VideoFrameBufferInit - format, codedWidth, codedHeight, timestamp required)
-const frame = new VideoFrame(data, {
-  format: 'I420',
-  codedWidth: 1920,
-  codedHeight: 1080,
-  timestamp: 0,
-})
-
-// From existing VideoFrame (clone with optional overrides)
-const cloned = new VideoFrame(sourceFrame, { timestamp: newTs })
-
-// From @napi-rs/canvas Canvas (timestamp required per W3C spec)
-import { createCanvas } from '@napi-rs/canvas'
-const canvas = createCanvas(1920, 1080)
-const ctx = canvas.getContext('2d')
-ctx.fillStyle = '#FF0000'
-ctx.fillRect(0, 0, 1920, 1080)
-const canvasFrame = new VideoFrame(canvas, { timestamp: 0 })
-// canvasFrame.format === 'RGBA', colorSpace defaults to sRGB
-```
-
-**Note:** `@napi-rs/canvas` is an optional peer dependency. Canvas pixel data is copied as RGBA format with sRGB color space.
-
-## ImageDecoder Usage
-
-```typescript
-// Decode static image (PNG, JPEG, BMP, JPEG XL)
-const decoder = new ImageDecoder({
-  data: imageBytes, // Uint8Array or ReadableStream
-  type: 'image/png', // or 'image/jxl' for JPEG XL
-})
-
-const result = await decoder.decode()
-const frame = result.image // VideoFrame
-console.log(frame.codedWidth, frame.codedHeight)
-frame.close()
-decoder.close()
-
-// Decode specific frame from animated GIF
-const gifDecoder = new ImageDecoder({
-  data: gifBytes,
-  type: 'image/gif',
-})
-
-// First decode populates frame_count
-await gifDecoder.decode({ frameIndex: 0 })
-const frameCount = gifDecoder.tracks.selectedTrack.frameCount
-
-// Access any frame by index (uses cache)
-const frame2 = await gifDecoder.decode({ frameIndex: 1 })
-frame2.image.close()
-
-// Reset clears cache (re-decode on next call)
-gifDecoder.reset()
-gifDecoder.close()
-```
-
-## Demuxer Usage
-
-Demuxers extract encoded video/audio chunks from container files (MP4, WebM, MKV).
-
-```typescript
-// Create demuxer with callbacks
-const demuxer = new Mp4Demuxer({
-  videoOutput: (chunk) => videoDecoder.decode(chunk),
-  audioOutput: (chunk) => audioDecoder.decode(chunk),
-  error: (err) => console.error(err),
-})
-
-// Load from file path or buffer
-await demuxer.load('./video.mp4')
-// or: await demuxer.loadBuffer(uint8Array)
-
-// Get decoder configs for VideoDecoder/AudioDecoder
-const videoConfig = demuxer.videoDecoderConfig
-const audioConfig = demuxer.audioDecoderConfig
-
-videoDecoder.configure(videoConfig)
-audioDecoder.configure(audioConfig)
-
-// Get track info
-console.log(demuxer.tracks) // Array of DemuxerTrackInfo
-console.log(demuxer.duration) // Duration in microseconds
-
-// Start demuxing (async, calls callbacks)
-demuxer.demux() // Demux all packets
-demuxer.demux(100) // Demux up to 100 packets
-
-// Seek to timestamp (microseconds)
-demuxer.seek(5_000_000) // Seek to 5 seconds
-
-demuxer.close()
-```
-
-### Demuxer State Machine
-
-```
-unloaded -> ready -> demuxing -> ended
-               |                   |
-               +---> closed <------+
-```
-
-| State    | Description                |
-| -------- | -------------------------- |
-| unloaded | Initial state, call load() |
-| ready    | Loaded, can demux or seek  |
-| demuxing | Currently demuxing packets |
-| ended    | All packets read           |
-| closed   | Resources released         |
-
-## Muxer Usage
-
-Muxers combine encoded video/audio chunks into container files (MP4, WebM, MKV).
-
-```typescript
-// Create muxer with options
-const muxer = new Mp4Muxer({ fastStart: true })
-
-// Add video track
-muxer.addVideoTrack({
-  codec: 'avc1.42001E',
-  width: 1920,
-  height: 1080,
-  description: metadata.decoderConfig?.description,
-})
-
-// Add audio track
-muxer.addAudioTrack({
-  codec: 'mp4a.40.2',
-  sampleRate: 48000,
-  numberOfChannels: 2,
-  description: audioMetadata.decoderConfig?.description,
-})
-
-// Add chunks as they're encoded
-encoder.configure({
-  output: (chunk, metadata) => muxer.addVideoChunk(chunk, metadata),
-})
-
-// Finalize and get output
-await muxer.flush()
-const mp4Data = muxer.finalize() // Uint8Array
-
-fs.writeFileSync('output.mp4', mp4Data)
-muxer.close()
-```
-
-### Streaming Muxer Mode
-
-```typescript
-const muxer = new Mp4Muxer({
-  fragmented: true, // Required for MP4 streaming
-  streaming: { bufferCapacity: 256 * 1024 },
-})
-
-muxer.addVideoTrack({ ... })
-
-// Add chunks as they arrive
-muxer.addVideoChunk(chunk, metadata)
-
-// Read available data incrementally
-while (!muxer.isFinished) {
-  const data = muxer.read()
-  if (data) {
-    stream.write(data)
-  }
-}
-```
-
-### Muxer State Machine
-
-```
-configuring -> muxing -> finalized -> closed
-                 |                      |
-                 +----> closed <--------+
-```
-
-| State       | Description                |
-| ----------- | -------------------------- |
-| configuring | Adding tracks              |
-| muxing      | Writing chunks             |
-| finalized   | Finalized, get output data |
-| closed      | Resources released         |
-
-### Container/Codec Matrix
-
-| Container | Video Codecs                | Audio Codecs                 |
-| --------- | --------------------------- | ---------------------------- |
-| MP4       | H.264, H.265, AV1           | AAC, Opus, MP3, FLAC         |
-| WebM      | VP8, VP9, AV1               | Opus, Vorbis                 |
-| MKV       | H.264, H.265, VP8, VP9, AV1 | AAC, Opus, Vorbis, FLAC, MP3 |
-
-### Muxer Options
-
-| Container | Option     | Description                                     |
-| --------- | ---------- | ----------------------------------------------- |
-| MP4       | fastStart  | Move moov atom to beginning (not for streaming) |
-| MP4       | fragmented | Use fragmented MP4 for streaming                |
-| MP4       | streaming  | Enable streaming output mode                    |
-| WebM      | live       | Enable live streaming mode                      |
-| WebM      | streaming  | Enable streaming output mode                    |
-| MKV       | live       | Enable live streaming mode                      |
-| MKV       | streaming  | Enable streaming output mode                    |
-
-## Test Structure
-
-- **34 test files** (~15,000+ lines)
-- **864 tests** all passing (14 skipped)
-- Test helpers in `__test__/helpers/` for frame/audio generation
-- Integration tests for roundtrip, lifecycle, multi-codec, performance
-- W3C WPT tests in `__test__/wpt/` for spec compliance verification
-- Test fixtures in `__test__/fixtures/` for ImageDecoder and WPT (video/audio samples)
-
-## Encoder/Decoder Threading Architecture
-
-All encoders and decoders run FFmpeg on a worker thread of their own. The four classes share one implementation, `src/webcodecs/codec_core.rs`: the queue of control messages, the worker, `flush()`, `reset()` and `close()`. Each class adds its checks and a `CodecWork`, which is what it does on the worker.
-
-| File                 | Purpose                                                                                     |
-| -------------------- | ------------------------------------------------------------------------------------------- |
-| `codec_core.rs`      | `Codec` (JS side), `Worker` (thread) and the `CodecWork` trait of the classes               |
-| `codec_object.rs`    | State as JS sees it, the output and error callbacks, and what keeps the codec alive         |
-| `codec_epoch.rs`     | Generation counter that cancels old work, and the ordered queue of outputs and errors to JS |
-| `event_target.rs`    | Listeners, the queue size and the dequeue event                                             |
-| `output_delivery.rs` | Counts outputs on their way to JS for `flush()`; ends the workers when the env ends         |
-| `flush_tracker.rs`   | Pending flushes                                                                             |
-
-```
-JS thread: Codec                              Worker thread: Worker<W>
-  configure / encode / decode / flush
-    -> microtask -> channel ----------------->  CodecWork (owns the FFmpeg state)
-  output, error  <- ThreadsafeFunction <-----   outputs and errors, in order
-```
-
-### Rules
-
-- **The FFmpeg state belongs to the worker**, not to the shared state, so the JS thread never waits for FFmpeg to read `state` or the queue size.
-- **`state` belongs to the JS thread.** `configure()` sets it to `configured` also for a config that turns out to be unsupported. An error closes the codec right before its callback runs, not when the worker finds it.
-- **Every `configure()` goes through the queue**, so the outputs of earlier work come first, then the error of an unsupported config.
-- **`reset()` and `close()` advance the epoch.** A worker, output or error of an older generation is dropped, including the NotSupportedError of a `configure()`. A dequeue event that is already scheduled still runs.
-- **`reset()` detaches the worker** and the next `configure()` starts a new one. **`close()` joins it**, so that its FFmpeg state is gone when it returns; that takes at most the FFmpeg call in progress.
-- **The queue size does not change during a dequeue event**, whatever the worker does meanwhile.
-
-### Garbage collection
-
-- The callbacks are weak refs, kept alive by a WeakMap entry of the codec (`AnchorStore`), so a callback that refers to its codec does not keep it alive. `close()` and errors release them.
-- While the worker has commands or a flush waits, the ref to the codec is strong: outputs still arrive when JS drops the codec right after `encode()`.
-- `Drop` runs in the garbage collector on the JS thread, so it **does not join** the worker: freeing an encoder can take a while. The worker sees its channel close and ends on its own. This is safe because it owns the FFmpeg state, shares the rest by `Arc`, and a ThreadsafeFunction refuses calls once its env is gone.
-- When the env ends (the process ends or a Worker is terminated), a cleanup hook stops all its workers, also those of codecs that are gone, and waits for them. FFmpeg must not run while `exit()` destroys the C++ globals of the codec libraries. `process.exit()` in the main thread runs no cleanup hooks.
-
-### VideoFrame.copyTo
-
-Like Chrome, copyTo writes every byte on the JS thread before it returns; the Promise it returns is already settled. JS can detach, transfer or shrink the destination from an options getter or right after the call, so the destination is looked up only after the options getters have run and is never written once JS runs again. Views on resizable or growable buffers reject with TypeError. These flags are read with the engine's own getters, captured at module load, so page code that runs later cannot change them; code that patches those getters (or `Object.getOwnPropertyDescriptor`) before the module loads can, but memory safety does not depend on them. RGB conversions of 512K pixels or more are split into up to 4 row bands on scoped threads; the JS thread waits for all of them.
-
-### Pending TODOs
-
-```
-src/codec/context.rs:339,362  # Set extradata if provided (non-critical)
-```
-
-## Known Issues
-
-### AV1 libaom Issues
-
-**Location:** Native code in libaom library
-**Symptom:** Occasional segmentation fault during AV1 encoder/decoder cleanup (CVE-2025-8879)
-**Status:** Resolved. The upstream fix (`820b499`, "rtc: Restrict usage of src_sad_blk_64x64 to single spatial layer") ships in libaom v3.13.0, and the vendored libaom is v3.13.1. The drain-before-drop workaround has been removed; Windows x64 MSVC still uses rav1e (encoder) + dav1d (decoder).
-
-## Known Limitations
-
-1. **Temporal SVC** - All modes with >= 2 temporal layers (L1Tx, L2Tx, L3Tx, SxTx) populate `metadata.svc.temporalLayerId`; W3C spec does not define `spatialLayerId`
-2. **Duration type** - Using i64 instead of u64 due to NAPI-RS constraints
-3. **ImageDecoder GIF animation** - FFmpeg may return only first frame; for full animation use VideoDecoder with GIF codec
-4. **AV1 per-frame quantizer** - Per-frame QP control (`av1: { quantizer }` in encode options) has no effect with FFmpeg's libaom wrapper. FFmpeg only sets qmin/qmax during encoder initialization, unlike libvpx which supports dynamic qmax updates. VP9 per-frame quantizer works correctly. See [Chromium CL 7204065](https://chromium-review.googlesource.com/c/chromium/src/+/7204065) for context.
-5. **HEVC alpha encoding** - Requires software encoder (libx265). Hardware HEVC encoders (VideoToolbox, NVENC, VAAPI, QSV) do not support alpha channel. Set `hardwareAcceleration: 'prefer-software'` when using `alpha: 'keep'` with HEVC.
-6. **HEVC alpha pixel formats** - Only YUVA420P (8-bit) and YUVA420P10 (10-bit) are supported. YUVA422P and YUVA444P are not supported by x265.
-
-## NAPI-RS Limitations
-
-These are fundamental limitations that cannot be resolved without upstream NAPI-RS changes:
-
-| Limitation                  | Impact                                    | Workaround                            |
-| --------------------------- | ----------------------------------------- | ------------------------------------- |
-| **Duration as i64 not u64** | Microsecond timestamps use signed integer | No practical impact for typical usage |
-
-## Configuration Options
-
-### VideoEncoderConfig
-
-```typescript
-{
-  codec: string,           // "avc1.42001E", "vp09.00.10.08", "av01.0.04M.08"
-  width: number,
-  height: number,
-  bitrate?: number,
-  framerate?: number,
-  bitrateMode?: "constant" | "variable" | "quantizer",
-  latencyMode?: "quality" | "realtime",
-  scalabilityMode?: "L1T1" | "L1T2" | "L1T3",
-  hardwareAcceleration?: "no-preference" | "prefer-hardware" | "prefer-software",
-  alpha?: "keep" | "discard",  // VP9 and HEVC only. HEVC alpha requires prefer-software.
-}
-```
-
-### AudioEncoderConfig
-
-```typescript
-{
-  codec: string,           // "opus", "mp4a.40.2", "mp3", "flac"
-  sampleRate: number,      // REQUIRED
-  numberOfChannels: number, // REQUIRED
-  bitrate?: number,
-}
-```
-
-## Platform Support
-
-**9 build targets** with full CI coverage:
-
-| Target                        | OS      | AV1 Encoder | AV1 Decoder | JPEG XL |
-| ----------------------------- | ------- | ----------- | ----------- | ------- |
-| x86_64-apple-darwin           | macOS   | libaom      | libaom      | ✅      |
-| aarch64-apple-darwin          | macOS   | libaom      | libaom      | ✅      |
-| x86_64-pc-windows-msvc        | Windows | rav1e       | dav1d       | ✅      |
-| aarch64-pc-windows-msvc       | Windows | libaom      | dav1d       | ✅      |
-| x86_64-unknown-linux-gnu      | Linux   | libaom      | libaom      | ✅      |
-| aarch64-unknown-linux-gnu     | Linux   | libaom      | libaom      | ✅      |
-| x86_64-unknown-linux-musl     | Linux   | libaom      | libaom      | ✅      |
-| aarch64-unknown-linux-musl    | Linux   | libaom      | libaom      | ✅      |
-| armv7-unknown-linux-gnueabihf | Linux   | libaom      | libaom      | ✅      |
-
-**Note:** Windows x64 MSVC uses rav1e + dav1d due to libaom crash issues (CVE-2025-8879).
-
-## Spec Compliance Notes
-
-| Feature                      | Spec                    | Implementation                |
-| ---------------------------- | ----------------------- | ----------------------------- |
-| VideoFrame.copyTo()          | Promise<PlaneLayout[]>  | ✅ Async                      |
-| AudioData.copyTo()           | void (sync)             | ✅ Sync                       |
-| AudioData.allocationSize()   | options required        | ✅ Required                   |
-| Encoder callbacks            | (chunk, metadata?)      | ✅ Spread args                |
-| AudioData constructor        | data in init            | ✅ Inside init                |
-| Enum casing                  | lowercase               | ✅ "key", "unconfigured"      |
-| VideoColorSpace.toJSON()     | toJSON() method         | ✅ Correct capitalization     |
-| DOMRectReadOnly.toJSON()     | toJSON() method         | ✅ Correct capitalization     |
-| VideoFrame.codedRect         | null on closed          | ✅ Detached metadata          |
-| VideoFrame.visibleRect       | null on closed          | ✅ Detached metadata          |
-| VideoFrame visibleRect param | cropping support        | ✅ Full W3C compliance        |
-| VideoFrame.copyTo rect       | subregion copy          | ✅ Full W3C compliance        |
-| VideoFrame.copyTo format     | format conversion       | ✅ YUV→RGB, RGB→RGB supported |
-| VideoFrame layout overflow   | TypeError on overflow   | ✅ Checked arithmetic (u64)   |
-| VideoFrame rect validation   | source format alignment | ✅ Output format (Chrome)     |
-| ImageDecoder.closed          | readonly boolean        | ✅ Implemented                |
-| ImageTrackList.ready         | Promise                 | ✅ Implemented                |
-| ImageTrackList.item()        | indexed access          | ✅ Implemented                |
-| ImageTrackList.selectedIndex | returns -1 if none      | ✅ Implemented                |
-| ImageTrack.selected          | writable property       | ✅ Getter/setter              |
-| SvcOutputMetadata            | temporalLayerId only    | ✅ All multi-temporal modes   |
-| DOMException errors          | instanceof DOMException | ✅ Native DOMException        |
-| VideoEncoder.encode options  | keyFrame forcing        | ✅ Forces I-frame             |
-| Opaque frame copyTo()        | NotSupportedError       | ✅ Also with explicit format  |
-| Opaque frame encode()        | EncodingError           | ✅ OperationError (Chrome)    |
-| EventTarget interface        | addEventListener, etc   | ✅ All codecs                 |
-| RGBA colorSpace default      | sRGB for RGB formats    | ✅ BT.709/sRGB                |
-| VP9 short form codec         | "vp9" accepted          | ✅ For compatibility          |
-| AV1 short form codec         | "av01"/"av1" accepted   | ✅ For compatibility          |
+`WEBCODECS_LOG=<target>=<level>,...` or a level, with the targets `ffmpeg` and `webcodecs`, set up in `src/lib.rs`. FFmpeg's messages go through `ffmpeg_log_callback()`.
+
+## Known limitations
+
+1. Temporal layers for H.264 and AV1, quantizer mode for AV1, and rate changes without a key frame for VP9 and AV1 need the patched archives. Spatial layers are refused.
+2. Windows x64 encodes AV1 with rav1e: 13 frames of delay, no layers, no quantizers.
+3. HEVC alpha is software only (x265), 4:2:0 with 8 or 10 bits.
+4. HEVC screen content coding is refused.
+5. H.264 pictures that are lost to damage are only logged; HEVC ones are an error in software decoding.
+6. `AudioEncoder` converts input that differs from its config; the specification makes it an error.
+7. Nothing can be transferred or cloned to another thread with `postMessage()`.
