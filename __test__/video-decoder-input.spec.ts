@@ -9,7 +9,7 @@ import type { ExecutionContext } from 'ava'
 import { EncodedVideoChunk, VideoDecoder, WebMDemuxer, WebMMuxer } from '../index.js'
 import type { VideoDecoderConfig } from '../index.js'
 import { h264Stream } from './helpers/h264-stream.js'
-import { chunkData, collectingDecoder, copyChunk, encodeVideo, videoCodecs } from './helpers/video-chunks.js'
+import { chunkData, collectingDecoder, copyChunk, encodeVideo, planeAverages, videoCodecs } from './helpers/video-chunks.js'
 
 const annexb = {
   h264: { ...videoCodecs.h264, avc: { format: 'annexb' } },
@@ -107,6 +107,44 @@ for (const name of ['h264', 'hevc'] as const) {
     t.deepEqual(errors, [])
     t.is(frames.length, 3)
     close()
+  })
+
+  test(`${name}: a chunk whose size makes its start code look like a length is not misread`, async (t) => {
+    // 00 00 01 and the first byte of a NAL unit are also a length of 256 to 511, here that of the rest
+    // of the chunk. ffmpeg cuts raw streams into chunks that start with 3 bytes.
+    const lookAlike = (nals: Buffer[]) => {
+      const units = nals.flatMap((nal) => [Buffer.from([0, 0, 1]), nal])
+      const size = 4 + 0x100 + nals[0][0]
+      const filler = Buffer.alloc(size - Buffer.concat(units).length - 3, 0xff)
+      filler.set(name === 'h264' ? [12] : [38 << 1, 1])
+      filler[filler.length - 1] = 0x80
+      const data = Buffer.concat([...units, Buffer.from([0, 0, 1]), filler])
+      t.is(data.readUInt32BE() + 4, data.length)
+      return data
+    }
+    const { config, chunks } = await encodeVideo(annexb[name], 4)
+    const { config: described } = await encodeVideo(videoCodecs[name], 1)
+    const sets: number[] = Object.values(parameterSets[name])
+    const isSei = (nal: Uint8Array) => (name === 'h264' ? [6] : [39, 40]).includes(nalType[name](nal))
+    for (const [label, decoderConfig, isNeeded] of [
+      ['without a description', config, () => true],
+      ['with a description', described, (nal: Uint8Array) => !sets.includes(nalType[name](nal))],
+    ] as const) {
+      const { decoder, frames, errors, timestamps, close } = collectingDecoder()
+      decoder.configure(decoderConfig)
+      for (const chunk of chunks) {
+        const nals = splitAnnexb(chunkData(chunk)).filter((nal) => isNeeded(nal) && !isSei(nal))
+        decoder.decode(copyChunk(chunk, { data: lookAlike(nals) }))
+      }
+      await decoder.flush()
+      t.deepEqual(errors, [], label)
+      t.deepEqual(timestamps(), [0, 1000, 2000, 3000], label)
+      for (const [n, frame] of frames.entries()) {
+        const [luma] = await planeAverages(frame)
+        t.true(Math.abs(luma - (32 + n * 8)) < 4, `${label}: ${luma} in picture ${n}`)
+      }
+      close()
+    }
   })
 }
 

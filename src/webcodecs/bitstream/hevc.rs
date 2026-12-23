@@ -215,7 +215,7 @@ fn hvcc_from_annexb(data: &[u8], complete: bool) -> Option<Vec<u8>> {
 }
 
 /// A NAL unit with a slice segment (ITU-T H.265, table 7-1).
-fn is_slice(nal: &[u8]) -> bool {
+pub(super) fn is_slice(nal: &[u8]) -> bool {
   nal_type(nal) < NAL_VPS
 }
 

@@ -383,6 +383,11 @@ pub(super) fn push_units(record: &mut Vec<u8>, units: &[&[u8]]) -> Option<()> {
   Some(())
 }
 
+/// A slice, or the part of it that has its header.
+pub(super) fn is_slice(nal: &[u8]) -> bool {
+  matches!(nal_type(nal), NAL_NON_IDR | NAL_PARTITION_A | NAL_IDR)
+}
+
 /// The first picture is an IDR picture or a recovery point that holds from this picture on. Like
 /// Chrome this does not take intra slices for a key frame: the pictures after it may refer to some
 /// before it.
