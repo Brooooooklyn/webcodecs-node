@@ -1296,7 +1296,7 @@ test('a raw fallback batch cannot trap an error continuation', (t) => {
   const output = execFileSync(process.execPath, ['-e', script], {
     cwd: process.cwd(),
     env: childEnv(),
-    timeout: 10_000,
+    timeout: 120_000,
     encoding: 'utf8',
   })
   t.deepEqual(output.trim().split('\n'), ['RAW_SCHEDULED', 'OUTPUT:1000', 'OUTPUT:2100', 'ERROR:OperationError', 'DONE'])

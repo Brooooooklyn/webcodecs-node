@@ -11,9 +11,12 @@ import test from 'ava'
 
 const execFileAsync = promisify(execFile)
 
-/** Runs Node with an addon that does not log to stdout. Resolves with the JSON it prints. */
+// The child's stdout carries the test result, so it must not inherit WEBCODECS_LOG
+const env = { ...process.env }
+delete env.WEBCODECS_LOG
+
+/** Runs Node and resolves with the JSON it prints. */
 async function runNode(...args: string[]): Promise<unknown> {
-  const env = { ...process.env, WEBCODECS_LOG: '' }
   const { stdout } = await execFileAsync(process.execPath, args, { env, timeout: 120_000 })
   return JSON.parse(stdout)
 }
