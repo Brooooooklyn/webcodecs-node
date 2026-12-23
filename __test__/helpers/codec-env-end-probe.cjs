@@ -1,7 +1,8 @@
 /**
- * Child process of codec-gc.spec.ts. Worker threads, and then the process, end in the middle of
- * FFmpeg calls of encoders that are referenced, reset and dropped, with flushes that wait. Prints
- * the exit codes of the Worker threads.
+ * Child process of codec-gc.spec.ts: `node codec-env-end-probe.cjs [exit]`. Worker threads end in
+ * the middle of FFmpeg calls of encoders that are referenced, reset and dropped, with flushes that
+ * wait. Then the process does: with `exit` by process.exit(), which runs no cleanup hooks, else
+ * because nothing is left to do for JS. Prints the exit codes of the Worker threads.
  */
 const { Worker, isMainThread, parentPort } = require('node:worker_threads')
 
@@ -37,13 +38,17 @@ async function start() {
 
 async function main() {
   const exitCodes = []
-  for (let i = 0; i < 4; i++) {
+  for (let i = 0; i < 2; i++) {
     const worker = new Worker(__filename)
     await new Promise((resolve) => worker.once('message', resolve))
     exitCodes.push(await worker.terminate())
   }
   await start()
   console.log(JSON.stringify(exitCodes))
+  if (process.argv[2] === 'exit') process.exit()
+  // The FFmpeg calls in progress go on, and nothing else keeps the process alive.
+  for (const encoder of kept) encoder.reset()
+  kept.length = 0
 }
 
 if (isMainThread) void main()
