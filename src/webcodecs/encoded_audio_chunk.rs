@@ -62,7 +62,7 @@ impl FromDictionary<'_> for EncodedAudioChunkInit {
     let timestamp = init.require("timestamp", enforced_long_long)?;
     let transfer = init.get("transfer", TransferList::convert)?;
     let chunk_type = init.require("type", enumeration)?;
-    let data = Either::A(data.copy()?);
+    let data = Either::A(data.copy_chunk()?);
     if let Some(transfer) = transfer {
       transfer.detach(&init.env())?;
     }

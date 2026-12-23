@@ -769,7 +769,7 @@ thread_local! {
 }
 
 /// Create this env's anchor store. Called from the module load hook
-/// (`video_frame::on_module_load`; napi-rs keeps one such hook per crate),
+/// (`module_load::on_module_load`; napi-rs keeps one such hook per crate),
 /// before any user code can call into the module.
 ///
 /// Never fails, so it cannot stop the other load-time work: without a store,

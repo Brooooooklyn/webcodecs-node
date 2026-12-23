@@ -41,31 +41,40 @@ pub fn annexb_nals(data: &[u8]) -> Vec<&[u8]> {
   nals.filter(|nal| !nal.is_empty()).collect()
 }
 
-/// The NAL units of a length-prefixed access unit, or `None` when the lengths do not add up to
-/// exactly `data`.
-pub fn length_prefixed_nals(data: &[u8], length_size: u8) -> Option<Vec<&[u8]>> {
-  let length_size = usize::from(length_size);
+/// The NAL unit behind a length of `length_size` bytes, and the rest of `data`.
+fn split_length_prefixed(data: &[u8], length_size: usize) -> Option<(&[u8], &[u8])> {
+  let (length, tail) = data.split_at_checked(length_size)?;
+  let length = length
+    .iter()
+    .fold(0usize, |length, byte| length << 8 | usize::from(*byte));
+  tail.split_at_checked(length)
+}
+
+/// The NAL units behind lengths up to the first length that is wrong, and what is left from there.
+fn leading_nals(data: &[u8], length_size: u8) -> (Vec<&[u8]>, &[u8]) {
   let mut nals = Vec::new();
   let mut rest = data;
-  while !rest.is_empty() {
-    let (length, tail) = rest.split_at_checked(length_size)?;
-    let length = length
-      .iter()
-      .fold(0usize, |length, byte| length << 8 | usize::from(*byte));
-    let (nal, tail) = tail.split_at_checked(length)?;
+  while let Some((nal, tail)) = split_length_prefixed(rest, length_size.into()) {
     if !nal.is_empty() {
       nals.push(nal);
     }
     rest = tail;
   }
-  (!nals.is_empty()).then_some(nals)
+  (nals, rest)
 }
 
-/// The NAL units of a chunk that has the `framing`.
+/// The NAL units of a length-prefixed access unit, or `None` when the lengths do not add up to
+/// exactly `data`.
+pub fn length_prefixed_nals(data: &[u8], length_size: u8) -> Option<Vec<&[u8]>> {
+  let (nals, rest) = leading_nals(data, length_size);
+  (rest.is_empty() && !nals.is_empty()).then_some(nals)
+}
+
+/// The NAL units of a chunk that has the `framing`. Those before damage to the framing count.
 pub fn nals(data: &[u8], framing: NalFraming) -> Vec<&[u8]> {
   match framing {
     NalFraming::AnnexB => annexb_nals(data),
-    NalFraming::LengthPrefixed(size) => length_prefixed_nals(data, size).unwrap_or_default(),
+    NalFraming::LengthPrefixed(size) => leading_nals(data, size).0,
   }
 }
 
@@ -117,20 +126,6 @@ pub fn to_framing(data: &[u8], framing: NalFraming) -> Cow<'_, [u8]> {
   rewritten.map_or(Cow::Borrowed(data), Cow::Owned)
 }
 
-/// Whether a chunk has a NAL unit a decoder looks at. One whose header starts with a 1 is damaged,
-/// and skipped (forbidden_zero_bit in H.264 7.4.1 and H.265 7.4.2.2). Lengths that do not add up
-/// are left to the decoder, which reports them.
-pub fn has_valid_nal(data: &[u8], framing: NalFraming) -> bool {
-  match framing {
-    NalFraming::AnnexB => data
-      .windows(4)
-      .any(|bytes| bytes[..3] == [0, 0, 1] && bytes[3] & 0x80 == 0),
-    NalFraming::LengthPrefixed(size) => {
-      length_prefixed_nals(data, size).is_none_or(|nals| nals.iter().any(|nal| nal[0] & 0x80 == 0))
-    }
-  }
-}
-
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -150,6 +145,11 @@ mod tests {
       ]
     );
     assert_eq!(length_prefixed_nals(&prefixed, 4).unwrap(), nals);
+    // Damage after the second one
+    let damaged = [&prefixed[..14], &[0, 0, 0, 9, 1]].concat();
+    assert_eq!(length_prefixed_nals(&damaged, 4), None);
+    let framing = NalFraming::LengthPrefixed(4);
+    assert_eq!(super::nals(&damaged, framing), nals[..2]);
     assert_eq!(annexb_nals(&to_annexb(&nals)), nals);
     assert!(annexb_nals(&[]).is_empty());
     assert!(annexb_nals(&[0, 0, 1]).is_empty());
@@ -199,19 +199,5 @@ mod tests {
     let mut long = vec![0, 0, 1];
     long.resize(3 + 256, 0x41);
     assert_eq!(framed(&long, NalFraming::LengthPrefixed(1)), long);
-  }
-
-  #[test]
-  fn damaged_nal_units_are_no_nal_units() {
-    let annexb = |data: &[u8]| has_valid_nal(data, NalFraming::AnnexB);
-    assert!(annexb(&[0, 0, 0, 1, 0x26, 1]));
-    assert!(annexb(&[0, 0, 1, 0xa6, 1, 0, 0, 1, 0x26, 1]));
-    assert!(!annexb(&[0, 0, 1, 0xa6, 1]));
-    assert!(!annexb(&[0, 0, 1]));
-    assert!(!annexb(&[]));
-    let prefixed = |data: &[u8]| has_valid_nal(data, NalFraming::LengthPrefixed(4));
-    assert!(prefixed(&[0, 0, 0, 2, 0x26, 1]));
-    assert!(!prefixed(&[0, 0, 0, 2, 0xa6, 1]));
-    assert!(prefixed(&[0, 0, 0, 9, 0xa6, 1]), "the decoder reports it");
   }
 }

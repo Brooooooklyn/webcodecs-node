@@ -1,0 +1,247 @@
+/**
+ * Chunks that are not what a VideoDecoder needs: each gives an error, not a flush() that resolves
+ * without frames, and none hangs the decoder or makes it grow.
+ */
+
+import test from 'ava'
+import type { ExecutionContext } from 'ava'
+
+import { EncodedVideoChunk, VideoDecoder, WebMDemuxer, WebMMuxer } from '../index.js'
+import type { VideoDecoderConfig } from '../index.js'
+import { h264Stream } from './helpers/h264-stream.js'
+import { chunkData, collectingDecoder, copyChunk, encodeVideo, videoCodecs } from './helpers/video-chunks.js'
+
+const annexb = {
+  h264: { ...videoCodecs.h264, avc: { format: 'annexb' } },
+  hevc: { ...videoCodecs.hevc, hevc: { format: 'annexb' } },
+} as const
+
+/** NAL units with start codes of 3 or 4 bytes */
+function splitAnnexb(data: Uint8Array): Buffer[] {
+  const hex = Buffer.from(data).toString('latin1')
+  // oxlint-disable-next-line no-control-regex
+  return hex.split(/\0?\0\0\x01/).slice(1).map((nal) => Buffer.from(nal, 'latin1'))
+}
+
+const joinAnnexb = (nals: Uint8Array[]) => Buffer.concat(nals.flatMap((nal) => [Buffer.from([0, 0, 0, 1]), nal]))
+
+function joinPrefixed(nals: Uint8Array[]): Buffer {
+  const length = (nal: Uint8Array) => Buffer.from(Uint32Array.of(nal.length).buffer).swap32()
+  return Buffer.concat(nals.flatMap((nal) => [length(nal), nal]))
+}
+
+const nalType = {
+  h264: (nal: Uint8Array) => nal[0] & 0x1f,
+  hevc: (nal: Uint8Array) => (nal[0] >> 1) & 0x3f,
+}
+
+const parameterSets = { h264: { SPS: 7, PPS: 8 }, hevc: { VPS: 32, SPS: 33, PPS: 34 } }
+
+/** The decoder has to end with this error, and flush() must not resolve. */
+async function assertFails(
+  t: ExecutionContext,
+  config: VideoDecoderConfig,
+  chunks: EncodedVideoChunk[],
+  expected: { name: string; message: RegExp },
+) {
+  const { decoder, errors, close } = collectingDecoder()
+  decoder.configure(config)
+  for (const chunk of chunks) decoder.decode(chunk)
+  await t.throwsAsync(decoder.flush())
+  t.is(errors.length, 1)
+  t.is(errors[0].name, expected.name)
+  t.regex(errors[0].message, expected.message)
+  t.is(decoder.state, 'closed')
+  close()
+}
+
+// ============================================================================
+// Parameter sets
+// ============================================================================
+
+for (const name of ['h264', 'hevc'] as const) {
+  test(`${name}: a key chunk without its parameter sets needs a description`, async (t) => {
+    const { config, chunks } = await encodeVideo(annexb[name], 3)
+    const nals = splitAnnexb(chunkData(chunks[0]))
+    const { decoder, frames, errors, close } = collectingDecoder()
+    decoder.configure(config)
+
+    const missing = { name: 'DataError', message: /parameter sets.*missing.*description field/ }
+    const sets = Object.values(parameterSets[name])
+    const [...pictures] = nals.filter((nal) => !sets.includes(nalType[name](nal)))
+    for (const join of [joinAnnexb, joinPrefixed]) {
+      t.throws(() => decoder.decode(copyChunk(chunks[0], { data: join(pictures) })), missing)
+    }
+    for (const type of sets) {
+      const data = joinAnnexb(nals.filter((nal) => nalType[name](nal) !== type))
+      t.throws(() => decoder.decode(copyChunk(chunks[0], { data })), missing, `without type ${type}`)
+    }
+    // Nor is a chunk with nothing else a key frame.
+    const data = joinAnnexb(nals.filter((nal) => sets.includes(nalType[name](nal))))
+    t.throws(() => decoder.decode(copyChunk(chunks[0], { data })), {
+      name: 'DataError',
+      message: /key frame is required.*description field/,
+    })
+
+    // Once they are known they stay so, until the next configure().
+    for (const chunk of chunks) decoder.decode(chunk)
+    await decoder.flush()
+    const again = copyChunk(chunks[0], { data: joinAnnexb(pictures) })
+    decoder.decode(again)
+    await decoder.flush()
+    t.is(frames.length, 4)
+    decoder.configure(config)
+    t.throws(() => decoder.decode(again), missing)
+    t.deepEqual(errors, [])
+    close()
+  })
+
+  test(`${name}: length-prefixed chunks with parameter sets need no description`, async (t) => {
+    const { config, chunks } = await encodeVideo(annexb[name], 3)
+    const { decoder, frames, errors, close } = collectingDecoder()
+    decoder.configure(config)
+    for (const chunk of chunks) {
+      decoder.decode(copyChunk(chunk, { data: joinPrefixed(splitAnnexb(chunkData(chunk))) }))
+    }
+    await decoder.flush()
+    t.deepEqual(errors, [])
+    t.is(frames.length, 3)
+    close()
+  })
+}
+
+/** The bits of a NAL unit behind its two header bytes, without the stop bit */
+function payloadBits(nal: Uint8Array): string {
+  const payload = Buffer.from(Buffer.from(nal.subarray(2)).toString('hex').replaceAll(/(?<=^(?:..)*0000)03/g, ''), 'hex')
+  const bits = Array.from(payload, (byte) => byte.toString(2).padStart(8, '0')).join('')
+  return bits.slice(0, bits.lastIndexOf('1'))
+}
+
+/** A NAL unit whose payload needs no emulation prevention */
+function nalOf(header: Uint8Array, bits: string): Buffer {
+  const padded = bits + '1' + '0'.repeat(7 - (bits.length % 8))
+  const nal = Buffer.concat([header, Uint8Array.from(padded.match(/.{8}/g)!, (byte) => Number.parseInt(byte, 2))])
+  if (nal.includes(Buffer.from([0, 0]))) throw new Error('Unexpected zeros')
+  return nal
+}
+
+async function hevcWithPps(change: (bits: string) => string) {
+  const { config, chunks } = await encodeVideo(annexb.hevc, 3)
+  const data = joinAnnexb(
+    splitAnnexb(chunkData(chunks[0])).map((nal) =>
+      nalType.hevc(nal) === 34 ? nalOf(nal.subarray(0, 2), change(payloadBits(nal))) : nal,
+    ),
+  )
+  return { config, chunks: [copyChunk(chunks[0], { data }), ...chunks.slice(1)] }
+}
+
+test('hevc: a picture that the decoder leaves out because it is damaged is an error', async (t) => {
+  const damaged = { name: 'EncodingError', message: /picture of the chunk with timestamp \d+ is damaged/ }
+  // The PPS refers to an SPS that does not exist. FFmpeg leaves out all that needs it.
+  const { config, chunks } = await hevcWithPps((bits) => bits.replace(/^11/, '1010'))
+  await assertFails(t, config, chunks, damaged)
+
+  // One picture refers to a PPS that does not exist: in the middle, where the next chunk shows it,
+  // and at the end, where flush() does.
+  const stream = await encodeVideo(annexb.hevc, 5)
+  for (const [at, optimizeForLatency] of [[2, false], [2, true], [4, false], [4, true]] as const) {
+    const nals = splitAnnexb(chunkData(stream.chunks[at]))
+    nals.find((nal) => nalType.hevc(nal) < 32)![2] = 0xa8
+    const broken = stream.chunks.with(at, copyChunk(stream.chunks[at], { data: joinAnnexb(nals) }))
+    await assertFails(t, { ...stream.config, optimizeForLatency }, broken, damaged)
+  }
+})
+
+test('hevc: screen content coding is refused', async (t) => {
+  // pps_scc_extension() with pps_curr_pic_ref_enabled_flag: the pictures may refer to themselves.
+  const { config, chunks } = await hevcWithPps((bits) => bits.replace(/0$/, '1' + '0001' + '0000' + '1000'))
+  const refused = /screen content coding is not supported/
+  await assertFails(t, config, chunks, { name: 'EncodingError', message: refused })
+
+  const sets = splitAnnexb(chunkData(chunks[0])).filter((nal) => [32, 33, 34].includes(nalType.hevc(nal)))
+  const { config: plain } = await encodeVideo(videoCodecs.hevc, 1)
+  const record = Buffer.from(plain.description as Uint8Array)
+  const arrays = sets.map((nal) => Buffer.concat([[0x80 | nalType.hevc(nal), 0, 1, 0, nal.length].map(Number), nal].map((part) => Buffer.from(part))))
+  for (const description of [joinAnnexb(sets), Buffer.concat([record.subarray(0, 22), Buffer.from([3]), ...arrays])]) {
+    const described = { ...config, description }
+    t.false((await VideoDecoder.isConfigSupported(described)).supported)
+    await assertFails(t, described, [], { name: 'NotSupportedError', message: refused })
+  }
+})
+
+// ============================================================================
+// More or less than one picture in a chunk
+// ============================================================================
+
+const concat = (...chunks: EncodedVideoChunk[]) =>
+  copyChunk(chunks[0], { data: Buffer.concat(chunks.map((chunk) => chunkData(chunk))) })
+
+for (const name of ['h264', 'hevc'] as const) {
+  test(`${name}: a chunk with two pictures is an error, as in Chrome`, async (t) => {
+    const { config, chunks } = await encodeVideo(annexb[name], 3)
+    const expected = { name: 'EncodingError', message: /more than one picture/ }
+    await assertFails(t, config, [concat(chunks[0], chunks[1]), chunks[2]], expected)
+    await assertFails(t, config, [chunks[0], concat(chunks[1], chunks[2])], expected)
+  })
+}
+
+test('av1: a chunk with several temporal units gives the frames of all, as in Chrome', async (t) => {
+  const { config, chunks } = await encodeVideo(videoCodecs.av1, 6)
+  for (const optimizeForLatency of [false, true]) {
+    const { decoder, frames, errors, timestamps, close } = collectingDecoder()
+    decoder.configure({ ...config, optimizeForLatency })
+    decoder.decode(concat(chunks[0], chunks[1], chunks[2]))
+    decoder.decode(concat(chunks[3], chunks[4]))
+    decoder.decode(chunks[5])
+    // Only a temporal delimiter
+    decoder.decode(copyChunk(chunks[5], { data: Uint8Array.of(0x12, 0) }))
+    await decoder.flush()
+    t.deepEqual(errors, [])
+    t.deepEqual(timestamps(), [0, 0, 0, 3000, 3000, 5000])
+    t.true(frames.every((frame) => frame.duration === 1000))
+    close()
+  }
+})
+
+test('h264: intra slices alone make no key frame, as in Chrome', async (t) => {
+  // An IDR picture first, then pictures of intra slices
+  const [first, second] = h264Stream([0, 2], { refs: 1 })
+  const sets = splitAnnexb(chunkData(first)).slice(0, 2)
+  const { decoder, timestamps, close } = collectingDecoder()
+  decoder.configure({ codec: 'avc1.4d001e' })
+  const data = Buffer.concat([joinAnnexb(sets), chunkData(second)])
+  t.throws(() => decoder.decode(copyChunk(second, { type: 'key', data })), { name: 'DataError' })
+  decoder.decode(first)
+  decoder.decode(second)
+  await decoder.flush()
+  t.deepEqual(timestamps(), [0, 2000])
+  close()
+})
+
+// ============================================================================
+// Alpha
+// ============================================================================
+
+test('vp9: alpha of pictures that are never shown does not pile up', async (t) => {
+  const size = { ...videoCodecs.vp9, width: 64, height: 48 }
+  const [picture, alpha] = await Promise.all([0, 9].map((n) => encodeVideo(size, 1, n)))
+  const alphaSideData = chunkData(alpha.chunks[0])
+  const muxer = new WebMMuxer()
+  muxer.addVideoTrack({ codec: 'vp09.00.10.08', width: 64, height: 48, alpha: true })
+  for (let n = 0; n < 70; n++) {
+    muxer.addVideoChunk(copyChunk(picture.chunks[0], { timestamp: n * 1000 }), { alphaSideData })
+  }
+  const file = Buffer.from(muxer.finalize())
+  muxer.close()
+  // show_frame = 0, which the muxer does not take
+  const shown = chunkData(picture.chunks[0])
+  for (let at = file.indexOf(shown); at >= 0; at = file.indexOf(shown, at)) file[at] &= ~2
+
+  const stream: EncodedVideoChunk[] = []
+  const demuxer = new WebMDemuxer({ videoOutput: (chunk) => stream.push(chunk), error: (e) => t.fail(e.message) })
+  await demuxer.loadBuffer(file)
+  await demuxer.demuxAsync()
+  demuxer.close()
+  t.is(stream.length, 70)
+  await assertFails(t, { codec: 'vp09.00.10.08' }, stream, { name: 'EncodingError', message: /alpha/ })
+})

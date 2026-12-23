@@ -649,23 +649,16 @@ test('VideoDecoder: error callback receives a DOMException', async (t) => {
       error: resolve,
     })
 
-    decoder.configure({
-      codec: 'avc1.42001f',
-      codedWidth: 320,
-      codedHeight: 240,
-    })
+    decoder.configure({ codec: 'vp8' })
 
-    // Garbage payload makes the decoder worker fail asynchronously
-    const badChunk = new EncodedVideoChunk({
-      type: 'key',
-      timestamp: 0,
-      data: new Uint8Array([0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff]),
-    })
-    try {
-      decoder.decode(badChunk)
-    } catch {
-      // synchronous rejection also satisfies the test intent
-    }
+    // The header of a 320x240 key frame, so that decode() takes it, and nothing behind it
+    decoder.decode(
+      new EncodedVideoChunk({
+        type: 'key',
+        timestamp: 0,
+        data: new Uint8Array([0x10, 0x02, 0, 0x9d, 0x01, 0x2a, 0x40, 0x01, 0xf0, 0]),
+      }),
+    )
     void decoder.flush().catch(() => {})
   })
 

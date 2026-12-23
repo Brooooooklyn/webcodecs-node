@@ -1,5 +1,7 @@
 //! HEVC: the hvcC record, its parameter sets and what makes a key frame.
 
+use std::ops::RangeInclusive;
+
 use super::bits::{BitReader, Bytes};
 use super::h264::{length_size, push_units};
 use super::nal::annexb_nals;
@@ -212,21 +214,162 @@ fn hvcc_from_annexb(data: &[u8], complete: bool) -> Option<Vec<u8>> {
   Some(record)
 }
 
-/// RASL_N and RASL_R: a picture that is shown before the random access point it comes after, and can
-/// refer to some before that. A decoder that starts there leaves it out.
-pub(super) fn is_rasl(nal: &[u8]) -> bool {
-  matches!(nal_type(nal), 8 | 9)
+/// A NAL unit with a slice segment (ITU-T H.265, table 7-1).
+fn is_slice(nal: &[u8]) -> bool {
+  nal_type(nal) < NAL_VPS
 }
 
-/// The first picture is an IRAP picture (ITU-T H.265, table 7-1: types 16 to 23).
-pub(super) fn is_key_frame(nals: &[&[u8]]) -> Option<bool> {
-  let mut types = nals.iter().map(|nal| nal_type(nal));
-  let picture = types.find(|kind| *kind < 32)?;
-  Some((16..=23).contains(&picture))
+/// forbidden_zero_bit is 0 and nuh_temporal_id_plus1 is not (ITU-T H.265, 7.4.2.2).
+fn has_valid_header(nal: &[u8]) -> bool {
+  matches!(nal, [first, second, ..] if first & 0x80 == 0 && second & 7 != 0)
+}
+
+/// Knows which chunks give no frame although nothing is wrong.
+#[derive(Debug, Default)]
+pub struct LeftOut {
+  /// Decoding started at the last random access point. RASL pictures come after it, are shown before
+  /// it and can refer to some before it, so they are left out then (ITU-T H.265, NoRaslOutputFlag).
+  rasl: bool,
+  /// The last chunk ends the sequence.
+  ended: bool,
+}
+
+impl LeftOut {
+  /// Whether the decoder may give no frame for the next chunk. `first`: it decoded none before.
+  pub fn includes(&mut self, nals: &[&[u8]], first: bool) -> bool {
+    const RASL: RangeInclusive<u8> = 8..=9;
+    const CRA: u8 = 21;
+    const END: RangeInclusive<u8> = 36..=37;
+
+    let ends = nals.iter().any(|nal| END.contains(&nal_type(nal)));
+    let ended = std::mem::replace(&mut self.ended, ends);
+    // The types in between are reserved.
+    let is_picture = |kind: &u8| matches!(kind, 0..=9 | 16..=CRA);
+    match nals.iter().map(|nal| nal_type(nal)).find(is_picture) {
+      Some(kind) if RASL.contains(&kind) => self.rasl,
+      Some(kind) => {
+        if kind >= 16 {
+          self.rasl = kind != CRA || first || ended || ends;
+        }
+        false
+      }
+      // A damaged NAL unit could have been a picture.
+      None => !nals.is_empty() && nals.iter().all(|nal| has_valid_header(nal)),
+    }
+  }
+}
+
+/// The first picture is an IRAP picture (types 16 to 23).
+pub(super) fn is_key_frame(nals: &[&[u8]]) -> bool {
+  let slice = nals.iter().find(|nal| is_slice(nal));
+  slice.is_some_and(|nal| (16..=23).contains(&nal_type(nal)))
+}
+
+/// Whether the chunk has more than one picture, of which a decoder leaves out all but the first.
+pub(super) fn has_several_frames(nals: &[&[u8]]) -> bool {
+  // first_slice_segment_in_pic_flag
+  let starts_picture = |nal: &&&[u8]| nal.get(2).is_some_and(|byte| byte & 0x80 != 0);
+  let slices = nals.iter().filter(|nal| is_slice(nal) && layer(nal) == 0);
+  slices.filter(starts_picture).count() > 1
+}
+
+/// Fails when a picture parameter set turns on screen content coding, or is too damaged to tell.
+///
+/// FFmpeg's decoder does not have those tools, but it takes the set when the profile says something
+/// else. A picture may refer to itself then, and a frame thread that waits for its own picture waits
+/// for ever.
+pub fn check_picture_parameter_sets(nals: &[&[u8]]) -> Result<(), &'static str> {
+  // FFmpeg also goes by a start code within a NAL unit that has a length.
+  let units = nals
+    .iter()
+    .flat_map(|nal| [*nal].into_iter().chain(annexb_nals(nal)));
+  for pps in units.filter(|nal| nal_type(nal) == NAL_PPS) {
+    match has_scc_extension(pps) {
+      Some(false) => {}
+      Some(true) => return Err("HEVC screen content coding is not supported"),
+      None => return Err("An HEVC picture parameter set is damaged"),
+    }
+  }
+  Ok(())
+}
+
+/// pps_scc_extension_flag of a PPS NAL unit (7.3.2.3.1).
+fn has_scc_extension(nal: &[u8]) -> Option<bool> {
+  let mut reader = BitReader::of_nal_payload(nal.get(2..)?, 4096);
+  let r = &mut reader;
+  // Of longer codes FFmpeg reads another number of bits. No value is that large.
+  let ue = |r: &mut BitReader| r.ue().filter(|&value| value < 1 << 16);
+  let _pps_pic_parameter_set_id = ue(r)?;
+  let _pps_seq_parameter_set_id = ue(r)?;
+  // Dependent slice segments, output flag, extra slice header bits, sign data hiding, CABAC init
+  r.skip(7);
+  let _num_ref_idx_l0_default_active_minus1 = ue(r)?;
+  let _num_ref_idx_l1_default_active_minus1 = ue(r)?;
+  let _init_qp_minus26 = ue(r)?;
+  // Constrained intra prediction, transform skip
+  r.skip(2);
+  let cu_qp_delta_enabled = r.bit()?;
+  if cu_qp_delta_enabled {
+    let _diff_cu_qp_delta_depth = ue(r)?;
+  }
+  let _pps_cb_qp_offset = ue(r)?;
+  let _pps_cr_qp_offset = ue(r)?;
+  // Slice chroma QP offsets, weighted prediction (2), transquant bypass
+  r.skip(4);
+  let tiles_enabled = r.bit()?;
+  let _entropy_coding_sync_enabled_flag = r.bit()?;
+  if tiles_enabled {
+    let (columns_minus1, rows_minus1) = (ue(r)?, ue(r)?);
+    let uniform_spacing = r.bit()?;
+    if !uniform_spacing {
+      for _ in 0..columns_minus1 + rows_minus1 {
+        let _size_minus1 = ue(r)?;
+      }
+    }
+    let _loop_filter_across_tiles_enabled_flag = r.bit()?;
+  }
+  let _pps_loop_filter_across_slices_enabled_flag = r.bit()?;
+  let deblocking_filter_control = r.bit()?;
+  if deblocking_filter_control {
+    let _deblocking_filter_override_enabled_flag = r.bit()?;
+    let deblocking_filter_disabled = r.bit()?;
+    if !deblocking_filter_disabled {
+      let _offsets = (ue(r)?, ue(r)?);
+    }
+  }
+  let has_scaling_list = r.bit()?;
+  if has_scaling_list {
+    skip_scaling_list(r, ue)?;
+  }
+  let _lists_modification_present_flag = r.bit()?;
+  let _log2_parallel_merge_level_minus2 = ue(r)?;
+  let _slice_segment_header_extension_present_flag = r.bit()?;
+  let has_extensions = r.bit()?;
+  if !has_extensions {
+    return Some(false);
+  }
+  // Range, multilayer and 3D extension
+  r.skip(3);
+  r.bit()
+}
+
+/// scaling_list_data() (7.3.4)
+fn skip_scaling_list(r: &mut BitReader, ue: impl Fn(&mut BitReader) -> Option<u32>) -> Option<()> {
+  for (lists, coefficients) in [(6, 16), (6, 64), (6, 65), (2, 65)] {
+    for _ in 0..lists {
+      let has_coefficients = r.bit()?;
+      // Else scaling_list_pred_matrix_id_delta
+      for _ in 0..if has_coefficients { coefficients } else { 1 } {
+        ue(r)?;
+      }
+    }
+  }
+  Some(())
 }
 
 #[cfg(test)]
 mod tests {
+  use super::super::bits::Bits;
   use super::*;
 
   fn record() -> Vec<u8> {
@@ -237,6 +380,40 @@ mod tests {
     record.extend_from_slice(&[0xa0, 0, 1, 0, 2, 0x40, 1]); // VPS
     record.extend_from_slice(&[0xa1, 0, 1, 0, 3, 0x42, 1, 9]); // SPS
     record
+  }
+
+  #[test]
+  fn some_pictures_are_left_out() {
+    let nal = |kind: u8| [kind << 1, 1, 0x80];
+    let mut left_out = LeftOut::default();
+    let mut next = |kinds: &[u8], first| {
+      let nals: Vec<_> = kinds.iter().map(|&kind| nal(kind)).collect();
+      left_out.includes(&nals.iter().map(|nal| &nal[..]).collect::<Vec<_>>(), first)
+    };
+    // RASL pictures after a CRA picture that decoding starts at, and after a later one
+    assert!(!next(&[32, 33, 34, 21], true));
+    assert!(next(&[8], false));
+    assert!(next(&[39, 9], false));
+    assert!(!next(&[1], false));
+    assert!(!next(&[21], false));
+    assert!(!next(&[8], false));
+    // After the end of a sequence, and after a BLA picture
+    assert!(!next(&[1, 36], false));
+    assert!(!next(&[21], false));
+    assert!(next(&[8], false));
+    assert!(!next(&[21], false));
+    assert!(!next(&[8], false));
+    assert!(!next(&[16], false));
+    assert!(next(&[8], false));
+    // No picture
+    assert!(next(&[35, 39], false));
+    assert!(next(&[41, 22], false));
+
+    let one = |nals: &[&[u8]]| LeftOut::default().includes(nals, true);
+    assert!(!one(&[]));
+    assert!(!one(&[&[0x80 | 39 << 1, 1]]), "damaged");
+    assert!(!one(&[&nal(39), &[0x80 | 1 << 1, 1]]), "damaged");
+    assert!(!one(&[&[1 << 1, 1 << 3]]), "damaged");
   }
 
   #[test]
@@ -278,5 +455,94 @@ mod tests {
     assert_eq!(layer(&[0x43, 0x01]), 32);
     assert!(is_parameter_set(&[0x44, 1]));
     assert!(!is_parameter_set(&[0x46, 1]));
+  }
+
+  #[test]
+  fn several_pictures_in_a_chunk() {
+    let several = |nals: &[&[u8]]| has_several_frames(nals);
+    let (idr, trail): (&[u8], &[u8]) = (&[19 << 1, 1, 0x80], &[1 << 1, 1, 0x80]);
+    // Another slice of the picture, and its alpha layer
+    let (more, alpha): (&[u8], &[u8]) = (&[1 << 1, 1, 0x40], &[1 << 1, 9, 0x80]);
+    assert!(!several(&[&[0x46, 1, 0x80], trail, more, alpha, alpha]));
+    assert!(several(&[idr, trail]));
+    assert!(several(&[trail, more, trail]));
+    assert!(!several(&[&[1 << 1, 1], trail]));
+  }
+
+  /// A PPS up to pps_extension_present_flag, with every optional part or with none.
+  fn pps(full: bool) -> Bits {
+    let bits = Bits::default()
+      .ue(0)
+      .ue(0)
+      .u(0, 7)
+      .ue(0)
+      .ue(0)
+      .ue(0)
+      .u(0, 2);
+    let bits = if full {
+      bits.u(1, 1).ue(1)
+    } else {
+      bits.u(0, 1)
+    };
+    let bits = bits.ue(3).ue(4).u(0, 4);
+    let bits = if full {
+      // Tiles of 3 columns and 2 rows, with their sizes
+      bits
+        .u(0b10, 2)
+        .ue(2)
+        .ue(1)
+        .u(0, 1)
+        .ue(4)
+        .ue(5)
+        .ue(6)
+        .u(1, 1)
+    } else {
+      bits.u(0, 2)
+    };
+    let bits = bits.u(1, 1);
+    let mut bits = if full {
+      bits.u(0b110, 3).ue(1).ue(2).u(1, 1)
+    } else {
+      bits.u(0, 2)
+    };
+    if full {
+      // Predicted lists, then lists with their coefficients
+      bits = (0..12).fold(bits, |bits, i| bits.u(0, 1).ue(i % 6));
+      for lists in [6, 2] {
+        bits = (0..lists).fold(bits, |bits, _| (0..65).fold(bits.u(1, 1), Bits::ue));
+      }
+    }
+    bits.u(0, 1).ue(0).u(0, 1)
+  }
+
+  #[test]
+  fn picture_parameter_sets_without_screen_content_coding() {
+    let check = |bits: Bits| check_picture_parameter_sets(&[&bits.nal(&[0x44, 1])]);
+    for full in [false, true] {
+      assert_eq!(check(pps(full).u(0, 1)), Ok(()));
+      // Range, multilayer and 3D extension
+      assert_eq!(check(pps(full).u(0b1_1110_0000, 9)), Ok(()));
+      let scc = check(pps(full).u(0b1_0001_0000, 9).u(1, 1));
+      assert!(scc.unwrap_err().contains("screen content"));
+      let set = pps(full).u(0, 1).nal(&[0x44, 1]);
+      let cut = check_picture_parameter_sets(&[&set[..set.len() / 2]]);
+      assert!(cut.unwrap_err().contains("damaged"), "{full}");
+    }
+    // 32 zeros, of which FFmpeg reads a code
+    let long = Bits::default()
+      .ue(0)
+      .ue(0)
+      .u(0, 7)
+      .ue(0)
+      .ue(0)
+      .u(0, 32)
+      .u(1, 32);
+    assert!(check(long).is_err());
+
+    // Behind a start code within another NAL unit, and in the second layer
+    let scc = pps(false).u(0b1_0001_0000, 9).nal(&[0x44, 9]);
+    let hidden = [&[0x4e, 1, 0, 0, 1][..], &scc].concat();
+    assert!(check_picture_parameter_sets(&[&hidden]).is_err());
+    assert_eq!(check_picture_parameter_sets(&[&[0x46, 1], &[1]]), Ok(()));
   }
 }

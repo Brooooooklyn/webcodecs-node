@@ -5,7 +5,7 @@
 //! how many frames it may hold back, matching frames to chunks, alpha, and replacing a hardware
 //! decoder that turns out not to work with the next one and in the end with software.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, RwLock};
 
 use crate::codec::{
@@ -14,8 +14,10 @@ use crate::codec::{
 use crate::ffi::log::QuietLog;
 use crate::ffi::{AV_NOPTS_VALUE, AVCodecID, AVHWDeviceType};
 use crate::webcodecs::bitstream::h264::{H264Sps, MAX_REORDER_DEPTH};
-use crate::webcodecs::bitstream::nal::{has_valid_nal, to_framing};
-use crate::webcodecs::bitstream::{display_event_count, h264_in_band_sps, may_have_no_frame};
+use crate::webcodecs::bitstream::nal::{nals, to_framing};
+use crate::webcodecs::bitstream::{
+  av1, display_event_count, h264_in_band_sps, has_several_frames, hevc,
+};
 use crate::webcodecs::decoded_frame::{DecodedSource, decoded_frame_format, separate_chroma};
 use crate::webcodecs::encoded_video_chunk::InternalSlice;
 use crate::webcodecs::{EncodedVideoChunkInner, EncodedVideoChunkType, VideoFrame};
@@ -33,8 +35,12 @@ const SILENT_HARDWARE_CHUNKS: usize = 10;
 
 const NO_OUTPUT: &str = "no output";
 
-/// No frame comes out more chunks after its own: 16 for the output order and one per frame thread.
-const MAX_DELAY: u64 = 64;
+/// So many chunks at most wait for their frames: 16 for the output order, of two fields each, and one
+/// per frame thread. An older one has no frame.
+const MAX_PENDING: usize = 64;
+
+/// Each one more gives another picture and can be a few bytes long.
+const MAX_TEMPORAL_UNITS: usize = 64;
 
 /// Threads for a picture size: one per eighth of a 1080p picture, from 2 to 16, but at most one more
 /// than there are cores, as FFmpeg does itself. Each frame thread holds back one more frame, so a
@@ -105,6 +111,9 @@ fn open_context(
   if plan.codec == AVCodecID::Av1 && threads == 2 && !plan.low_delay {
     context.set_max_frame_delay(1)?;
   }
+  if plan.codec == AVCodecID::Hevc && device.is_none() {
+    context.track_pictures();
+  }
   context.open()?;
   Ok(context)
 }
@@ -122,6 +131,8 @@ struct ChunkMeta {
   remaining: u32,
   /// Whether it is no loss when no frame comes.
   optional: bool,
+  /// Whether the decoder started a picture, where the context tells that.
+  started: bool,
 }
 
 /// The chunk a decoded frame belongs to.
@@ -137,13 +148,13 @@ struct FrameOrigin {
 struct PendingChunks(BTreeMap<u64, ChunkMeta>);
 
 impl PendingChunks {
-  /// Forgets the chunks before number `seq` and tells how many should have given a frame.
-  fn give_up_before(&mut self, seq: u64) -> usize {
+  /// Forgets all but the last `count` chunks and tells how many should have given a frame.
+  fn give_up_all_but(&mut self, count: usize) -> usize {
     let mut missing = 0;
-    while let Some(oldest) = self.0.first_entry()
-      && *oldest.key() < seq
+    while self.0.len() > count
+      && let Some((_, oldest)) = self.0.pop_first()
     {
-      missing += usize::from(!oldest.remove().optional);
+      missing += usize::from(!oldest.optional);
     }
     missing
   }
@@ -227,11 +238,16 @@ fn alpha_data(chunk: &EncodedVideoChunkInner) -> Option<&[u8]> {
   (u64::from_be_bytes(*id) == ALPHA_BLOCK_ID && !data.is_empty()).then_some(data)
 }
 
-/// Decodes the alpha stream of a VP8/VP9 video. Its frames wait here for the picture they belong
-/// to, which frame threads give back later.
+/// Decodes the alpha stream of a VP8/VP9 video.
+///
+/// Its data waits here until the picture it belongs to comes out, which can be some chunks later or,
+/// for a picture that is not shown, never. So there is one alpha picture at a time, and none that is
+/// larger than the pictures.
 struct AlphaDecoder {
   context: CodecContext,
-  frames: BTreeMap<u64, Frame>,
+  waiting: VecDeque<(u64, Packet)>,
+  /// Of the largest picture so far.
+  max_pixels: u64,
 }
 
 impl AlphaDecoder {
@@ -243,28 +259,42 @@ impl AlphaDecoder {
     };
     Ok(Self {
       context: open_context(&plan, None, None)?,
-      frames: BTreeMap::new(),
+      waiting: VecDeque::new(),
+      max_pixels: 0,
     })
   }
 
-  fn decode(&mut self, seq: u64, data: &[u8]) -> CodecResult<()> {
+  fn push(&mut self, seq: u64, data: &[u8]) -> CodecResult<()> {
+    if self.waiting.len() >= MAX_PENDING {
+      return Err(CodecError::InvalidState(format!(
+        "{MAX_PENDING} chunks with alpha gave no picture"
+      )));
+    }
     let mut packet = Packet::new()?;
     packet.copy_data_from(data)?;
-    if let Some(frame) = self.context.decode(Some(&packet))?.pop() {
-      self.frames.insert(seq, frame);
-    }
+    self.waiting.push_back((seq, packet));
     Ok(())
   }
 
-  /// The alpha of the picture made from chunk `seq`. Pictures come out in decoding order, so
-  /// older alpha has no use any more.
-  fn frame(&mut self, seq: u64) -> Option<&Frame> {
-    self.frames = self.frames.split_off(&seq);
-    self.frames.get(&seq)
+  /// The alpha of `picture`, which chunk `seq` made. Pictures come out in decoding order.
+  fn decode(&mut self, seq: u64, picture: &Frame) -> CodecResult<Option<Frame>> {
+    // FFmpeg rounds the width up to its largest STRIDE_ALIGN before it compares.
+    let width = u64::from(picture.width()).next_multiple_of(64);
+    let pixels = width * u64::from(picture.height());
+    if pixels > self.max_pixels {
+      self.max_pixels = pixels;
+      self.context.set_max_pixels(pixels)?;
+    }
+    let mut alpha = None;
+    while let Some((oldest, packet)) = self.waiting.pop_front_if(|(oldest, _)| *oldest <= seq) {
+      let frame = self.context.decode(Some(&packet))?.pop();
+      alpha = frame.filter(|_| oldest == seq);
+    }
+    Ok(alpha)
   }
 
   fn clear(&mut self) {
-    self.frames.clear();
+    self.waiting.clear();
     self.context.flush();
   }
 }
@@ -281,8 +311,12 @@ pub(super) struct DecoderSession {
   devices_out: usize,
   /// What the open context knows about an H.264 stream.
   sps: Option<H264Sps>,
+  /// HEVC: which chunks give no frame.
+  left_out: hevc::LeftOut,
   /// The context got no packet since it was opened or flushed.
   idle: bool,
+  /// The context gave no frame since then.
+  silent: bool,
   pending: PendingChunks,
   next_seq: u64,
   alpha: Option<AlphaDecoder>,
@@ -308,7 +342,9 @@ impl DecoderSession {
       context,
       opener,
       devices_out,
+      left_out: hevc::LeftOut::default(),
       idle: true,
+      silent: true,
       pending: PendingChunks::default(),
       next_seq: 1,
       alpha: None,
@@ -395,6 +431,7 @@ impl DecoderSession {
       .map_err(|error| format!("Failed to open decoder: {error}"))?;
     self.sps = sps;
     self.idle = true;
+    self.silent = true;
     self.pending = PendingChunks::default();
     self.alpha = None;
     Ok(())
@@ -408,27 +445,61 @@ impl DecoderSession {
       return Err("Cannot decode empty frame data".into());
     }
     let data = to_framing(data, self.plan.framing);
-    // FFmpeg skips damaged NAL units, and for HEVC it does not say so when nothing is left.
-    if self.plan.codec == AVCodecID::Hevc && !has_valid_nal(&data, self.plan.framing) {
-      return Err("The chunk has no valid NAL unit".into());
+    if self.plan.codec == AVCodecID::Av1 {
+      // One temporal unit per chunk is the rule. Like Chrome this gives the frames of all: libaom
+      // would give only the last of a packet.
+      for (count, unit) in av1::temporal_units(&data).enumerate() {
+        if count == MAX_TEMPORAL_UNITS {
+          return Err(format!("The chunk has more than {count} temporal units"));
+        }
+        self.decode_access_unit(chunk, unit, &[], out)?;
+      }
+      return Ok(());
     }
-    if self.plan.codec == AVCodecID::H264 && chunk.chunk_type == EncodedVideoChunkType::Key {
-      self.follow_in_band_sps(&data, out)?;
+    if !matches!(self.plan.codec, AVCodecID::H264 | AVCodecID::Hevc) {
+      return self.decode_access_unit(chunk, &data, &[], out);
     }
 
+    let nals = nals(&data, self.plan.framing);
+    if self.plan.codec == AVCodecID::Hevc {
+      hevc::check_picture_parameter_sets(&nals)?;
+    } else if chunk.chunk_type == EncodedVideoChunkType::Key {
+      self.follow_in_band_sps(&nals, out)?;
+    }
+    if has_several_frames(self.plan.codec, self.sps, &nals) {
+      return Err("The chunk has more than one picture. It has to be one access unit.".into());
+    }
+    self.decode_access_unit(chunk, &data, &nals, out)
+  }
+
+  /// Decodes `data` of the chunk. `nals`: its NAL units, for a codec that has them.
+  fn decode_access_unit(
+    &mut self,
+    chunk: &EncodedVideoChunkInner,
+    data: &[u8],
+    nals: &[&[u8]],
+    out: &mut dyn Sink<VideoFrame>,
+  ) -> DecodeResult {
     let seq = self.next_seq;
     self.next_seq += 1;
-    let remaining = display_event_count(self.plan.codec, &data);
-    // An invisible VP9 frame is not pending: a later show_existing_frame chunk outputs it, and
-    // its entry could win the match by PTS against that chunk.
+    let remaining = display_event_count(self.plan.codec, data);
+    // A VP9 frame that is not shown is not pending: a later show_existing_frame chunk outputs it,
+    // and its entry could win the match by PTS against that chunk.
     if remaining > 0 {
+      let optional = match self.plan.codec {
+        // The second field of a frame
+        AVCodecID::H264 => self.sps.is_none_or(|sps| !sps.frames_only),
+        AVCodecID::Hevc => self.left_out.includes(nals, self.idle),
+        _ => false,
+      };
       self.pending.0.insert(
         seq,
         ChunkMeta {
           timestamp: chunk.timestamp_us,
           duration: chunk.duration_us,
           remaining,
-          optional: may_have_no_frame(self.plan.codec, self.sps, &data, self.plan.framing),
+          optional,
+          started: false,
         },
       );
     }
@@ -436,11 +507,11 @@ impl DecoderSession {
       && let Some(alpha) = alpha_data(chunk)
     {
       self
-        .decode_alpha(seq, alpha)
+        .push_alpha(seq, alpha)
         .map_err(|error| format!("Failed to decode the alpha channel: {error}"))?;
     }
 
-    let packet = make_packet(chunk, &data, seq).map_err(|error| error.to_string())?;
+    let packet = make_packet(chunk, data, seq).map_err(|error| error.to_string())?;
     let mut frames = Vec::new();
     self.idle = false;
     let result = {
@@ -449,14 +520,16 @@ impl DecoderSession {
     };
     self.follow_reordering();
     self.finish_frames(frames, out)?;
-    result.map_err(|error| format!("Decode failed: {error}"))
+    result.map_err(|error| format!("Decode failed: {error}"))?;
+    self.check_started_pictures(seq)?;
+    self.give_up_all_but(MAX_PENDING)
   }
 
   /// H.264 without an avcC: the key frame's own SPS says how much the decoder must hold back, and
   /// that is set when it is opened. Between two streams it is opened again for a new SPS, within
   /// one only when it would hold back too little.
-  fn follow_in_band_sps(&mut self, data: &[u8], out: &mut dyn Sink<VideoFrame>) -> DecodeResult {
-    let Some(sps) = h264_in_band_sps(data, self.plan.framing) else {
+  fn follow_in_band_sps(&mut self, nals: &[&[u8]], out: &mut dyn Sink<VideoFrame>) -> DecodeResult {
+    let Some(sps) = h264_in_band_sps(nals) else {
       return Ok(());
     };
     let depth = initial_reorder_depth(Some(sps), self.plan.low_delay);
@@ -500,14 +573,12 @@ impl DecoderSession {
     }
   }
 
-  fn decode_alpha(&mut self, seq: u64, data: &[u8]) -> CodecResult<()> {
-    if self.alpha.is_none() {
-      self.alpha = Some(AlphaDecoder::open(&self.plan)?);
-    }
-    match self.alpha.as_mut() {
-      Some(alpha) => alpha.decode(seq, data),
-      None => Ok(()),
-    }
+  fn push_alpha(&mut self, seq: u64, data: &[u8]) -> CodecResult<()> {
+    let alpha = match &mut self.alpha {
+      Some(alpha) => alpha,
+      None => self.alpha.insert(AlphaDecoder::open(&self.plan)?),
+    };
+    alpha.push(seq, data)
   }
 
   fn drain_context(&mut self, out: &mut dyn Sink<VideoFrame>) -> DecodeResult {
@@ -518,22 +589,50 @@ impl DecoderSession {
     };
     self.finish_frames(frames, out)?;
     result.map_err(|error| format!("Flush failed: {error}"))?;
-    let missing = self.pending.give_up_before(self.next_seq);
-    self.report_missing(missing);
+    self.check_started_pictures(self.next_seq)?;
+    self.give_up_all_but(0)?;
     if let Some(alpha) = self.alpha.as_mut() {
       alpha.clear();
     }
     self.context.flush();
     self.idle = true;
+    self.silent = true;
     Ok(())
   }
 
-  /// Nothing may be wrong: pictures at the start of a stream can refer to some before it. FFmpeg does
-  /// not say which it leaves out.
-  fn report_missing(&self, chunks: usize) {
+  /// FFmpeg skips an HEVC picture whose header is damaged and only logs that. A frame thread starts
+  /// the picture of one chunk before the next gets its own, so all before chunk `seq` have one now.
+  fn check_started_pictures(&mut self, seq: u64) -> DecodeResult {
+    let Some(started) = self.context.take_started_pictures() else {
+      return Ok(());
+    };
+    for seq in started {
+      if let Some(chunk) = self.pending.0.get_mut(&seq) {
+        chunk.started = true;
+      }
+    }
+    let mut chunks = self.pending.0.range(..seq).map(|(_, chunk)| chunk);
+    match chunks.find(|chunk| !chunk.started && !chunk.optional) {
+      Some(ChunkMeta { timestamp, .. }) => Err(format!(
+        "The picture of the chunk with timestamp {timestamp} is damaged"
+      )),
+      None => Ok(()),
+    }
+  }
+
+  /// No frame will come any more for all chunks but the last `count`. FFmpeg does not say which it
+  /// leaves out. When it gave no frame at all, not even for the key frame at the start, the stream
+  /// is not what the decoder was told. Else nothing may be wrong: a stream can say that a picture is
+  /// not shown.
+  fn give_up_all_but(&mut self, count: usize) -> DecodeResult {
+    if self.silent && self.pending.0.len() > count {
+      return Err("The decoder gave no frame for any chunk".into());
+    }
+    let chunks = self.pending.give_up_all_but(count);
     if chunks > 0 {
       tracing::warn!(target: "webcodecs", codec = ?self.plan.codec, chunks, "The decoder gave no frame for some chunks");
     }
+    Ok(())
   }
 
   /// Turns decoded frames into VideoFrames.
@@ -543,6 +642,7 @@ impl DecoderSession {
     if self.hardware_trial.is_some() && frames.iter().any(|frame| !frame.format().is_hardware()) {
       return Err("the device does not take this stream".into());
     }
+    self.silent &= frames.is_empty();
     for frame in frames {
       let origin = self.pending.origin_of(&frame);
       // One VideoFrame per chunk: the visible frames of a VP9 superframe are the spatial layers of
@@ -552,10 +652,6 @@ impl DecoderSession {
         .is_some_and(|seq| self.pending.0.contains_key(&seq))
       {
         continue;
-      }
-      if let Some(seq) = origin.seq {
-        let missing = self.pending.give_up_before(seq.saturating_sub(MAX_DELAY));
-        self.report_missing(missing);
       }
       let mut frame = if frame.format().is_hardware() {
         download_hw_frame(&frame)
@@ -583,11 +679,14 @@ impl DecoderSession {
   }
 
   fn attach_alpha(&mut self, seq: u64, frame: Frame) -> CodecResult<Frame> {
-    let Some(alpha) = self.alpha.as_mut().and_then(|alpha| alpha.frame(seq)) else {
+    let Some(decoder) = &mut self.alpha else {
+      return Ok(frame);
+    };
+    let Some(alpha) = decoder.decode(seq, &frame)? else {
       return Ok(frame);
     };
     let mut frame = separate_chroma(frame)?;
-    match frame.attach_alpha(alpha) {
+    match frame.attach_alpha(&alpha) {
       Err(CodecError::UnsupportedPixelFormat(format)) => {
         if !self.alpha_dropped {
           self.alpha_dropped = true;
@@ -619,6 +718,7 @@ mod tests {
 
   use super::*;
   use crate::ffi::AVPixelFormat;
+  use crate::webcodecs::bitstream::NalFraming;
   use crate::webcodecs::{HardwareAcceleration, VideoDecoderConfig, VideoPixelFormat};
 
   const H264: &[u8] = include_bytes!("../../../__test__/fixtures/wpt/h264.annexb");
@@ -707,6 +807,7 @@ mod tests {
         chroma_format_idc: 1,
         luma_depth: 8,
         chroma_depth: 8,
+        slice_header: None,
       })
     };
     for low_delay in [false, true] {
@@ -874,6 +975,7 @@ mod tests {
       chroma_format_idc: 1,
       luma_depth: 8,
       chroma_depth: 8,
+      slice_header: None,
     });
     let mut frames = Vec::new();
     for chunk in &chunks() {
@@ -915,19 +1017,29 @@ mod tests {
     assert_eq!(plan(false).hardware, []);
   }
 
-  /// Hardware gives NV12, which has no variant with alpha.
-  #[test]
-  fn a_picture_from_hardware_keeps_its_alpha() {
-    let plan = DecoderPlan::resolve(&VideoDecoderConfig {
+  /// Grey VP9 key frames of 64x48 and 128x128
+  const VP9_SMALL: &[u8] = &[
+    0x82, 0x49, 0x83, 0x42, 0x40, 0x03, 0xf0, 0x02, 0xf6, 0x06, 0x38, 0x24, 0x1c, 0x18, 0x3a, 0x00,
+    0x00, 0x20, 0x40, 0x00, 0x70, 0x62, 0x55, 0xc0, 0x00,
+  ];
+  const VP9_LARGE: &[u8] = &[
+    0x82, 0x49, 0x83, 0x42, 0x40, 0x07, 0xf0, 0x07, 0xf6, 0x16, 0x38, 0x24, 0x1c, 0x18, 0xe0, 0x00,
+    0x00, 0x20, 0x40, 0x00, 0x70, 0x69, 0x0d, 0x65, 0x81, 0x93, 0x7b, 0xc8, 0x00,
+  ];
+
+  fn vp9_plan() -> DecoderPlan {
+    DecoderPlan::resolve(&VideoDecoderConfig {
       codec: Some("vp09.00.10.08".into()),
       ..Default::default()
     })
-    .unwrap();
-    let mut session = DecoderSession::open(plan).unwrap();
-    let mut alpha = AlphaDecoder::open(&session.plan).unwrap();
-    let luma = Frame::new_video(64, 48, AVPixelFormat::Yuv420p).unwrap();
-    alpha.frames.insert(1, luma);
-    session.alpha = Some(alpha);
+    .unwrap()
+  }
+
+  /// Hardware gives NV12, which has no variant with alpha.
+  #[test]
+  fn a_picture_from_hardware_keeps_its_alpha() {
+    let mut session = DecoderSession::open(vp9_plan()).unwrap();
+    session.push_alpha(1, VP9_SMALL).unwrap();
     session.pending.0.insert(
       1,
       ChunkMeta {
@@ -935,6 +1047,7 @@ mod tests {
         duration: None,
         remaining: 1,
         optional: false,
+        started: false,
       },
     );
     let mut picture = Frame::new_video(64, 48, AVPixelFormat::Nv12).unwrap();
@@ -947,8 +1060,79 @@ mod tests {
   }
 
   #[test]
+  fn alpha_is_decoded_when_its_picture_comes_out() {
+    let mut alpha = AlphaDecoder::open(&vp9_plan()).unwrap();
+    let picture = |width, height| Frame::new_video(width, height, AVPixelFormat::Yuv420p).unwrap();
+    alpha.push(0, VP9_SMALL).unwrap();
+    assert!(alpha.decode(0, &picture(33, 48)).unwrap().is_some());
+    // Picture 1 is not shown, and 3 has no alpha.
+    for seq in [1, 2, 4] {
+      alpha.push(seq, VP9_SMALL).unwrap();
+    }
+    let decoded = alpha.decode(2, &picture(64, 48)).unwrap().unwrap();
+    assert_eq!((decoded.width(), decoded.height()), (64, 48));
+    assert!(alpha.decode(3, &picture(64, 48)).unwrap().is_none());
+    assert_eq!(alpha.waiting.len(), 1);
+
+    // Larger than any picture so far
+    alpha.push(5, VP9_LARGE).unwrap();
+    assert!(alpha.decode(5, &picture(64, 48)).is_err());
+    alpha.push(6, VP9_LARGE).unwrap();
+    assert!(alpha.decode(6, &picture(128, 128)).unwrap().is_some());
+
+    // No picture ever comes out
+    for seq in 0..MAX_PENDING as u64 {
+      alpha.push(7 + seq, VP9_SMALL).unwrap();
+    }
+    assert!(alpha.push(99, VP9_SMALL).is_err());
+    assert_eq!(alpha.waiting.len(), MAX_PENDING);
+  }
+
+  #[test]
+  fn a_decoder_that_gives_nothing_is_an_error() {
+    let silent_session = || {
+      let mut session = DecoderSession::open(plan(false)).unwrap();
+      session.context = silent();
+      session.sps = h264_in_band_sps(&nals(H264, NalFraming::AnnexB));
+      session
+    };
+    let chunk = &chunks()[0];
+    let mut frames = Vec::new();
+    let mut session = silent_session();
+    session.decode(chunk, &mut frames).unwrap();
+    session.context.flush();
+    let error = session.drain(&mut frames).unwrap_err();
+    assert!(error.contains("no frame for any chunk"));
+
+    // It does not take a flush to find out, also when each chunk alone may be without a frame, and
+    // the list of chunks does not grow without end.
+    let mut session = silent_session();
+    for seq in 0..MAX_PENDING as u64 + 1 {
+      session.pending.0.insert(
+        seq,
+        ChunkMeta {
+          timestamp: 0,
+          duration: None,
+          remaining: 1,
+          optional: true,
+          started: false,
+        },
+      );
+    }
+    assert!(session.give_up_all_but(MAX_PENDING).is_err());
+    session.silent = false;
+    assert!(session.give_up_all_but(MAX_PENDING).is_ok());
+    assert_eq!(session.pending.0.len(), MAX_PENDING);
+    assert_eq!(frames.len(), 0);
+
+    // Once there was a frame, others may be missing.
+    session.silent = false;
+    assert_eq!(session.give_up_all_but(0), Ok(()));
+  }
+
+  #[test]
   fn software_decodes_again_what_hardware_gave_nothing_for() {
-    let sps = h264_in_band_sps(H264, crate::webcodecs::bitstream::NalFraming::AnnexB);
+    let sps = h264_in_band_sps(&nals(H264, NalFraming::AnnexB));
     let mut session = on_broken_hardware(silent());
     session.sps = sps;
     let mut frames = Vec::new();
@@ -999,6 +1183,7 @@ mod tests {
                 duration,
                 remaining,
                 optional: false,
+                started: false,
               },
             )
           })

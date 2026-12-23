@@ -292,3 +292,20 @@ test('EncodedVideoChunk: copyTo throws if destination too small', (t) => {
     { instanceOf: TypeError },
   )
 })
+
+test('EncodedVideoChunk: more data than a packet can hold is a TypeError', (t) => {
+  // Never written, so that it takes no memory
+  let data: ArrayBuffer
+  try {
+    data = new ArrayBuffer(2 ** 31)
+  } catch {
+    t.pass('This machine does not reserve so much')
+    return
+  }
+  for (const type of ['key', 'delta'] as const) {
+    t.throws(() => new EncodedVideoChunk({ type, timestamp: 0, data }), {
+      instanceOf: TypeError,
+      message: /2147483648 bytes, a chunk can have 2147483582 at most/,
+    })
+  }
+})

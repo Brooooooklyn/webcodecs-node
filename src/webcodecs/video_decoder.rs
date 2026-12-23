@@ -4,17 +4,15 @@
 //! See: https://w3c.github.io/webcodecs/#videodecoder-interface
 //!
 //! This file is the JS side: the class, its state and its callbacks. [`config`] says what a
-//! VideoDecoderConfig means, [`worker`] runs the queued work on its own thread, and [`session`]
-//! drives FFmpeg for it.
+//! VideoDecoderConfig means, [`key_chunk`] checks the first chunk, [`worker`] runs the queued work
+//! on its own thread, and [`session`] drives FFmpeg for it.
 
 mod color;
 mod config;
+mod key_chunk;
 mod session;
 mod worker;
 
-use crate::ffi::AVCodecID;
-use crate::webcodecs::bitstream::nal::to_framing;
-use crate::webcodecs::bitstream::{NalFraming, is_key_frame};
 use crate::webcodecs::codec_core::Codec;
 use crate::webcodecs::codec_object::CodecInit;
 use crate::webcodecs::encoded_video_chunk::InternalSlice;
@@ -23,11 +21,12 @@ use crate::webcodecs::webidl::{FromDictionary, Instance, promise};
 use crate::webcodecs::{CodecState, EncodedVideoChunk, EncodedVideoChunkType, VideoDecoderConfig};
 pub(crate) use config::DEVICES;
 use config::{DecoderPlan, invalid_config};
+use key_chunk::{KeyChunkCheck, REQUIRED};
 use napi::bindgen_prelude::*;
 use napi::threadsafe_function::UnknownReturnValue;
 use napi_derive::napi;
 use session::DecoderSession;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use worker::DecoderWork;
 
 /// Options for addEventListener (W3C DOM spec)
@@ -80,9 +79,8 @@ pub struct VideoDecoder {
   codec: Codec<DecoderWork>,
   /// The next chunk has to be a key frame
   key_chunk_required: Cell<bool>,
-  /// Codec and NAL unit framing of the last config, to check that a key chunk is one. `None` when
-  /// that config is not supported.
-  chunk_format: Cell<Option<(AVCodecID, NalFraming)>>,
+  /// For the last config. `None` when that is not supported.
+  key_chunk_check: RefCell<Option<KeyChunkCheck>>,
 }
 
 #[napi]
@@ -102,7 +100,7 @@ impl VideoDecoder {
     Ok(Self {
       codec: Codec::new(&env, this, init)?,
       key_chunk_required: Cell::new(true),
-      chunk_format: Cell::new(None),
+      key_chunk_check: RefCell::new(None),
     })
   }
 
@@ -160,8 +158,7 @@ impl VideoDecoder {
     let plan = DecoderPlan::resolve(&config);
     // From now on, not from when the worker gets to it
     self.key_chunk_required.set(true);
-    let format = plan.as_ref().ok().map(|plan| (plan.codec, plan.framing));
-    self.chunk_format.set(format);
+    *self.key_chunk_check.borrow_mut() = plan.as_ref().ok().map(KeyChunkCheck::new);
     self.codec.configure(&env, plan)
   }
 
@@ -175,27 +172,22 @@ impl VideoDecoder {
     self.codec.check_configured(&env, "decode")?;
     if self.key_chunk_required.get() {
       if let Some(message) = self.key_chunk_error(&chunk) {
-        return throw_data_error(&env, message);
+        return throw_data_error(&env, &message);
       }
       self.key_chunk_required.set(false);
     }
     self.codec.process(&env, chunk.inner.clone())
   }
 
-  /// Why the first chunk after configure() or flush() is no key frame, if it is not one.
-  fn key_chunk_error(&self, chunk: &EncodedVideoChunk) -> Option<&'static str> {
-    const REQUIRED: &str = "A key frame is required after configure() or flush().";
+  /// Why the first chunk after configure() or flush() cannot be the first.
+  fn key_chunk_error(&self, chunk: &EncodedVideoChunk) -> Option<String> {
     let guard = chunk.inner.read().ok()?;
     let chunk = guard.as_ref()?;
     if chunk.chunk_type != EncodedVideoChunkType::Key {
-      return Some(REQUIRED);
+      return Some(REQUIRED.into());
     }
-    let (codec, framing) = self.chunk_format.get()?;
-    let data = to_framing(chunk.data.as_slice(), framing);
-    (is_key_frame(codec, &data, framing) == Some(false)).then_some(
-      "An EncodedVideoChunk was marked as type `key` but wasn't a key frame. A key frame is \
-       required after configure() or flush().",
-    )
+    let mut check = self.key_chunk_check.borrow_mut();
+    check.as_mut()?.check(chunk.data.as_slice()).err()
   }
 
   /// Flush the decoder

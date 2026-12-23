@@ -1184,10 +1184,8 @@ static enum AVPixelFormat ff_get_format_hw(AVCodecContext *ctx, const enum AVPix
  * Set up get_format callback for hardware decoding.
  * Must be called after setting hw_device_ctx but before avcodec_open2().
  *
- * WARNING: This function uses ctx->opaque to store the hardware pixel format.
- * If other code needs to use ctx->opaque for application-specific data,
- * this will conflict. Consider refactoring to use a wrapper struct if
- * additional opaque data is needed in the future.
+ * WARNING: This function uses ctx->opaque to store the hardware pixel format, so a hardware decoder
+ * cannot have ffctx_set_get_buffer too.
  *
  * @param ctx The codec context
  * @param hw_pix_fmt The hardware pixel format (e.g., AV_PIX_FMT_VIDEOTOOLBOX)
@@ -1195,6 +1193,20 @@ static enum AVPixelFormat ff_get_format_hw(AVCodecContext *ctx, const enum AVPix
 void ffctx_set_hw_get_format(AVCodecContext* ctx, int hw_pix_fmt) {
     ctx->opaque = (void*)(intptr_t)hw_pix_fmt;
     ctx->get_format = ff_get_format_hw;
+}
+
+/**
+ * Replaces avcodec_default_get_buffer2 of a software decoder. The callback finds `opaque` with
+ * ffctx_get_opaque, also on the contexts of frame threads.
+ */
+void ffctx_set_get_buffer(AVCodecContext* ctx, int (*get_buffer)(AVCodecContext*, AVFrame*, int),
+                          void* opaque) {
+    ctx->opaque = opaque;
+    ctx->get_buffer2 = get_buffer;
+}
+
+void* ffctx_get_opaque(const AVCodecContext* ctx) {
+    return ctx->opaque;
 }
 
 /**

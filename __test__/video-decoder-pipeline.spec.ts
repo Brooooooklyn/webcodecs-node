@@ -18,7 +18,6 @@ import {
   copyChunk,
   decodeVideo,
   encodeVideo,
-  numberedFrame,
   planeAverages,
   readVideo,
   videoCodecs,
@@ -439,20 +438,9 @@ test('a cropped H.264 stream has its visible size', async (t) => {
 // Key frames and NAL unit framing
 // ============================================================================
 
-/**
- * The same picture each time: an H.264 encoder may code a new one with intra slices only, and a
- * decoder can start from that.
- */
-function stillFrame(n: number, width: number, height: number): VideoFrame {
-  const picture = numberedFrame(0, width, height)
-  const frame = new VideoFrame(picture, { timestamp: picture.timestamp + n * 1000 })
-  picture.close()
-  return frame
-}
-
 for (const [name, codec] of Object.entries(videoCodecs)) {
   test(`${name}: a delta frame marked as key is refused where a key frame is required`, async (t) => {
-    const video = await encodeVideo(codec, 4, 0, stillFrame)
+    const video = await encodeVideo(codec, 4)
     const { decoder, errors, timestamps, close } = collectingDecoder()
     const delta = video.chunks.findIndex((chunk) => chunk.type === 'delta')
     const wrong = copyChunk(video.chunks[delta], { type: 'key' })
@@ -477,7 +465,7 @@ for (const [name, codec] of Object.entries(videoCodecs)) {
 }
 
 test('h264: a recovery point is a key frame, the start of a gradual refresh is not', async (t) => {
-  const { config, chunks } = await encodeVideo(videoCodecs.h264, 4, 0, stillFrame)
+  const { config, chunks } = await encodeVideo(videoCodecs.h264, 4)
   /** The P picture with a recovery point SEI message in front */
   const chunk = (message: number[]) =>
     copyChunk(chunks[2], { type: 'key', data: Buffer.concat([[0, 0, 0, message.length], message, chunkData(chunks[2])].map((part) => Buffer.from(part))) })

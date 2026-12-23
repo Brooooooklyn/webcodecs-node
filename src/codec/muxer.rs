@@ -5,6 +5,7 @@
 use super::avio_context::{CustomIOContext, restrict_io};
 use super::demuxer::StreamColor;
 use super::io_buffer::StreamingBuffer;
+use super::packet::data_size;
 use super::{CodecError, Packet};
 use crate::ffi::accessors::{
   ffcodecpar_set_bits_per_raw_sample, ffcodecpar_set_channels, ffcodecpar_set_codec_id,
@@ -434,8 +435,7 @@ impl MuxerContext {
 }
 
 fn set_extradata(codecpar: *mut AVCodecParameters, data: &[u8]) -> Result<(), CodecError> {
-  let size = c_int::try_from(data.len())
-    .map_err(|_| CodecError::InvalidConfig("The description is too large".to_string()))?;
+  let size = data_size(data.len())?;
   check_error(unsafe { ffcodecpar_set_extradata(codecpar, data.as_ptr(), size) })?;
   Ok(())
 }

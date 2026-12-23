@@ -25,6 +25,7 @@ use napi::{check_status, sys};
 
 use super::error::type_error;
 use super::webidl::sequence;
+use crate::codec::packet::MAX_DATA_SIZE;
 
 /// What kind of `BufferSource` a value is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -553,6 +554,18 @@ impl<'env> BufferSource<'env> {
   /// The bytes, none when the buffer is detached.
   pub(crate) fn copy(&self) -> Result<Vec<u8>> {
     self.locate()?.to_vec()
+  }
+
+  /// The bytes of an encoded chunk, which must fit in a packet.
+  pub(crate) fn copy_chunk(&self) -> Result<Vec<u8>> {
+    let source = self.locate()?;
+    if source.len() > MAX_DATA_SIZE {
+      return Err(type_error(&format!(
+        "data has {} bytes, a chunk can have {MAX_DATA_SIZE} at most",
+        source.len()
+      )));
+    }
+    source.to_vec()
   }
 
   /// The bytes of a config's description, which must not be detached.
