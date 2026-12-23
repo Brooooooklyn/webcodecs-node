@@ -476,7 +476,11 @@ impl VideoDecoder {
   /// Get number of pending decode operations (per WebCodecs spec)
   #[napi(getter)]
   pub fn decode_queue_size(&self) -> Result<u32> {
-    Ok(self.lock()?.decode_queue_size)
+    let current = self.lock()?.decode_queue_size;
+    Ok(CodecEventState::visible_queue_size(
+      &self.event_state,
+      current,
+    ))
   }
 
   /// Set the dequeue event handler (per WebCodecs spec)

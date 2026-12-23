@@ -166,6 +166,11 @@ pub struct CodecEventState {
   /// Dequeued items the queued dispatch covers. They stay in `outstanding`
   /// until that dispatch is delivered.
   scheduled_items: usize,
+  /// The queue size JS sees while the listeners of a dequeue event run: what
+  /// the queue held when the event started, plus what was queued since. The
+  /// worker goes on meanwhile, but what it dequeues then has an event of its
+  /// own, whose listeners must see a smaller queue. `None` between events.
+  size_during_event: Option<usize>,
   /// Errors sent to the codec's error callback that have not run yet (see
   /// [`Self::report_error`]). While >0 a scheduled dequeue event waits, and
   /// is queued after the error callback returns.
@@ -233,16 +238,7 @@ impl CodecEventState {
         match cmd {
           CMD_DISPATCH => {
             let shared = unsafe { Arc::from_raw(ptr as usize as *const RwLock<CodecEventState>) };
-            let covered = match shared.write() {
-              // Waits for an error callback, or its schedule already ran after
-              // one (see report_error).
-              Ok(state) if state.errors_pending > 0 || !state.dequeue_scheduled => None,
-              Ok(mut state) => Some(state.take_scheduled()),
-              Err(_) => None,
-            };
-            if let Some(covered) = covered {
-              CodecEventState::deliver_dequeue(ctx.env, &shared, covered);
-            }
+            CodecEventState::deliver_scheduled(ctx.env, &shared);
           }
           CMD_DELETE_REF => {
             // Delete a napi_ref handle on the JS thread (see WeakCodecRef::drop)
@@ -402,6 +398,16 @@ impl CodecEventState {
       self.set_codec_strong(env, true);
     }
     self.outstanding += 1;
+    if let Some(size) = self.size_during_event.as_mut() {
+      *size += 1;
+    }
+  }
+
+  /// JS thread: the queue size to show JS. `current` is the codec's own count,
+  /// which its worker lowers at any time (see [`Self::size_during_event`]).
+  pub fn visible_queue_size(shared: &RwLock<Self>, current: u32) -> u32 {
+    let during_event = shared.read().ok().and_then(|state| state.size_during_event);
+    during_event.map_or(current, |size| size as u32)
   }
 
   /// JS thread: queued work was discarded without dequeue dispatches
@@ -615,6 +621,11 @@ impl CodecEventState {
   /// reset(), and the dropped items join it. Otherwise one dequeue event
   /// follows when anything was dropped.
   pub fn clear_queue(shared: &Arc<RwLock<CodecEventState>>, env: &Env, cleared: usize) {
+    if let Ok(mut state) = shared.write()
+      && let Some(size) = state.size_during_event.as_mut()
+    {
+      *size = 0;
+    }
     if cleared == 0 {
       return;
     }
@@ -700,10 +711,20 @@ impl CodecEventState {
     std::mem::take(&mut self.scheduled_items)
   }
 
-  /// JS thread: dispatch the dequeue event covering `covered` items.
-  fn deliver_dequeue(env: &Env, shared: &Arc<RwLock<CodecEventState>>, covered: usize) {
+  /// JS thread: run the scheduled dequeue event, unless it waits for an error
+  /// callback, or already ran after one (see report_error).
+  fn deliver_scheduled(env: &Env, shared: &Arc<RwLock<CodecEventState>>) {
+    let covered = match shared.write() {
+      Ok(mut state) if state.errors_pending == 0 && state.dequeue_scheduled => {
+        let covered = state.take_scheduled();
+        state.size_during_event = Some(state.outstanding.saturating_sub(covered));
+        covered
+      }
+      _ => return,
+    };
     dispatch(env, shared, "dequeue");
     if let Ok(mut state) = shared.write() {
+      state.size_during_event = None;
       state.note_delivery(env, covered);
     }
   }
