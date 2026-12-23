@@ -20,6 +20,7 @@ import {
   testUnconfiguredCodec,
   waitFor,
 } from '../helpers/wpt-utils.js'
+import { createFrame } from '../helpers/wpt-frame-utils.js'
 
 // Reset hardware fallback state before each test
 test.beforeEach(() => {
@@ -86,14 +87,11 @@ test('VideoEncoder: successful configure, encode, and flush', async (t) => {
 
   encoder.configure(encoderConfig)
 
-  const frame1 = generateSolidColorI420Frame(640, 480, TestColors.red, 0)
-  const frame2 = generateSolidColorI420Frame(640, 480, TestColors.blue, 33333)
+  const frame1 = createFrame(640, 480, 0)
+  const frame2 = createFrame(640, 480, 33333)
 
   encoder.encode(frame1)
   encoder.encode(frame2)
-
-  frame1.close()
-  frame2.close()
 
   await encoder.flush()
 
@@ -108,20 +106,20 @@ test('VideoEncoder: successful configure, encode, and flush', async (t) => {
   t.is(decoderConfig!.displayAspectWidth, encoderConfig.displayWidth, 'displayAspectWidth')
 
   // WPT: colorSpace assertions
-  const colorSpace = decoderConfig!.colorSpace as Record<string, unknown> | undefined
-  t.truthy(colorSpace, 'colorSpace should be provided')
-  t.truthy(colorSpace!.primaries !== null, 'colorSpace.primaries should not be null')
-  t.truthy(colorSpace!.transfer !== null, 'colorSpace.transfer should not be null')
-  t.truthy(colorSpace!.matrix !== null, 'colorSpace.matrix should not be null')
-  t.truthy(colorSpace!.fullRange !== null, 'colorSpace.fullRange should not be null')
+  const colorSpace = decoderConfig!.colorSpace as Record<string, unknown>
+  for (const member of ['primaries', 'transfer', 'matrix', 'fullRange']) {
+    t.not(colorSpace[member] ?? null, null, `colorSpace.${member} should not be null`)
+  }
 
   // WPT: output chunk assertions
   t.is(outputs.length, 2, 'output count')
-  t.is(outputs[0].timestamp, 0, 'first chunk timestamp')
-  t.is(outputs[1].timestamp, 33333, 'second chunk timestamp')
-  // Note: Frame duration is undefined unless explicitly set, matching WPT behavior
-  // WPT: assert_equals(output_chunks[0].duration, frame1.duration);
+  t.is(outputs[0].timestamp, frame1.timestamp, 'first chunk timestamp')
+  t.is(outputs[0].duration, frame1.duration, 'first chunk duration')
+  t.is(outputs[1].timestamp, frame2.timestamp, 'second chunk timestamp')
+  t.is(outputs[1].duration, frame2.duration, 'second chunk duration')
 
+  frame1.close()
+  frame2.close()
   encoder.close()
 })
 
@@ -194,70 +192,58 @@ test('VideoEncoder: encodeQueueSize tracking', async (t) => {
 // ============================================================================
 
 test('VideoEncoder: reset and reconfigure', async (t) => {
-  const { init } = createCollectingCodecInit<EncodedVideoChunk>()
-
-  let resetCompleted = false
   const timestampStep = 40000
+  const expectedBeforeReset = 3
   const outputsAfterReset: number[] = []
-
-  // Note: In browsers, reset() called from a callback can suppress pending callbacks.
-  // With native addon multi-threaded implementation, all encodes may be processed
-  // before any callbacks fire. We test: (1) reset from callback works,
-  // (2) reconfigure after reset works, (3) encode after reconfigure produces output.
-
-  // Use a unique base timestamp for after-reset frames to distinguish them
-  const afterResetBaseTimestamp = 1000000
+  const errors: Error[] = []
+  let outputsBeforeReset = 0
+  let resetCompleted = false
 
   const encoder = new VideoEncoder({
     output: (chunk) => {
-      if (chunk.timestamp >= afterResetBaseTimestamp) {
-        // after-reset frames have timestamps >= afterResetBaseTimestamp
+      // pre-reset frames have even timestamps, after-reset frames odd ones
+      if (chunk.timestamp % 2 !== 0) {
         outputsAfterReset.push(chunk.timestamp)
-      } else {
-        // pre-reset frames - trigger reset on first one
-        if (!resetCompleted) {
-          encoder.reset()
-          resetCompleted = true
-        }
+      } else if (++outputsBeforeReset === expectedBeforeReset) {
+        encoder.reset()
+        resetCompleted = true
       }
     },
-    error: init.error,
+    error: (error) => errors.push(error),
   })
-
   encoder.configure(defaultConfig)
+  await encoder.flush()
 
-  // Send a few frames before reset (timestamps 0, 40000, 80000, ...)
+  // Send 10x frames to the encoder, call reset() on it after x outputs, and make sure no more
+  // chunks are emitted afterwards.
   let timestamp = 0
-  for (let i = 0; i < 5; i++) {
-    const frame = generateSolidColorI420Frame(640, 480, TestColors.yellow, timestamp)
+  const original = generateSolidColorI420Frame(640, 480, TestColors.yellow, 0)
+  for (let i = 0; i < expectedBeforeReset * 10; i++) {
+    const frame = new VideoFrame(original, { timestamp })
     timestamp += timestampStep
     encoder.encode(frame)
     frame.close()
   }
+  original.close()
 
-  await waitFor(() => resetCompleted, 'Reset should be called by output callback', 10000)
-
-  t.true(resetCompleted, 'reset was triggered from callback')
+  await waitFor(() => resetCompleted, 'reset() should be called by output callback', 10000)
+  t.is(outputsBeforeReset, expectedBeforeReset)
   t.is(encoder.encodeQueueSize, 0, 'queue cleared after reset')
 
   // Reconfigure with new dimensions
-  const newConfig = { ...defaultConfig, width: 800, height: 600 }
-  encoder.configure(newConfig)
-
-  // After-reset frames use distinct timestamps starting at afterResetBaseTimestamp
+  encoder.configure({ ...defaultConfig, width: 800, height: 600 })
   const framesAfterReset = 5
   for (let i = 0; i < framesAfterReset; i++) {
-    const frame = generateSolidColorI420Frame(800, 600, TestColors.cyan, afterResetBaseTimestamp + i * timestampStep)
+    const frame = generateSolidColorI420Frame(800, 600, TestColors.cyan, timestamp + 1)
+    timestamp += timestampStep
     encoder.encode(frame)
     frame.close()
   }
-
   await encoder.flush()
 
-  // Wait for all callbacks to complete (NonBlocking callbacks may still be pending)
-  await waitFor(() => outputsAfterReset.length >= framesAfterReset, 'all after-reset outputs should be emitted', 5000)
-
-  t.true(outputsAfterReset.length >= framesAfterReset, 'all after-reset outputs emitted')
+  t.deepEqual(errors, [])
+  t.is(outputsAfterReset.length, framesAfterReset, 'all after-reset outputs have been emitted')
+  t.is(outputsBeforeReset, expectedBeforeReset, 'no pre-reset output after reset() and flush()')
   t.is(encoder.encodeQueueSize, 0, 'queue empty after flush')
 
   encoder.close()
@@ -304,13 +290,11 @@ test('VideoEncoder: encode after reconfigure', async (t) => {
   // Bogus codec should trigger error callback
   encoder.configure({ ...defaultConfig, codec: 'bogus' })
 
-  try {
-    await encoder.flush()
-    t.fail('flush should reject')
-  } catch (error) {
-    t.truthy(error)
-  }
-  t.true(errors.length > 0 || encoder.state === 'closed')
+  const flushError = await t.throwsAsync(encoder.flush())
+  t.is(flushError?.name, 'NotSupportedError')
+  t.is(errors.length, 1)
+  t.true((errors[0] as unknown) instanceof DOMException)
+  t.is(errors[0].name, 'NotSupportedError')
   t.is(encoder.state, 'closed', 'state')
 
   frame1.close()
@@ -431,6 +415,57 @@ test('VideoEncoder: encode with negative timestamp', async (t) => {
   encoder.close()
 })
 
+// WPT: "Encode video preserves unset, zero, and duplicate-timestamp durations"
+test('VideoEncoder: unset, zero, and duplicate-timestamp durations', async (t) => {
+  const { init, outputs } = createCollectingCodecInit<EncodedVideoChunk>()
+  const encoder = new VideoEncoder(init)
+  encoder.configure(defaultConfig)
+
+  const original = generateSolidColorI420Frame(640, 480, TestColors.green, 0)
+  const times = [
+    { timestamp: 0, duration: null },
+    { timestamp: 10000, duration: 0 },
+    { timestamp: 20000, duration: 111 },
+    { timestamp: 20000, duration: 222 },
+  ]
+  for (const { timestamp, duration } of times) {
+    const frame = new VideoFrame(original, { timestamp, duration: duration ?? undefined })
+    t.is(frame.duration, duration)
+    encoder.encode(frame)
+    frame.close()
+  }
+  original.close()
+  await encoder.flush()
+  encoder.close()
+
+  t.deepEqual(
+    outputs.map(({ timestamp, duration }) => ({ timestamp, duration })),
+    times,
+  )
+})
+
+// WPT: "Reconfiguring VideoEncoder with unsupported config blocks subsequent encodes and closes
+// encoder"
+test('VideoEncoder: unsupported reconfigure blocks subsequent encodes', async (t) => {
+  const { init, outputs, errors } = createCollectingCodecInit<EncodedVideoChunk>()
+  const encoder = new VideoEncoder(init)
+  const config = { codec: 'vp8', width: 64, height: 64 }
+  encoder.configure(config)
+  await encoder.flush()
+
+  encoder.configure({ ...config, width: 1000000 })
+  const frame = generateSolidColorI420Frame(64, 64, TestColors.red, 0)
+  encoder.encode(frame)
+  t.is(encoder.encodeQueueSize, 1)
+  frame.close()
+
+  await waitFor(() => errors.length > 0, 'the error callback', 10000)
+  t.is(errors[0].name, 'NotSupportedError')
+  t.is(encoder.state, 'closed')
+  t.is(encoder.encodeQueueSize, 0)
+  t.is(outputs.length, 0)
+})
+
 // ============================================================================
 // Display Dimensions Tests
 // ============================================================================
@@ -480,11 +515,7 @@ test('VideoEncoder: bitrateMode constant', async (t) => {
     bitrate: 1000000,
     bitrateMode: 'constant',
   })
-
-  if (!support.supported) {
-    t.pass('constant bitrateMode not supported')
-    return
-  }
+  t.true(support.supported)
 
   const { init, outputs } = createCollectingCodecInit<EncodedVideoChunk>()
 
@@ -515,11 +546,7 @@ test('VideoEncoder: bitrateMode variable', async (t) => {
     bitrate: 1000000,
     bitrateMode: 'variable',
   })
-
-  if (!support.supported) {
-    t.pass('variable bitrateMode not supported')
-    return
-  }
+  t.true(support.supported)
 
   const { init, outputs } = createCollectingCodecInit<EncodedVideoChunk>()
 
@@ -553,11 +580,7 @@ test('VideoEncoder: latencyMode quality', async (t) => {
     height: 480,
     latencyMode: 'quality',
   })
-
-  if (!support.supported) {
-    t.pass('quality latencyMode not supported')
-    return
-  }
+  t.true(support.supported)
 
   const { init, outputs } = createCollectingCodecInit<EncodedVideoChunk>()
 
@@ -586,11 +609,7 @@ test('VideoEncoder: latencyMode realtime', async (t) => {
     height: 480,
     latencyMode: 'realtime',
   })
-
-  if (!support.supported) {
-    t.pass('realtime latencyMode not supported')
-    return
-  }
+  t.true(support.supported)
 
   const { init, outputs } = createCollectingCodecInit<EncodedVideoChunk>()
 
@@ -617,121 +636,69 @@ test('VideoEncoder: latencyMode realtime', async (t) => {
 // WPT: video-encoder-flush.https.any.js
 // ============================================================================
 
-test('VideoEncoder: reset during flush', async (t) => {
+const FLUSH_VARIANTS = {
+  AV1: { codec: 'av01.0.04M.08' },
+  VP8: { codec: 'vp8' },
+  'H.264': { codec: 'avc1.42001e', avc: { format: 'avc' as const } },
+}
+
+for (const [name, variant] of Object.entries(FLUSH_VARIANTS)) {
+  const config = { ...variant, width: 640, height: 480, displayWidth: 800, displayHeight: 600 }
+
   // WPT: "Test reset during flush"
-  const { errors } = createCollectingCodecInit<EncodedVideoChunk>()
-
-  let outputs = 0
-  let firstOutputResolve: () => void
-  const firstOutput = new Promise<void>((resolve) => {
-    firstOutputResolve = resolve
-  })
-
-  const encoder = new VideoEncoder({
-    output: () => {
-      outputs++
-      if (outputs === 1) {
+  test(`VideoEncoder: reset during flush, ${name}`, async (t) => {
+    const errors: Error[] = []
+    let outputs = 0
+    const encoder = new VideoEncoder({
+      output: () => {
+        outputs++
         encoder.reset()
-        firstOutputResolve()
-      }
-    },
-    error: (e) => errors.push(e),
+      },
+      error: (error) => errors.push(error),
+    })
+    encoder.configure(config)
+    for (const [i, color] of [TestColors.red, TestColors.blue].entries()) {
+      const frame = generateSolidColorI420Frame(640, 480, color, i * 33333)
+      encoder.encode(frame)
+      frame.close()
+    }
+
+    const error = await t.throwsAsync(encoder.flush())
+    t.is(error?.name, 'AbortError')
+    t.is(outputs, 1, 'no output after reset()')
+    t.deepEqual(errors, [])
+    encoder.close()
   })
 
-  encoder.configure(defaultConfig)
-
-  const frame1 = generateSolidColorI420Frame(640, 480, TestColors.red, 0)
-  const frame2 = generateSolidColorI420Frame(640, 480, TestColors.blue, 33333)
-
-  encoder.encode(frame1)
-  encoder.encode(frame2)
-  const flushDone = encoder.flush()
-
-  frame1.close()
-  frame2.close()
-
-  // Wait for the first output, then reset
-  await firstOutput
-
-  // WPT: Flush should have been synchronously rejected with AbortError
-  try {
-    await flushDone
-    // If flush doesn't reject, that's also acceptable in our implementation
-    // since reset() may have already completed by the time we check
-    t.pass('flush completed or was aborted')
-  } catch (e) {
-    // Expected: flush rejects when reset() is called
-    t.true(
-      e instanceof Error &&
-        (e.name === 'AbortError' || e.message.includes('AbortError') || e.message.includes('reset')),
-      'flush should reject with AbortError on reset',
-    )
-  }
-
-  // Verify we got at least one output before reset
-  t.true(outputs >= 1, 'at least one output before reset')
-  encoder.close()
-})
-
-test('VideoEncoder: new flush after reset in callback', async (t) => {
   // WPT: "Test new flush after reset in a flush callback"
-  const { errors } = createCollectingCodecInit<EncodedVideoChunk>()
-
-  const frame1 = generateSolidColorI420Frame(640, 480, TestColors.red, 0)
-  const frame2 = generateSolidColorI420Frame(640, 480, TestColors.blue, 33333)
-
-  let outputs = 0
-  let flushInCallbackDone: Promise<void> | null = null
-  let firstOutputResolve: () => void
-  const firstOutput = new Promise<void>((resolve) => {
-    firstOutputResolve = resolve
-  })
-
-  const encoder = new VideoEncoder({
-    output: () => {
-      if (outputs === 0) {
-        // First output - reset and reconfigure
+  test(`VideoEncoder: new flush after reset in callback, ${name}`, async (t) => {
+    const frame1 = generateSolidColorI420Frame(640, 480, TestColors.red, 0)
+    const frame2 = generateSolidColorI420Frame(640, 480, TestColors.blue, 33333)
+    const errors: Error[] = []
+    let flushInCallback: Promise<void> | undefined
+    const timestamps: number[] = []
+    const encoder = new VideoEncoder({
+      output: (chunk) => {
+        timestamps.push(chunk.timestamp)
+        if (flushInCallback) return
         encoder.reset()
-
-        encoder.configure(defaultConfig)
+        encoder.configure(config)
         encoder.encode(frame2)
-        flushInCallbackDone = encoder.flush()
+        flushInCallback = encoder.flush()
+      },
+      error: (error) => errors.push(error),
+    })
+    encoder.configure(config)
+    encoder.encode(frame1)
 
-        firstOutputResolve()
-      }
-      outputs++
-    },
-    error: (e) => errors.push(e),
+    const error = await t.throwsAsync(encoder.flush())
+    t.is(error?.name, 'AbortError')
+    await flushInCallback
+    t.deepEqual(timestamps, [0, 33333])
+    t.deepEqual(errors, [])
+
+    frame1.close()
+    frame2.close()
+    encoder.close()
   })
-
-  encoder.configure(defaultConfig)
-  encoder.encode(frame1)
-  const flushDone = encoder.flush()
-
-  // Wait for the first output callback
-  await firstOutput
-
-  // First flush should be rejected/aborted
-  try {
-    await flushDone
-    t.pass('first flush completed')
-  } catch (e) {
-    t.true(
-      e instanceof Error &&
-        (e.name === 'AbortError' || e.message.includes('AbortError') || e.message.includes('reset')),
-      'first flush should reject with AbortError',
-    )
-  }
-
-  // Wait for the second flush
-  if (flushInCallbackDone) {
-    await (flushInCallbackDone as Promise<void>)
-  }
-
-  // We should have outputs from both encodes
-  t.true(outputs >= 1, 'should have at least one output')
-
-  frame1.close()
-  frame2.close()
-  encoder.close()
-})
+}
