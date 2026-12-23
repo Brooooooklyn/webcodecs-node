@@ -6,7 +6,7 @@ use napi::bindgen_prelude::FnArgs;
 use parking_lot::RwLock;
 
 use crate::codec::encoder::{EncodedPacket, EncoderSession, FrameParams};
-use crate::codec::{CodecResult, Frame};
+use crate::codec::{CodecResult, Frame, Sink};
 use crate::ffi::AVPixelFormat;
 use crate::webcodecs::VideoColorSpaceInit;
 use crate::webcodecs::codec_core::{CodecWork, unsupported};
@@ -160,7 +160,7 @@ impl Encoder {
   where
     F: FnOnce(
       &mut EncoderSession,
-      &mut Vec<EncodedPacket>,
+      &mut dyn Sink<EncodedPacket>,
     ) -> Result<(), crate::codec::encoder::SessionError>,
   {
     let mut packets = Vec::new();

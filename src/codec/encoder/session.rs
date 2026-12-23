@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use crate::codec::{
   CodecContext, CodecError, CodecResult, Frame, HwDeviceContext, HwFrameConfig, HwFrameContext,
-  Packet,
+  Packet, Sink,
 };
 use crate::ffi::accessors::{
   ffctx_set_framerate, ffctx_set_height, ffctx_set_pix_fmt, ffctx_set_qmax, ffctx_set_time_base,
@@ -131,7 +131,7 @@ impl EncoderSession {
     &mut self,
     frame: &Frame,
     mut params: FrameParams,
-    out: &mut Vec<EncodedPacket>,
+    out: &mut dyn Sink<EncodedPacket>,
   ) -> Result<(), SessionError> {
     params.color = if is_rgb(frame.format()) {
       params.color.after_rgb_conversion()
@@ -160,7 +160,7 @@ impl EncoderSession {
 
   /// Bring out every packet. The next frame continues the stream when the encoder can do
   /// that, and starts with a key frame otherwise.
-  pub fn flush(&mut self, out: &mut Vec<EncodedPacket>) -> Result<(), SessionError> {
+  pub fn flush(&mut self, out: &mut dyn Sink<EncodedPacket>) -> Result<(), SessionError> {
     let result = self.drain(out);
     self.recover(result, out)
   }
@@ -170,7 +170,7 @@ impl EncoderSession {
   pub fn reconfigure(
     &mut self,
     plan: EncoderPlan,
-    out: &mut Vec<EncodedPacket>,
+    out: &mut dyn Sink<EncodedPacket>,
   ) -> Result<(), SessionError> {
     if self.plan.differs_only_in_rate(&plan)
       && let Some(open) = &mut self.open
@@ -190,7 +190,7 @@ impl EncoderSession {
 
   /// End the stream: bring out every packet and close the encoder, so that the next frame starts
   /// a new stream with a key frame.
-  pub fn finish(&mut self, out: &mut Vec<EncodedPacket>) -> Result<(), SessionError> {
+  pub fn finish(&mut self, out: &mut dyn Sink<EncodedPacket>) -> Result<(), SessionError> {
     let result = self.drain(out);
     self.recover(result, out)?;
     self.close();
@@ -206,7 +206,7 @@ impl EncoderSession {
     &mut self,
     frame: &Frame,
     params: FrameParams,
-    out: &mut Vec<EncodedPacket>,
+    out: &mut dyn Sink<EncodedPacket>,
   ) -> Result<(), SessionError> {
     if self.open.is_none() {
       self.open = Some(self.open_encoder(frame.format(), params.color)?);
@@ -235,7 +235,7 @@ impl EncoderSession {
     open.send(input, &params, settings, &mut self.timeline, out)
   }
 
-  fn drain(&mut self, out: &mut Vec<EncodedPacket>) -> Result<(), SessionError> {
+  fn drain(&mut self, out: &mut dyn Sink<EncodedPacket>) -> Result<(), SessionError> {
     let Some(open) = &mut self.open else {
       return Ok(());
     };
@@ -256,7 +256,7 @@ impl EncoderSession {
   fn recover(
     &mut self,
     result: Result<(), SessionError>,
-    out: &mut Vec<EncodedPacket>,
+    out: &mut dyn Sink<EncodedPacket>,
   ) -> Result<(), SessionError> {
     let Err(mut error) = result else {
       return Ok(());
@@ -290,7 +290,7 @@ impl EncoderSession {
     &mut self,
     frames: &[(Frame, FrameParams)],
     draining: bool,
-    out: &mut Vec<EncodedPacket>,
+    out: &mut dyn Sink<EncodedPacket>,
   ) -> Result<(), SessionError> {
     for (frame, params) in frames {
       self.submit(frame, *params, out)?;
@@ -508,7 +508,7 @@ impl OpenEncoder {
     params: &FrameParams,
     settings: &VideoEncoderSettings,
     timeline: &mut Timeline,
-    out: &mut Vec<EncodedPacket>,
+    out: &mut dyn Sink<EncodedPacket>,
   ) -> Result<(), SessionError> {
     self
       .prepare(&mut frame, params, settings)
@@ -576,7 +576,7 @@ impl OpenEncoder {
     &mut self,
     settings: &VideoEncoderSettings,
     timeline: &mut Timeline,
-    out: &mut Vec<EncodedPacket>,
+    out: &mut dyn Sink<EncodedPacket>,
   ) -> Result<(), SessionError> {
     if let Some(trial) = &mut self.trial {
       trial.draining = true;
@@ -597,7 +597,7 @@ impl OpenEncoder {
     frame: Option<&Frame>,
     settings: &VideoEncoderSettings,
     timeline: &mut Timeline,
-    out: &mut Vec<EncodedPacket>,
+    out: &mut dyn Sink<EncodedPacket>,
   ) -> Result<(), SessionError> {
     loop {
       let sent = self
@@ -629,7 +629,7 @@ impl OpenEncoder {
     mut packet: Packet,
     settings: &VideoEncoderSettings,
     timeline: &mut Timeline,
-    out: &mut Vec<EncodedPacket>,
+    out: &mut dyn Sink<EncodedPacket>,
   ) {
     if let Some(trial) = self.trial.take() {
       trial.gate.succeeded(&self.encoder);

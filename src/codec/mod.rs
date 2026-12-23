@@ -30,6 +30,23 @@ pub use scaler::{ScaleAlgorithm, Scaler};
 
 use crate::ffi::{AVCodecID, AVPixelFormat};
 
+/// Takes what a codec gives, one by one as it comes out
+pub trait Sink<T> {
+  fn push(&mut self, item: T);
+}
+
+impl<T> Sink<T> for Vec<T> {
+  fn push(&mut self, item: T) {
+    self.push(item);
+  }
+}
+
+impl<T, F: FnMut(T)> Sink<T> for F {
+  fn push(&mut self, item: T) {
+    self(item);
+  }
+}
+
 /// Decoder configuration
 #[derive(Debug, Clone)]
 pub struct DecoderConfig {

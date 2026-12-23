@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
 use crate::codec::{
-  CodecContext, CodecError, CodecResult, DecoderConfig, Frame, Packet, download_hw_frame,
+  CodecContext, CodecError, CodecResult, DecoderConfig, Frame, Packet, Sink, download_hw_frame,
 };
 use crate::ffi::log::QuietLog;
 use crate::ffi::{AV_NOPTS_VALUE, AVCodecID, AVHWDeviceType};
@@ -318,18 +318,17 @@ impl DecoderSession {
 
   /// Decodes a chunk and appends the frames that come out, which may belong to earlier chunks.
   /// `out` also has the frames from before an error.
-  pub(super) fn decode(&mut self, chunk: &SharedChunk, out: &mut Vec<VideoFrame>) -> DecodeResult {
-    let before = out.len();
+  pub(super) fn decode(
+    &mut self,
+    chunk: &SharedChunk,
+    out: &mut dyn Sink<VideoFrame>,
+  ) -> DecodeResult {
     let result = self.decode_chunk(chunk, out);
     let Some(trial) = self.hardware_trial.as_mut() else {
       return result;
     };
     trial.push(chunk.clone());
     let silent = trial.len() >= SILENT_HARDWARE_CHUNKS;
-    if out.len() > before {
-      self.hardware_trial = None;
-      return result;
-    }
     match result {
       Err(error) => self.replace_hardware(&error, out),
       Ok(()) if silent => self.replace_hardware(NO_OUTPUT, out),
@@ -338,15 +337,11 @@ impl DecoderSession {
   }
 
   /// Gets every frame out of the decoder and leaves it ready for a key frame.
-  pub(super) fn drain(&mut self, out: &mut Vec<VideoFrame>) -> DecodeResult {
+  pub(super) fn drain(&mut self, out: &mut dyn Sink<VideoFrame>) -> DecodeResult {
     if self.idle {
       return Ok(());
     }
-    let before = out.len();
     let result = self.drain_context(out);
-    if out.len() > before {
-      self.hardware_trial = None;
-    }
     if self.hardware_trial.is_none() {
       return result;
     }
@@ -356,7 +351,7 @@ impl DecoderSession {
   }
 
   /// The hardware decoder never gave a frame: starts over with the next one, or in software.
-  fn replace_hardware(&mut self, reason: &str, out: &mut Vec<VideoFrame>) -> DecodeResult {
+  fn replace_hardware(&mut self, reason: &str, out: &mut dyn Sink<VideoFrame>) -> DecodeResult {
     let chunks = self.hardware_trial.take().unwrap_or_default();
     let device = self.plan.hardware.get(self.devices_out);
     tracing::warn!(target: "webcodecs", codec = ?self.plan.codec, ?device, reason, "Hardware decoder failed, decoding again without it");
@@ -382,7 +377,7 @@ impl DecoderSession {
     Ok(())
   }
 
-  fn decode_chunk(&mut self, chunk: &SharedChunk, out: &mut Vec<VideoFrame>) -> DecodeResult {
+  fn decode_chunk(&mut self, chunk: &SharedChunk, out: &mut dyn Sink<VideoFrame>) -> DecodeResult {
     let chunk = chunk.read().map_err(|_| "Lock poisoned")?;
     let chunk = chunk.as_ref().ok_or("Chunk is closed")?;
     let data = chunk.data.as_slice();
@@ -436,7 +431,7 @@ impl DecoderSession {
   /// H.264 without an avcC: the key frame's own SPS says how much the decoder must hold back, and
   /// that is set when it is opened. Between two streams it is opened again for a new SPS, within
   /// one only when it would hold back too little.
-  fn follow_in_band_sps(&mut self, data: &[u8], out: &mut Vec<VideoFrame>) -> DecodeResult {
+  fn follow_in_band_sps(&mut self, data: &[u8], out: &mut dyn Sink<VideoFrame>) -> DecodeResult {
     let Some(sps) = h264_in_band_sps(data, self.plan.framing) else {
       return Ok(());
     };
@@ -479,7 +474,7 @@ impl DecoderSession {
     }
   }
 
-  fn drain_context(&mut self, out: &mut Vec<VideoFrame>) -> DecodeResult {
+  fn drain_context(&mut self, out: &mut dyn Sink<VideoFrame>) -> DecodeResult {
     let mut frames = Vec::new();
     let result = {
       let _quiet = self.hardware_trial.as_ref().map(|_| QuietLog::start());
@@ -509,7 +504,7 @@ impl DecoderSession {
   }
 
   /// Turns decoded frames into VideoFrames.
-  fn finish_frames(&mut self, frames: Vec<Frame>, out: &mut Vec<VideoFrame>) -> DecodeResult {
+  fn finish_frames(&mut self, frames: Vec<Frame>, out: &mut dyn Sink<VideoFrame>) -> DecodeResult {
     // FFmpeg goes on in software when the device does not take the stream, on the one thread a
     // hardware decoder has.
     if self.hardware_trial.is_some() && frames.iter().any(|frame| !frame.format().is_hardware()) {
@@ -536,6 +531,7 @@ impl DecoderSession {
         .presentation
         .wrap(frame, format, origin.timestamp, origin.duration)
         .map_err(|error| error.reason.clone())?;
+      self.hardware_trial = None;
       out.push(frame);
     }
     Ok(())
