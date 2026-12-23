@@ -38,8 +38,7 @@ test('VideoEncoder: contentHint text is recognized', async (t) => {
 
   const newConfig = support.config
   t.is(newConfig?.codec, config.codec, 'codec preserved')
-  // Note: contentHint may not be in TypeScript types but should be preserved
-  t.is((newConfig as unknown as Record<string, unknown>)?.contentHint, 'text', 'contentHint preserved')
+  t.is(newConfig?.contentHint, 'text', 'contentHint preserved')
 })
 
 // ============================================================================
@@ -57,7 +56,7 @@ test('VideoEncoder: contentHint motion is recognized', async (t) => {
 
   const support = await VideoEncoder.isConfigSupported(config)
   t.true(support.supported, 'config with contentHint motion should be supported')
-  t.is((support.config as unknown as Record<string, unknown>)?.contentHint, 'motion', 'contentHint motion preserved')
+  t.is(support.config?.contentHint, 'motion', 'contentHint motion preserved')
 })
 
 test('VideoEncoder: contentHint detail is recognized', async (t) => {
@@ -71,7 +70,7 @@ test('VideoEncoder: contentHint detail is recognized', async (t) => {
 
   const support = await VideoEncoder.isConfigSupported(config)
   t.true(support.supported, 'config with contentHint detail should be supported')
-  t.is((support.config as unknown as Record<string, unknown>)?.contentHint, 'detail', 'contentHint detail preserved')
+  t.is(support.config?.contentHint, 'detail', 'contentHint detail preserved')
 })
 
 test('VideoEncoder: config without contentHint is supported', async (t) => {
@@ -86,8 +85,8 @@ test('VideoEncoder: config without contentHint is supported', async (t) => {
   t.true(support.supported, 'config without contentHint should be supported')
   // contentHint should be undefined or not present
   t.true(
-    (support.config as unknown as Record<string, unknown>)?.contentHint === undefined ||
-      (support.config as unknown as Record<string, unknown>)?.contentHint === null,
+    support.config?.contentHint === undefined ||
+      support.config?.contentHint === null,
     'contentHint not set when not provided',
   )
 })
@@ -108,7 +107,7 @@ test('VideoEncoder: contentHint with H.264', async (t) => {
     return
   }
 
-  t.is((support.config as unknown as Record<string, unknown>)?.contentHint, 'text', 'contentHint preserved for H.264')
+  t.is(support.config?.contentHint, 'text', 'contentHint preserved for H.264')
 })
 
 test('VideoEncoder: contentHint with VP9', async (t) => {
@@ -126,7 +125,7 @@ test('VideoEncoder: contentHint with VP9', async (t) => {
     return
   }
 
-  t.is((support.config as unknown as Record<string, unknown>)?.contentHint, 'motion', 'contentHint preserved for VP9')
+  t.is(support.config?.contentHint, 'motion', 'contentHint preserved for VP9')
 })
 
 test('VideoEncoder: contentHint with AV1', async (t) => {
@@ -144,5 +143,5 @@ test('VideoEncoder: contentHint with AV1', async (t) => {
     return
   }
 
-  t.is((support.config as unknown as Record<string, unknown>)?.contentHint, 'detail', 'contentHint preserved for AV1')
+  t.is(support.config?.contentHint, 'detail', 'contentHint preserved for AV1')
 })
