@@ -151,7 +151,7 @@ pub struct DemuxerVideoDecoderConfig {
   /// Colour space, when the container or the bitstream says it
   pub color_space: Option<VideoColorSpaceInit>,
   /// With displayAspectHeight the ratio in which a picture is shown, before it is rotated. Only
-  /// there when the pixels are not square.
+  /// there when the pixels are not square, or when only the container says that they are.
   pub display_aspect_width: Option<u32>,
   /// See displayAspectWidth
   pub display_aspect_height: Option<u32>,

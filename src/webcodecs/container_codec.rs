@@ -299,13 +299,22 @@ impl StreamColor {
 // ============================================================================
 
 /// `displayAspectWidth` and `displayAspectHeight` of a stream whose pixels are
-/// not square. A ratio that no VideoFrame can be shown with is left out.
+/// not square, or whose container says that they are square and its bitstream
+/// that they are not: a copy of the stream would lose that otherwise. A ratio
+/// that no VideoFrame can be shown with is left out.
 pub fn display_aspect(stream: &StreamInfo) -> Option<(u32, u32)> {
   let size = stream.width.zip(stream.height)?;
-  let AVRational { num, den } = stream.display_aspect?;
-  let aspect = (num.try_into().ok()?, den.try_into().ok()?);
-  let is_square = is_same_aspect(aspect, size, size);
-  (!is_square && is_display_aspect_within_limits(size, aspect)).then_some(aspect)
+  let as_unsigned =
+    |ratio: AVRational| Some((ratio.num.try_into().ok()?, ratio.den.try_into().ok()?));
+  let aspect = match stream.display_aspect {
+    Some(aspect) => as_unsigned(aspect)?,
+    None => size,
+  };
+  if !is_same_aspect(aspect, size, size) {
+    return is_display_aspect_within_limits(size, aspect).then_some(aspect);
+  }
+  let square = AVRational::reduce(size.0.into(), size.1.into());
+  as_unsigned(square).filter(|_| stream.coded_pixels_are_oblong)
 }
 
 /// Whether two ratios of width to height give a picture of `size` the same
@@ -342,6 +351,7 @@ mod tests {
       color: StreamColor::default(),
       display_matrix: None,
       display_aspect: None,
+      coded_pixels_are_oblong: false,
       attached_picture: false,
     }
   }
@@ -461,6 +471,17 @@ mod tests {
         expected,
         "{num}:{den} for {width}x{height}"
       );
+    }
+    // The container corrects what the bitstream says
+    video.coded_pixels_are_oblong = true;
+    for (width, height, aspect, expected) in [
+      (320, 240, None, (4, 3)),
+      (854, 480, Some((16, 9)), (427, 240)),
+      (320, 240, Some((16, 9)), (16, 9)),
+    ] {
+      (video.width, video.height) = (Some(width), Some(height));
+      video.display_aspect = aspect.map(|(num, den)| AVRational::new(num, den));
+      assert_eq!(display_aspect(&video), Some(expected));
     }
     (video.width, video.height) = (None, None);
     video.display_aspect = Some(AVRational::new(16, 9));

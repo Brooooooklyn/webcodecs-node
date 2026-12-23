@@ -52,7 +52,7 @@ pub struct MkvVideoTrackConfig {
 /// Audio track configuration for MKV muxer
 #[napi(object, object_from_js = false)]
 pub struct MkvAudioTrackConfig {
-  /// Codec string (e.g., "mp4a.40.2", "opus", "flac", "vorbis", "ac3")
+  /// Codec string (e.g., "mp4a.40.2", "opus", "flac", "vorbis", "ac-3")
   pub codec: String,
   /// Sample rate in Hz
   pub sample_rate: u32,

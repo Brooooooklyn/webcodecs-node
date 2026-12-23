@@ -1636,7 +1636,7 @@ export interface DemuxerVideoDecoderConfig {
   colorSpace?: VideoColorSpaceInit
   /**
    * With displayAspectHeight the ratio in which a picture is shown, before it is rotated. Only
-   * there when the pixels are not square.
+   * there when the pixels are not square, or when only the container says that they are.
    */
   displayAspectWidth?: number
   /** See displayAspectWidth */
@@ -1789,7 +1789,7 @@ export type LatencyMode = 'quality' | 'realtime'
 
 /** Audio track configuration for MKV muxer */
 export interface MkvAudioTrackConfig {
-  /** Codec string (e.g., "mp4a.40.2", "opus", "flac", "vorbis", "ac3") */
+  /** Codec string (e.g., "mp4a.40.2", "opus", "flac", "vorbis", "ac-3") */
   codec: string
   /** Sample rate in Hz */
   sampleRate: number

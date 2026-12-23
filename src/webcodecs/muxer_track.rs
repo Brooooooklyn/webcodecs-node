@@ -412,7 +412,7 @@ struct Display {
   orientation: Orientation,
   /// Width to height, before the rotation. `None`: that of the picture
   aspect: Option<(u32, u32)>,
-  /// The same as the shape of a pixel, unless that is square
+  /// The same as the shape of a pixel. Square ones are said as well: the bitstream may say otherwise.
   pixel_aspect: Option<AVRational>,
 }
 
@@ -435,19 +435,17 @@ impl Display {
     display.aspect = Some(aspect);
     let num = i64::from(aspect.0) * i64::from(height);
     let den = i64::from(aspect.1) * i64::from(width);
-    if num != den {
-      // Files have the width that a picture of this height is shown with, in pixels
-      let shown = f64::from(width) * num as f64 / den as f64;
-      if !(1.0..=f64::from(u16::MAX)).contains(&shown) {
-        return Err(failed(format!(
-          "Invalid display aspect {}:{}: with a height of {height} the width would be {shown:.3}, and a file can only say 1 to {}",
-          aspect.0,
-          aspect.1,
-          u16::MAX
-        )));
-      }
-      display.pixel_aspect = Some(AVRational::reduce(num, den));
+    // Files have the width that a picture of this height is shown with, in pixels
+    let shown = f64::from(width) * num as f64 / den as f64;
+    if num != den && !(1.0..=f64::from(u16::MAX)).contains(&shown) {
+      return Err(failed(format!(
+        "Invalid display aspect {}:{}: with a height of {height} the width would be {shown:.3}, and a file can only say 1 to {}",
+        aspect.0,
+        aspect.1,
+        u16::MAX
+      )));
     }
+    display.pixel_aspect = Some(AVRational::reduce(num, den));
     Ok(display)
   }
 }

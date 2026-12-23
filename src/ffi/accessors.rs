@@ -303,6 +303,11 @@ unsafe extern "C" {
   pub fn ffcodecpar_set_color_space(par: *mut AVCodecParameters, color_space: c_int);
   pub fn ffcodecpar_get_color_range(par: *const AVCodecParameters) -> c_int;
   pub fn ffcodecpar_set_color_range(par: *mut AVCodecParameters, color_range: c_int);
+  pub fn ffcodecpar_get_sample_aspect_ratio(
+    par: *const AVCodecParameters,
+    num: *mut c_int,
+    den: *mut c_int,
+  );
   pub fn ffcodecpar_get_display_matrix(
     par: *const AVCodecParameters,
     matrix: *mut [i32; 9],

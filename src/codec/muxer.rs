@@ -96,7 +96,7 @@ pub struct Presentation {
   pub color: StreamColor,
   /// How to rotate and mirror them, see libavutil/display.h
   pub display_matrix: Option<[i32; 9]>,
-  /// Width to height of a pixel, when it is known not to be square
+  /// Width to height of a pixel, when it is known
   pub pixel_aspect: Option<AVRational>,
 }
 

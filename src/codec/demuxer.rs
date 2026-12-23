@@ -11,9 +11,10 @@ use crate::ffi::accessors::{
   ffcodecpar_get_color_trc, ffcodecpar_get_display_matrix, ffcodecpar_get_extradata,
   ffcodecpar_get_extradata_size, ffcodecpar_get_format, ffcodecpar_get_height,
   ffcodecpar_get_initial_padding, ffcodecpar_get_level, ffcodecpar_get_profile,
-  ffcodecpar_get_sample_rate, ffcodecpar_get_width, fffmt_get_duration, fffmt_get_nb_streams,
-  fffmt_get_stream, fffmt_set_pb, ffstream_get_avg_frame_rate, ffstream_get_codecpar,
-  ffstream_get_disposition, ffstream_get_duration, ffstream_get_index, ffstream_get_time_base,
+  ffcodecpar_get_sample_aspect_ratio, ffcodecpar_get_sample_rate, ffcodecpar_get_width,
+  fffmt_get_duration, fffmt_get_nb_streams, fffmt_get_stream, fffmt_set_pb,
+  ffstream_get_avg_frame_rate, ffstream_get_codecpar, ffstream_get_disposition,
+  ffstream_get_duration, ffstream_get_index, ffstream_get_time_base,
 };
 use crate::ffi::avformat::{
   AVFormatContext, av_find_input_format, av_guess_sample_aspect_ratio, av_read_frame,
@@ -203,8 +204,11 @@ pub struct StreamInfo {
   /// How the pictures are to be rotated and mirrored (if video), see libavutil/display.h
   pub display_matrix: Option<[i32; 9]>,
   /// Width to height of a picture as it is shown, before the matrix (if video). `None` when its
-  /// pixels are square, or nothing says otherwise.
+  /// pixels are square and the bitstream does not say otherwise.
   pub display_aspect: Option<AVRational>,
+  /// Whether the pixels are not square for the bitstream alone (if video). What the container says
+  /// goes before that.
+  pub coded_pixels_are_oblong: bool,
   /// Whether the stream is cover art, not a video track
   pub attached_picture: bool,
 }
@@ -414,6 +418,7 @@ impl DemuxerContext {
       let mut color = StreamColor::default();
       let mut display_matrix = None;
       let mut display_aspect = None;
+      let mut coded_pixels_are_oblong = false;
       if media_type == MediaType::Video {
         unsafe {
           ffstream_get_avg_frame_rate(stream, &mut frame_rate.0, &mut frame_rate.1);
@@ -431,6 +436,9 @@ impl DemuxerContext {
           display_aspect = width
             .zip(height)
             .and_then(|size| aspect_of_picture(pixel, size));
+          let mut coded = (0, 0);
+          ffcodecpar_get_sample_aspect_ratio(codecpar, &mut coded.0, &mut coded.1);
+          coded_pixels_are_oblong = coded.0 > 0 && coded.1 > 0 && coded.0 != coded.1;
         }
       }
       let disposition = unsafe { ffstream_get_disposition(stream) };
@@ -454,6 +462,7 @@ impl DemuxerContext {
         color,
         display_matrix,
         display_aspect,
+        coded_pixels_are_oblong,
         attached_picture: disposition & disposition::ATTACHED_PIC != 0,
       });
     }

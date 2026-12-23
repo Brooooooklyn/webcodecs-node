@@ -639,6 +639,11 @@ void ffcodecpar_set_color_range(AVCodecParameters* par, int color_range) {
 }
 
 // The nine numbers of the display matrix (see libavutil/display.h). Returns whether there is one.
+void ffcodecpar_get_sample_aspect_ratio(const AVCodecParameters* par, int* num, int* den) {
+    *num = par->sample_aspect_ratio.num;
+    *den = par->sample_aspect_ratio.den;
+}
+
 int ffcodecpar_get_display_matrix(const AVCodecParameters* par, int32_t matrix[9]) {
     const AVPacketSideData* data = av_packet_side_data_get(
         par->coded_side_data, par->nb_coded_side_data, AV_PKT_DATA_DISPLAYMATRIX);

@@ -380,9 +380,9 @@ test('MkvDemuxer: display sizes of all kinds', async (t) => {
 test('The shape of a pixel in the bitstream counts once, and that of the container before it', async (t) => {
   // Pictures of 16x16 whose last four rows are cropped off, with pixels of 4:3: shown as 16:9
   const chunks = h264Stream([0, 2], { refs: 1, crop: 4, pixelAspect: 14 })
-  const file = (muxer: AnyMuxer, height: number, config?: Shown) => {
+  const file = (muxer: AnyMuxer, height: number, config?: Shown, video = chunks) => {
     muxer.addVideoTrack({ codec: H264, width: 16, height })
-    chunks.forEach((chunk, i) => muxer.addVideoChunk(chunk, i === 0 ? { decoderConfig: config } : undefined))
+    video.forEach((chunk, i) => muxer.addVideoChunk(chunk, i === 0 ? { decoderConfig: config } : undefined))
     const data = muxer.finalize()
     muxer.close()
     return data
@@ -394,12 +394,16 @@ test('The shape of a pixel in the bitstream counts once, and that of the contain
       ['the container says another', 12, aspect(2, 1), aspect(2, 1), 24],
       // The container has the size before cropping, and its ratio is about that
       ['of the size before cropping', 16, aspect(16, 9), aspect(16, 9), 21],
-      ['square pixels after cropping', 16, aspect(4, 3), {}, 16],
+      // It corrects the bitstream, so its ratio is there although it is that of the picture
+      ['square pixels after cropping', 16, aspect(4, 3), aspect(4, 3), 16],
+      ['the container says square pixels', 12, aspect(16, 12), aspect(4, 3), 16],
     ] as const) {
       const { videoConfig, video } = await demuxAll(Demuxer, file(new Muxer(), height, config))
       t.like(videoConfig, { codedWidth: 16, codedHeight: 12 }, `${Muxer.name}: ${label}`)
       t.deepEqual(shown(videoConfig!), expected, `${Muxer.name}: ${label}`)
       t.deepEqual((await decode(videoConfig!, video))[0], [width, 12, 0, false], `${Muxer.name}: ${label}`)
+      const copy = await demuxAll(Demuxer, file(new Muxer(), 12, videoConfig!, video))
+      t.deepEqual(shown(copy.videoConfig!), expected, `${Muxer.name}: a copy, ${label}`)
     }
   }
 })
