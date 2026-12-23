@@ -39,7 +39,9 @@ mod mkv_muxer;
 mod mp4_demuxer;
 mod mp4_muxer;
 pub mod muxer_base;
+pub mod muxer_config;
 mod muxer_extradata;
+mod muxer_track;
 mod promise_reject;
 mod video_decoder;
 mod video_encoder;
@@ -96,5 +98,5 @@ pub use demuxer_base::{
 };
 pub use mkv_demuxer::{MkvDemuxer, MkvDemuxerInit};
 pub use mp4_demuxer::{Mp4Demuxer, Mp4DemuxerInit};
-pub use muxer_base::StreamingMuxerOptions;
+pub use muxer_config::StreamingMuxerOptions;
 pub use webm_demuxer::{WebMDemuxer, WebMDemuxerInit};

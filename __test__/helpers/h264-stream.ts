@@ -77,3 +77,12 @@ export function h264Stream(pocs: number[], { profile = 77, refs }: H264StreamOpt
     })
   })
 }
+
+/** An avcC with a High profile SPS that does not say whether the stream reorders pictures. */
+export function silentAvcc(): Uint8Array {
+  // 160x96, no VUI
+  const bits = '1 010 1 1 0 0 1 1 1 00101 0 0001010 00110 1 1 0 0 1'.replaceAll(' ', '').padEnd(40, '0')
+  const sps = [0x67, 0x64, 0, 0x1f, ...bits.match(/.{8}/g)!.map((byte) => Number.parseInt(byte, 2))]
+  const pps = [0x68, 0xee, 0x3c, 0x80]
+  return Uint8Array.from([1, 0x64, 0, 0x1f, 0xff, 0xe1, 0, sps.length, ...sps, 1, 0, pps.length, ...pps])
+}

@@ -192,19 +192,7 @@ impl Packet {
   /// This is used for VP9 alpha encoded videos where the alpha channel
   /// is stored separately in WebM BlockAdditions.
   pub fn get_matroska_blockadditional(&self) -> Option<&[u8]> {
-    let mut size: usize = 0;
-    let data = unsafe {
-      av_packet_get_side_data(
-        self.as_ptr(),
-        pkt_side_data_type::AV_PKT_DATA_MATROSKA_BLOCKADDITIONAL, // 15
-        &mut size,
-      )
-    };
-    if data.is_null() || size == 0 {
-      None
-    } else {
-      Some(unsafe { std::slice::from_raw_parts(data, size) })
-    }
+    self.side_data(pkt_side_data_type::AV_PKT_DATA_MATROSKA_BLOCKADDITIONAL)
   }
 
   /// Get NEW_EXTRADATA side data (mid-stream description change)
@@ -213,32 +201,37 @@ impl Packet {
   /// bitstream parameter sets change between samples; muxers act on it to
   /// update the track description.
   pub fn new_extradata(&self) -> Option<&[u8]> {
+    self.side_data(pkt_side_data_type::AV_PKT_DATA_NEW_EXTRADATA)
+  }
+
+  /// How many samples at the end of an audio packet are not to be heard
+  pub fn end_padding(&self) -> u32 {
+    // A u32 for the samples at the start comes before it
+    let data = self.side_data(pkt_side_data_type::AV_PKT_DATA_SKIP_SAMPLES);
+    let samples = data.and_then(|data| data.get(4..8)?.try_into().ok());
+    samples.map_or(0, u32::from_le_bytes)
+  }
+
+  /// Let the whole audio packet be heard.
+  pub fn clear_padding(&mut self) -> Result<(), CodecError> {
+    self.set_side_data(pkt_side_data_type::AV_PKT_DATA_SKIP_SAMPLES, &[])
+  }
+
+  /// The side data of one kind, if there is any
+  fn side_data(&self, kind: c_int) -> Option<&[u8]> {
     let mut size: usize = 0;
-    let data = unsafe {
-      av_packet_get_side_data(
-        self.as_ptr(),
-        pkt_side_data_type::AV_PKT_DATA_NEW_EXTRADATA,
-        &mut size,
-      )
-    };
+    let data = unsafe { av_packet_get_side_data(self.as_ptr(), kind, &mut size) };
     if data.is_null() || size == 0 {
       None
     } else {
+      // SAFETY: FFmpeg says that there are `size` bytes, which live as long as the packet
       Some(unsafe { std::slice::from_raw_parts(data, size) })
     }
   }
 
   /// A value from the string metadata an encoder attached to the packet.
   pub fn string_metadata(&self, key: &str) -> Option<&str> {
-    let mut size: usize = 0;
-    let data = unsafe {
-      let kind = pkt_side_data_type::AV_PKT_DATA_STRINGS_METADATA;
-      let data = av_packet_get_side_data(self.as_ptr(), kind, &mut size);
-      if data.is_null() {
-        return None;
-      }
-      std::slice::from_raw_parts(data, size)
-    };
+    let data = self.side_data(pkt_side_data_type::AV_PKT_DATA_STRINGS_METADATA)?;
     let mut strings = data.split(|byte| *byte == 0);
     while let (Some(name), Some(value)) = (strings.next(), strings.next()) {
       if name == key.as_bytes() {
@@ -258,7 +251,8 @@ impl Packet {
     )
   }
 
-  /// Say that the codec description changes to `extradata` with this packet
+  /// Say that the codec description changes to `extradata` with this packet, or with an empty one
+  /// that it does not change
   pub fn set_new_extradata(&mut self, extradata: &[u8]) -> Result<(), CodecError> {
     self.set_side_data(pkt_side_data_type::AV_PKT_DATA_NEW_EXTRADATA, extradata)
   }

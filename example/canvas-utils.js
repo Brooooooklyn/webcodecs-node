@@ -43,3 +43,33 @@ export function drawRoundedSquare(ctx, centerX, centerY, size, cornerRadius, col
 export function easeInOutCubic(t) {
   return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2
 }
+
+/**
+ * Draw one frame of the animation of the examples: a square becomes a circle, grows and turns, and
+ * goes back again.
+ * @param {CanvasRenderingContext2D} ctx - Canvas context
+ * @param {number} progress - Time from 0 to 1
+ */
+export function drawAnimation(ctx, progress) {
+  const centerX = ctx.canvas.width / 2
+  const centerY = ctx.canvas.height / 2
+  // There and back: 0 to 1 to 0
+  const phase = easeInOutCubic(progress < 0.5 ? progress * 2 : 2 - progress * 2)
+
+  const size = 150 + 100 * phase
+  const cornerRadius = (size / 2) * phase // 0 = square, size / 2 = circle
+  const color = `hsl(${220 + 60 * phase}, ${70 + 20 * phase}%, ${50 + 10 * phase}%)`
+
+  ctx.save()
+  ctx.translate(centerX, centerY)
+  ctx.rotate((phase * Math.PI) / 6)
+  ctx.translate(-centerX, -centerY)
+
+  drawRoundedSquare(ctx, centerX, centerY, size, cornerRadius, color)
+  // Once more with a glow
+  ctx.shadowColor = color
+  ctx.shadowBlur = 20 * phase
+  drawRoundedSquare(ctx, centerX, centerY, size * 0.95, cornerRadius * 0.95, color)
+
+  ctx.restore()
+}

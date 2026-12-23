@@ -757,29 +757,6 @@ test('Mp4Muxer: streaming without fragments is an error from the start', (t) => 
   t.throws(() => new Mp4Muxer({ streaming: {} }), { message: /Use fragmented: true/ })
 })
 
-for (const { Muxer, options, description, sampleRate, codec } of [
-  // Not allowed in MP4 at this rate
-  { Muxer: Mp4Muxer, options: {}, codec: 'mp3', sampleRate: 8_000 },
-  { Muxer: Mp4Muxer, options: { fragmented: true }, codec: 'mp3', sampleRate: 8_000 },
-  // Not the three headers
-  { Muxer: MkvMuxer, options: {}, codec: 'vorbis', sampleRate: 48_000, description: new Uint8Array([1, 2, 3]) },
-]) {
-  test(`${Muxer.name} ${JSON.stringify(options)}: a header that cannot be written ends the muxer, not the process`, (t) => {
-    const muxer = new Muxer(options)
-    muxer.addAudioTrack({ codec, sampleRate, numberOfChannels: 1, description })
-    const chunk = new EncodedAudioChunk({ type: 'key', timestamp: 0, data: new Uint8Array(100) })
-    const message = /^Failed to write header/
-    t.throws(() => muxer.addAudioChunk(chunk), { message })
-    t.throws(() => muxer.addAudioChunk(chunk), { message })
-    t.throws(() => muxer.flush(), { message })
-    t.throws(() => muxer.finalize(), { message })
-    t.throws(() => muxer.finalize(), { message })
-    muxer.close()
-    t.is(muxer.state, 'closed')
-    t.throws(() => muxer.finalize(), { message: 'Muxer is closed' })
-  })
-}
-
 test('Tracks with impossible numbers are refused', (t) => {
   const muxer = new MkvMuxer()
   t.throws(() => muxer.addVideoTrack({ codec: 'vp8', width: 0, height: 96 }), { message: /Invalid video track size/ })

@@ -692,7 +692,8 @@ test('muxers take a description from isConfigSupported (an ArrayBuffer) or any o
 
   const rejects = new Mp4Muxer()
   t.throws(() => rejects.addVideoTrack({ codec, width, height, description: {} as ArrayBuffer }), {
-    message: /Expected an ArrayBuffer, SharedArrayBuffer, TypedArray or DataView/,
+    instanceOf: TypeError,
+    message: /'description'.* must be an ArrayBuffer, SharedArrayBuffer, TypedArray or DataView/,
   })
   rejects.close()
 })
@@ -719,6 +720,7 @@ test('loadBuffer keeps its argument check and its rejection for every demuxer', 
     const demuxer = new Demuxer({ videoOutput: () => {}, error: () => {} })
     // Not a Uint8Array: a synchronous throw, as before.
     t.throws(() => demuxer.loadBuffer(new Uint16Array(4) as unknown as Uint8Array), {
+      instanceOf: TypeError,
       message: 'Expected a Uint8Array',
     })
     await demuxer.loadBuffer(bytes)

@@ -52,10 +52,10 @@ export interface CanvasLike {
 // ============================================================================
 
 /** Demuxer state */
-export type DemuxerState = 'unloaded' | 'ready' | 'demuxing' | 'ended' | 'closed'
+export type DemuxerState = 'unloaded' | 'ready' | 'demuxing' | 'ended' | 'failed' | 'closed'
 
 /** Muxer state */
-export type MuxerState = 'configuring' | 'muxing' | 'finalized' | 'closed'
+export type MuxerState = 'configuring' | 'muxing' | 'finalized' | 'failed' | 'closed'
 
 /** Init options for Mp4Demuxer */
 export interface Mp4DemuxerInit {
