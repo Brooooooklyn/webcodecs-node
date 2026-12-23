@@ -25,6 +25,7 @@ use crate::ffi::{
 use std::ptr::NonNull;
 
 use super::CodecError;
+use super::picture_buffer::get_picture_buffer;
 
 /// Safe wrapper around AVFrame with RAII cleanup
 pub struct Frame {
@@ -41,6 +42,8 @@ impl Frame {
   }
 
   /// Allocate a frame with buffer for the given video format and dimensions
+  ///
+  /// It holds what an earlier picture left in the memory, so the caller has to write every sample.
   pub fn new_video(width: u32, height: u32, format: AVPixelFormat) -> Result<Self, CodecError> {
     Self::new_video_raw(width, height, format.as_raw())
   }
@@ -61,7 +64,7 @@ impl Frame {
     }
 
     // Allocate buffer with 32-byte alignment for SIMD
-    let ret = unsafe { av_frame_get_buffer(frame.as_mut_ptr(), 32) };
+    let ret = unsafe { get_picture_buffer(frame.as_mut_ptr(), 32) };
     ffi::check_error(ret)?;
 
     Ok(frame)
@@ -353,7 +356,7 @@ impl Frame {
 
   /// Bytes from the first sample of a plane to its last one. The last row ends there: in a frame
   /// that the decoder cropped, its padding may lie outside of the buffer.
-  fn plane_len(&self, plane: usize) -> Option<usize> {
+  pub(super) fn plane_len(&self, plane: usize) -> Option<usize> {
     let format = self.format_raw();
     let stride = usize::try_from(self.linesize(plane)).ok()?;
     let index = i32::try_from(plane).ok()?;

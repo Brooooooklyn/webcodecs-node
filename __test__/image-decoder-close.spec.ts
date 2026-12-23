@@ -205,3 +205,77 @@ test('a stream that never ends does not keep the process alive once the decoder 
   const { stdout } = await promisify(execFile)(process.execPath, ['-e', script], { env, timeout: 60_000 })
   t.is(stdout, 'closed\n')
 })
+
+test('a closed decoder that is still referenced has nothing on the event loop', async (t) => {
+  const { WEBCODECS_LOG: _, ...env } = process.env
+  const script = `
+    const { ImageDecoder } = require('./index.js')
+    const type = 'image/png'
+    const file = new Uint8Array(require('node:fs').readFileSync(process.argv[1]))
+    const handles = () => process.report.getReport().libuv.filter((handle) => handle.type === 'async').length
+    const turn = (ms = 0) => new Promise((resolve) => setTimeout(resolve, ms))
+    const outcome = (promise) => promise.then(({ image }) => image.close(), (error) => error.name)
+    const stream = (chunk) => new ReadableStream({ start: (controller) => controller.enqueue(chunk) })
+    const sources = {
+      buffer: () => file,
+      stream: () => stream(file),
+      'part of a stream': () => stream(file.subarray(0, 60)),
+      'broken buffer': () => new Uint8Array(2000).fill(7),
+      'broken stream': () => stream(new Uint8Array(2000).fill(7)),
+    }
+    const kept = []
+    /** How many handles are left of what \`use\` does with 40 decoders */
+    const left = async (data, use) => {
+      const before = handles()
+      const decoders = Array.from({ length: 40 }, () => new ImageDecoder({ type, data: data() }))
+      kept.push(...decoders)
+      await Promise.all(decoders.map(use))
+      for (let i = 0; i < 100 && handles() > before; i++) await turn(5)
+      return handles() - before
+    }
+    ;(async () => {
+      const result = {}
+      for (const [name, data] of Object.entries(sources)) {
+        result[name] = [
+          await left(data, (decoder) => decoder.close()),
+          await left(data, async (decoder) => {
+            const decoded = outcome(decoder.decode())
+            if (!name.startsWith('part')) await decoded
+            decoder.close()
+            await decoded
+            // It rejects without the help of another thread
+            await outcome(decoder.decode())
+          }),
+        ]
+      }
+      // Page code calls decode() while close() makes the error for the calls before.
+      const Native = DOMException
+      result.inside = []
+      const inside = await left(sources.buffer, async (decoder) => {
+        const decoded = [outcome(decoder.decode())]
+        globalThis.DOMException = class extends Native {
+          constructor(...args) {
+            super(...args)
+            globalThis.DOMException = Native
+            decoded.push(outcome(decoder.decode()))
+          }
+        }
+        decoder.close()
+        result.inside = await Promise.all(decoded)
+      })
+      result.inside.push(inside)
+      console.log(JSON.stringify(result))
+      process.exit()
+    })()
+  `
+  const file = join(fixtures, 'four-colors.png')
+  const { stdout } = await promisify(execFile)(process.execPath, ['-e', script, file], { env, timeout: 60_000 })
+  t.deepEqual(JSON.parse(stdout), {
+    buffer: [0, 0],
+    stream: [0, 0],
+    'part of a stream': [0, 0],
+    'broken buffer': [0, 0],
+    'broken stream': [0, 0],
+    inside: ['AbortError', 'InvalidStateError', 0],
+  })
+})

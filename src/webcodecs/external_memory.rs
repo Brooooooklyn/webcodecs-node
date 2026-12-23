@@ -8,7 +8,10 @@
 //! V8 answers with a full collection each time the sum has grown by 64 MB from its lowest value since
 //! the last one. That is right for garbage, but not for a program that opens and closes the same few
 //! frames over and over: 8 pictures in 4K are 100 MB. So V8 learns of objects that can be closed only
-//! when there are more of them than such a program needs.
+//! when there are more of them than such a program needs. Codecs have a limit of their own, or the few
+//! that work all the time would leave nothing of it for their frames. And as a single one can keep more
+//! than 64 MB, V8 learns of a quarter of what they keep: a server above the limit that opens and closes
+//! them would have a full collection for each.
 
 use std::cell::Cell;
 use std::sync::OnceLock;
@@ -16,12 +19,33 @@ use std::sync::OnceLock;
 use napi::bindgen_prelude::*;
 use napi::sys;
 
-/// Up to so many bytes in objects that can be closed are normal. (10 pictures in 4K with 10 bits)
-const NORMAL_OPEN_BYTES: i64 = 256 << 20;
+/// The objects that keep native memory, by what a program normally has of them
+#[derive(Clone, Copy)]
+pub(crate) enum Keeper {
+  /// Has no close()
+  Chunk,
+  /// Can be closed: frames, AudioData, demuxers and image decoders
+  Open,
+  /// A configured codec
+  Codec,
+}
+
+impl Keeper {
+  /// What V8 learns when the objects of this kind keep so many bytes
+  fn known_bytes(self, kept: i64) -> i64 {
+    match self {
+      Self::Chunk => kept,
+      // 10 pictures in 4K with 10 bits
+      Self::Open => (kept - (256 << 20)).max(0),
+      // 8 encoders in 1080p, or a few in 4K
+      Self::Codec => (kept - (1 << 30)).max(0) / 4,
+    }
+  }
+}
 
 thread_local! {
-  /// In objects that can be closed. V8 has one heap per thread, whatever envs are on it.
-  static OPEN_BYTES: Cell<i64> = const { Cell::new(0) };
+  /// In all objects of each `Keeper`. V8 has one heap per thread, whatever envs are on it.
+  static KEPT_BYTES: [Cell<i64>; 3] = const { [const { Cell::new(0) }; 3] };
 }
 
 /// The native memory of one JS object, or of several clones that share it (then in an `Arc`).
@@ -36,44 +60,51 @@ struct Reported {
   /// A pointer as a number, because the objects are sent between threads until they are reported
   env: usize,
   bytes: i64,
-  can_close: bool,
+  keeper: Keeper,
+  /// [`adjust`] of the copy of this package that counted the bytes. A second one in the process has
+  /// counters of its own, and may be the last to drop a frame that it got from the first.
+  adjust: fn(sys::napi_env, i64, Keeper),
 }
 
 impl ExternalMemory {
   /// JS got an object that keeps this memory until it is collected. JS thread
   pub(crate) fn report(&self, env: sys::napi_env, bytes: usize) {
-    self.add(env, bytes, false);
+    self.add(env, bytes, Keeper::Chunk);
   }
 
   /// JS got an object that keeps this memory until its close(). JS thread
   pub(crate) fn report_open(&self, env: sys::napi_env, bytes: usize) {
-    self.add(env, bytes, true);
+    self.add(env, bytes, Keeper::Open);
   }
 
-  /// The object that `report_open()` told of keeps so many bytes now. JS thread
-  pub(crate) fn update_open(&mut self, env: sys::napi_env, bytes: usize) {
-    let before = self.0.take().map_or(0, |reported| reported.bytes);
-    let bytes = i64::try_from(bytes).unwrap_or(i64::MAX);
-    if bytes != before {
-      adjust(env, bytes - before, true);
-    }
-    let _ = self.0.set(Reported {
-      env: env as usize,
-      bytes,
-      can_close: true,
-    });
-  }
-
-  /// Only the first call for an object and its clones counts.
-  fn add(&self, env: sys::napi_env, bytes: usize, can_close: bool) {
+  /// The object keeps so many bytes now. JS thread
+  pub(crate) fn update(&mut self, env: sys::napi_env, keeper: Keeper, bytes: usize) {
+    let before = self.0.take();
     let bytes = i64::try_from(bytes).unwrap_or(i64::MAX);
     let reported = Reported {
       env: env as usize,
       bytes,
-      can_close,
+      keeper,
+      adjust: before.as_ref().map_or(adjust, |before| before.adjust),
+    };
+    let change = bytes - before.map_or(0, |before| before.bytes);
+    if change != 0 {
+      (reported.adjust)(env, change, keeper);
+    }
+    let _ = self.0.set(reported);
+  }
+
+  /// Only the first call for an object and its clones counts.
+  fn add(&self, env: sys::napi_env, bytes: usize, keeper: Keeper) {
+    let bytes = i64::try_from(bytes).unwrap_or(i64::MAX);
+    let reported = Reported {
+      env: env as usize,
+      bytes,
+      keeper,
+      adjust,
     };
     if self.0.set(reported).is_ok() {
-      adjust(env, bytes, can_close);
+      adjust(env, bytes, keeper);
     }
   }
 }
@@ -81,20 +112,18 @@ impl ExternalMemory {
 impl Drop for ExternalMemory {
   fn drop(&mut self) {
     if let Some(reported) = self.0.take() {
-      adjust(reported.env as _, -reported.bytes, reported.can_close);
+      (reported.adjust)(reported.env as _, -reported.bytes, reported.keeper);
     }
   }
 }
 
-fn adjust(env: sys::napi_env, bytes: i64, can_close: bool) {
-  let change = if can_close {
-    let before = OPEN_BYTES.get();
-    let after = before.saturating_add(bytes);
-    OPEN_BYTES.set(after);
-    unusual_bytes(after) - unusual_bytes(before)
-  } else {
-    bytes
-  };
+fn adjust(env: sys::napi_env, bytes: i64, keeper: Keeper) {
+  let change = KEPT_BYTES.with(|kept| {
+    let kept = &kept[keeper as usize];
+    let before = keeper.known_bytes(kept.get());
+    kept.set(kept.get().saturating_add(bytes));
+    keeper.known_bytes(kept.get()) - before
+  });
   if change != 0 {
     tell_v8(env, change);
   }
@@ -111,11 +140,6 @@ fn tell_v8(env: sys::napi_env, change: i64) {
 
 #[cfg(test)]
 use tests::tell_v8;
-
-/// What V8 knows of the open objects
-fn unusual_bytes(open: i64) -> i64 {
-  (open - NORMAL_OPEN_BYTES).max(0)
-}
 
 /// An object whose native memory V8 should know
 pub(crate) trait KeepsMemory {
@@ -156,6 +180,15 @@ mod tests {
   }
 
   const NO_ENV: sys::napi_env = std::ptr::null_mut();
+
+  fn kept(keeper: Keeper) -> i64 {
+    KEPT_BYTES.with(|kept| kept[keeper as usize].get())
+  }
+
+  fn open_bytes() -> i64 {
+    kept(Keeper::Open)
+  }
+
   /// Of a frame below
   const FRAME_BYTES: i64 = 8192 * 4096 * 4;
 
@@ -215,10 +248,10 @@ mod tests {
     let [first, others @ ..] = clones;
     first.close(env).unwrap();
     assert_eq!(KNOWN.get(), 0);
-    assert_eq!(OPEN_BYTES.get(), 2 * FRAME_BYTES);
+    assert_eq!(open_bytes(), 2 * FRAME_BYTES);
     drop(others);
     drop(frames);
-    assert_eq!((KNOWN.get(), OPEN_BYTES.get()), (0, 0));
+    assert_eq!((KNOWN.get(), open_bytes()), (0, 0));
     assert_eq!(CALLS.get() - calls, 2);
   }
 
@@ -228,33 +261,76 @@ mod tests {
     let samples = Frame::new_audio(1000, 2, 48_000, AVSampleFormat::Flt).unwrap();
     let data = AudioData::from_internal(samples, 0);
     data.report_memory(NO_ENV);
-    let bytes = OPEN_BYTES.get();
+    let bytes = open_bytes();
     assert!(bytes >= 8000);
     let clone = data.clone_audio_data(env).unwrap();
     clone.report_memory(NO_ENV);
     data.close();
     drop(data);
-    assert_eq!(OPEN_BYTES.get(), bytes);
+    assert_eq!(open_bytes(), bytes);
     clone.close();
-    assert_eq!(OPEN_BYTES.get(), 0);
+    assert_eq!(open_bytes(), 0);
   }
 
   #[test]
   fn an_object_can_keep_more_and_less() {
     let mut memory = ExternalMemory::default();
     for bytes in [1000, 0, 5000, 5000, 20] {
-      memory.update_open(NO_ENV, bytes);
-      assert_eq!(OPEN_BYTES.get(), bytes as i64);
+      memory.update(NO_ENV, Keeper::Open, bytes);
+      assert_eq!(open_bytes(), bytes as i64);
     }
     drop(memory);
-    assert_eq!(OPEN_BYTES.get(), 0);
+    assert_eq!(open_bytes(), 0);
+  }
+
+  #[test]
+  fn codecs_and_frames_have_limits_of_their_own() {
+    let known = KNOWN.get();
+    let mut codecs = [(); 3].map(|()| ExternalMemory::default());
+    let told = codecs.each_mut().map(|codec| {
+      codec.update(NO_ENV, Keeper::Codec, 500 << 20);
+      (KNOWN.get() - known) >> 20
+    });
+    assert_eq!(told, [0, 0, (1500 - 1024) / 4]);
+    let frame = ExternalMemory::default();
+    frame.report_open(NO_ENV, 200 << 20);
+    assert_eq!((KNOWN.get() - known) >> 20, (1500 - 1024) / 4);
+    // One more in 1080p, of the largest kind, is less than what V8 collects for.
+    let before = KNOWN.get();
+    let mut another = ExternalMemory::default();
+    another.update(NO_ENV, Keeper::Codec, 210 << 20);
+    assert!((1..64 << 20).contains(&(KNOWN.get() - before)));
+    drop(another);
+    assert_eq!(KNOWN.get(), before);
+    codecs[0].update(NO_ENV, Keeper::Codec, 0);
+    assert_eq!(KNOWN.get(), known);
+    drop(codecs);
+    assert_eq!((KNOWN.get(), kept(Keeper::Codec)), (known, 0));
+  }
+
+  #[test]
+  fn the_copy_of_the_package_that_counted_the_bytes_gives_them_back() {
+    thread_local! {
+      static OTHERS: Cell<i64> = const { Cell::new(1000) };
+    }
+    let mut memory = ExternalMemory(OnceLock::from(Reported {
+      env: 0,
+      bytes: 1000,
+      keeper: Keeper::Open,
+      adjust: |_, bytes, _| OTHERS.set(OTHERS.get() + bytes),
+    }));
+    let open = open_bytes();
+    memory.update(NO_ENV, Keeper::Open, 3000);
+    assert_eq!(OTHERS.get(), 3000);
+    drop(memory);
+    assert_eq!((OTHERS.get(), open_bytes()), (0, open));
   }
 
   #[test]
   fn an_object_that_js_never_got_does_not_count() {
     std::thread::spawn(|| {
       drop(frame());
-      assert_eq!((OPEN_BYTES.get(), CALLS.get()), (0, 0));
+      assert_eq!((open_bytes(), CALLS.get()), (0, 0));
     })
     .join()
     .unwrap();

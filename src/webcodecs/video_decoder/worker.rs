@@ -1,6 +1,7 @@
 //! What a VideoDecoder does on its worker thread (see `codec_core`).
 
 use crate::codec::Sink;
+use crate::ffi::AVCodecID;
 use crate::webcodecs::VideoFrame;
 use crate::webcodecs::codec_core::{CodecWork, unsupported};
 use crate::webcodecs::codec_queue::Output;
@@ -18,6 +19,16 @@ impl CodecWork for DecoderWork {
   const NAME: &'static str = "VideoDecoder";
   type Config = DecoderPlan;
   type Input = SharedChunk;
+
+  /// Measured with 8 bits, from 64x64 to 4K. Without a size in the config it is taken as 720p.
+  fn memory(plan: &DecoderPlan) -> u64 {
+    let bytes_per_pixel = match plan.codec {
+      AVCodecID::Av1 => 24,
+      _ => 12,
+    };
+    let (width, height) = plan.coded_size.unwrap_or((1280, 720));
+    (1 << 20) + bytes_per_pixel * u64::from(width) * u64::from(height)
+  }
 
   /// Like Chrome, the old decoder gives out every frame it still holds before the new config
   /// takes effect.

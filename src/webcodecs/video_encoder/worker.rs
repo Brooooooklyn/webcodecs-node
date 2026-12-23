@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use napi::bindgen_prelude::FnArgs;
 
-use crate::codec::encoder::{EncodedPacket, EncoderSession, FrameParams};
+use crate::codec::encoder::{EncodedPacket, EncoderSession, FrameParams, VideoCodec};
 use crate::codec::{CodecResult, Frame, Sink};
 use crate::ffi::AVPixelFormat;
 use crate::webcodecs::VideoColorSpaceInit;
@@ -47,6 +47,22 @@ impl CodecWork for EncoderWork {
   const NAME: &'static str = "VideoEncoder";
   type Config = ResolvedConfig;
   type Input = EncodeRequest;
+
+  /// Measured with 8 bits, from 64x64 to 4K
+  fn memory(ResolvedConfig { plan, .. }: &ResolvedConfig) -> u64 {
+    let settings = &plan.settings;
+    let (megabytes, bytes_per_pixel) = match settings.codec {
+      VideoCodec::H264 => (2, 30),
+      VideoCodec::Hevc => (18, 62),
+      VideoCodec::Vp8 => (1, 41),
+      VideoCodec::Vp9 => (10, 95),
+      VideoCodec::Av1 => (3, 36),
+    };
+    // Alpha has an encoder of its own.
+    let encoders = if settings.alpha { 2 } else { 1 };
+    let pixels = u64::from(settings.width) * u64::from(settings.height);
+    encoders * ((megabytes << 20) + bytes_per_pixel * pixels)
+  }
 
   fn configure(
     &mut self,

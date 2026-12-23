@@ -4,9 +4,11 @@
  */
 
 import { execFileSync } from 'node:child_process'
+import { once } from 'node:events'
 import { mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
+import { Worker } from 'node:worker_threads'
 
 import test from 'ava'
 
@@ -448,18 +450,22 @@ test('an output callback that rejects ends demuxing with an error', async (t) =>
 
 const testLinux = process.platform === 'linux' ? test : test.skip
 
+/** How many handles of a file this process has */
+function openHandles(file: string): number {
+  return readdirSync('/proc/self/fd').filter((fd) => {
+    try {
+      return readlinkSync(`/proc/self/fd/${fd}`) === file
+    } catch {
+      return false
+    }
+  }).length
+}
+
 testLinux('a file is closed after every kind of end', async (t) => {
   const directory = mkdtempSync(path.join(tmpdir(), 'webcodecs-files-'))
   t.teardown(() => rmSync(directory, { recursive: true, force: true }))
   const file = path.join(directory, 'file.mkv')
-  const open = () =>
-    readdirSync('/proc/self/fd').filter((fd) => {
-      try {
-        return readlinkSync(`/proc/self/fd/${fd}`) === file
-      } catch {
-        return false
-      }
-    }).length
+  const open = () => openHandles(file)
   const whole = await longFile()
   const init = { videoOutput: () => {}, error: () => {} }
   const load = async (options: ConstructorParameters<typeof MkvDemuxer>[0] = init) => {
@@ -504,4 +510,39 @@ testLinux('a file is closed after every kind of end', async (t) => {
   await Promise.all(pending)
   while (open() > 0) await new Promise((resolve) => setTimeout(resolve, 5))
   t.pass()
+})
+
+testLinux('a worker that ends while its output callbacks are not done leaves no file open', async (t) => {
+  const directory = mkdtempSync(path.join(tmpdir(), 'webcodecs-files-'))
+  t.teardown(() => rmSync(directory, { recursive: true, force: true }))
+  const file = path.join(directory, 'file.mkv')
+  writeFileSync(file, await longFile())
+  const open = () => openHandles(file)
+
+  // The package stays loaded in this thread. Without that nothing of it is left after the worker.
+  const script = `
+    const { parentPort, workerData } = require('node:worker_threads')
+    const { MkvDemuxer } = require(workerData.root + '/index.js')
+    globalThis.pending = []
+    const videoOutput = () => {
+      // The demuxer waits when so many are not done
+      if (pending.length === 63) setImmediate(() => parentPort.postMessage('waiting'))
+      return new Promise((resolve) => pending.push(resolve))
+    }
+    globalThis.demuxer = new MkvDemuxer({ videoOutput, error() {} })
+    demuxer.load(workerData.file).then(() => demuxer.demuxAsync())
+    parentPort.once('message', () => process.exit())
+  `
+  for (const end of ['terminate', 'exit']) {
+    const worker = new Worker(script, { eval: true, workerData: { root: ROOT, file } })
+    const exited = once(worker, 'exit')
+    await once(worker, 'message')
+    t.is(open(), 1)
+    if (end === 'terminate') void worker.terminate()
+    else worker.postMessage(end)
+    await exited
+    // The thread that has the file may take a moment
+    for (let i = 0; i < 1000 && open() > 0; i++) await new Promise((resolve) => setTimeout(resolve, 10))
+    t.is(open(), 0, end)
+  }
 })

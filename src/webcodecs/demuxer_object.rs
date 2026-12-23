@@ -353,6 +353,11 @@ impl Drop for DemuxerObject {
   fn drop(&mut self) {
     // Whoever waits for an answer gets none
     self.tasks.lock().take();
+    // The demuxer's own `calls` keep this object, so there still is one only when the env ends. Its
+    // session may wait for promises that nobody settles any more, and holds the whole input.
+    if let Some(inner) = self.inner.get().and_then(Weak::upgrade) {
+      inner.close();
+    }
     unsafe { sys::napi_delete_reference(self.env, self.demuxer) };
     if let Some(mut callbacks) = self.callbacks.take() {
       for (_, callback) in callbacks.refs {

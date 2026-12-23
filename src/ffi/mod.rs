@@ -12,6 +12,7 @@ pub mod hwaccel;
 pub mod jpeg_blink;
 pub mod jxl;
 pub mod log;
+pub mod picture_buffer;
 pub mod swresample;
 pub mod swscale;
 pub mod types;

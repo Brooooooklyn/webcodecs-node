@@ -24,6 +24,7 @@ use super::event_target::{
   DispatchedEvent, EventListeners, HolderRef, anchor_callback, dispatch, link_holder,
   release_callback, upgrade_ref,
 };
+use super::external_memory::{ExternalMemory, Keeper};
 use super::webidl::{Dictionary, FromDictionary, dictionary_arguments};
 
 type Callback = FunctionRef<Unknown<'static>, UnknownReturnValue>;
@@ -88,6 +89,7 @@ pub(crate) struct CodecObject {
   wake: OnceCell<Weak<Wake>>,
   /// `codec` is a strong ref, and `wake` keeps the env alive
   busy: Cell<bool>,
+  memory: RefCell<ExternalMemory>,
 }
 
 impl CodecObject {
@@ -106,6 +108,7 @@ impl CodecObject {
       flushes: RefCell::default(),
       wake: OnceCell::new(),
       busy: Cell::default(),
+      memory: RefCell::default(),
     });
     let mut holder = HolderRef::default();
     let anchor = holder.prepare_codec_callbacks(env)?;
@@ -136,6 +139,13 @@ impl CodecObject {
 
   pub(crate) fn set_state(&self, state: CodecState) {
     self.state.set(state);
+  }
+
+  /// Tell V8 about how many bytes the worker keeps for this codec from now on.
+  pub(crate) fn keeps(&self, bytes: u64) {
+    let bytes = usize::try_from(bytes).unwrap_or(usize::MAX);
+    let mut memory = self.memory.borrow_mut();
+    memory.update(self.env, Keeper::Codec, bytes);
   }
 
   /// JS may drop the codec. Also when it goes away the codec is still the target of its events.

@@ -487,6 +487,7 @@ fn compile_accessors(ffmpeg_dir: &Path, target_os: &str, target_arch: &str, targ
   let mut build = cc::Build::new();
   build
     .file("src/ffi/accessors.c")
+    .file("src/ffi/picture_buffer.c")
     .include(&include_dir)
     .warnings(true)
     .extra_warnings(true);
@@ -512,6 +513,7 @@ fn compile_accessors(ffmpeg_dir: &Path, target_os: &str, target_arch: &str, targ
   build.compile("ffmpeg_accessors");
 
   println!("cargo:rerun-if-changed=src/ffi/accessors.c");
+  println!("cargo:rerun-if-changed=src/ffi/picture_buffer.c");
 }
 
 /// Compile the libjpeg-turbo that Chrome ships (vendor/libjpeg-turbo, synced by

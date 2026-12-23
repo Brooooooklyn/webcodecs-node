@@ -968,6 +968,50 @@ for (const Codec of [VideoEncoder, VideoDecoder, AudioEncoder, AudioDecoder]) {
     codec.close()
   })
 
+  // As the DOM says. Node.js removes listeners in an 'abort' listener of its own, which shows here.
+  test(`${Codec.name}: aborting a signal removes its listener at once`, (t) => {
+    const codec = new Codec({ output: () => {}, error: () => {} })
+    const calls: string[] = []
+    const callsOf = () => {
+      calls.length = 0
+      codec.dispatchEvent('test')
+      return calls.join()
+    }
+    const first = () => calls.push('first')
+    const second = () => calls.push('second')
+
+    const controller = new AbortController()
+    const { signal } = controller
+    let onAbort = ''
+    signal.addEventListener('abort', () => (onAbort = callsOf()))
+    codec.addEventListener('test', first, { signal })
+    codec.addEventListener('test', second)
+    t.is(callsOf(), 'first,second')
+    controller.abort()
+    t.is(onAbort, 'second')
+    // The same callback again is a new registration, after the others and with options of its own.
+    codec.addEventListener('test', first, { once: true })
+    t.is(callsOf(), 'second,first')
+    t.is(callsOf(), 'second')
+
+    // Aborted by a listener that runs before
+    const during = new AbortController()
+    codec.addEventListener('test', () => during.abort(), { once: true })
+    codec.addEventListener('test', first, { signal: during.signal })
+    codec.addEventListener('test', first, { signal: during.signal, capture: true })
+    t.is(callsOf(), 'second')
+    t.is(callsOf(), 'second')
+
+    // A signal has nothing to do with what is added after its listener was removed.
+    const late = new AbortController()
+    codec.addEventListener('test', first, { signal: late.signal })
+    codec.removeEventListener('test', first)
+    codec.addEventListener('test', first)
+    late.abort()
+    t.is(callsOf(), 'second,first')
+    codec.close()
+  })
+
   test(`${Codec.name}: ondequeue takes any object, and null for everything else`, (t) => {
     const codec = new Codec({ output: () => {}, error: () => {} })
     for (const value of [5, 'handler', true, Symbol('handler')]) {
@@ -995,6 +1039,94 @@ test('an event cannot be dispatched by its own listener', (t) => {
   t.is((error as DOMException).name, 'InvalidStateError')
   t.true(codec.dispatchEvent(event), 'and again later')
   codec.close()
+})
+
+test('page code in the signal of a listener can call the codec', (t) => {
+  const codec = new VideoEncoder({ output: () => {}, error: () => {} })
+  const seen: string[] = []
+  const listener = () => seen.push('listener')
+  /** A signal that runs `read` whenever somebody asks whether it is aborted */
+  const signal = (read: () => boolean) =>
+    new Proxy(new AbortController().signal, {
+      get: (target, key) => (key === 'aborted' ? read() : Reflect.get(target, key, target)),
+    })
+  const added: string[] = []
+  let removes = false
+  codec.addEventListener('test', listener, {
+    signal: signal(() => {
+      added.push('read')
+      if (removes) codec.removeEventListener('test', listener)
+      return false
+    }),
+  })
+  t.true(added.length > 0)
+  codec.dispatchEvent('test')
+  t.deepEqual(seen, ['listener'])
+  // The listener goes away while the codec asks its signal, in a dispatch and in a registration.
+  removes = true
+  codec.dispatchEvent('test')
+  t.deepEqual(seen, ['listener'])
+  removes = false
+  codec.addEventListener('test', listener, { signal: signal(() => removes) })
+  removes = true
+  codec.addEventListener('test', listener)
+  codec.dispatchEvent('test')
+  codec.dispatchEvent('test')
+  t.deepEqual(seen, ['listener', 'listener', 'listener'])
+  codec.close()
+})
+
+test('a signal does not keep what its listeners were', async (t) => {
+  const script = `
+    const { getEventListeners } = require('node:events')
+    const { VideoEncoder } = require('./index.js')
+    const left = (signal) => getEventListeners(signal, 'abort').length
+    const make = () => new VideoEncoder({ output() {}, error() {} })
+    const turn = () => new Promise((resolve) => setImmediate(resolve))
+    let collected = 0
+    const registry = new FinalizationRegistry(() => collected++)
+    ;(async () => {
+      const { signal } = new AbortController()
+      const codec = make()
+      const result = {}
+      for (let i = 0; i < 100; i++) {
+        codec.addEventListener('test', () => {}, { once: true, signal })
+        codec.dispatchEvent('test')
+      }
+      result.once = left(signal)
+      for (let i = 0; i < 100; i++) {
+        const listener = () => {}
+        codec.addEventListener('dequeue', listener, { signal })
+        codec.removeEventListener('dequeue', listener)
+      }
+      result.removed = left(signal)
+      for (let i = 0; i < 100; i++) make().addEventListener('dequeue', () => {}, { signal })
+      gc()
+      await turn()
+      result.codecs = left(signal)
+      // Nor does the codec, when no event comes that would call them
+      for (let i = 0; i < 100; i++) {
+        const controller = new AbortController()
+        const listener = () => {}
+        registry.register(listener)
+        codec.addEventListener('test' + (i % 3), listener, { signal: controller.signal })
+        controller.abort()
+      }
+      gc()
+      await turn()
+      result.kept = 100 - collected
+      codec.close()
+      console.log(JSON.stringify(result))
+    })()
+  `
+  const output = execFileSync(process.execPath, ['--expose-gc', '-e', script], {
+    cwd: process.cwd(),
+    timeout: 60_000,
+    encoding: 'utf8',
+  })
+  const { kept, ...left } = JSON.parse(output)
+  t.deepEqual(left, { once: 0, removed: 0, codecs: 0 })
+  t.true(kept <= 5, `${kept} aborted listeners kept`)
 })
 
 test('events.once() and events.on() work with a codec', async (t) => {

@@ -190,6 +190,10 @@ struct EventListenerEntry {
   /// DOM capture flag — part of listener identity for add/remove matching.
   capture: bool,
   callback: usize,
+  /// The AbortSignal of the registration, with an id of its own and held like the callback. The
+  /// signal learns nothing of the listener, which would stay on it: whether it is aborted is read
+  /// where that shows, before a listener is called and when one is added.
+  signal: Option<(u64, usize)>,
 }
 
 /// The event listeners of a codec.
@@ -242,88 +246,72 @@ impl EventListeners {
   }
 
   /// DOM addEventListener. Re-registering the identical callback with the same capture flag for
-  /// the same type is a no-op per DOM spec. Returns the id of a new listener.
-  fn add(
-    &self,
-    env: &Env,
-    codec: Object,
-    event_type: String,
-    callback: Unknown,
-    options: &AddEventListenerOptions,
-  ) -> Result<Option<u64>> {
-    let &AddEventListenerOptions { capture, once, .. } = options;
-    let (mut registry, holder) = self.with_holder(env, codec)?;
-    if registry
-      .position(env, &event_type, callback, capture)
-      .is_some()
-    {
-      return Ok(None);
-    }
-    let id = registry.new_id();
-    let callback = anchor_callback(env, holder, id, callback.raw())?;
-    registry
-      .listeners
-      .entry(event_type)
-      .or_default()
-      .push(EventListenerEntry {
-        id,
-        once,
-        capture,
-        callback,
-      });
-    Ok(Some(id))
-  }
-
-  /// addEventListener() with its `signal`: `on_abort` has to call `remove_id`.
-  pub(crate) fn add_until_aborted(
+  /// the same type is a no-op per DOM spec.
+  pub(crate) fn add(
     &self,
     env: &Env,
     codec: Object,
     event_type: String,
     EventListener(callback): EventListener,
     options: AddEventListenerOptions,
-    on_abort: impl Fn(&Env, u64) + 'static,
   ) -> Result<()> {
     let signal = options
       .signal
       .map(|signal| Object::from_raw(env.raw(), signal));
     if let Some(signal) = &signal
-      && boolean(signal.get_named_property("aborted")?)?
+      && is_aborted(signal)?
     {
       return Ok(());
     }
     let Some(callback) = callback else {
       return Ok(());
     };
-    let id = self.add(env, codec, event_type.clone(), callback, &options)?;
-    let (Some(signal), Some(id)) = (signal, id) else {
+    self.forget_aborted(env);
+    let (mut registry, holder) = self.with_holder(env, codec)?;
+    if registry
+      .position(env, &event_type, callback, options.capture)
+      .is_some()
+    {
       return Ok(());
-    };
-    let listened = env
-      .create_function_from_closure::<(), (), _>("abort", move |context| {
-        on_abort(context.env, id);
-        Ok(())
-      })
-      .and_then(|listener| {
-        let mut once = Object::new(env)?;
-        once.set("once", true)?;
-        type Arguments<'a> = FnArgs<(&'a str, Function<'a, (), ()>, Object<'a>)>;
-        let add: Function<Arguments, Unknown> = signal.get_named_property("addEventListener")?;
-        add.apply(signal, ("abort", listener, once).into())
-      });
-    if listened.is_err() {
-      self.remove_id(env, &event_type, id);
     }
-    listened.map(drop)
+    let mut anchor = |value| {
+      let id = registry.new_id();
+      Ok::<_, Error>((id, anchor_callback(env, holder, id, value)?))
+    };
+    let signal = signal.map(|signal| anchor(signal.raw())).transpose()?;
+    let (id, callback) = anchor(callback.raw())?;
+    registry
+      .listeners
+      .entry(event_type)
+      .or_default()
+      .push(EventListenerEntry {
+        id,
+        once: options.once,
+        capture: options.capture,
+        callback,
+        signal,
+      });
+    Ok(())
   }
 
-  pub(crate) fn remove_id(&self, env: &Env, event_type: &str, id: u64) {
-    let item = DispatchItem {
-      id,
-      once: false,
-      is_ondequeue: false,
-    };
-    self.0.borrow_mut().forget(env, event_type, &item);
+  /// Forget the listeners that a signal ended, so that they do not pile up when no event comes.
+  fn forget_aborted(&self, env: &Env) {
+    // Asking a signal can run page code, which can remove any of them.
+    let mut signals = Vec::new();
+    for (event_type, listeners) in &self.0.borrow().listeners {
+      for listener in listeners {
+        if let Some(signal) = listener.signal(env) {
+          signals.push((event_type.clone(), listener.id, signal));
+        }
+      }
+    }
+    for (event_type, id, signal) in signals {
+      match is_aborted(&signal) {
+        Ok(true) => self.0.borrow_mut().remove_id(env, &event_type, id),
+        Ok(false) => {}
+        Err(error) => report_exception(env, thrown_value(env, error)),
+      }
+    }
   }
 
   /// DOM removeEventListener: remove the listener whose callback strict-equals the one passed with
@@ -382,12 +370,28 @@ impl EventListeners {
   pub(crate) fn delete_refs(&mut self, env: sys::napi_env) {
     let mut registry = self.0.take();
     let listeners = registry.listeners.values().flatten();
-    let callbacks = listeners.map(|listener| listener.callback);
-    for callback in callbacks.chain(registry.ondequeue) {
-      unsafe { sys::napi_delete_reference(env, callback as sys::napi_ref) };
+    let refs = listeners.flat_map(|listener| {
+      let signal = listener.signal.map(|(_, signal)| signal);
+      [Some(listener.callback), signal].into_iter().flatten()
+    });
+    for value in refs.chain(registry.ondequeue) {
+      unsafe { sys::napi_delete_reference(env, value as sys::napi_ref) };
     }
     registry.holder.clear(env);
   }
+}
+
+impl EventListenerEntry {
+  /// Runs no JS.
+  fn signal(&self, env: &Env) -> Option<Object<'static>> {
+    let signal = upgrade_ref(env, self.signal?.1).ok()??;
+    Some(Object::from_raw(env.raw(), signal.raw()))
+  }
+}
+
+/// Whether an AbortSignal is aborted. That can run page code, as the signal can be a Proxy.
+fn is_aborted(signal: &Object) -> Result<bool> {
+  boolean(signal.get_named_property("aborted")?)
 }
 
 /// Runs no JS.
@@ -424,21 +428,34 @@ impl Registry {
       self.listeners.remove(event_type);
     }
     release_callback(env, holder, removed.id, removed.callback);
+    if let Some((id, signal)) = removed.signal {
+      release_callback(env, holder, id, signal);
+    }
+  }
+
+  fn remove_id(&mut self, env: &Env, event_type: &str, id: u64) {
+    let listeners = self.listeners.get(event_type);
+    let index = listeners.and_then(|all| all.iter().position(|listener| listener.id == id));
+    if let Some(index) = index {
+      self.remove(env, event_type, index);
+    }
   }
 
   /// Remove what a snapshot item stands for.
   fn forget(&mut self, env: &Env, event_type: &str, item: &DispatchItem) {
-    if item.is_ondequeue {
-      if let Some(handler) = self.ondequeue.take() {
-        release_callback(env, self.holder.get(env), item.id, handler);
-      }
-      return;
+    if !item.is_ondequeue {
+      self.remove_id(env, event_type, item.id);
+    } else if let Some(handler) = self.ondequeue.take() {
+      release_callback(env, self.holder.get(env), item.id, handler);
     }
-    let listeners = self.listeners.get(event_type);
-    let index = listeners.and_then(|all| all.iter().position(|listener| listener.id == item.id));
-    if let Some(index) = index {
-      self.remove(env, event_type, index);
-    }
+  }
+
+  /// The signal of a snapshot item that is not removed
+  fn signal(&self, env: &Env, event_type: &str, item: &DispatchItem) -> Option<Object<'static>> {
+    let mut listeners = self.listeners.get(event_type)?.iter();
+    listeners
+      .find(|listener| listener.id == item.id)?
+      .signal(env)
   }
 
   /// The callback of a snapshot item, unless it was removed since. For the ondequeue slot this is
@@ -648,6 +665,17 @@ pub(crate) fn dispatch(
 
   let mut thrown: Vec<sys::napi_value> = Vec::new();
   for item in &snapshot {
+    // DOM: aborting a signal removes its listeners.
+    let signal = listeners.0.borrow().signal(env, event_type, item);
+    match signal.as_ref().map(is_aborted) {
+      Some(Ok(true)) => {
+        listeners.0.borrow_mut().forget(env, event_type, item);
+        continue;
+      }
+      // Page code has replaced its getter.
+      Some(Err(error)) => thrown.push(thrown_value(env, error)),
+      Some(Ok(false)) | None => {}
+    }
     // DOM: skip listeners removed between snapshot and invocation.
     let Some(callback) = listeners.0.borrow().current(event_type, item) else {
       continue;

@@ -37,6 +37,11 @@ impl CodecWork for DecoderWork {
   type Config = AudioDecoderSettings;
   type Input = Arc<EncodedAudioChunkInner>;
 
+  /// With its thread
+  fn memory(_: &AudioDecoderSettings) -> u64 {
+    2 << 20
+  }
+
   fn configure(
     &mut self,
     settings: std::result::Result<AudioDecoderSettings, String>,

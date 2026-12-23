@@ -41,6 +41,9 @@ pub(crate) trait CodecWork: Default + 'static {
   /// An encode() or decode() call
   type Input: Send + 'static;
 
+  /// About how many bytes a codec with this config keeps, for the garbage collector
+  fn memory(config: &Self::Config) -> u64;
+
   /// Finishes all earlier input with the old config and takes the new one, or fails with the
   /// reason why that is not supported.
   fn configure(
@@ -145,8 +148,10 @@ impl<W: CodecWork> Codec<W> {
     env: &Env,
     config: std::result::Result<W::Config, String>,
   ) -> Result<()> {
+    let memory = config.as_ref().map_or(0, W::memory);
     self.add(env, Command::Configure(Box::new(config)))?;
     self.js.object.set_state(CodecState::Configured);
+    self.js.object.keeps(memory);
     self.release(env);
     Ok(())
   }
@@ -261,19 +266,8 @@ impl<W: CodecWork> Codec<W> {
     options: AddEventListenerOptions,
   ) -> Result<()> {
     if let Some(codec) = self.js.object.codec(env) {
-      // The signal may outlive the codec, and does not keep it alive.
-      let queue = self.js.queue.clone();
-      let object = Rc::downgrade(&self.js.object);
-      let aborted_type = event_type.clone();
-      let on_abort = move |env: &Env, id| {
-        if let Some(object) = object.upgrade() {
-          object.listeners.remove_id(env, &aborted_type, id);
-          let queue = queue.clone();
-          JsSide::<W> { queue, object }.keep_alive(env);
-        }
-      };
       let listeners = &self.js.object.listeners;
-      listeners.add_until_aborted(env, codec, event_type, callback, options, on_abort)?;
+      listeners.add(env, codec, event_type, callback, options)?;
     }
     self.js.keep_alive(env);
     Ok(())
@@ -318,6 +312,7 @@ impl<W: CodecWork> Codec<W> {
 impl<W: CodecWork> Drop for Codec<W> {
   fn drop(&mut self) {
     let _ = self.js.queue.clear();
+    self.js.object.keeps(0);
   }
 }
 
@@ -387,6 +382,7 @@ impl<W: CodecWork> JsSide<W> {
   fn stop(&self) {
     self.object.wake(self.queue.clear());
     self.object.resize(|_| 0);
+    self.object.keeps(0);
   }
 
   /// close() and reset() abort the pending flushes.
@@ -485,6 +481,10 @@ mod tests {
     const NAME: &'static str = "Test";
     type Config = ();
     type Input = &'static str;
+
+    fn memory(_config: &()) -> u64 {
+      0
+    }
 
     fn configure(
       &mut self,
