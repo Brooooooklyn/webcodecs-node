@@ -3,6 +3,10 @@
 
 use super::{av1, h264, hevc, nal};
 use crate::ffi::AVCodecID;
+use std::collections::HashSet;
+
+/// The most bytes that the parameter sets may add to every key chunk. Streams have a few hundred.
+const MAX_PARAMETER_SETS: usize = 0x1_0000;
 
 /// What the avcC or hvcC record of a stream says about its chunks.
 struct Record<'a> {
@@ -31,61 +35,131 @@ impl<'a> Record<'a> {
   }
 }
 
-/// The data of a chunk that is right by the description `current`, for a decoder that was
-/// configured with `first`: a key chunk has the parameter sets of `current` in it, and the lengths
-/// of NAL units are as long as `first` says. `None` when the chunk is fine as it is.
-pub fn for_first_description(
+/// A description that is in use after the first one, for a decoder that was configured with that.
+pub struct LaterDescription {
   codec: AVCodecID,
-  first: &[u8],
-  current: &[u8],
-  chunk: &[u8],
-  is_key: bool,
-) -> Result<Option<Vec<u8>>, String> {
-  if codec == AVCodecID::Av1 {
-    let header = av1::sequence_header(av1::av1c_obus(current));
-    return Ok(
-      header
-        .filter(|_| is_key && av1::is_av1c(current) && av1::sequence_header(chunk).is_none())
-        .map(|header| av1::with_sequence_header(chunk, &header)),
-    );
+  record: Vec<u8>,
+  chunks: Chunks,
+}
+
+/// What the chunks need besides what they have
+enum Chunks {
+  /// Nothing, or nobody knows
+  Fine,
+  /// This sequence header in every key chunk
+  Av1(Vec<u8>),
+  /// These parameter sets in every key chunk, and other lengths of the NAL units
+  Nals {
+    parameter_sets: Vec<Vec<u8>>,
+    from_length_size: u8,
+    to_length_size: u8,
+  },
+}
+
+impl LaterDescription {
+  pub fn new(codec: AVCodecID, first: &[u8], current: &[u8]) -> Result<Self, String> {
+    let parse = |record| Record::parse(codec, record);
+    let chunks = if codec == AVCodecID::Av1 {
+      Some(current)
+        .filter(|record| av1::is_av1c(record))
+        .and_then(|record| av1::sequence_header(av1::av1c_obus(record)))
+        .map_or(Chunks::Fine, Chunks::Av1)
+    } else if let (Some(first), Some(current)) = (parse(first), parse(current)) {
+      let mut known = HashSet::new();
+      let sets = current.parameter_sets.into_iter();
+      let parameter_sets: Vec<_> = sets
+        .filter(|set| !set.is_empty() && known.insert(*set))
+        .map(<[u8]>::to_vec)
+        .collect();
+      let length_size = usize::from(first.length_size);
+      let size: usize = parameter_sets
+        .iter()
+        .map(|set| length_size + set.len())
+        .sum();
+      if size > MAX_PARAMETER_SETS {
+        return Err(format!(
+          "The description of the video track changes to one with {size} bytes of parameter sets. Every key chunk would need them, so {MAX_PARAMETER_SETS} are the limit"
+        ));
+      }
+      Chunks::Nals {
+        parameter_sets,
+        from_length_size: current.length_size,
+        to_length_size: first.length_size,
+      }
+    } else {
+      Chunks::Fine
+    };
+    Ok(Self {
+      codec,
+      record: with_length_size_of(codec, first, current),
+      chunks,
+    })
   }
-  let parse = |record| Record::parse(codec, record);
-  let (Some(first), Some(current)) = (parse(first), parse(current)) else {
-    return Ok(None);
-  };
-  // The decoder reports a chunk that is damaged
-  let Some(nals) = nal::length_prefixed_nals(chunk, current.length_size) else {
-    return Ok(None);
-  };
-  let missing = current
-    .parameter_sets
-    .into_iter()
-    .filter(|set| is_key && !set.is_empty() && !nals.contains(set));
-  let is_delimiter = |nal: &&[u8]| match codec {
-    AVCodecID::H264 => h264::nal_type(nal) == h264::NAL_AUD,
-    _ => hevc::nal_type(nal) == hevc::NAL_AUD,
-  };
-  let (delimiter, picture) = nals.split_at(usize::from(nals.first().is_some_and(is_delimiter)));
-  let complete: Vec<_> = delimiter
-    .iter()
-    .copied()
-    .chain(missing)
-    .chain(picture.iter().copied())
-    .collect();
-  if complete.len() == nals.len() && first.length_size == current.length_size {
-    return Ok(None);
+
+  /// The description with the length size of the first one, which is what the chunks have.
+  pub fn record(&self) -> &[u8] {
+    &self.record
   }
-  match nal::to_length_prefixed(&complete, first.length_size) {
-    Some(data) => Ok(Some(data)),
-    None => Err(format!(
-      "The description of the video track changes, and a NAL unit after that is too long for the {}-byte lengths of the first description",
-      first.length_size
-    )),
+
+  /// The data of a chunk that is right by this description, for the decoder with the first one: a
+  /// key chunk has the parameter sets in it, and the lengths of NAL units are as long as the
+  /// decoder expects. `None` when the chunk is fine as it is.
+  pub fn fit(&self, chunk: &[u8], is_key: bool) -> Result<Option<Vec<u8>>, String> {
+    match &self.chunks {
+      Chunks::Fine => Ok(None),
+      Chunks::Av1(header) if is_key && av1::sequence_header(chunk).is_none() => {
+        Ok(Some(av1::with_sequence_header(chunk, header)))
+      }
+      Chunks::Av1(_) => Ok(None),
+      Chunks::Nals {
+        parameter_sets,
+        from_length_size,
+        to_length_size,
+      } => {
+        // The decoder reports a chunk that is damaged
+        let Some(nals) = nal::length_prefixed_nals(chunk, *from_length_size) else {
+          return Ok(None);
+        };
+        let sets = parameter_sets.iter().filter(|_| is_key);
+        let complete = self.with_parameter_sets(&nals, sets.map(Vec::as_slice));
+        if complete.len() == nals.len() && from_length_size == to_length_size {
+          return Ok(None);
+        }
+        match nal::to_length_prefixed(&complete, *to_length_size) {
+          Some(data) => Ok(Some(data)),
+          None => Err(format!(
+            "The description of the video track changes, and a NAL unit after that is too long for the {to_length_size}-byte lengths of the first description"
+          )),
+        }
+      }
+    }
+  }
+
+  /// The NAL units of a chunk, and the ones of `sets` that it lacks.
+  fn with_parameter_sets<'a>(
+    &self,
+    nals: &[&'a [u8]],
+    sets: impl Iterator<Item = &'a [u8]>,
+  ) -> Vec<&'a [u8]> {
+    let present: HashSet<_> = nals.iter().copied().collect();
+    let missing = sets.filter(|set| !present.contains(set));
+    let is_delimiter = |nal: &&[u8]| match self.codec {
+      AVCodecID::H264 => h264::nal_type(nal) == h264::NAL_AUD,
+      _ => hevc::nal_type(nal) == hevc::NAL_AUD,
+    };
+    let (delimiter, picture) = nals.split_at(usize::from(nals.first().is_some_and(is_delimiter)));
+    let picture = picture.iter().copied();
+    delimiter
+      .iter()
+      .copied()
+      .chain(missing)
+      .chain(picture)
+      .collect()
   }
 }
 
-/// The record `current` with the length size of `first`, as `for_first_description` makes chunks.
-pub fn with_length_size_of(codec: AVCodecID, first: &[u8], current: &[u8]) -> Vec<u8> {
+/// The record `current` with the length size of `first`.
+fn with_length_size_of(codec: AVCodecID, first: &[u8], current: &[u8]) -> Vec<u8> {
   // lengthSizeMinusOne is in the last two bits of
   let position = match codec {
     AVCodecID::H264 => 4,
@@ -126,11 +200,21 @@ mod tests {
   const IDR: &[u8] = &[0x65, 9, 9];
   const AUD: &[u8] = &[9, 0xf0];
 
+  fn fit(
+    codec: AVCodecID,
+    first: &[u8],
+    current: &[u8],
+    chunk: &[u8],
+    is_key: bool,
+  ) -> Result<Option<Vec<u8>>, String> {
+    LaterDescription::new(codec, first, current)?.fit(chunk, is_key)
+  }
+
   fn convert(first: u8, current: u8, nals: &[&[u8]], is_key: bool) -> Option<Vec<u8>> {
     let first = avcc(first, &[0x67, 1], &[0x68, 1]);
     let chunk = nal::to_length_prefixed(nals, current).unwrap();
     let current = avcc(current, SPS, PPS);
-    for_first_description(AVCodecID::H264, &first, &current, &chunk, is_key).unwrap()
+    fit(AVCodecID::H264, &first, &current, &chunk, is_key).unwrap()
   }
 
   #[test]
@@ -163,7 +247,7 @@ mod tests {
     let first = avcc(1, SPS, PPS);
     let current = avcc(4, SPS, PPS);
     let chunk = nal::to_length_prefixed(&[&[0x61; 256]], 4).unwrap();
-    let result = for_first_description(AVCodecID::H264, &first, &current, &chunk, false);
+    let result = fit(AVCodecID::H264, &first, &current, &chunk, false);
     assert!(result.unwrap_err().contains("1-byte lengths"));
     assert_eq!(
       with_length_size_of(AVCodecID::H264, &first, &current),
@@ -180,9 +264,34 @@ mod tests {
       (&record[..], &record[..8], &[0, 0, 0, 1, 0x65][..]),
       (&record[..], &record[..], &[][..]),
     ] {
-      let result = for_first_description(AVCodecID::H264, first, current, chunk, true);
+      let result = fit(AVCodecID::H264, first, current, chunk, true);
       assert_eq!(result, Ok(None));
     }
+  }
+
+  #[test]
+  fn a_record_does_not_blow_up_every_key_chunk() {
+    // 200 parameter sets that are all the same are one
+    let mut record = vec![0u8; 23];
+    record[..2].copy_from_slice(&[1, 1]);
+    record[21..].copy_from_slice(&[3, 1]);
+    record.extend([hevc::NAL_PPS, 0, 200]);
+    record.extend([0, 3, 68, 1, 7].repeat(200));
+    let chunk = [0, 0, 0, 3, 38, 1, 9];
+    let expected = [&[0, 0, 0, 3, 68, 1, 7][..], &chunk].concat();
+    let result = fit(AVCodecID::Hevc, &record, &record, &chunk, true);
+    assert_eq!(result, Ok(Some(expected)));
+
+    // Two of 40 000 bytes
+    record.truncate(23);
+    record.extend([hevc::NAL_PPS, 0, 2]);
+    for last in [1, 2] {
+      record.extend(40_000u16.to_be_bytes());
+      record.extend([68, 1]);
+      record.extend([last; 39_998]);
+    }
+    let error = fit(AVCodecID::Hevc, &record, &record, &chunk, true).unwrap_err();
+    assert!(error.contains("80008 bytes of parameter sets"), "{error}");
   }
 
   #[test]
@@ -197,7 +306,7 @@ mod tests {
     }
     let picture: &[u8] = &[19 << 1, 1, 9];
     let chunk = nal::to_length_prefixed(&[picture], 4).unwrap();
-    let result = for_first_description(AVCodecID::Hevc, &record, &record, &chunk, true);
+    let result = fit(AVCodecID::Hevc, &record, &record, &chunk, true);
     let expected: [&[u8]; 4] = [&[64, 1, 7], &[66, 1, 7], &[68, 1, 7], picture];
     assert_eq!(result, Ok(nal::to_length_prefixed(&expected, 4)));
   }
@@ -206,9 +315,8 @@ mod tests {
   fn av1_gets_a_sequence_header() {
     let header = [0x0a, 2, 7, 7];
     let record = [&[0x81, 0, 0, 0][..], &header].concat();
-    let convert = |chunk: &[u8], is_key| {
-      for_first_description(AVCodecID::Av1, &record, &record, chunk, is_key).unwrap()
-    };
+    let convert =
+      |chunk: &[u8], is_key| fit(AVCodecID::Av1, &record, &record, chunk, is_key).unwrap();
     let frame = [0x32, 1, 0x10];
     let delimiter = [0x12, 0];
     assert_eq!(convert(&frame, true), Some([&header[..], &frame].concat()));

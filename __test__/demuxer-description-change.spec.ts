@@ -166,3 +166,46 @@ for (const [name, { lengthSizeAt, ...encoderConfig }] of Object.entries(CODECS))
     })
   }
 }
+
+/** An hvcC record with a VPS, an SPS and these PPS. */
+function hvcc(pictureSets: number[][]): Uint8Array {
+  const header = new Uint8Array(23)
+  header.set([1, 1])
+  header.set([3, 3], 21) // lengths of 4 bytes, three arrays
+  const array = (type: number, sets: number[][]) => [
+    type,
+    sets.length >> 8,
+    sets.length & 0xff,
+    ...sets.flatMap((set) => [(set.length + 2) >> 8, (set.length + 2) & 0xff, type << 1, 1, ...set]),
+  ]
+  return Uint8Array.from([...header, ...array(32, [[7]]), ...array(33, [[7]]), ...array(34, pictureSets)])
+}
+
+/** A track of two chunks with one description each. */
+function twoDescriptions(second: Uint8Array): Uint8Array {
+  const muxer = new Mp4Muxer()
+  muxer.addVideoTrack({ codec: 'hev1.1.6.L93.B0', width: 160, height: 96, framerate: 25, sampleEntry: 'hev1' })
+  for (const [i, description] of [hvcc([[7]]), second].entries()) {
+    const data = Uint8Array.of(0, 0, 0, 3, 38, 1, 9)
+    const chunk = new EncodedVideoChunk({ type: 'key', timestamp: i * FRAME, data })
+    muxer.addVideoChunk(chunk, { decoderConfig: { description } })
+  }
+  const file = muxer.finalize()
+  muxer.close()
+  return file
+}
+
+test('parameter sets that a description repeats go into a chunk once', async (t) => {
+  // A hundred thousand of them made each chunk that much larger, and took seconds to compare
+  const repeated = Array.from({ length: 1000 }, () => [8])
+  const { video } = await demuxAll(Mp4Demuxer, twoDescriptions(hvcc(repeated)))
+  const [vps, sps, pps] = [32, 33, 34].map((type) => [0, 0, 0, 3, type << 1, 1, type === 34 ? 8 : 7])
+  t.deepEqual(Array.from(chunkData(video[1])), [...vps, ...sps, ...pps, 0, 0, 0, 3, 38, 1, 9])
+})
+
+test('parameter sets that are too large for every key chunk are an error', async (t) => {
+  const large = Array.from({ length: 40 }, (_, i) => Array.from({ length: 2000 }, () => i))
+  await t.throwsAsync(demuxAll(Mp4Demuxer, twoDescriptions(hvcc(large))), {
+    message: /changes to one with 80254 bytes of parameter sets/,
+  })
+})
