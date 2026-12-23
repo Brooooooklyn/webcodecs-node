@@ -1142,22 +1142,30 @@ void fffio_set_seekable(AVIOContext* ctx, int seekable) {
  * ============================================================================ */
 
 /**
- * Static get_format callback that selects hardware pixel format from opaque.
- * This is required for hardware decoding - FFmpeg needs this callback to
- * negotiate the pixel format with the hardware decoder.
+ * Choose from the formats a decoder offers, which end with AV_PIX_FMT_NONE: the hardware format, or
+ * the software one when that is not offered or when it has alpha, which no hardware gives.
  */
-static enum AVPixelFormat ff_get_format_hw(AVCodecContext *ctx, const enum AVPixelFormat *pix_fmts) {
-    intptr_t hw_pix_fmt = (intptr_t)ctx->opaque;
-
-    // Find the hardware format in the list of supported formats
+int ff_choose_format(const enum AVPixelFormat *pix_fmts, int hw_pix_fmt) {
+    int hardware = AV_PIX_FMT_NONE;
     for (const enum AVPixelFormat *p = pix_fmts; *p != AV_PIX_FMT_NONE; p++) {
+        const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(*p);
         if (*p == (enum AVPixelFormat)hw_pix_fmt) {
-            return *p;
+            hardware = *p;
+        } else if (desc && !(desc->flags & AV_PIX_FMT_FLAG_HWACCEL)) {
+            // The best software format comes first.
+            int alpha = desc->flags & AV_PIX_FMT_FLAG_ALPHA;
+            return hardware == AV_PIX_FMT_NONE || alpha ? *p : hardware;
         }
     }
+    return hardware;
+}
 
-    // Fall back to first software format
-    return pix_fmts[0];
+/**
+ * The get_format callback of a hardware decoder. FFmpeg calls it again without the hardware format
+ * when the device does not take the stream.
+ */
+static enum AVPixelFormat ff_get_format_hw(AVCodecContext *ctx, const enum AVPixelFormat *pix_fmts) {
+    return (enum AVPixelFormat)ff_choose_format(pix_fmts, (int)(intptr_t)ctx->opaque);
 }
 
 /**
@@ -1967,11 +1975,10 @@ int ffframe_add_full_roi(AVFrame *frame, int offset_num, int offset_den) {
   return 0;
 }
 
-// Narrow the frame to a rect of itself without touching the samples.
-int ffframe_crop(AVFrame *frame, int x, int y, int width, int height) {
+// Set the crop fields to a rect of the frame, for av_frame_apply_cropping().
+void ffframe_set_crop(AVFrame *frame, int x, int y, int width, int height) {
   frame->crop_left = x;
   frame->crop_top = y;
   frame->crop_right = frame->width - x - width;
   frame->crop_bottom = frame->height - y - height;
-  return av_frame_apply_cropping(frame, AV_FRAME_CROP_UNALIGNED);
 }

@@ -1674,10 +1674,22 @@ export interface FlacEncoderConfig {
 /** Get available hardware accelerators (only those that can be used) */
 export declare function getAvailableHardwareAccelerators(): Array<string>
 
-/** Get list of all known hardware accelerators and their availability */
+/**
+ * Get list of all known hardware accelerators and their availability
+ *
+ * "available" means that the device opens. Some of them are only reported:
+ * VideoEncoder and VideoDecoder do not use "dxva2", "vdpau" and "vulkan".
+ */
 export declare function getHardwareAccelerators(): Array<HardwareAccelerator>
 
-/** Get the preferred hardware accelerator for the current platform */
+/**
+ * Get the preferred hardware accelerator for the current platform
+ *
+ * The first available one that "prefer-hardware" makes a VideoDecoder try, or
+ * else a VideoEncoder. The two have the same order, except that on Windows
+ * decoders start with Direct3D and encoders with the interface of the GPU's
+ * vendor.
+ */
 export declare function getPreferredHardwareAccelerator(): string | null
 
 /** Hardware acceleration preference (W3C WebCodecs spec) */
@@ -1865,7 +1877,8 @@ export declare function registerVideoFrameCloseObserver(frame: VideoFrame, callb
 /**
  * Reset all hardware fallback state.
  *
- * This clears all failure counts and re-enables hardware acceleration.
+ * This clears all failure counts, re-enables hardware acceleration, and
+ * forgets which hardware was not there, so that it is looked for again.
  * Useful for:
  * - Test isolation (call in beforeEach)
  * - Error recovery after fixing hardware issues

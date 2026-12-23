@@ -35,6 +35,16 @@ pub enum EncoderBackend {
 }
 
 impl EncoderBackend {
+  const HARDWARE: [Self; 7] = [
+    Self::VideoToolbox,
+    Self::Nvenc,
+    Self::Vaapi,
+    Self::Qsv,
+    Self::Amf,
+    Self::MediaFoundation,
+    Self::V4l2m2m,
+  ];
+
   /// The backend behind an AVCodec name, `None` for an encoder nobody has configured yet.
   fn from_encoder_name(name: &str) -> Option<Self> {
     Some(match name {
@@ -44,29 +54,44 @@ impl EncoderBackend {
       "libvpx-vp9" => Self::Vpx9,
       "libaom-av1" => Self::Aom,
       "librav1e" => Self::Rav1e,
-      _ => match name.split_once('_')?.1 {
-        "videotoolbox" => Self::VideoToolbox,
-        "nvenc" => Self::Nvenc,
-        "vaapi" => Self::Vaapi,
-        "qsv" => Self::Qsv,
-        "amf" => Self::Amf,
-        "mf" => Self::MediaFoundation,
-        "v4l2m2m" => Self::V4l2m2m,
-        _ => return None,
-      },
+      _ => {
+        let (_, suffix) = name.split_once('_')?;
+        return Self::HARDWARE
+          .into_iter()
+          .find(|backend| backend.hardware_suffix() == Some(suffix));
+      }
     })
   }
 
   pub fn is_hardware(self) -> bool {
+    self.hardware_suffix().is_some()
+  }
+
+  /// What the hardware encoders of this backend have after the codec in their name.
+  fn hardware_suffix(self) -> Option<&'static str> {
+    Some(match self {
+      Self::VideoToolbox => "videotoolbox",
+      Self::Nvenc => "nvenc",
+      Self::Vaapi => "vaapi",
+      Self::Qsv => "qsv",
+      Self::Amf => "amf",
+      Self::MediaFoundation => "mf",
+      Self::V4l2m2m => "v4l2m2m",
+      Self::X264 | Self::X265 | Self::Vpx8 | Self::Vpx9 | Self::Aom | Self::Rav1e => return None,
+    })
+  }
+
+  /// The device that opens where the encoders of this backend can work. `None`: only the encoder
+  /// itself can tell.
+  pub fn device(self) -> Option<AVHWDeviceType> {
     match self {
-      Self::X264 | Self::X265 | Self::Vpx8 | Self::Vpx9 | Self::Aom | Self::Rav1e => false,
-      Self::VideoToolbox
-      | Self::Nvenc
-      | Self::Vaapi
-      | Self::Qsv
-      | Self::Amf
-      | Self::MediaFoundation
-      | Self::V4l2m2m => true,
+      Self::VideoToolbox => Some(AVHWDeviceType::Videotoolbox),
+      Self::Nvenc => Some(AVHWDeviceType::Cuda),
+      Self::Vaapi => Some(AVHWDeviceType::Vaapi),
+      Self::Qsv => Some(AVHWDeviceType::Qsv),
+      Self::Amf => Some(AVHWDeviceType::Amf),
+      Self::MediaFoundation | Self::V4l2m2m => None,
+      Self::X264 | Self::X265 | Self::Vpx8 | Self::Vpx9 | Self::Aom | Self::Rav1e => None,
     }
   }
 }
@@ -98,8 +123,10 @@ pub enum TemporalLayers {
 /// What an encoder can do, probed on the AVCodec at hand.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EncoderCapabilities {
-  /// Bitrate and frame rate can change between frames without a key frame.
+  /// The bitrate can change between frames. All but NVENC do that without a key frame.
   pub live_rate: bool,
+  /// So can the frame rate.
+  pub live_frame_rate: bool,
   /// `live_rate` has to be switched on with the `live_config` option.
   pub live_rate_option: bool,
   pub frame_quantizer: FrameQuantizer,
@@ -160,8 +187,11 @@ impl EncoderCapabilities {
       | EncoderBackend::MediaFoundation
       | EncoderBackend::V4l2m2m => (FrameQuantizer::Unsupported, TemporalLayers::Unsupported),
     };
+    let live_frame_rate =
+      live_config || matches!(backend, EncoderBackend::X264 | EncoderBackend::Qsv);
     Self {
-      live_rate: live_config || backend == EncoderBackend::X264,
+      live_rate: live_frame_rate || backend == EncoderBackend::Nvenc,
+      live_frame_rate,
       live_rate_option: live_config,
       frame_quantizer,
       temporal_layers,
@@ -207,14 +237,12 @@ pub struct EncoderCandidate {
   pub name: &'static str,
   pub backend: EncoderBackend,
   pub capabilities: EncoderCapabilities,
-  /// The device a hardware encoder runs on.
-  pub device: Option<AVHWDeviceType>,
   /// The encoder reads NV12 frames as they are.
   pub takes_nv12: bool,
 }
 
 impl EncoderCandidate {
-  fn find(name: &str, device: Option<AVHWDeviceType>) -> Option<(Self, EncoderCodec)> {
+  fn find(name: &str) -> Option<(Self, EncoderCodec)> {
     let codec = EncoderCodec::find(name)?;
     let name = codec.name();
     let backend = EncoderBackend::from_encoder_name(name)?;
@@ -222,7 +250,6 @@ impl EncoderCandidate {
       name,
       backend,
       capabilities: EncoderCapabilities::probe(&codec, backend),
-      device,
       takes_nv12: codec.takes(AVPixelFormat::Nv12),
     };
     Some((candidate, codec))
@@ -239,7 +266,7 @@ impl EncoderCandidate {
     };
     let mut reason = format!("this build has no {:?} encoder", settings.codec);
     for name in names {
-      let Some((candidate, codec)) = Self::find(name, None) else {
+      let Some((candidate, codec)) = Self::find(name) else {
         continue;
       };
       match candidate.reason_against(settings, &codec) {
@@ -250,8 +277,8 @@ impl EncoderCandidate {
     Err(reason)
   }
 
-  /// The hardware encoder of `device` for `settings`, if FFmpeg has one.
-  pub fn hardware(settings: &VideoEncoderSettings, device: AVHWDeviceType) -> Option<Self> {
+  /// The hardware encoder of `backend` for `settings`, if this build has one.
+  pub fn hardware(settings: &VideoEncoderSettings, backend: EncoderBackend) -> Option<Self> {
     if !settings.fits_hardware() {
       return None;
     }
@@ -262,14 +289,26 @@ impl EncoderCandidate {
       VideoCodec::Vp9 => "vp9",
       VideoCodec::Av1 => "av1",
     };
-    let api = match device {
-      AVHWDeviceType::Videotoolbox => "videotoolbox",
-      AVHWDeviceType::Cuda => "nvenc",
-      AVHWDeviceType::Vaapi => "vaapi",
-      AVHWDeviceType::Qsv => "qsv",
-      _ => return None,
+    let name = format!("{codec}_{}", backend.hardware_suffix()?);
+    Self::find(&name).map(|(candidate, _)| candidate)
+  }
+
+  /// The format of the frames to give the encoder, when `planar` is what it works in and frames
+  /// come in as `incoming`. NV12 and I420 hold the same samples.
+  pub fn input_format(&self, planar: AVPixelFormat, incoming: AVPixelFormat) -> AVPixelFormat {
+    if planar != AVPixelFormat::Yuv420p {
+      return planar;
+    }
+    let nv12 = match self.backend {
+      // What the devices behind these work in, and for most the only format they take.
+      EncoderBackend::VideoToolbox
+      | EncoderBackend::Vaapi
+      | EncoderBackend::Qsv
+      | EncoderBackend::MediaFoundation => true,
+      // The others copy either layout into their own buffers, so nothing is converted first.
+      _ => self.takes_nv12 && incoming == AVPixelFormat::Nv12,
     };
-    Self::find(&format!("{codec}_{api}"), Some(device)).map(|(candidate, _)| candidate)
+    if nv12 { AVPixelFormat::Nv12 } else { planar }
   }
 
   /// The frame rate this encoder is told. rav1e aborts the process if AV1 demands more tiles for
@@ -375,7 +414,7 @@ mod tests {
     // Only the Windows x64 archive has rav1e. Any AV1 encoder answers the questions about formats.
     let (any, codec) = ["libaom-av1", "librav1e"]
       .iter()
-      .find_map(|name| EncoderCandidate::find(name, None))
+      .find_map(|name| EncoderCandidate::find(name))
       .unwrap();
     let rav1e = EncoderCandidate {
       name: "librav1e",

@@ -9,7 +9,6 @@ use crate::ffi::{
     ff_get_audio_buffer_size,
     ffframe_add_full_roi,
     ffframe_attach_alpha,
-    ffframe_crop,
     ffframe_data,
     ffframe_extended_data_plane,
     ffframe_get_channel_layout,
@@ -37,6 +36,7 @@ use crate::ffi::{
     ffframe_set_color_range,
     ffframe_set_color_trc,
     ffframe_set_colorspace,
+    ffframe_set_crop,
     ffframe_set_duration,
     ffframe_set_format,
     ffframe_set_height,
@@ -50,9 +50,9 @@ use crate::ffi::{
     ffpixfmt_describe,
   },
   avutil::{
-    av_frame_alloc, av_frame_copy, av_frame_copy_props, av_frame_free, av_frame_get_buffer,
-    av_frame_make_writable, av_frame_ref, av_frame_unref, av_image_copy_to_buffer,
-    av_image_get_linesize,
+    av_frame_alloc, av_frame_apply_cropping, av_frame_copy, av_frame_copy_props, av_frame_free,
+    av_frame_get_buffer, av_frame_make_writable, av_frame_ref, av_frame_unref,
+    av_image_copy_to_buffer, av_image_get_linesize,
   },
 };
 use parking_lot::RwLock;
@@ -801,19 +801,31 @@ impl Frame {
     Ok(new_frame)
   }
 
+  /// Copy everything but the format, the size and the samples from `src`.
+  pub fn copy_props_from(&mut self, src: &Frame) -> Result<(), CodecError> {
+    ffi::check_error(unsafe { av_frame_copy_props(self.as_mut_ptr(), src.as_ptr()) })?;
+    Ok(())
+  }
+
   /// Narrow this reference to a rect of the picture. The samples stay shared and untouched;
   /// the rect must start on a chroma sample.
   pub fn crop(&mut self, x: u32, y: u32, width: u32, height: u32) -> Result<(), CodecError> {
-    let result = unsafe {
-      ffframe_crop(
-        self.as_mut_ptr(),
-        x as i32,
-        y as i32,
-        width as i32,
-        height as i32,
-      )
-    };
-    ffi::check_error(result)?;
+    self.set_crop(x, y, width, height);
+    self.apply_crop()
+  }
+
+  /// Say which rect of the picture to show, for `apply_crop()`.
+  pub fn set_crop(&mut self, x: u32, y: u32, width: u32, height: u32) {
+    let [x, y, width, height] = [x, y, width, height].map(|value| value as i32);
+    unsafe { ffframe_set_crop(self.as_mut_ptr(), x, y, width, height) };
+  }
+
+  /// Narrow this reference to the rect it says to show.
+  pub fn apply_crop(&mut self) -> Result<(), CodecError> {
+    const AV_FRAME_CROP_UNALIGNED: i32 = 1;
+    ffi::check_error(unsafe {
+      av_frame_apply_cropping(self.as_mut_ptr(), AV_FRAME_CROP_UNALIGNED)
+    })?;
     Ok(())
   }
 

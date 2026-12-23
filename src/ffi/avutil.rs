@@ -41,6 +41,9 @@ unsafe extern "C" {
   /// Copy only "metadata" fields from src to dst (pts, duration, etc)
   pub fn av_frame_copy_props(dst: *mut AVFrame, src: *const AVFrame) -> c_int;
 
+  /// Crop the frame according to its crop fields, and clear them
+  pub fn av_frame_apply_cropping(frame: *mut AVFrame, flags: c_int) -> c_int;
+
   /// Check if the frame is writable
   pub fn av_frame_is_writable(frame: *mut AVFrame) -> c_int;
 

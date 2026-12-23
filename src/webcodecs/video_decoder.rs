@@ -30,6 +30,7 @@ use crate::webcodecs::promise_reject::{reject_with_dom_exception_async, reject_w
 use crate::webcodecs::{
   CodecState, EncodedVideoChunk, EncodedVideoChunkType, VideoDecoderConfig, VideoFrame,
 };
+pub(crate) use config::DEVICES;
 use config::{DecoderPlan, invalid_config};
 use crossbeam::channel::{self, Sender};
 use napi::bindgen_prelude::*;

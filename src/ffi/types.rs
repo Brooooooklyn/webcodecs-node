@@ -557,6 +557,7 @@ pub enum AVHWDeviceType {
   Opencl = 9,
   Mediacodec = 10,
   Vulkan = 11,
+  Amf = 13,
 }
 
 impl AVHWDeviceType {

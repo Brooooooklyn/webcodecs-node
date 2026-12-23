@@ -2,7 +2,7 @@
 //! a decoder from. isConfigSupported() resolves and opens the same plan, so the two agree.
 
 use crate::codec::Frame;
-use crate::ffi::AVCodecID;
+use crate::ffi::{AVCodecID, AVHWDeviceType};
 use crate::webcodecs::bitstream::h264::{Avcc, H264Sps};
 use crate::webcodecs::bitstream::hevc::Hvcc;
 use crate::webcodecs::bitstream::nal::has_start_code;
@@ -14,6 +14,19 @@ use napi::bindgen_prelude::Result;
 /// Chrome's limits for a coded size (media::limits::kMaxDimension and kMaxCanvas).
 const MAX_DIMENSION: u32 = (1 << 15) - 1;
 const MAX_AREA: u64 = 1 << 28;
+
+/// The hardware a decoder of the platform may run on, best first.
+pub(crate) const DEVICES: &[AVHWDeviceType] = if cfg!(target_os = "macos") {
+  &[AVHWDeviceType::Videotoolbox]
+} else if cfg!(target_os = "linux") {
+  // In the order of the encoders.
+  &[AVHWDeviceType::Cuda, AVHWDeviceType::Vaapi]
+} else if cfg!(target_os = "windows") {
+  // Direct3D works with the GPU of every vendor.
+  &[AVHWDeviceType::D3d11va, AVHWDeviceType::Cuda]
+} else {
+  &[]
+};
 
 /// Why the config is not a valid VideoDecoderConfig, for the TypeError configure() throws and
 /// isConfigSupported() rejects with. The checks, their order and the messages are Chrome's.
@@ -103,7 +116,8 @@ pub(super) struct DecoderPlan {
   pub(super) sps: Option<H264Sps>,
   pub(super) coded_size: Option<(u32, u32)>,
   pub(super) low_delay: bool,
-  pub(super) prefer_hardware: bool,
+  /// The hardware to try before software, best first.
+  pub(super) hardware: &'static [AVHWDeviceType],
   pub(super) presentation: Presentation,
 }
 
@@ -155,10 +169,11 @@ impl DecoderPlan {
       sps,
       coded_size,
       low_delay: config.optimize_for_latency.unwrap_or(false),
-      prefer_hardware: matches!(
-        config.hardware_acceleration,
-        Some(HardwareAcceleration::PreferHardware)
-      ),
+      // Only for those who ask for it, like the hardware encoders that nobody has validated.
+      hardware: match config.hardware_acceleration {
+        Some(HardwareAcceleration::PreferHardware) => DEVICES,
+        _ => &[],
+      },
       presentation: Presentation {
         rotation: config.rotation.unwrap_or(0),
         flip: config.flip.unwrap_or(false),

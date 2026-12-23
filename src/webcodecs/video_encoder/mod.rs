@@ -36,6 +36,7 @@ use crate::webcodecs::output_delivery::{DeliveryCompletion, OutputDelivery};
 use crate::webcodecs::promise_reject::{reject_with_dom_exception_async, reject_with_type_error};
 use crate::webcodecs::{EncodedVideoChunk, VideoEncoderConfig, VideoFrame, VideoPixelFormat};
 
+pub(crate) use hardware::devices as hardware_devices;
 use output::Orientation;
 use state::VideoEncoderInner;
 pub use types::*;

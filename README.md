@@ -13,7 +13,7 @@ WebCodecs API implementation for Node.js using FFmpeg, built with [NAPI-RS](http
 - **Container muxing/demuxing** - MP4, WebM, MKV containers with seeking support
 - **Image decoding** - JPEG, PNG, WebP, GIF, BMP, AVIF, JPEG XL
 - **Canvas integration** - Create VideoFrames from `@napi-rs/canvas` for graphics and text rendering
-- **Hardware acceleration** - Zero-copy GPU encoding with VideoToolbox (macOS), NVENC (NVIDIA), VAAPI (Linux), QSV (Intel)
+- **Hardware acceleration** - Encoding and decoding with VideoToolbox (macOS), NVENC/NVDEC (NVIDIA), AMF (AMD), Media Foundation and Direct3D 11 (Windows), with automatic fallback to software. See [Hardware Acceleration](#hardware-acceleration)
 - **Cross-platform** - macOS, Windows, Linux (glibc/musl, x64/arm64/armv7)
 - **Structured logging** - FFmpeg logs redirected to Rust `tracing` crate for easy integration
 
@@ -50,7 +50,7 @@ const encoder = new VideoEncoder({
 })
 
 encoder.configure({
-  codec: 'avc1.42001E', // H.264 Baseline
+  codec: 'avc1.420028', // H.264 Baseline, level 4.0
   width: 1920,
   height: 1080,
   bitrate: 5_000_000,
@@ -391,8 +391,8 @@ frame transport.
 
 ¹ **HEVC Alpha Encoding Limitations:**
 
-- Requires software encoder (libx265) - set `hardwareAcceleration: 'prefer-software'`
-- Hardware encoders (VideoToolbox, NVENC, VAAPI, QSV) do not support alpha
+- Requires software encoder (libx265) - `hardwareAcceleration: 'prefer-hardware'` is not supported together with it
+- Hardware encoders are not used for alpha
 - Only YUVA420P (8-bit) and YUVA420P10 (10-bit Main 10 profile) pixel formats supported
 
 **Legend:**
@@ -479,20 +479,36 @@ See [`__test__/wpt/README.md`](./__test__/wpt/README.md) for detailed test statu
 
 ## Hardware Acceleration
 
-Hardware encoding is fully supported with automatic GPU selection and fallback:
+`hardwareAcceleration` is a hint: a configuration that the hardware does not take is handled in software, so `isConfigSupported()` gives the same answer with and without a GPU.
 
-| Platform | Encoders     | Features                                               |
-| -------- | ------------ | ------------------------------------------------------ |
-| macOS    | VideoToolbox | H.264, HEVC; realtime mode, allow_sw control           |
-| NVIDIA   | NVENC        | H.264, HEVC, AV1; presets p1-p7, spatial-aq, lookahead |
-| Linux    | VAAPI        | H.264, HEVC, VP9, AV1; quality 0-8                     |
-| Intel    | QSV          | H.264, HEVC, VP9, AV1; presets, lookahead              |
+| `hardwareAcceleration`    | VideoEncoder                                                  | VideoDecoder          |
+| ------------------------- | ------------------------------------------------------------- | --------------------- |
+| `prefer-hardware`         | Every hardware encoder of the platform in turn, then software | The same for decoders |
+| `no-preference` (default) | macOS: hardware, then software. Everywhere else: software     | Software              |
+| `prefer-software`         | Software                                                      | Software              |
+
+The hardware encoders and decoders of Linux and Windows are written against FFmpeg's sources and tested with substitutes, but nobody has validated them on real GPUs for this package yet. That is why they are only used on request.
+
+| Platform | Encoders, in the order they are tried                                           | Decoders, in the order they are tried |
+| -------- | ------------------------------------------------------------------------------- | ------------------------------------- |
+| macOS    | VideoToolbox (H.264, HEVC)                                                      | VideoToolbox                          |
+| Linux    | NVENC (H.264, HEVC, AV1), VAAPI¹, Quick Sync¹                                   | NVDEC, VAAPI¹                         |
+| Windows  | NVENC (H.264, HEVC, AV1), AMF (H.264, HEVC, AV1), Quick Sync¹, Media Foundation | Direct3D 11, NVDEC                    |
+
+¹ Only in builds against an FFmpeg that has it. The FFmpeg of the published packages has neither VAAPI nor Quick Sync; on Windows arm64 it has Media Foundation and Direct3D 11 only, and on Linux armv7 none of these.
+
+- **What goes to a hardware encoder**: 8-bit 4:2:0 video without alpha, without temporal layers (`scalabilityMode` `L1T2`, `L1T3`) and without `bitrateMode: 'quantizer'`. Everything else is encoded in software.
+- **When hardware fails**: an encoder or decoder that does not open, or fails before its first output, is replaced by the next one, and the frames or chunks it got are processed again. The exception is an encoder on macOS that opened with `prefer-hardware` and then fails: that is an error, as in Chrome. An encoder that fails three times in a row is left alone for a minute; `resetHardwareFallbackState()` ends that early, and also looks again for devices that were missing.
+- **Copies**: a `VideoFrame` lives in system memory. Encoding on hardware copies it to the device, NV12 and I420 without a conversion first where the encoder takes them, and a frame decoded on hardware is copied back. Nothing stays on the GPU between a decoder and an encoder.
+- **Rate changes**: when `configure()` only changes the bitrate, NVENC and Quick Sync go on with the new one, NVENC with a key frame. The other hardware encoders are flushed and opened again.
+
+`getHardwareAccelerators()` and `getAvailableHardwareAccelerators()` report the devices that open on this machine, and `getPreferredHardwareAccelerator()` the first of them that `prefer-hardware` would use. Whether a device takes a certain codec or size only shows when an encoder or decoder is opened on it.
 
 ### Configuration
 
 ```typescript
 encoder.configure({
-  codec: 'avc1.42001E',
+  codec: 'avc1.420028',
   width: 1920,
   height: 1080,
   // Hardware acceleration preference
@@ -504,11 +520,9 @@ encoder.configure({
 })
 ```
 
-- `latencyMode: 'realtime'` - Enables low-latency encoder options (smaller GOP, no B-frames, fast presets)
-- `latencyMode: 'quality'` - Enables quality-focused options (larger GOP, B-frames, lookahead)
-- `alpha: 'keep'` - Preserves alpha channel (VP9 and HEVC only). For HEVC, requires `hardwareAcceleration: 'prefer-software'`
-
-The encoder automatically applies optimal settings for each hardware encoder based on the latency mode.
+- `latencyMode: 'realtime'` - Enables low-latency encoder options (fast presets, no lookahead, every packet right after its frame)
+- `latencyMode: 'quality'` - Enables quality-focused options (slower presets, lookahead)
+- `alpha: 'keep'` - Preserves alpha channel (VP9 and HEVC only), always in software. For HEVC, `hardwareAcceleration` must not be `'prefer-hardware'`
 
 ### Alpha Channel Encoding
 
@@ -524,7 +538,7 @@ const encoder = new VideoEncoder({
   error: (e) => console.error(e),
 })
 
-// VP9 alpha - works with hardware or software
+// VP9 alpha - always encoded in software
 encoder.configure({
   codec: 'vp09.00.10.08',
   width: 1920,
@@ -534,11 +548,11 @@ encoder.configure({
 
 // HEVC alpha - requires software encoder
 encoder.configure({
-  codec: 'hev1.1.6.L93.B0',
+  codec: 'hev1.1.6.L120.B0',
   width: 1920,
   height: 1080,
   alpha: 'keep',
-  hardwareAcceleration: 'prefer-software', // Required for HEVC alpha
+  hardwareAcceleration: 'prefer-software', // 'prefer-hardware' is not supported with HEVC alpha
 })
 
 // Create frame with alpha channel (I420A format)

@@ -4,8 +4,9 @@
 //! exhaustion. VideoToolbox on macOS has strict (undocumented) limits on
 //! concurrent encoder sessions, causing failures when exceeded.
 //!
-//! This module provides automatic graceful degradation to software encoding
-//! when hardware slots are exhausted, allowing tests to run in parallel safely.
+//! An encoder without a preference goes to software when all slots are taken. One that prefers
+//! hardware tries it anyway, without a slot. `video_encoder/hardware.rs` owns the slots: each is
+//! released when its encoder is dropped.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -21,8 +22,8 @@ pub struct CodecPressureGauge {
 impl CodecPressureGauge {
   /// Create a new pressure gauge with platform-specific limits
   const fn new() -> Self {
-    // VideoToolbox on macOS is particularly restrictive (1-8 concurrent sessions)
-    // Other platforms (NVENC, VAAPI, QSV) are generally more permissive
+    // VideoToolbox on macOS is particularly restrictive (1-8 concurrent sessions). Elsewhere the
+    // limit only decides about a warning, because hardware is only used by those who prefer it.
     #[cfg(target_os = "macos")]
     let max_hw_encoders = 2;
     #[cfg(not(target_os = "macos"))]
