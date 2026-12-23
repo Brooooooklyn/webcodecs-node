@@ -1,5 +1,9 @@
 //! What a codec is on the JS thread: its state as JS sees it, its callbacks and listeners, its
 //! pending flushes, and what keeps it alive.
+//!
+//! Like a pending `fs` call, a codec with work keeps the event loop (and itself) alive until JS has
+//! got all that comes of it: outputs, an error, dequeue events that somebody listens for, and flush()
+//! results. An idle codec does not, whatever JS waits for.
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::VecDeque;
@@ -59,8 +63,7 @@ struct Callbacks {
 const OUTPUT: u64 = 0;
 const ERROR: u64 = 1;
 
-/// Wakes the JS thread, from any thread. It does not keep the env alive, unless `CodecObject` says
-/// so.
+/// Wakes the JS thread, from any thread. It keeps the env alive only while `CodecObject` says so.
 pub(crate) type Wake = ThreadsafeFunction<(), UnknownReturnValue, (), Status, false, true>;
 
 /// Only the JS thread uses it.
@@ -83,10 +86,8 @@ pub(crate) struct CodecObject {
   flushes: RefCell<VecDeque<sys::napi_deferred>>,
   /// Weak: its closure owns this object
   wake: OnceCell<Weak<Wake>>,
-  /// `codec` is a strong ref
-  held: Cell<bool>,
-  /// `wake` keeps the env alive
-  keeps_env: Cell<bool>,
+  /// `codec` is a strong ref, and `wake` keeps the env alive
+  busy: Cell<bool>,
 }
 
 impl CodecObject {
@@ -104,8 +105,7 @@ impl CodecObject {
       size_during_event: Cell::default(),
       flushes: RefCell::default(),
       wake: OnceCell::new(),
-      held: Cell::default(),
-      keeps_env: Cell::default(),
+      busy: Cell::default(),
     });
     let mut holder = HolderRef::default();
     let anchor = holder.prepare_codec_callbacks(env)?;
@@ -224,31 +224,21 @@ impl CodecObject {
     }
   }
 
-  /// Keep alive what still has something to do: the codec while it has work, and the env while JS
-  /// waits for a flush or for a dequeue event that is still to come. Anything else must let the
-  /// process exit.
-  pub(crate) fn keep_alive(&self, env: &Env, status: &super::codec_queue::Status) {
-    let flushing = !self.flushes.borrow().is_empty();
-    let held = status.busy || flushing;
-    if self.held.replace(held) != held {
-      let change = if held {
-        sys::napi_reference_ref
-      } else {
-        sys::napi_reference_unref
-      };
-      unsafe { change(env.raw(), self.codec, ptr::null_mut()) };
+  /// While the codec is busy, keep it and the env alive (see the module docs).
+  pub(crate) fn keep_alive(&self, env: &Env, busy: bool) {
+    if self.busy.replace(busy) == busy {
+      return;
     }
-    let keeps_env = flushing || (status.dequeue_coming && self.listeners.awaits_dequeue());
-    if self.keeps_env.get() != keeps_env
-      && let Some(wake) = self.wake.get().and_then(Weak::upgrade)
-    {
-      self.keeps_env.set(keeps_env);
-      let change = if keeps_env {
-        sys::napi_ref_threadsafe_function
+    let wake = self.wake.get().and_then(Weak::upgrade);
+    unsafe {
+      let env = env.raw();
+      if busy {
+        sys::napi_reference_ref(env, self.codec, ptr::null_mut());
+        wake.map(|wake| sys::napi_ref_threadsafe_function(env, wake.handle.get_raw()));
       } else {
-        sys::napi_unref_threadsafe_function
-      };
-      unsafe { change(env.raw(), wake.handle.get_raw()) };
+        sys::napi_reference_unref(env, self.codec, ptr::null_mut());
+        wake.map(|wake| sys::napi_unref_threadsafe_function(env, wake.handle.get_raw()));
+      }
     }
   }
 }

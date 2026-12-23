@@ -147,7 +147,7 @@ impl VideoFrame {
 
     // https://w3c.github.io/webcodecs/#videoframe-pick-color-space
     let color_space = if init.color_space.is_some() {
-      VideoColorSpace::new(init.color_space)
+      VideoColorSpace::from_init(init.color_space)
     } else if format.is_rgb() {
       VideoColorSpace::srgb()
     } else {

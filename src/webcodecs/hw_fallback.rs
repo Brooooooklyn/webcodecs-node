@@ -100,7 +100,7 @@ impl Record {
 /// - Test isolation (call in beforeEach)
 /// - Error recovery after fixing hardware issues
 /// - Manual reset by users
-#[napi]
+#[napi(catch_unwind)]
 pub fn reset_hardware_fallback_state() {
   records().0.clear();
   forget_missing_devices();

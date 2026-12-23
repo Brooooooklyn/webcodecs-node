@@ -126,12 +126,6 @@ const deviations: { why: string; tables: string[]; values: string[]; outcome: st
     outcome: 'av1, avc, hevc, keyFrame, vp9',
   },
   {
-    why: 'napi-rs cannot tell a call from a construction.',
-    tables: ['new VideoColorSpace() without a dictionary'],
-    values: ['as a function'],
-    outcome: "'object'",
-  },
-  {
     why: 'napi-rs cannot tell a missing argument from undefined.',
     tables: ['static methods without an argument'],
     values: ['ImageDecoder.isTypeSupported()'],

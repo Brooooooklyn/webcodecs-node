@@ -66,14 +66,6 @@ pub(crate) struct Next {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Wakeups(pub(crate) usize);
 
-/// What the JS thread has to know after every step
-pub(crate) struct Status {
-  /// Commands or items are left
-  pub(crate) busy: bool,
-  /// A dequeue event is still to come
-  pub(crate) dequeue_coming: bool,
-}
-
 pub(crate) struct CodecQueue<C> {
   state: Mutex<State<C>>,
   /// For the worker: there may be a command for it, or its generation is over
@@ -206,12 +198,10 @@ impl<C> CodecQueue<C> {
     }
   }
 
-  pub(crate) fn status(&self) -> Status {
+  /// The worker or the JS thread still has something to do.
+  pub(crate) fn is_busy(&self) -> bool {
     let state = self.state.lock();
-    Status {
-      busy: state.running || !state.commands.is_empty() || state.has_items(),
-      dequeue_coming: state.is_dequeue_coming(),
-    }
+    state.running || !state.commands.is_empty() || state.has_items()
   }
 
   pub(crate) fn set_listening(&self, listening: bool) -> Wakeups {
@@ -284,7 +274,7 @@ impl<C> CodecQueue<C> {
   }
 
   /// The command that `take` returned is done. When it was the last one and no item is left, JS
-  /// needs a wakeup of its own to see that (see `status`).
+  /// needs a wakeup of its own to see that (see `is_busy`).
   pub(crate) fn finish(&self, generation: u64) -> Wakeups {
     let mut state = self.state.lock();
     if state.generation != generation {
@@ -367,13 +357,13 @@ mod tests {
   #[test]
   fn js_hears_of_the_end_of_the_last_command() {
     let queue = started(1);
-    assert!(queue.status().busy);
+    assert!(queue.is_busy());
     assert_eq!(queue.take(0), Some(0));
-    assert!(queue.status().busy);
+    assert!(queue.is_busy());
     // No dequeue listener and no output, so nothing else tells JS that the codec is idle.
     assert_eq!(queue.send(0, true, None), Wakeups(0));
     assert_eq!(queue.finish(0), Wakeups(1));
-    assert!(!queue.status().busy);
+    assert!(!queue.is_busy());
   }
 
   #[test]
@@ -417,7 +407,6 @@ mod tests {
       Wakeups(1)
     );
     assert_eq!(queue.size(), 0);
-    assert!(queue.status().dequeue_coming);
     assert_eq!(items(&queue), "e0 ");
     assert_eq!(queue.clear(), Wakeups(1));
     assert_eq!(items(&queue), "d0 ");

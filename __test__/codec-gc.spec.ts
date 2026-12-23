@@ -80,5 +80,7 @@ test('garbage collection does not wait for a codec that still works', async (t) 
 })
 
 test('an env that ends in the middle of FFmpeg calls stops its codecs', async (t) => {
-  t.deepEqual(await runNode('__test__/helpers/codec-env-end-probe.cjs'), [1, 1, 1, 1])
+  for (const args of [[], ['exit']]) {
+    t.deepEqual(await runNode('__test__/helpers/codec-env-end-probe.cjs', ...args), [1, 1])
+  }
 })

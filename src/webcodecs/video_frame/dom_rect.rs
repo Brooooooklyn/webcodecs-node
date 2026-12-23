@@ -4,7 +4,7 @@ use napi::bindgen_prelude::*;
 use napi_derive::napi;
 
 use crate::webcodecs::webidl::{
-  Dictionary, FromDictionary, dictionary_arguments, unrestricted_double,
+  Dictionary, FromDictionary, check_new, dictionary_arguments, unrestricted_double,
 };
 
 /// DOMRectReadOnly - W3C WebCodecs spec compliant rect class
@@ -118,10 +118,19 @@ impl DOMRectReadOnly {
   ///
   /// Arguments convert like WebIDL `unrestricted double` (ToNumber), as in browsers.
   #[napi(
+    catch_unwind,
     constructor,
     ts_args_type = "x?: number | undefined | null, y?: number | undefined | null, width?: number | undefined | null, height?: number | undefined | null"
   )]
-  pub fn new(x: Unknown, y: Unknown, width: Unknown, height: Unknown) -> Result<Self> {
+  pub fn new(
+    env: Env,
+    this: This,
+    x: Unknown,
+    y: Unknown,
+    width: Unknown,
+    height: Unknown,
+  ) -> Result<Self> {
+    check_new::<Self>(&env, &this)?;
     let number = |value: Unknown| match value.get_type()? {
       ValueType::Undefined => Ok(0.0),
       _ => unrestricted_double(value),
@@ -135,7 +144,11 @@ impl DOMRectReadOnly {
   }
 
   /// Create a DOMRectReadOnly from a DOMRectInit dictionary (Geometry Interfaces `fromRect`)
-  #[napi(js_name = "fromRect", ts_args_type = "other?: DOMRectInit")]
+  #[napi(
+    catch_unwind,
+    js_name = "fromRect",
+    ts_args_type = "other?: DOMRectInit"
+  )]
   pub fn from_rect(other: DOMRectInit) -> DOMRectReadOnly {
     let (x, y, width, height) = other.values();
     DOMRectReadOnly {
@@ -147,55 +160,55 @@ impl DOMRectReadOnly {
   }
 
   /// X coordinate
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn x(&self) -> f64 {
     self.x
   }
 
   /// Y coordinate
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn y(&self) -> f64 {
     self.y
   }
 
   /// Width
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn width(&self) -> f64 {
     self.width
   }
 
   /// Height
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn height(&self) -> f64 {
     self.height
   }
 
   /// Top edge: min(y, y + height), NaN if either is NaN
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn top(&self) -> f64 {
     rect_edges(self.y, self.height).0
   }
 
   /// Right edge: max(x, x + width), NaN if either is NaN
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn right(&self) -> f64 {
     rect_edges(self.x, self.width).1
   }
 
   /// Bottom edge: max(y, y + height), NaN if either is NaN
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn bottom(&self) -> f64 {
     rect_edges(self.y, self.height).1
   }
 
   /// Left edge: min(x, x + width), NaN if either is NaN
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn left(&self) -> f64 {
     rect_edges(self.x, self.width).0
   }
 
   /// Convert to JSON (W3C spec uses toJSON)
-  #[napi(js_name = "toJSON")]
+  #[napi(catch_unwind, js_name = "toJSON")]
   pub fn to_json(&self) -> DOMRectJSON {
     DOMRectJSON {
       x: self.x,

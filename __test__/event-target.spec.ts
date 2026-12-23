@@ -839,6 +839,36 @@ test('VideoEncoder: re-registering the same callback is a no-op', async (t) => {
   encoder.close()
 })
 
+for (const Codec of [VideoEncoder, VideoDecoder, AudioEncoder, AudioDecoder]) {
+  test(`${Codec.name}: the listener options are a dictionary or the capture flag`, (t) => {
+    const codec = new Codec({ output: () => {}, error: () => {} })
+    let calls = 0
+    const listener = () => calls++
+    const callsOf = () => {
+      calls = 0
+      codec.dispatchEvent('test')
+      return calls
+    }
+    codec.addEventListener('test', listener, true)
+    // The same registration, in other words
+    codec.addEventListener('test', listener, { capture: true })
+    codec.addEventListener('test', listener, 1 as unknown as boolean)
+    t.is(callsOf(), 1)
+    for (const options of [undefined, null, false, {}]) codec.addEventListener('test', listener, options)
+    t.is(callsOf(), 2)
+    codec.removeEventListener('test', listener, false)
+    t.is(callsOf(), 1)
+    codec.removeEventListener('test', listener, {})
+    t.is(callsOf(), 1)
+    codec.removeEventListener('test', listener, true)
+    t.is(callsOf(), 0)
+    codec.addEventListener('test', listener, { once: true })
+    t.is(callsOf(), 1)
+    t.is(callsOf(), 0)
+    codec.close()
+  })
+}
+
 test('VideoEncoder: capture flag is part of listener identity', async (t) => {
   const encoder = new VideoEncoder({
     output: () => {},
@@ -933,8 +963,6 @@ test('VideoEncoder: throwing listener does not abort later listeners', (t) => {
 })
 
 test('VideoEncoder: once dequeue listener keeps the process alive until it fires', (t) => {
-  // A once listener must prevent Node from exiting before the dequeue fires —
-  // the dispatcher TSFN is ref'd while once listeners are pending.
   const script = `
     const { VideoEncoder, VideoFrame } = require('./index.js');
     const enc = new VideoEncoder({ output: () => {}, error: () => {} });
@@ -948,8 +976,7 @@ test('VideoEncoder: once dequeue listener keeps the process alive until it fires
     });
     enc.encode(f, { keyFrame: true });
     f.close();
-    // No other handles — process would exit immediately if the dispatcher
-    // were not ref'd while the once listener is pending.
+    // No other handles: only the work of the encoder keeps the process alive.
   `
   const output = execFileSync(process.execPath, ['-e', script], {
     cwd: process.cwd(),

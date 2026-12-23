@@ -8,8 +8,8 @@ use crate::ffi::AVSampleFormat;
 use crate::webcodecs::buffer_source::{self, BufferSource, RawBufferSource, TransferList};
 use crate::webcodecs::error::{invalid_state_error, native_range_error, throw_invalid_state_error};
 use crate::webcodecs::webidl::{
-  Dictionary, FromDictionary, dictionary_arguments, enforced_long_long, enforced_unsigned_long,
-  enumeration, float,
+  Dictionary, FromDictionary, check_new, dictionary_arguments, enforced_long_long,
+  enforced_unsigned_long, enumeration, float,
 };
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
@@ -338,8 +338,9 @@ pub struct AudioData {
 impl AudioData {
   /// Create a new AudioData (W3C WebCodecs spec)
   /// Per spec, the constructor takes a single init object containing all parameters including data
-  #[napi(constructor)]
-  pub fn new(env: Env, init: AudioDataInit) -> Result<Self> {
+  #[napi(catch_unwind, constructor)]
+  pub fn new(env: Env, this: This, init: AudioDataInit) -> Result<Self> {
+    check_new::<Self>(&env, &this)?;
     // The frame keeps the rate as an integer: a rate that is negative, not a
     // number or below 1 would be stored as 0
     if !(1.0..=i32::MAX as f64).contains(&init.sample_rate) {
@@ -509,7 +510,7 @@ impl AudioData {
   // ========================================================================
 
   /// Get sample format
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn format(&self) -> Result<Option<AudioSampleFormat>> {
     let inner = self
       .inner
@@ -521,7 +522,7 @@ impl AudioData {
 
   /// Get sample rate in Hz (W3C spec uses float)
   /// Returns 0 after close per W3C spec
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn sample_rate(&self) -> Result<f64> {
     let inner = self
       .inner
@@ -536,7 +537,7 @@ impl AudioData {
 
   /// Get number of frames (samples per channel)
   /// Returns 0 after close per W3C spec
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn number_of_frames(&self) -> Result<u32> {
     let inner = self
       .inner
@@ -551,7 +552,7 @@ impl AudioData {
 
   /// Get number of channels
   /// Returns 0 after close per W3C spec
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn number_of_channels(&self) -> Result<u32> {
     let inner = self
       .inner
@@ -566,7 +567,7 @@ impl AudioData {
 
   /// Get duration in microseconds
   /// Returns 0 after close per W3C spec
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn duration(&self) -> Result<i64> {
     let inner = self
       .inner
@@ -590,14 +591,14 @@ impl AudioData {
 
   /// Get timestamp in microseconds
   /// Timestamp is preserved after close per W3C spec
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn timestamp(&self) -> Result<i64> {
     // Timestamp is preserved after close per W3C spec
     Ok(self.timestamp_us)
   }
 
   /// Get whether this AudioData has been closed (W3C WebCodecs spec)
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn closed(&self) -> Result<bool> {
     let inner = self
       .inner
@@ -610,7 +611,7 @@ impl AudioData {
   /// Get the number of planes in this AudioData (W3C WebCodecs spec)
   /// For interleaved formats: 1
   /// For planar formats: numberOfChannels
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn number_of_planes(&self, env: Env) -> Result<u32> {
     let inner = self
       .inner
@@ -635,7 +636,7 @@ impl AudioData {
 
   /// Get the buffer size required for copyTo (W3C WebCodecs spec)
   /// Note: options is REQUIRED per spec
-  #[napi]
+  #[napi(catch_unwind)]
   pub fn allocation_size(&self, env: Env, options: AudioDataCopyToOptions) -> Result<u32> {
     let inner = self
       .inner
@@ -667,7 +668,10 @@ impl AudioData {
   /// Copy audio data to a buffer (W3C WebCodecs spec)
   /// Note: Per spec, this is SYNCHRONOUS and returns undefined
   /// Accepts AllowSharedBufferSource (any TypedArray, DataView, or ArrayBuffer)
-  #[napi(ts_args_type = "destination: AllowSharedBufferSource, options: AudioDataCopyToOptions")]
+  #[napi(
+    catch_unwind,
+    ts_args_type = "destination: AllowSharedBufferSource, options: AudioDataCopyToOptions"
+  )]
   pub fn copy_to(
     &self,
     env: Env,
@@ -784,7 +788,7 @@ impl AudioData {
   }
 
   /// Create a copy of this AudioData
-  #[napi(js_name = "clone")]
+  #[napi(catch_unwind, js_name = "clone")]
   pub fn clone_audio_data(&self, env: Env) -> Result<AudioData> {
     let inner = self
       .inner
@@ -811,7 +815,7 @@ impl AudioData {
   }
 
   /// Close and release resources
-  #[napi]
+  #[napi(catch_unwind)]
   pub fn close(&self) -> Result<()> {
     let mut inner = self
       .inner

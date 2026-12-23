@@ -165,19 +165,3 @@ pub struct VideoEncoderSupport {
   /// The configuration that was checked
   pub config: VideoEncoderConfig,
 }
-
-/// Options for addEventListener (W3C DOM spec)
-#[napi(object)]
-#[derive(Debug, Clone, Default)]
-pub struct AddEventListenerOptions {
-  pub capture: Option<bool>,
-  pub once: Option<bool>,
-  pub passive: Option<bool>,
-}
-
-/// Options for removeEventListener (W3C DOM spec)
-#[napi(object)]
-#[derive(Debug, Clone, Default)]
-pub struct EventListenerOptions {
-  pub capture: Option<bool>,
-}

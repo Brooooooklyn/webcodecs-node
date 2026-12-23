@@ -6,7 +6,7 @@ use napi_derive::napi;
 use crate::codec::Frame;
 use crate::ffi::{AVColorPrimaries, AVColorRange, AVColorSpace, AVColorTransferCharacteristic};
 use crate::webcodecs::webidl::{
-  Dictionary, FromDictionary, boolean, dictionary_arguments, enumeration, nullable,
+  Dictionary, FromDictionary, boolean, check_new, dictionary_arguments, enumeration, nullable,
 };
 
 /// Video color primaries (W3C WebCodecs spec)
@@ -135,8 +135,13 @@ pub struct VideoColorSpace {
 #[napi]
 impl VideoColorSpace {
   /// Create a new VideoColorSpace
-  #[napi(constructor)]
-  pub fn new(init: Option<VideoColorSpaceInit>) -> Self {
+  #[napi(catch_unwind, constructor)]
+  pub fn new(env: Env, this: This, init: Option<VideoColorSpaceInit>) -> Result<Self> {
+    check_new::<Self>(&env, &this)?;
+    Ok(Self::from_init(init))
+  }
+
+  pub(crate) fn from_init(init: Option<VideoColorSpaceInit>) -> Self {
     match init {
       Some(init) => VideoColorSpace {
         primaries: init.primaries,
@@ -183,25 +188,25 @@ impl VideoColorSpace {
   }
 
   /// Get color primaries
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn primaries(&self) -> Option<VideoColorPrimaries> {
     self.primaries
   }
 
   /// Get transfer characteristics
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn transfer(&self) -> Option<VideoTransferCharacteristics> {
     self.transfer
   }
 
   /// Get matrix coefficients
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn matrix(&self) -> Option<VideoMatrixCoefficients> {
     self.matrix
   }
 
   /// Get full range flag
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn full_range(&self) -> Option<bool> {
     self.full_range
   }
@@ -219,7 +224,7 @@ impl VideoColorSpace {
   /// Convert to JSON-compatible object (W3C spec uses toJSON)
   ///
   /// Per W3C spec, toJSON() returns explicit null for unset fields.
-  #[napi(js_name = "toJSON")]
+  #[napi(catch_unwind, js_name = "toJSON")]
   pub fn to_json(&self, env: Env) -> Result<Object<'_>> {
     unsafe {
       let object = VideoColorSpaceInit::to_napi_value(env.raw(), self.to_init())?;

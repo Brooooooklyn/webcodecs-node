@@ -23,8 +23,7 @@ use crate::ffi::AVCodecID;
 use crate::webcodecs::apng::CrcMemo;
 use crate::webcodecs::buffer_source::{self, Uint8ArrayCopy};
 use crate::webcodecs::error::{invalid_state_error, throw_invalid_state_error};
-use crate::webcodecs::webidl::FromDictionary;
-use crate::webcodecs::webidl::{promise, string};
+use crate::webcodecs::webidl::{FromDictionary, check_new, promise, string};
 use futures::future::{Either, select};
 use napi::bindgen_prelude::*;
 use napi::tokio::sync::Notify;
@@ -68,8 +67,9 @@ impl ImageDecoder {
   /// Create a new ImageDecoder
   /// Supports a BufferSource (copied here) or a ReadableStream as data source per W3C spec.
   /// ReadableStream input is buffered without a fixed size limit.
-  #[napi(constructor)]
+  #[napi(catch_unwind, constructor)]
   pub fn new<'env>(env: &'env Env, mut this: This, init: ImageDecoderInit<'env>) -> Result<Self> {
+    check_new::<Self>(env, &this)?;
     let id = NEXT_DECODER_ID.fetch_add(1, Ordering::Relaxed);
     let mut stream_handle = None;
     // Parse MIME type to codec ID - accept invalid types (will fail at decode time per W3C spec)
@@ -281,7 +281,7 @@ impl ImageDecoder {
   }
 
   /// Whether the data is fully buffered
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn complete(&self) -> Result<bool> {
     let inner = self
       .inner
@@ -292,7 +292,7 @@ impl ImageDecoder {
 
   /// Promise that resolves when data is fully loaded (per WebCodecs spec)
   /// Returns a new promise chained from the stored promise (allows multiple accesses)
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn completed(&self, this: This) -> Result<PromiseRaw<'_, ()>> {
     // Get stored promise from this and chain a new promise for this access. Like Chrome, also
     // once the decoder is closed, and never report its rejection as unhandled.
@@ -303,7 +303,7 @@ impl ImageDecoder {
   }
 
   /// Get the MIME type
-  #[napi(getter, js_name = "type")]
+  #[napi(catch_unwind, getter, js_name = "type")]
   pub fn get_type(&self) -> Result<String> {
     let inner = self
       .inner
@@ -313,7 +313,7 @@ impl ImageDecoder {
   }
 
   /// Get the track list
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn tracks(&self) -> Result<ImageTrackList> {
     let inner = self
       .inner
@@ -323,7 +323,10 @@ impl ImageDecoder {
   }
 
   /// Decode the image (or a specific frame)
-  #[napi(ts_args_type = "this: this, options?: ImageDecodeOptions | undefined | null")]
+  #[napi(
+    catch_unwind,
+    ts_args_type = "this: this, options?: ImageDecodeOptions | undefined | null"
+  )]
   pub fn decode<'env>(
     &self,
     env: &'env Env,
@@ -542,7 +545,7 @@ impl ImageDecoder {
 
   /// Reset the decoder
   /// Drops the decoded frames: the next decode() decodes from the stored data
-  #[napi]
+  #[napi(catch_unwind)]
   pub fn reset(&self, env: Env) -> Result<()> {
     let (closed, made) = {
       let mut inner = self
@@ -569,7 +572,7 @@ impl ImageDecoder {
 
   /// Close the decoder: what is pending rejects with AbortError, and a ReadableStream that has not
   /// ended is cancelled.
-  #[napi]
+  #[napi(catch_unwind)]
   pub fn close(&self, env: Env) -> Result<()> {
     // Like Chrome (ImageDecoderExternal::close), `completed` and then every decode() call not
     // settled yet reject now, in call order. Not when a failure closed the decoder first: those
@@ -595,7 +598,7 @@ impl ImageDecoder {
   }
 
   /// Whether this ImageDecoder has been closed (W3C WebCodecs spec)
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn closed(&self) -> Result<bool> {
     let inner = self
       .inner
@@ -605,7 +608,7 @@ impl ImageDecoder {
   }
 
   /// Check if a MIME type is supported
-  #[napi(ts_args_type = "mimeType: string")]
+  #[napi(catch_unwind, ts_args_type = "mimeType: string")]
   pub fn is_type_supported<'env>(
     env: &'env Env,
     mime_type: Unknown,

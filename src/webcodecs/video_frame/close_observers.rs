@@ -109,6 +109,7 @@ impl Drop for VideoFrame {
 
 /// Native image consumers subscribe to explicit close without changing the browser interface.
 #[napi(
+  catch_unwind,
   js_name = "registerVideoFrameCloseObserver",
   ts_args_type = "frame: VideoFrame, callback: () => void"
 )]

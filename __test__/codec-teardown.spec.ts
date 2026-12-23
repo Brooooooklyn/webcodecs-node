@@ -123,7 +123,7 @@ async function encodeOpusChunks(count: number) {
   return { chunks, config: config! }
 }
 
-type Record = (entry: string) => void
+type Record = (entry: string, error?: DOMException) => void
 
 interface CodecCase {
   name: string
@@ -478,7 +478,7 @@ function audioEncoder(record: Record, onOutput?: (timestamp: number) => void): A
       onOutput?.(chunk.timestamp)
       record('output')
     },
-    error: (e) => record('error:' + e.name),
+    error: (e) => record('error:' + e.name, e),
   })
 }
 
@@ -511,7 +511,7 @@ async function failAfterOutputCases(maxGood = 3, videoSize = 320): Promise<FailA
             onOutput?.(chunk.timestamp)
             record('output')
           },
-          error: (e) => record('error:' + e.name),
+          error: (e) => record('error:' + e.name, e),
         })
         encoder.configure({ codec: 'vp8', width: 16, height: 16, hardwareAcceleration: 'prefer-software' })
         for (let i = 0; i < good; i++) {
@@ -546,7 +546,7 @@ async function failAfterOutputCases(maxGood = 3, videoSize = 320): Promise<FailA
             record('output')
             frame.close()
           },
-          error: (e) => record('error:' + e.name),
+          error: (e) => record('error:' + e.name, e),
         })
         // Low latency: each chunk decodes on its own, so the corrupt one fails in decode()
         decoder.configure({ ...video.config, optimizeForLatency: true, hardwareAcceleration: 'prefer-software' })
@@ -609,7 +609,7 @@ async function failAfterOutputCases(maxGood = 3, videoSize = 320): Promise<FailA
             record('output')
             data.close()
           },
-          error: (e) => record('error:' + e.name),
+          error: (e) => record('error:' + e.name, e),
         })
         decoder.configure(audio.config)
         for (let i = 0; i < good; i++) decoder.decode(audio.chunks[i])
@@ -643,6 +643,35 @@ test('outputs of work before a failure reach JS before the error callback, and t
       failCase.name,
     )
     t.is(codec.state, 'closed', failCase.name)
+  }
+})
+
+test('a pending flush rejects with the very error that the error callback gets', async (t) => {
+  const makers: Array<[string, (record: Record) => TeardownCodec]> = []
+  for (const failCase of await failAfterOutputCases()) {
+    makers.push([failCase.name, (record) => failCase.run(record, 1)])
+  }
+  for (const [Codec, config] of [
+    [VideoEncoder, { width: 16, height: 16 }],
+    [VideoDecoder, {}],
+    [AudioEncoder, { sampleRate: 48_000, numberOfChannels: 1 }],
+    [AudioDecoder, { sampleRate: 48_000, numberOfChannels: 1 }],
+  ] as const) {
+    const make = (record: Record) => {
+      const codec = new Codec({ output: () => {}, error: (e: DOMException) => record('error', e) })
+      ;(codec.configure as (config: object) => void)({ codec: 'bogus', ...config })
+      return codec as unknown as TeardownCodec
+    }
+    makers.push([`${Codec.name}: unsupported config`, make])
+  }
+  for (const [name, make] of makers) {
+    const errors: unknown[] = []
+    const codec = make((_, error) => error && errors.push(error))
+    // Every one of them, not just the first
+    const flushes = await Promise.allSettled([codec.flush(), codec.flush()])
+    t.is(errors.length, 1, name)
+    for (const flush of flushes) t.is(flush.status === 'rejected' && flush.reason, errors[0], name)
+    t.true((errors[0] as DOMException).message.length > 10, name)
   }
 })
 

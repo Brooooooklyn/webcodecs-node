@@ -3,7 +3,7 @@ members = ["crates/pixel-simd", "tools/build-ffmpeg"]
 
 [package]
 name = "webcodecs-node"
-version = "0.1.0"
+version = "1.5.0"
 edition = "2024"
 authors = ["LongYinan <lynweklm@gmail.com>"]
 description = "WebCodecs API implementation for Node.js using FFmpeg"
@@ -15,7 +15,7 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
-napi = { version = "3.15.0", features = ["async", "napi7", "web_stream"] }
+napi = { version = "3.15.0", features = ["async", "napi8", "web_stream"] }
 napi-derive = { version = "3.6.13" }
 
 futures = "0.3"

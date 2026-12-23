@@ -14,6 +14,7 @@ use super::{VideoColorSpace, VideoFrame, VideoFrameInner, VideoPixelFormat};
 
 /// Native canvas-provider interop, separate from the browser VideoFrame interface.
 #[napi(
+  catch_unwind,
   js_name = "createVideoFrameFromRGBA16Float",
   ts_args_type = "data: Uint16Array, init: Omit<VideoFrameBufferInit, 'format' | 'layout' | 'transfer'> & {rotation?: number; flip?: boolean; alpha?: 'keep' | 'discard'}"
 )]
@@ -41,6 +42,7 @@ pub fn create_video_frame_from_rgba16_float(
 /// `frame` is not a VideoFrame, InvalidStateError if it is closed, and NotSupportedError if it does
 /// not hold an RGBA16Float image.
 #[napi(
+  catch_unwind,
   js_name = "copyVideoFrameRGBA16Float",
   ts_args_type = "frame: VideoFrame"
 )]
@@ -92,7 +94,7 @@ impl VideoFrame {
       _ => resource,
     };
     let color_space = match init.color_space {
-      Some(color) => VideoColorSpace::new(Some(color)),
+      Some(color) => VideoColorSpace::from_init(Some(color)),
       None => VideoColorSpace::srgb(),
     };
     Ok(Self::from_inner(VideoFrameInner {

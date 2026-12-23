@@ -624,12 +624,6 @@ pub(crate) unsafe fn inspect_uint8_array(
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Uint8ArrayCopy(Vec<u8>);
 
-impl Uint8ArrayCopy {
-  pub fn into_vec(self) -> Vec<u8> {
-    self.0
-  }
-}
-
 impl std::ops::Deref for Uint8ArrayCopy {
   type Target = [u8];
 

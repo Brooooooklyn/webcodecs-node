@@ -195,8 +195,6 @@ async function check(scenario, chunk) {
 }
 
 async function main() {
-  // Codecs do not keep the process alive
-  setInterval(() => {}, 1000)
   const chunk = name.endsWith('Decoder') ? await encodedChunk() : undefined
   const results = {}
   for (const scenario of onlyScenario ? [onlyScenario] : Object.keys(scenarios)) {
@@ -205,4 +203,4 @@ async function main() {
   console.log(JSON.stringify(results))
 }
 
-main().then(() => process.exit(0), fail)
+main().catch(fail)

@@ -40,7 +40,7 @@ use parking_lot::{Mutex, RwLock};
 
 use crate::codec::Frame;
 use crate::webcodecs::error::{invalid_state_error, throw_as_native_error};
-use crate::webcodecs::webidl::promise;
+use crate::webcodecs::webidl::{check_new, promise};
 
 use geometry::{Rect, is_display_size_within_limits, natural_size_for_display_aspect};
 use resource::VideoFrameResource;
@@ -114,42 +114,44 @@ impl VideoFrame {
   /// 2. `new VideoFrame(source, init?)` - from another VideoFrame with optional VideoFrameInit
   /// 3. `new VideoFrame(canvas, init)` - from @napi-rs/canvas Canvas (requires timestamp in init)
   #[napi(
+    catch_unwind,
     constructor,
     ts_args_type = "source: VideoFrame | AllowSharedBufferSource | CanvasLike, init?: VideoFrameBufferInit | VideoFrameInit"
   )]
-  pub fn new(env: Env, source: Unknown, init: Unknown) -> Result<Self> {
+  pub fn new(env: Env, this: This, source: Unknown, init: Unknown) -> Result<Self> {
+    check_new::<Self>(&env, &this)?;
     Self::from_source(env, source, init).map_err(|error| throw_as_native_error(&env, error))
   }
 
   /// Get the pixel format
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn format(&self) -> Result<Option<VideoPixelFormat>> {
     Ok(self.if_open(|inner| inner.resource.format()).flatten())
   }
 
   /// Get the coded width in pixels (returns 0 when closed per W3C spec)
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn coded_width(&self) -> Result<u32> {
     let size = self.if_open(|inner| inner.resource.dimensions());
     Ok(size.map_or(0, |(width, _)| width))
   }
 
   /// Get the coded height in pixels (returns 0 when closed per W3C spec)
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn coded_height(&self) -> Result<u32> {
     let size = self.if_open(|inner| inner.resource.dimensions());
     Ok(size.map_or(0, |(_, height)| height))
   }
 
   /// Get the display width in pixels (returns 0 when closed per W3C spec)
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn display_width(&self) -> Result<u32> {
     let size = self.if_open(VideoFrameInner::rotated_display_size);
     Ok(size.map_or(0, |(width, _)| width))
   }
 
   /// Get the display height in pixels (returns 0 when closed per W3C spec)
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn display_height(&self) -> Result<u32> {
     let size = self.if_open(VideoFrameInner::rotated_display_size);
     Ok(size.map_or(0, |(_, height)| height))
@@ -158,7 +160,7 @@ impl VideoFrame {
   /// Get the coded rect (the region containing valid pixel data)
   /// Returns DOMRectReadOnly per W3C WebCodecs spec
   /// Returns null after the resource is closed.
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn coded_rect(&self) -> Result<Option<DOMRectReadOnly>> {
     Ok(self.if_open(|inner| Rect::of_size(inner.resource.dimensions()).into()))
   }
@@ -166,7 +168,7 @@ impl VideoFrame {
   /// Get the visible rect (the region of coded data that should be displayed)
   /// Returns DOMRectReadOnly per W3C WebCodecs spec
   /// Returns null after the resource is closed.
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn visible_rect(&self) -> Result<Option<DOMRectReadOnly>> {
     Ok(self.if_open(|inner| inner.visible.into()))
   }
@@ -174,7 +176,7 @@ impl VideoFrame {
   /// Get the presentation timestamp in microseconds
   /// Per W3C spec: "The timestamp getter steps are to return [[timestamp]]"
   /// The timestamp is preserved even after close() - only resource reference is cleared
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn timestamp(&self) -> Result<i64> {
     Ok(self.timestamp_us)
   }
@@ -182,20 +184,20 @@ impl VideoFrame {
   /// Get the duration in microseconds
   /// Per W3C spec: "The duration getter steps are to return [[duration]]"
   /// The duration is preserved even after close() - only resource reference is cleared
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn duration(&self) -> Result<Option<i64>> {
     Ok(self.duration_us)
   }
 
   /// Get the color space parameters
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn color_space(&self) -> Result<VideoColorSpace> {
     let color_space = self.if_open(|inner| inner.color_space.clone());
     Ok(color_space.unwrap_or_default())
   }
 
   /// Get whether this VideoFrame has been closed (W3C WebCodecs spec)
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn closed(&self) -> Result<bool> {
     Ok(self.inner.lock().is_none())
   }
@@ -206,7 +208,7 @@ impl VideoFrame {
   /// - NV12, NV21: 2 planes
   /// - I420, I422, I444: 3 planes
   /// - I420A, I422A, I444A: 4 planes
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn number_of_planes(&self, env: Env) -> Result<u32> {
     self
       .with_inner(|inner| Ok(inner.resource.format().map_or(1, layout::plane_count)))
@@ -215,21 +217,21 @@ impl VideoFrame {
 
   /// Get the rotation in degrees clockwise (0, 90, 180, 270) - W3C WebCodecs spec
   /// Returns 0 after close (Close VideoFrame resets [[rotation]]).
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn rotation(&self) -> Result<f64> {
     Ok(self.if_open(|inner| inner.rotation).unwrap_or(0.0))
   }
 
   /// Get whether horizontal flip is applied - W3C WebCodecs spec
   /// Returns false after close (Close VideoFrame resets [[flip]]).
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn flip(&self) -> Result<bool> {
     Ok(self.if_open(|inner| inner.flip).unwrap_or(false))
   }
 
   /// Get the metadata associated with this VideoFrame - W3C WebCodecs spec
   /// Currently returns an empty metadata object as members are defined in the registry
-  #[napi]
+  #[napi(catch_unwind)]
   pub fn metadata(&self, env: Env) -> Result<VideoFrameMetadata> {
     self
       .with_inner(|_inner| Ok(VideoFrameMetadata {}))
@@ -237,7 +239,10 @@ impl VideoFrame {
   }
 
   /// Calculate the allocation size needed for copyTo
-  #[napi(ts_args_type = "options?: VideoFrameCopyToOptions | undefined | null")]
+  #[napi(
+    catch_unwind,
+    ts_args_type = "options?: VideoFrameCopyToOptions | undefined | null"
+  )]
   pub fn allocation_size(&self, env: Env, options: Unknown) -> Result<u32> {
     self
       .allocation_size_of(options)
@@ -254,6 +259,7 @@ impl VideoFrame {
   // call. So the destination is looked up only after the getters have run, and it is never
   // written once JS can run again (no later write, no write from another thread).
   #[napi(
+    catch_unwind,
     ts_args_type = "destination: AllowSharedBufferSource, options?: VideoFrameCopyToOptions | undefined | null",
     ts_return_type = "Promise<PlaneLayout[]>"
   )]
@@ -272,7 +278,7 @@ impl VideoFrame {
   ///
   /// This creates a new VideoFrame that shares the underlying pixel data with the original.
   /// Both frames will reference the same Arc<RwLock<Frame>>, so no pixel data is copied.
-  #[napi(js_name = "clone")]
+  #[napi(catch_unwind, js_name = "clone")]
   pub fn clone_frame(&self, env: Env) -> Result<VideoFrame> {
     let inner = self.with_inner(|inner| Ok(inner.clone()));
     inner
@@ -287,7 +293,7 @@ impl VideoFrame {
   /// Note: timestamp and duration remain accessible after close; rotation becomes 0,
   /// flip false, codedRect and visibleRect null, every colorSpace field becomes null,
   /// and callbacks registered with registerVideoFrameCloseObserver run synchronously.
-  #[napi(ts_args_type = "")]
+  #[napi(catch_unwind, ts_args_type = "")]
   pub fn close(&self, env: Env) -> Result<()> {
     *self.inner.lock() = None;
     close_observers::notify(&env, self.observer_id)

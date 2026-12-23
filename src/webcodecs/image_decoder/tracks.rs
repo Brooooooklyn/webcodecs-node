@@ -4,6 +4,7 @@ use super::promises::ABORTED_BY_CLOSE;
 use super::state::ImageDecoderInner;
 use crate::ffi::AVCodecID;
 use crate::webcodecs::error::{DOMExceptionName, native_dom_exception_error};
+use crate::webcodecs::webidl::illegal_constructor;
 use napi::bindgen_prelude::*;
 use napi::tokio::sync::Notify;
 use napi_derive::napi;
@@ -69,8 +70,13 @@ pub struct ImageTrack {
 
 #[napi]
 impl ImageTrack {
+  #[napi(catch_unwind, constructor, skip_typescript)]
+  pub fn new(env: Env) -> Result<Self> {
+    Err(illegal_constructor(&env))
+  }
+
   /// Whether this track is animated
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn animated(&self) -> Result<bool> {
     let inner = self
       .track_list_inner
@@ -86,7 +92,7 @@ impl ImageTrack {
   }
 
   /// Number of frames in this track
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn frame_count(&self) -> Result<u32> {
     let inner = self
       .track_list_inner
@@ -102,7 +108,7 @@ impl ImageTrack {
   }
 
   /// Number of times the animation repeats (Infinity for infinite)
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn repetition_count(&self) -> Result<f64> {
     let inner = self
       .track_list_inner
@@ -118,7 +124,7 @@ impl ImageTrack {
   }
 
   /// Whether this track is currently selected (W3C spec - writable)
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn selected(&self) -> Result<bool> {
     let inner = self
       .track_list_inner
@@ -129,7 +135,7 @@ impl ImageTrack {
 
   /// Set whether this track is selected (W3C spec - writable)
   /// Setting to true deselects all other tracks
-  #[napi(setter)]
+  #[napi(catch_unwind, setter)]
   pub fn set_selected(&self, value: bool) -> Result<()> {
     let mut inner = self
       .track_list_inner
@@ -177,8 +183,13 @@ impl Clone for ImageTrackList {
 
 #[napi]
 impl ImageTrackList {
+  #[napi(catch_unwind, constructor, skip_typescript)]
+  pub fn new(env: Env) -> Result<Self> {
+    Err(illegal_constructor(&env))
+  }
+
   /// Get the number of tracks
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn length(&self) -> Result<u32> {
     let inner = self
       .inner
@@ -188,7 +199,7 @@ impl ImageTrackList {
   }
 
   /// Get the currently selected track (if any)
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn selected_track(&self) -> Result<Option<ImageTrack>> {
     let inner = self
       .inner
@@ -205,7 +216,7 @@ impl ImageTrackList {
   }
 
   /// Get the selected track index (W3C spec: returns -1 if no track selected)
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn selected_index(&self) -> Result<i32> {
     let inner = self
       .inner
@@ -215,7 +226,7 @@ impl ImageTrackList {
   }
 
   /// Promise that resolves when track metadata is available (W3C spec)
-  #[napi(getter, ts_return_type = "Promise<void>")]
+  #[napi(catch_unwind, getter, ts_return_type = "Promise<void>")]
   pub fn ready<'env>(&self, env: &'env Env) -> Result<PromiseRaw<'env, ()>> {
     let tracks = self.clone();
     let wait = async move {
@@ -241,7 +252,7 @@ impl ImageTrackList {
   }
 
   /// Get track at specified index (W3C spec)
-  #[napi]
+  #[napi(catch_unwind)]
   pub fn item(&self, index: u32) -> Result<Option<ImageTrack>> {
     let inner = self
       .inner

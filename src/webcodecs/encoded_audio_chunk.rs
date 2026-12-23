@@ -8,7 +8,7 @@ use crate::codec::audio::{EncodedAudio, EncodedData};
 use crate::webcodecs::buffer_source::{self, BufferSource, TransferList};
 use crate::webcodecs::encoded_video_chunk::InternalSlice;
 use crate::webcodecs::webidl::{
-  Dictionary, FromDictionary, boolean, dictionary_arguments, enforced_long_long,
+  Dictionary, FromDictionary, boolean, check_new, dictionary_arguments, enforced_long_long,
   enforced_unsigned_long, enforced_unsigned_long_long, enumeration, string,
 };
 use napi::bindgen_prelude::*;
@@ -118,8 +118,13 @@ unsafe impl Sync for EncodedAudioChunk {}
 #[napi]
 impl EncodedAudioChunk {
   /// Create a new EncodedAudioChunk
-  #[napi(constructor)]
-  pub fn new(init: EncodedAudioChunkInit) -> Result<Self> {
+  #[napi(catch_unwind, constructor)]
+  pub fn new(env: Env, this: This, init: EncodedAudioChunkInit) -> Result<Self> {
+    check_new::<Self>(&env, &this)?;
+    Ok(Self::from_init(init))
+  }
+
+  pub(crate) fn from_init(init: EncodedAudioChunkInit) -> Self {
     let inner = EncodedAudioChunkInner {
       // Only a demuxer makes a chunk of a packet, and containers take the delay off
       delay_us: matches!(init.data, Either::B(_)).then_some(0),
@@ -129,9 +134,9 @@ impl EncodedAudioChunk {
       duration_us: init.duration,
     };
 
-    Ok(Self {
+    Self {
       inner: Arc::new(RwLock::new(Some(inner))),
-    })
+    }
   }
 
   /// Wrap what an encoder made. Every audio packet decodes on its own.
@@ -152,32 +157,32 @@ impl EncodedAudioChunk {
   }
 
   /// Get the chunk type
-  #[napi(getter, js_name = "type")]
+  #[napi(catch_unwind, getter, js_name = "type")]
   pub fn chunk_type(&self) -> Result<EncodedAudioChunkType> {
     self.with_inner(|inner| Ok(inner.chunk_type))
   }
 
   /// Get the timestamp in microseconds
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn timestamp(&self) -> Result<i64> {
     self.with_inner(|inner| Ok(inner.timestamp_us))
   }
 
   /// Get the duration in microseconds
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn duration(&self) -> Result<Option<i64>> {
     self.with_inner(|inner| Ok(inner.duration_us))
   }
 
   /// Get the byte length of the encoded data
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn byte_length(&self) -> Result<u32> {
     self.with_inner(|inner| Ok(inner.data.len() as u32))
   }
 
   /// Copy the encoded data to a BufferSource
   /// W3C spec: throws TypeError if destination is too small
-  #[napi(ts_args_type = "destination: AllowSharedBufferSource")]
+  #[napi(catch_unwind, ts_args_type = "destination: AllowSharedBufferSource")]
   pub fn copy_to(&self, env: Env, destination: Unknown) -> Result<()> {
     let destination = buffer_source::copy_to_destination(env.raw(), &destination)?;
     let shared_data = self.with_inner(|inner| {

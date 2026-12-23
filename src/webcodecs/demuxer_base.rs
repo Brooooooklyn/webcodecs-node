@@ -363,7 +363,7 @@ impl Source {
         ))));
       }
       if Some(stream_index) == audio {
-        return audio_chunk(packet, stream).map(|chunk| Some(DemuxerChunk::Audio(chunk)));
+        return Ok(Some(DemuxerChunk::Audio(audio_chunk(packet, stream))));
       }
     }
   }
@@ -704,14 +704,24 @@ impl DemuxerInner {
     let (done, read) = oneshot::channel::<()>();
     let last_read = self.last_read.lock().replace(read);
     let inner = self.clone();
-    async move {
+    let (send, chunk) = oneshot::channel();
+    // Start before napi-rs makes the promise: JS can run there, and its seek() waits for this read.
+    spawn(async move {
       if let Some(last_read) = last_read {
         // Nothing is ever sent: it is over when the other end is dropped
         let _ = last_read.await;
       }
       let chunk = inner.run_until_closed(|inner| inner.read_chunk()).await;
       drop(done);
-      chunk.unwrap_or_else(|| Err(closed_error()))
+      let _ = send.send(chunk);
+    });
+    // No chunk after close(), nor when the runtime ends with the env
+    async move {
+      chunk
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| Err(closed_error()))
     }
   }
 
@@ -897,8 +907,9 @@ macro_rules! demuxer_members {
     #[napi]
     impl $class {
       /// Create a demuxer. It reads nothing before `load()` or `loadBuffer()`.
-      #[napi(constructor)]
-      pub fn new(init: $init) -> Result<Self> {
+      #[napi(catch_unwind, constructor)]
+      pub fn new(env: Env, this: This, init: $init) -> Result<Self> {
+        $crate::webcodecs::webidl::check_new::<Self>(&env, &this)?;
         Ok(Self {
           inner: Arc::new(DemuxerInner::new($container, init)),
         })
@@ -907,7 +918,11 @@ macro_rules! demuxer_members {
       /// Load a file
       ///
       /// `path` is always the name of a local file. It is never read as a URL.
-      #[napi(ts_args_type = "path: string", ts_return_type = "Promise<void>")]
+      #[napi(
+        catch_unwind,
+        ts_args_type = "path: string",
+        ts_return_type = "Promise<void>"
+      )]
       pub fn load<'env>(
         &self,
         env: &'env Env,
@@ -920,7 +935,11 @@ macro_rules! demuxer_members {
       ///
       /// The bytes are copied when this is called, so the caller may reuse,
       /// detach or resize the buffer afterwards.
-      #[napi(ts_args_type = "data: Uint8Array", ts_return_type = "Promise<void>")]
+      #[napi(
+        catch_unwind,
+        ts_args_type = "data: Uint8Array",
+        ts_return_type = "Promise<void>"
+      )]
       pub fn load_buffer<'env>(
         &self,
         env: &'env Env,
@@ -930,37 +949,37 @@ macro_rules! demuxer_members {
       }
 
       /// Get all tracks
-      #[napi(getter)]
+      #[napi(catch_unwind, getter)]
       pub fn tracks(&self) -> Result<Vec<DemuxerTrackInfo>> {
         Ok(self.inner.tracks())
       }
 
       /// Get container duration in microseconds
-      #[napi(getter)]
+      #[napi(catch_unwind, getter)]
       pub fn duration(&self) -> Result<Option<i64>> {
         Ok(self.inner.duration())
       }
 
       /// Get video decoder configuration for the selected video track
-      #[napi(getter)]
+      #[napi(catch_unwind, getter)]
       pub fn video_decoder_config(&self) -> Result<Option<DemuxerVideoDecoderConfig>> {
         Ok(self.inner.video_decoder_config())
       }
 
       /// Get audio decoder configuration for the selected audio track
-      #[napi(getter)]
+      #[napi(catch_unwind, getter)]
       pub fn audio_decoder_config(&self) -> Result<Option<DemuxerAudioDecoderConfig>> {
         Ok(self.inner.audio_decoder_config())
       }
 
       /// Select a video track by index
-      #[napi(ts_args_type = "trackIndex: number")]
+      #[napi(catch_unwind, ts_args_type = "trackIndex: number")]
       pub fn select_video_track(&self, track_index: webidl::UnsignedLong) -> Result<()> {
         self.inner.select_track(track_index.0, MediaType::Video)
       }
 
       /// Select an audio track by index
-      #[napi(ts_args_type = "trackIndex: number")]
+      #[napi(catch_unwind, ts_args_type = "trackIndex: number")]
       pub fn select_audio_track(&self, track_index: webidl::UnsignedLong) -> Result<()> {
         self.inner.select_track(track_index.0, MediaType::Audio)
       }
@@ -974,7 +993,7 @@ macro_rules! demuxer_members {
       /// before. A callback that needs longer can return a promise: when 64 of
       /// them are pending, no more chunks are read until one is settled. A
       /// promise that is rejected ends demuxing with an error, like an exception.
-      #[napi(ts_args_type = "count?: number | undefined | null")]
+      #[napi(catch_unwind, ts_args_type = "count?: number | undefined | null")]
       pub fn demux(&self, env: &Env, count: Option<webidl::UnsignedLong>) -> Result<()> {
         let session = self.inner.demux(count.map(|count| count.0))?;
         // The promise that nobody gets keeps the process alive until the end
@@ -999,6 +1018,7 @@ macro_rules! demuxer_members {
       /// Note: For streaming use cases, prefer the async iterator pattern:
       /// `for await (const chunk of demuxer) { ... }`
       #[napi(
+        catch_unwind,
         ts_args_type = "count?: number | undefined | null",
         ts_return_type = "Promise<void>"
       )]
@@ -1012,13 +1032,13 @@ macro_rules! demuxer_members {
       }
 
       /// Seek to a timestamp in microseconds
-      #[napi(ts_args_type = "timestampUs: number")]
+      #[napi(catch_unwind, ts_args_type = "timestampUs: number")]
       pub fn seek(&self, timestamp_us: webidl::LongLong) -> Result<()> {
         self.inner.seek(timestamp_us.0)
       }
 
       /// Close the demuxer and release resources
-      #[napi]
+      #[napi(catch_unwind)]
       pub fn close(&self) -> Result<()> {
         self.inner.close();
         Ok(())
@@ -1028,7 +1048,7 @@ macro_rules! demuxer_members {
       ///
       /// After an error of FFmpeg it is `"failed"`: `demux()`, `demuxAsync()`, `seek()` and the
       /// async iterator report that error again, and only `close()` is of use.
-      #[napi(getter)]
+      #[napi(catch_unwind, getter)]
       pub fn state(&self) -> Result<String> {
         Ok(self.inner.state_string().to_string())
       }
@@ -1042,7 +1062,7 @@ pub(crate) use demuxer_members;
 // Helper Functions
 // ============================================================================
 
-fn panic_payload_message(payload: &(dyn Any + Send)) -> String {
+pub(crate) fn panic_payload_message(payload: &(dyn Any + Send)) -> String {
   if let Some(message) = payload.downcast_ref::<&str>() {
     (*message).to_string()
   } else if let Some(message) = payload.downcast_ref::<String>() {
@@ -1106,8 +1126,8 @@ fn video_chunk(packet: Packet, time_base: (i32, i32)) -> EncodedVideoChunk {
   EncodedVideoChunk::from_demux_packet(packet, chunk_type, timestamp, dts_us, duration)
 }
 
-fn audio_chunk(packet: Packet, stream: &StreamInfo) -> Result<EncodedAudioChunk> {
-  EncodedAudioChunk::new(EncodedAudioChunkInit {
+fn audio_chunk(packet: Packet, stream: &StreamInfo) -> EncodedAudioChunk {
+  EncodedAudioChunk::from_init(EncodedAudioChunkInit {
     chunk_type: EncodedAudioChunkType::Key,
     timestamp: packet_timestamp(&packet, stream.time_base).saturating_add(priming_rounding(stream)),
     duration: packet_duration(&packet, stream.time_base),

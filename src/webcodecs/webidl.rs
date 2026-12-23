@@ -123,6 +123,28 @@ fn class_name<T>() -> &'static str {
   path.rsplit("::").next().unwrap_or(path)
 }
 
+/// For the constructor of `T`: a TypeError if it was called without `new`, which Node-API allows.
+/// With `new`, `this` is an object of `T` or a class that extends it, and has no native part yet.
+pub(crate) fn check_new<T: JavaScriptClassExt>(env: &Env, this: &This) -> Result<()> {
+  let mut native = std::ptr::null_mut();
+  let is_new = unsafe { napi::sys::napi_unwrap(env.raw(), this.raw(), &mut native) }
+    != napi::sys::Status::napi_ok;
+  if is_new && T::instance_of(env, this)? {
+    return Ok(());
+  }
+  let message = format!(
+    "Class constructor {} cannot be invoked without 'new'",
+    class_name::<T>()
+  );
+  Err(throw_as_native_error(env, type_error(&message)))
+}
+
+/// For the constructor of a class whose objects only the module makes. (napi-rs throws an Error that
+/// is no TypeError for a class without a constructor.)
+pub(crate) fn illegal_constructor(env: &Env) -> Error {
+  throw_as_native_error(env, type_error("Illegal constructor"))
+}
+
 /// An argument that is an object of the class `T`. Another value is a TypeError, where napi-rs
 /// throws an Error for `&T`.
 pub struct Instance<'env, T: 'env>(pub(super) ClassInstance<'env, T>);
@@ -383,6 +405,12 @@ pub(crate) fn sequence<'env, T>(
     }
     entries.push(convert(entry)?);
   }
+}
+
+/// Whether a union of a dictionary and a boolean takes `value` as a dictionary.
+pub(crate) fn is_dictionary(value: &Unknown) -> Result<bool> {
+  let undefined_or_null = matches!(value.get_type()?, ValueType::Undefined | ValueType::Null);
+  Ok(undefined_or_null || is_js_object(value)?)
 }
 
 /// Whether `value` is an ECMAScript Object (a function is one).
