@@ -582,6 +582,18 @@ impl CodecContext {
     unsafe { ffctx_get_sample_rate(self.as_ptr()) as u32 }
   }
 
+  /// The sample rates the codec says it takes; empty when it does not say
+  pub fn sample_rates(&self) -> &'static [std::ffi::c_int] {
+    let mut rates = std::ptr::null();
+    // SAFETY: the codec and its list are static
+    unsafe {
+      match ffi::accessors::ffcodec_get_sample_rates(self.codec, &mut rates) {
+        0 => &[],
+        count => std::slice::from_raw_parts(rates, count as usize),
+      }
+    }
+  }
+
   /// Get codec frame size (samples per frame for audio)
   pub fn frame_size(&self) -> u32 {
     unsafe { ffctx_get_frame_size(self.as_ptr()) as u32 }

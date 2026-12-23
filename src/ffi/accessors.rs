@@ -420,6 +420,9 @@ unsafe extern "C" {
   pub fn ffcodec_has_option(codec: *const AVCodec, name: *const c_char) -> c_int;
   /// 1 when the encoder takes frames in `pix_fmt`, or does not say which formats it takes
   pub fn ffcodec_supports_pix_fmt(codec: *const AVCodec, pix_fmt: c_int) -> c_int;
+  /// The sample rates the encoder takes, and how many there are. None when it takes any, or does
+  /// not say which.
+  pub fn ffcodec_get_sample_rates(codec: *const AVCodec, rates: *mut *const c_int) -> c_int;
   /// Add a region of interest that covers the whole frame, with the given quantizer offset
   pub fn ffframe_add_full_roi(frame: *mut AVFrame, offset_num: c_int, offset_den: c_int) -> c_int;
   /// Set the crop fields to a rect of the frame, for av_frame_apply_cropping()

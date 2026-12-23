@@ -27,8 +27,31 @@ impl AudioDecoderSettings {
     CodecContext::new_decoder(codec).is_ok()
   }
 
+  /// What users call the codec
+  pub fn codec_name(&self) -> &'static str {
+    match self.codec {
+      AVCodecID::Aac => "AAC",
+      AVCodecID::Ac3 => "AC-3",
+      AVCodecID::Alac => "ALAC",
+      AVCodecID::Flac => "FLAC",
+      AVCodecID::Mp3 => "MP3",
+      AVCodecID::Opus => "Opus",
+      AVCodecID::Vorbis => "Vorbis",
+      _ => "PCM",
+    }
+  }
+
+  /// Can the codec not do without a description?
+  pub fn needs_description(&self) -> bool {
+    match self.codec {
+      AVCodecID::Alac | AVCodecID::Flac | AVCodecID::Vorbis => true,
+      AVCodecID::Opus => self.channels > 2,
+      _ => false,
+    }
+  }
+
   /// Open the decoder. The only place that does.
-  fn open(&self) -> CodecResult<CodecContext> {
+  pub(super) fn open(&self) -> CodecResult<CodecContext> {
     let mut context = match self.codec {
       // Decodes to interleaved floats, as Chrome does
       AVCodecID::Opus => CodecContext::new_decoder_by_name("libopus"),

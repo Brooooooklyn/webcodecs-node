@@ -1972,6 +1972,18 @@ int ffcodec_supports_pix_fmt(const AVCodec *codec, int pix_fmt) {
   return 0;
 }
 
+// The sample rates the encoder takes, and how many there are. None when it takes any, or does not
+// say which.
+int ffcodec_get_sample_rates(const AVCodec *codec, const int **rates) {
+  const void *configs = NULL;
+  int count = 0;
+  if (avcodec_get_supported_config(NULL, codec, AV_CODEC_CONFIG_SAMPLE_RATE, 0, &configs, &count) < 0 ||
+      !configs)
+    return 0;
+  *rates = configs;
+  return count;
+}
+
 // Add a region of interest that covers the whole frame, with the given quantizer offset.
 int ffframe_add_full_roi(AVFrame *frame, int offset_num, int offset_den) {
   AVFrameSideData *data = av_frame_new_side_data(frame, AV_FRAME_DATA_REGIONS_OF_INTEREST,

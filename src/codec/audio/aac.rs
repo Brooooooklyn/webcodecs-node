@@ -8,11 +8,6 @@ const SAMPLE_RATES: [u32; 13] = [
 
 const ADTS_HEADER_SIZE: usize = 7;
 
-/// Can AAC-LC be encoded at this rate?
-pub fn is_encoder_sample_rate(sample_rate: u32) -> bool {
-  SAMPLE_RATES.contains(&sample_rate)
-}
-
 /// Writes the header that makes each frame decodable on its own
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AdtsHeader {

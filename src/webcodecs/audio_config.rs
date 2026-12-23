@@ -5,8 +5,9 @@
 //! cannot disagree.
 
 use crate::codec::audio::{
-  AacFormat, AudioDecoderSettings, AudioEncoderCodec, AudioEncoderSettings, OpusApplication,
-  OpusEncoderSettings, OpusHead, OpusSignal, PcmFormat, is_aac_encoder_sample_rate,
+  AacFormat, AudioDecoderSession, AudioDecoderSettings, AudioEncoderCodec, AudioEncoderSettings,
+  MAX_CHANNELS, OpusApplication, OpusEncoderSettings, OpusHead, OpusSignal, PcmFormat,
+  SAMPLE_RATES, explain_decoder,
 };
 use crate::ffi::AVCodecID;
 
@@ -39,9 +40,6 @@ impl ConfigError {
 
 /// Bitrate used when the configuration has none
 const DEFAULT_BITRATE: u64 = 128_000;
-/// Chrome's limits (media/base/limits.h)
-const MAX_CHANNELS: u32 = 32;
-const SAMPLE_RATES: std::ops::RangeInclusive<u32> = 3_000..=768_000;
 /// Lowest bitrate libopus takes
 const OPUS_MIN_BITRATE: u64 = 500;
 
@@ -148,7 +146,10 @@ impl<'a> Format<'a> {
       .ok_or_else(|| ConfigError::invalid("codec is required"))?;
     let sample_rate = sample_rate.ok_or_else(|| ConfigError::invalid("sampleRate is required"))?;
     if sample_rate > u32::MAX as f64 {
-      return Err(ConfigError::invalid("sampleRate is out of range"));
+      return Err(ConfigError::invalid(format!(
+        "sampleRate must be at most {}",
+        u32::MAX
+      )));
     }
     // NaN and rates below one hertz become 0
     let sample_rate = sample_rate as u32;
@@ -174,16 +175,16 @@ impl<'a> Format<'a> {
     let codec = self.codec.ok_or_else(|| self.unknown_codec())?;
     if self.channels > MAX_CHANNELS {
       return Err(ConfigError::unsupported(format!(
-        "{} channels are more than the supported {MAX_CHANNELS}",
+        "numberOfChannels must be at most {MAX_CHANNELS}, not {}",
         self.channels
       )));
     }
     if !SAMPLE_RATES.contains(&self.sample_rate) {
       return Err(ConfigError::unsupported(format!(
-        "sampleRate {} is outside of the supported {} to {}",
-        self.sample_rate,
+        "sampleRate must be {} to {}, not {}",
         SAMPLE_RATES.start(),
-        SAMPLE_RATES.end()
+        SAMPLE_RATES.end(),
+        self.sample_rate
       )));
     }
     Ok(codec)
@@ -263,36 +264,29 @@ pub fn resolve_encoder(config: &AudioEncoderConfig) -> Result<AudioEncoderSettin
     AudioCodec::Aac { object_type } => {
       if object_type != object_type::LC {
         return Err(ConfigError::unsupported(format!(
-          "AAC can only be encoded as LC (mp4a.40.2), not as object type {object_type}"
-        )));
-      }
-      if !is_aac_encoder_sample_rate(format.sample_rate) {
-        return Err(ConfigError::unsupported(format!(
-          "AAC cannot be encoded at {} Hz",
-          format.sample_rate
+          "codec must be 'mp4a.40.2' to encode AAC, not object type {object_type}"
         )));
       }
       // FFmpeg's encoder averages the rate, and is up to a third off for seconds.
       // Its strict mode (bt=0) can loop forever on noise at low rates.
       if constant_bitrate {
-        return Err(ConfigError::unsupported("AAC has no constant bitrate mode"));
+        return Err(no_constant_bitrate(&codec));
       }
     }
     // Lower rates open, but fail once the side information alone fills a frame
     AudioCodec::Ac3 if format.channels > 2 && bitrate.is_some_and(|bitrate| bitrate < 64_000) => {
       return Err(ConfigError::unsupported(
-        "AC-3 needs at least 64 kbit/s for more than two channels",
+        "bitrate must be at least 64000 for AC-3 with more than 2 channels",
       ));
     }
     // The size of lossless audio follows from its content
-    codec @ (AudioCodec::Flac | AudioCodec::Alac) => {
+    AudioCodec::Flac | AudioCodec::Alac => {
       if constant_bitrate {
-        return Err(ConfigError::unsupported(format!(
-          "{codec:?} has no constant bitrate mode"
-        )));
+        return Err(no_constant_bitrate(&codec));
       }
       if bitrate.is_some() {
-        tracing::warn!(target: "webcodecs", ?codec, "Lossless encoding ignores the bitrate");
+        let codec = codec.name();
+        tracing::warn!(target: "webcodecs", codec, "Lossless encoding ignores the bitrate");
       }
     }
     _ => {}
@@ -311,6 +305,11 @@ pub fn resolve_encoder(config: &AudioEncoderConfig) -> Result<AudioEncoderSettin
     bitrate: bitrate.unwrap_or(default_bitrate),
     constant_bitrate,
   })
+}
+
+fn no_constant_bitrate(codec: &AudioEncoderCodec) -> ConfigError {
+  let codec = codec.name();
+  ConfigError::unsupported(format!("bitrateMode must be 'variable' for {codec}"))
 }
 
 fn validate_bitrate(bitrate: f64) -> Result<u64, ConfigError> {
@@ -397,32 +396,45 @@ fn aac_format(config: Option<&AacEncoderConfig>) -> AacFormat {
   }
 }
 
-/// Is the decoder configuration one that `isConfigSupported()` says yes to? As
-/// in Chrome that leaves out whether the description fits, which `configure()`
-/// finds out.
+/// Is the decoder configuration one that `isConfigSupported()` says yes to? The web platform tests
+/// want that to leave out whether the description is there and fits, which `configure()` finds out.
 pub fn check_decoder(config: &AudioDecoderConfig) -> Result<(), ConfigError> {
-  decoder_settings(config).map(|_| ())
+  let settings = AudioDecoderSettings {
+    description: None,
+    ..decoder_settings(config)?
+  };
+  if settings.needs_description() {
+    return Ok(());
+  }
+  AudioDecoderSession::open(&settings)
+    .map(drop)
+    .map_err(|error| ConfigError::Unsupported(explain_decoder(&settings, error)))
 }
 
-/// Settings for a decoder configuration
+/// Settings for a decoder configuration. What only the decoder itself can judge is found out by
+/// opening it.
 pub fn resolve_decoder(config: &AudioDecoderConfig) -> Result<AudioDecoderSettings, ConfigError> {
   let settings = decoder_settings(config)?;
   let description = settings.description.as_deref().unwrap_or_default();
-  match settings.codec {
-    AVCodecID::Flac | AVCodecID::Vorbis if description.is_empty() => {
-      Err(ConfigError::unsupported(format!(
-        "{:?} needs a description with its stream headers",
-        settings.codec
-      )))
-    }
-    AVCodecID::Opus if !description.is_empty() && OpusHead::parse(description).is_none() => Err(
-      ConfigError::unsupported("The Opus description is not an identification header"),
-    ),
-    AVCodecID::Opus if settings.channels > 2 && description.is_empty() => Err(
-      ConfigError::unsupported("Opus with more than 2 channels needs a description"),
-    ),
-    _ => Ok(settings),
+  if settings.needs_description() && description.is_empty() {
+    let channels = match settings.codec {
+      AVCodecID::Opus => " with more than 2 channels",
+      _ => "",
+    };
+    let codec = settings.codec_name();
+    return Err(ConfigError::unsupported(format!(
+      "description is required for {codec}{channels}"
+    )));
   }
+  if settings.codec == AVCodecID::Opus
+    && !description.is_empty()
+    && OpusHead::parse(description).is_none()
+  {
+    return Err(ConfigError::unsupported(
+      "description is not an Opus identification header",
+    ));
+  }
+  Ok(settings)
 }
 
 fn decoder_settings(config: &AudioDecoderConfig) -> Result<AudioDecoderSettings, ConfigError> {
@@ -436,7 +448,7 @@ fn decoder_settings(config: &AudioDecoderConfig) -> Result<AudioDecoderSettings,
     && !object_type::is_decodable(object_type)
   {
     return Err(ConfigError::unsupported(format!(
-      "AAC object type {object_type} cannot be decoded"
+      "codec has the AAC object type {object_type}, which cannot be decoded"
     )));
   }
   if !AudioDecoderSettings::is_codec_available(codec.id()) {

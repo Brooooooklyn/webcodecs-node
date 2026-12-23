@@ -11,14 +11,18 @@ mod encoder;
 mod mp3;
 mod options;
 mod opus;
+mod refusal;
 
-pub use aac::is_encoder_sample_rate as is_aac_encoder_sample_rate;
 pub use decoder::{AudioDecoderSession, AudioDecoderSettings, DecodedAudio};
 pub use encoder::{
   AacFormat, AudioEncoderCodec, AudioEncoderSession, AudioEncoderSettings, EncodedAudio,
   EncodedData, OpusApplication, OpusEncoderSettings, OpusSignal, PcmFormat,
 };
 pub use opus::OpusHead;
+pub use refusal::{explain_decoder, explain_encoder};
+
+/// Chrome's limit (media/base/limits.h)
+pub const MAX_CHANNELS: u32 = 32;
 
 /// The rates of configurations and of the audio itself: Chrome's limits (media/base/limits.h).
 /// Far below them a few samples last for hours.

@@ -104,20 +104,38 @@ fn slice_length(source_rate: u32, target_rate: u32) -> usize {
 const OPUS_MAX_CHANNEL_BITRATE: u64 = 256_000;
 
 impl OpusEncoderSettings {
-  /// Longest duration libopus encodes in one go that the packets can be made of
+  /// Microseconds libopus encodes in one go
+  const NATIVE_DURATIONS: [u32; 9] = [
+    2_500, 5_000, 10_000, 20_000, 40_000, 60_000, 80_000, 100_000, 120_000,
+  ];
+
+  /// Longest native duration that the packets can be made of
   fn native_duration(&self) -> u32 {
-    const NATIVE: [u32; 9] = [
-      120_000, 100_000, 80_000, 60_000, 40_000, 20_000, 10_000, 5_000, 2_500,
-    ];
-    NATIVE
+    Self::NATIVE_DURATIONS
       .into_iter()
-      .find(|native| self.frame_duration.is_multiple_of(*native))
+      .rfind(|native| self.frame_duration.is_multiple_of(*native))
       .unwrap_or(2_500)
   }
 
   /// Native packets in one chunk
   fn packets_per_chunk(&self) -> usize {
     (self.frame_duration / self.native_duration()) as usize
+  }
+}
+
+impl AudioEncoderCodec {
+  /// What users call it
+  pub fn name(&self) -> &'static str {
+    match self {
+      Self::Opus(_) => "Opus",
+      Self::Aac(_) => "AAC",
+      Self::Mp3 => "MP3",
+      Self::Flac { .. } => "FLAC",
+      Self::Vorbis => "Vorbis",
+      Self::Alac => "ALAC",
+      Self::Ac3 => "AC-3",
+      Self::Pcm(_) => "PCM",
+    }
   }
 }
 
@@ -141,8 +159,15 @@ impl AudioEncoderSettings {
     }
   }
 
+  /// The rates the encoder says it takes; empty when it does not say
+  pub(super) fn encoder_sample_rates(&self) -> Vec<u32> {
+    let encoder = CodecContext::new_encoder_by_name(self.encoder_name());
+    let rates = encoder.map_or(&[][..], |encoder| encoder.sample_rates());
+    rates.iter().map(|rate| *rate as u32).collect()
+  }
+
   /// The samples the encoder is fed with
-  fn encoder_input(&self) -> AudioSpec {
+  pub(super) fn encoder_input(&self) -> AudioSpec {
     let format = match &self.codec {
       AudioEncoderCodec::Opus(_) | AudioEncoderCodec::Pcm(PcmFormat::F32) => AVSampleFormat::Flt,
       AudioEncoderCodec::Aac(_) | AudioEncoderCodec::Vorbis | AudioEncoderCodec::Ac3 => {
@@ -190,7 +215,7 @@ impl AudioEncoderSettings {
 
   /// Open the encoder. The only place that does, so a configuration reported as
   /// supported is one that opened with every option in effect.
-  fn open(&self) -> CodecResult<OpenEncoder> {
+  pub(super) fn open(&self) -> CodecResult<OpenEncoder> {
     let mut context = CodecContext::new_encoder_by_name(self.encoder_name())?;
     let input = self.encoder_input();
     // SAFETY: the context is valid and not open yet
@@ -331,7 +356,7 @@ fn flac_stream_header(stream_info: &[u8]) -> Vec<u8> {
   header
 }
 
-struct OpenEncoder {
+pub(super) struct OpenEncoder {
   context: CodecContext,
   /// Samples per packet, 0 when any number goes
   frame_size: usize,
@@ -649,23 +674,33 @@ enum Packager {
 
 impl Packager {
   fn new(settings: &AudioEncoderSettings) -> CodecResult<Self> {
-    let unsupported = |message: &str| Err(CodecError::InvalidConfig(message.into()));
+    let unsupported = |message: String| Err(CodecError::InvalidConfig(message));
+    let channels = settings.channels;
     Ok(match &settings.codec {
       AudioEncoderCodec::Aac(AacFormat::Adts) => {
         match AdtsHeader::new(settings.sample_rate, settings.channels) {
           Some(header) => Self::Adts(header),
-          None => return unsupported("ADTS cannot describe this rate and channel count"),
+          None => {
+            return unsupported(format!(
+              "numberOfChannels must be 1 to 6 or 8 for aac.format 'adts', not {channels}"
+            ));
+          }
         }
       }
       AudioEncoderCodec::Opus(opus) => {
         let packets_per_chunk = opus.packets_per_chunk();
-        if packets_per_chunk > 1 && settings.channels > 2 {
-          return unsupported("multistream Opus packets cannot be merged to this duration");
+        if packets_per_chunk > 1 && channels > 2 {
+          let native = OpusEncoderSettings::NATIVE_DURATIONS.map(|duration| duration.to_string());
+          return unsupported(format!(
+            "opus.frameDuration must be one of {} for more than 2 channels, not {}",
+            native.join(", "),
+            opus.frame_duration
+          ));
         }
         Self::Opus {
           packets_per_chunk,
           // The rule for packets that need no transmission is for one stream
-          dtx: opus.dtx && settings.channels <= 2,
+          dtx: opus.dtx && channels <= 2,
           pending: Vec::new(),
           pending_start: 0,
         }
