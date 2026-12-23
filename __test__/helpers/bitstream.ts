@@ -69,7 +69,7 @@ export function splitNalUnits(data: Uint8Array): Uint8Array[] {
   const units: Uint8Array[] = []
   const isAnnexB = data[0] === 0 && data[1] === 0 && (data[2] === 1 || (data[2] === 0 && data[3] === 1))
   if (!isAnnexB) {
-    for (let pos = 0; pos + 4 <= data.length; ) {
+    for (let pos = 0; pos + 4 <= data.length;) {
       const size = data[pos] * 2 ** 24 + (data[pos + 1] << 16) + (data[pos + 2] << 8) + data[pos + 3]
       units.push(data.subarray(pos + 4, pos + 4 + size))
       pos += 4 + size
@@ -295,7 +295,7 @@ export function parseVp9(data: Uint8Array): Vp9Frame {
 }
 
 function av1SequenceHeader(data: Uint8Array): Uint8Array {
-  for (let pos = 0; pos < data.length; ) {
+  for (let pos = 0; pos < data.length;) {
     const type = (data[pos] >> 3) & 15
     const hasExtension = (data[pos] & 4) !== 0
     if ((data[pos] & 2) === 0) throw new Error('OBU without a size field')
@@ -396,7 +396,14 @@ export function x264Settings(keyFrame: Uint8Array): Record<string, string> {
 }
 
 const PRIMARIES: Record<number, string> = { 1: 'bt709', 5: 'bt470bg', 6: 'smpte170m', 9: 'bt2020', 12: 'smpte432' }
-const TRANSFERS: Record<number, string> = { 1: 'bt709', 6: 'smpte170m', 8: 'linear', 13: 'iec61966-2-1', 16: 'pq', 18: 'hlg' }
+const TRANSFERS: Record<number, string> = {
+  1: 'bt709',
+  6: 'smpte170m',
+  8: 'linear',
+  13: 'iec61966-2-1',
+  16: 'pq',
+  18: 'hlg',
+}
 const MATRICES: Record<number, string> = { 0: 'rgb', 1: 'bt709', 5: 'bt470bg', 6: 'smpte170m', 9: 'bt2020-ncl' }
 
 /** Coded colour tags in WebCodecs names. */

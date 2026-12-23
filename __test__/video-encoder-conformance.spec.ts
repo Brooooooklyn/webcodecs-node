@@ -9,12 +9,7 @@ import test from 'ava'
 import type { ExecutionContext } from 'ava'
 
 import { EncodedVideoChunk, resetHardwareFallbackState, VideoEncoder, VideoFrame } from '../index.js'
-import type {
-  VideoColorSpaceInit,
-  VideoEncoderConfig,
-  VideoEncoderEncodeOptions,
-  VideoPixelFormat,
-} from '../index.js'
+import type { VideoColorSpaceInit, VideoEncoderConfig, VideoEncoderEncodeOptions, VideoPixelFormat } from '../index.js'
 import {
   colorNames,
   isAnnexB,
@@ -562,21 +557,14 @@ const COLOR_CASES: VideoColorSpaceInit[] = [
 for (const name of ['H.264', 'HEVC', 'VP9', 'AV1'] as const) {
   test(`${name}: the colour space of the frames is in the bitstream and in the decoder config`, async (t) => {
     for (const colorSpace of COLOR_CASES) {
-      const handle = await encodeMovingFrames(
-        configOf(name, { latencyMode: 'realtime' }),
-        2,
-        undefined,
-        'I420',
-        { colorSpace },
-      )
+      const handle = await encodeMovingFrames(configOf(name, { latencyMode: 'realtime' }), 2, undefined, 'I420', {
+        colorSpace,
+      })
       assertNoErrors(t, handle)
       t.like(handle.outputs[0].metadata?.decoderConfig?.colorSpace, colorSpace)
       const coded = colorNames(streamParameters(handle.outputs).color)
       const { matrix, fullRange } = colorSpace
-      t.deepEqual(
-        coded,
-        name === 'VP9' ? { primaries: undefined, transfer: undefined, matrix, fullRange } : colorSpace,
-      )
+      t.deepEqual(coded, name === 'VP9' ? { primaries: undefined, transfer: undefined, matrix, fullRange } : colorSpace)
     }
   })
 
@@ -780,7 +768,8 @@ test('frame rates and bit rates beyond reason are refused, all others work', asy
     const codec = name === 'HEVC' ? 'hevc' : CODECS[name]
     for (const framerate of [0.0001, 0.5, 1e6]) t.true(await supportOf(t, configOf(name, { codec, framerate })), name)
     for (const bitrateMode of ['constant', 'variable'] as const) {
-      for (const bitrate of [1, 4_000_000_000]) t.true(await supportOf(t, configOf(name, { bitrate, bitrateMode })), name)
+      for (const bitrate of [1, 4_000_000_000])
+        t.true(await supportOf(t, configOf(name, { bitrate, bitrateMode })), name)
     }
   }
 })
