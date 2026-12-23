@@ -115,6 +115,8 @@ mod tests {
     let slice = |slice_type| Bits::default().ue(0).ue(slice_type).u(0xff, 8).nal(&[0x41]);
     let (p, i, all_i) = (slice(5), slice(2), slice(7));
     let recovery_point = [6, 6, 1, 0xc4, 0x80];
+    // recovery_frame_cnt 18, from x264 with intra-refresh
+    let gradual_refresh = [6, 6, 2, 0x09, 0xc4, 0x80];
     let user_data = [6, 5, 2, 6, 6, 0x80];
     assert_eq!(key(&[&[0x67, 1], &[0x68, 1], &[0x65, 0x88]]), Some(true));
     assert_eq!(key(&[&p]), Some(false));
@@ -122,6 +124,8 @@ mod tests {
     assert_eq!(key(&[&all_i, &all_i]), Some(true));
     assert_eq!(key(&[&i, &p]), Some(false));
     assert_eq!(key(&[&recovery_point, &p]), Some(true));
+    assert_eq!(key(&[&gradual_refresh, &p]), Some(false));
+    assert_eq!(key(&[&gradual_refresh, &i]), Some(true));
     assert_eq!(key(&[&user_data, &p]), Some(false));
     // Nothing to judge by: left to the decoder.
     assert_eq!(key(&[&[0x67, 1], &[0x68, 1]]), None);

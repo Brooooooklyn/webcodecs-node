@@ -306,13 +306,14 @@ pub(super) fn push_units(record: &mut Vec<u8>, units: &[&[u8]]) -> Option<()> {
   Some(())
 }
 
-/// An IDR picture, a recovery point, or a picture with intra slices only.
+/// An IDR picture, a recovery point that holds from this picture on, or a picture with intra slices
+/// only (which Chrome refuses without the recovery point).
 pub(super) fn is_key_frame(nals: &[&[u8]]) -> Option<bool> {
   let mut intra_only = None;
   for nal in nals {
     match nal_type(nal) {
       NAL_IDR => return Some(true),
-      NAL_SEI if sei_has_recovery_point(&nal[1..]) => return Some(true),
+      NAL_SEI if sei_has_immediate_recovery(&nal[1..]) => return Some(true),
       NAL_NON_IDR | NAL_PARTITION_A => {
         let mut r = BitReader::of_nal_payload(&nal[1..], 16);
         let _first_mb_in_slice = r.ue()?;
@@ -326,7 +327,9 @@ pub(super) fn is_key_frame(nals: &[&[u8]]) -> Option<bool> {
   intra_only
 }
 
-fn sei_has_recovery_point(payload: &[u8]) -> bool {
+/// A recovery point with a recovery_frame_cnt above 0 starts a gradual refresh: the pictures up to
+/// its end depend on some that are not there.
+fn sei_has_immediate_recovery(payload: &[u8]) -> bool {
   const RECOVERY_POINT: usize = 6;
   let sei = unescape(&payload[..payload.len().min(4096)]);
   let mut bytes = Bytes(&sei);
@@ -346,7 +349,8 @@ fn sei_has_recovery_point(payload: &[u8]) -> bool {
       return false;
     };
     if kind == RECOVERY_POINT {
-      return true;
+      // recovery_frame_cnt is ue(v), where a leading 1 stands for 0.
+      return bytes.u8().is_some_and(|byte| byte & 0x80 != 0);
     }
     if bytes.take(size).is_none() {
       return false;
