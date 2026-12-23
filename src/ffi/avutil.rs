@@ -288,6 +288,20 @@ unsafe extern "C" {
     val: f64,
     search_flags: c_int,
   ) -> c_int;
+
+  /// Look up an option by name; NULL when `obj` (or a child, with
+  /// SEARCH_CHILDREN) has none
+  ///
+  /// # Safety
+  /// - `obj` must be a valid pointer to an AVClass-based object
+  /// - `name` must be a valid null-terminated C string, `unit` one or NULL
+  pub fn av_opt_find(
+    obj: *mut c_void,
+    name: *const c_char,
+    unit: *const c_char,
+    opt_flags: c_int,
+    search_flags: c_int,
+  ) -> *const c_void;
 }
 
 // ============================================================================

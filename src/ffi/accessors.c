@@ -667,6 +667,10 @@ int ffctx_get_frame_size(const AVCodecContext* ctx) {
     return ctx->frame_size;
 }
 
+int ffctx_get_initial_padding(const AVCodecContext* ctx) {
+    return ctx->initial_padding;
+}
+
 /* ============================================================================
  * Audio-specific AVFrame Setters
  * ============================================================================ */

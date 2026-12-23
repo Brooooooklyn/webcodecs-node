@@ -68,6 +68,9 @@ unsafe extern "C" {
   /// Initialize a channel layout with a default layout for a given number of channels
   pub fn av_channel_layout_default(ch_layout: *mut AVChannelLayout, nb_channels: c_int);
 
+  /// Initialize a native channel layout from its bitmask of channels
+  pub fn av_channel_layout_from_mask(ch_layout: *mut AVChannelLayout, mask: u64) -> c_int;
+
   /// Free any allocated data in the channel layout and reset it
   pub fn av_channel_layout_uninit(channel_layout: *mut AVChannelLayout);
 

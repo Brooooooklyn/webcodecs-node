@@ -136,6 +136,7 @@ unsafe extern "C" {
   pub fn ffctx_get_channels(ctx: *const AVCodecContext) -> c_int;
   pub fn ffctx_get_channel_layout(ctx: *const AVCodecContext) -> u64;
   pub fn ffctx_get_frame_size(ctx: *const AVCodecContext) -> c_int;
+  pub fn ffctx_get_initial_padding(ctx: *const AVCodecContext) -> c_int;
 
   // ========================================================================
   // AVFrame Setters
@@ -451,4 +452,7 @@ pub mod codec_flag2 {
 
   /// Export motion vectors into frame side data
   pub const EXPORT_MVS: c_int = 1 << 28;
+
+  /// Leave priming samples in the decoded frames instead of dropping them
+  pub const SKIP_MANUAL: c_int = 1 << 29;
 }
