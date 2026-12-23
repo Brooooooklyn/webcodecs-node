@@ -74,6 +74,7 @@ src/
 │   ├── webm_muxer.rs       # WebMMuxer class
 │   ├── mkv_demuxer.rs      # MkvDemuxer class
 │   ├── mkv_muxer.rs        # MkvMuxer class
+│   ├── codec_core.rs       # Worker, flush, reset and close of all four codecs
 │   ├── codec_string.rs     # Codec string parsing
 │   └── error.rs            # Native DOMException helpers
 └── lib.rs         # Crate root, module init, re-exports
@@ -565,94 +566,39 @@ configuring -> muxing -> finalized -> closed
 
 ## Encoder/Decoder Threading Architecture
 
-All encoders and decoders use a **crossbeam channel-based worker thread pattern** for non-blocking FFmpeg operations:
+All encoders and decoders run FFmpeg on a worker thread of their own. The four classes share one implementation, `src/webcodecs/codec_core.rs`: the queue of control messages, the worker, `flush()`, `reset()` and `close()`. Each class adds its checks and a `CodecWork`, which is what it does on the worker.
 
-### Components Using Worker Thread Pattern
-
-| Component    | Worker Commands | Notes                                            |
-| ------------ | --------------- | ------------------------------------------------ |
-| VideoDecoder | Decode, Flush   | EncodedVideoChunkInner uses Arc<RwLock<...>>     |
-| VideoEncoder | Encode, Flush   | Frame cloned on main thread, encoded on worker   |
-| AudioEncoder | Encode, Flush   | Resampling on main thread, encoding on worker    |
-| AudioDecoder | Decode, Flush   | Data extracted on main thread, decoded on worker |
-
-### Architecture
+| File                 | Purpose                                                                                     |
+| -------------------- | ------------------------------------------------------------------------------------------- |
+| `codec_core.rs`      | `Codec` (JS side), `Worker` (thread) and the `CodecWork` trait of the classes               |
+| `codec_object.rs`    | State as JS sees it, the output and error callbacks, and what keeps the codec alive         |
+| `codec_epoch.rs`     | Generation counter that cancels old work, and the ordered queue of outputs and errors to JS |
+| `event_target.rs`    | Listeners, the queue size and the dequeue event                                             |
+| `output_delivery.rs` | Counts outputs on their way to JS for `flush()`; ends the workers when the env ends         |
+| `flush_tracker.rs`   | Pending flushes                                                                             |
 
 ```
-┌─────────────────────────────────────────────────────────────────┐
-│ Encoder/Decoder                                                 │
-├─────────────────────────────────────────────────────────────────┤
-│ inner: Arc<Mutex<Inner>>              ← shared state            │
-│ command_sender: Option<Sender<Command>>                         │
-│ worker_handle: Option<JoinHandle<()>>                           │
-└─────────────────────────────────────────────────────────────────┘
-         │                                    ▲
-         │ Command::Encode/Decode             │ output callback
-         │ Command::Flush                     │ (ThreadsafeFunction)
-         ▼                                    │
-┌─────────────────────────────────────────────────────────────────┐
-│ Worker Thread (worker_loop)                                     │
-├─────────────────────────────────────────────────────────────────┤
-│ - Receives commands via crossbeam::channel                      │
-│ - Processes encode/decode/flush sequentially                    │
-│ - Holds mutex during FFmpeg operations                          │
-│ - Exits when channel disconnected (sender dropped)              │
-└─────────────────────────────────────────────────────────────────┘
+JS thread: Codec                              Worker thread: Worker<W>
+  configure / encode / decode / flush
+    -> microtask -> channel ----------------->  CodecWork (owns the FFmpeg state)
+  output, error  <- ThreadsafeFunction <-----   outputs and errors, in order
 ```
 
-### Critical Implementation Details
+### Rules
 
-```rust
-// In reset(): MUST drop sender BEFORE joining worker thread
-drop(self.command_sender.take());  // Signal worker to stop
-if let Some(handle) = self.worker_handle.take() {
-    let _ = handle.join();  // Now safe to join - channel disconnected
-}
-```
+- **The FFmpeg state belongs to the worker**, not to the shared state, so the JS thread never waits for FFmpeg to read `state` or the queue size.
+- **`state` belongs to the JS thread.** `configure()` sets it to `configured` also for a config that turns out to be unsupported. An error closes the codec right before its callback runs, not when the worker finds it.
+- **Every `configure()` goes through the queue**, so the outputs of earlier work come first, then the error of an unsupported config.
+- **`reset()` and `close()` advance the epoch.** A worker, output or error of an older generation is dropped, including the NotSupportedError of a `configure()`. A dequeue event that is already scheduled still runs.
+- **`reset()` detaches the worker** and the next `configure()` starts a new one. **`close()` joins it**, so that its FFmpeg state is gone when it returns; that takes at most the FFmpeg call in progress.
+- **The queue size does not change during a dequeue event**, whatever the worker does meanwhile.
 
-**Why?** If sender isn't dropped before join, channel stays connected and worker blocks on `recv()` forever → deadlock.
+### Garbage collection
 
-### Thread Safety
-
-- `encode()/decode()`: Increments queue size under lock, sends command (non-blocking)
-- `flush()`: Sends Flush command with response channel, waits via `spawn_blocking`
-- Worker: Holds mutex during FFmpeg operations, uses `saturating_sub` for queue decrement
-- AV1 cleanup: no drain needed; vendored libaom v3.13.1 contains the CVE-2025-8879 fix
-
-### Drop Behavior (Non-Blocking)
-
-```rust
-impl Drop for VideoEncoder {
-    fn drop(&mut self) {
-        self.command_sender = None;  // Signal worker to stop
-        // Don't join - let thread become detached
-    }
-}
-```
-
-**Why no join in Drop?**
-
-- `Drop` is called during JavaScript garbage collection on the main thread
-- Joining would block the Node.js event loop until FFmpeg finishes current operation
-- FFmpeg operations can take tens to hundreds of milliseconds → causes app freezes
-
-**Why this is safe:**
-
-- `Arc<Mutex<Inner>>` reference counting keeps inner state alive
-- Worker holds a clone of the Arc, so Inner won't be freed until worker exits
-- Worker sees channel disconnect → `recv()` returns `Err` → exits loop → drops its Arc
-- ThreadsafeFunction callbacks remain valid while worker holds Arc reference
-
-**Explicit close() still joins** - for users who need synchronous cleanup:
-
-```rust
-pub fn close(&mut self) {
-    self.command_sender = None;
-    if let Some(handle) = self.worker_handle.take() {
-        let _ = handle.join();  // Blocking is acceptable here - explicit user action
-    }
-}
-```
+- The callbacks are weak refs, kept alive by a WeakMap entry of the codec (`AnchorStore`), so a callback that refers to its codec does not keep it alive. `close()` and errors release them.
+- While the worker has commands or a flush waits, the ref to the codec is strong: outputs still arrive when JS drops the codec right after `encode()`.
+- `Drop` runs in the garbage collector on the JS thread, so it **does not join** the worker: freeing an encoder can take a while. The worker sees its channel close and ends on its own. This is safe because it owns the FFmpeg state, shares the rest by `Arc`, and a ThreadsafeFunction refuses calls once its env is gone.
+- When the env ends (the process ends or a Worker is terminated), a cleanup hook stops all its workers, also those of codecs that are gone, and waits for them. FFmpeg must not run while `exit()` destroys the C++ globals of the codec libraries. `process.exit()` in the main thread runs no cleanup hooks.
 
 ### VideoFrame.copyTo
 
