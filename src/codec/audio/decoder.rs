@@ -262,7 +262,9 @@ fn rounded_us(samples: u32, sample_rate: u32) -> i64 {
   (samples as f64 / sample_rate as f64 * 1_000_000.0).round() as i64
 }
 
-/// The samples of a frame from `start` on
+/// The samples of a frame from `start` on. They are copied when the frame would
+/// hold on to much more memory than they need: the libopus wrapper makes room for
+/// the longest packet every time, others for the longest frame of the stream.
 fn keep_from(frame: Frame, start: u32) -> CodecResult<Frame> {
   let format = frame.sample_format();
   let (planes, channels_per_plane) = if format.is_planar() {
@@ -272,7 +274,9 @@ fn keep_from(frame: Frame, start: u32) -> CodecResult<Frame> {
   };
   let stride = format.bytes_per_sample() * channels_per_plane;
   let samples = frame.nb_samples() - start;
-  if start == 0 {
+  // For audio the line size is that of the buffer
+  let allocated = frame.linesize(0).max(0) as usize;
+  if start == 0 && allocated <= samples as usize * stride * 3 / 2 + MAX_PADDING {
     return Ok(frame);
   }
   let mut kept = Frame::new_audio(samples, frame.channels(), frame.sample_rate(), format)?;
@@ -288,8 +292,15 @@ fn keep_from(frame: Frame, start: u32) -> CodecResult<Frame> {
   Ok(kept)
 }
 
+/// Bytes FFmpeg may add to a plane so that vector code can read past its end
+const MAX_PADDING: usize = 256;
+
 #[cfg(test)]
 mod tests {
+  use super::super::{
+    AacFormat, AudioEncoderCodec, AudioEncoderSession, AudioEncoderSettings, EncodedData,
+    OpusApplication, OpusEncoderSettings, OpusSignal,
+  };
   use super::*;
   use crate::ffi::AVSampleFormat;
 
@@ -361,6 +372,70 @@ mod tests {
           .map(|i| (plane * 100 + i) as u8)
           .collect();
         assert_eq!(frame.audio_channel_data(plane).unwrap(), expected);
+      }
+    }
+  }
+
+  #[test]
+  fn decoded_audio_holds_no_spare_memory() {
+    let opus = |frame_duration| {
+      AudioEncoderCodec::Opus(OpusEncoderSettings {
+        application: OpusApplication::Audio,
+        signal: OpusSignal::Auto,
+        frame_duration,
+        complexity: 5,
+        packet_loss_percent: 0,
+        in_band_fec: false,
+        dtx: false,
+      })
+    };
+    for (encoder, decoder) in [
+      (opus(2_500), AVCodecID::Opus),
+      (opus(20_000), AVCodecID::Opus),
+      (AudioEncoderCodec::Aac(AacFormat::Adts), AVCodecID::Aac),
+      (AudioEncoderCodec::Mp3, AVCodecID::Mp3),
+      (AudioEncoderCodec::Ac3, AVCodecID::Ac3),
+    ] {
+      let mut encoder = AudioEncoderSession::open(AudioEncoderSettings {
+        codec: encoder,
+        sample_rate: 48_000,
+        channels: 2,
+        bitrate: 128_000,
+        constant_bitrate: false,
+      })
+      .unwrap();
+      let mut input = Frame::new_audio(9_600, 2, 48_000, AVSampleFormat::Fltp).unwrap();
+      for plane in 0..2 {
+        input.audio_channel_data_mut(plane).unwrap().fill(0);
+      }
+      let mut chunks = Vec::new();
+      encoder.encode(&input, 0, &mut chunks).unwrap();
+      encoder.flush(&mut chunks).unwrap();
+
+      let settings = AudioDecoderSettings {
+        codec: decoder,
+        sample_rate: 48_000,
+        channels: 2,
+        description: None,
+      };
+      let mut session = AudioDecoderSession::open(&settings).unwrap();
+      let mut output = Vec::new();
+      for chunk in &chunks {
+        let data = match &chunk.data {
+          EncodedData::Packet(packet) => packet.as_slice(),
+          EncodedData::Bytes(bytes) => bytes,
+        };
+        session.decode(data, chunk.timestamp, &mut output).unwrap();
+      }
+      session.flush(&mut output).unwrap();
+      assert!(!output.is_empty());
+      for DecodedAudio { frame, .. } in &output {
+        let needed = frame.audio_channel_data(0).unwrap().len();
+        let allocated = frame.linesize(0) as usize;
+        assert!(
+          allocated < needed * 2,
+          "{decoder:?}: {allocated} bytes for {needed}"
+        );
       }
     }
   }
