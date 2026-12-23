@@ -1,7 +1,5 @@
 /**
- * W3C Web Platform Tests - transfering.https.any.js, the VideoFrame and EncodedVideoChunk parts
- *
- * Ported from: https://github.com/web-platform-tests/wpt/blob/master/webcodecs/transfering.https.any.js
+ * More cases of the `transfer` members than WPT's transfering.https.any.js, which upstream.spec.ts runs
  */
 
 import test from 'ava'
@@ -23,113 +21,6 @@ const rgbaInit: VideoFrameBufferInit = {
   codedHeight: 2,
   visibleRect: { x: 0, y: 0, width: 2, height: 2 },
 }
-
-async function copyVisible(frame: VideoFrame) {
-  const options = { rect: { x: 0, y: 0, width: frame.codedWidth, height: frame.codedHeight } }
-  const bytes = new Uint8Array(frame.allocationSize(options))
-  const layout = await frame.copyTo(bytes, options)
-  return { bytes: [...bytes], layout }
-}
-
-test('Test transfering ArrayBuffer to VideoFrame', async (t) => {
-  const data = new Uint8Array(RGBA_2X2)
-  const unused = new ArrayBuffer(123)
-  const frame = new VideoFrame(data, { ...rgbaInit, transfer: [data.buffer, unused] })
-  t.is(frame.format, 'RGBA')
-  t.is(data.length, 0, 'data.length after detach')
-  t.is(unused.byteLength, 0, 'unused_buffer after detach')
-  t.deepEqual((await copyVisible(frame)).bytes, RGBA_2X2)
-  frame.close()
-})
-
-test('Test transfering buffers to VideoFrame with uneven samples', async (t) => {
-  const data = new Uint8Array([0xaa, 0xbb, 0xcc])
-  const frame = new VideoFrame(data, {
-    format: 'I420',
-    timestamp: 1234,
-    codedWidth: 1,
-    codedHeight: 1,
-    visibleRect: { x: 0, y: 0, width: 1, height: 1 },
-    transfer: [data.buffer],
-  })
-  t.is(data.length, 0, 'data.length after detach')
-  const { bytes, layout } = await copyVisible(frame)
-  t.deepEqual(layout, [
-    { offset: 0, stride: 1 },
-    { offset: 1, stride: 1 },
-    { offset: 2, stride: 1 },
-  ])
-  t.deepEqual(bytes, [0xaa, 0xbb, 0xcc])
-  frame.close()
-})
-
-test('Test transfering detached buffer to VideoFrame', (t) => {
-  const data = new Uint8Array(RGBA_2X2)
-  const detached = new ArrayBuffer(123)
-  structuredClone({ x: detached }, { transfer: [detached] })
-  const error = t.throws(() => new VideoFrame(data, { ...rgbaInit, transfer: [data.buffer, detached] }), {
-    instanceOf: DOMException,
-  })
-  t.is(error?.name, 'DataCloneError')
-  t.is(data.length, 16, 'data.buffer did not get detached')
-})
-
-test('Test transfering view of an ArrayBuffer to VideoFrame', async (t) => {
-  const padding = 6
-  const buffer = new ArrayBuffer(padding + 16)
-  const data = new Uint8Array(buffer, padding)
-  data.fill(0xee)
-  const frame = new VideoFrame(data, { ...rgbaInit, transfer: [buffer] })
-  t.is(data.length, 0, 'data.length after detach')
-  t.is(buffer.byteLength, 0, 'arraybuffer after detach')
-  t.deepEqual((await copyVisible(frame)).bytes, Array(16).fill(0xee))
-  frame.close()
-})
-
-test('Test transfering same array buffer twice to VideoFrame', (t) => {
-  const data = new Uint8Array(RGBA_2X2)
-  const error = t.throws(() => new VideoFrame(data, { ...rgbaInit, transfer: [data.buffer, data.buffer] }), {
-    instanceOf: DOMException,
-  })
-  t.is(error?.name, 'DataCloneError')
-  t.is(data.length, 16, 'data.buffer did not get detached')
-})
-
-test('Test transfering ArrayBuffer to EncodedVideoChunk', (t) => {
-  const bytes = [0xba, 0xdf, 0x00, 0xd0, 0xba, 0xdf, 0x01, 0xd0, 0xba, 0xdf]
-  const data = new Uint8Array(bytes)
-  const unused = new ArrayBuffer(123)
-  const chunk = new EncodedVideoChunk({ type: 'key', timestamp: 0, data, transfer: [data.buffer, unused] })
-  t.is(data.length, 0, 'data.length after detach')
-  t.is(unused.byteLength, 0, 'unused_buffer after detach')
-  const output = new Uint8Array(chunk.byteLength)
-  chunk.copyTo(output)
-  t.deepEqual([...output], bytes)
-})
-
-test('Test throwing VideoFrame constructor does not detach transfer buffers', (t) => {
-  const buffer = new ArrayBuffer(32)
-  const unused = new ArrayBuffer(16)
-  t.throws(
-    () =>
-      new VideoFrame(buffer, {
-        format: 'I420',
-        codedWidth: 4,
-        codedHeight: 4,
-        displayWidth: 0,
-        displayHeight: 4,
-        timestamp: 0,
-        transfer: [buffer, unused],
-      }),
-    { instanceOf: TypeError },
-  )
-  t.is(buffer.byteLength, 32, 'buffer should not be detached')
-  t.is(unused.byteLength, 16, 'unused_buffer should not be detached')
-})
-
-// ============================================================================
-// Not in WPT
-// ============================================================================
 
 /** Every constructor whose init has a `transfer` member. */
 const CONSTRUCTORS: Record<string, (data: ArrayBuffer | Uint8Array, transfer: unknown) => unknown> = {

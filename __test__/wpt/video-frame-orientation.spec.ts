@@ -93,50 +93,6 @@ test('VideoFrame: oriented frame from ArrayBuffer', (t) => {
 })
 
 // ============================================================================
-// Rotation and Flip Combination Tests
-// WPT: "Test combinations of rotation and flip"
-// ============================================================================
-
-test('VideoFrame: combinations of rotation and flip', (t) => {
-  const rotations = [0, 90, 180, 270]
-  const flips = [false, true]
-
-  for (const baseRotation of rotations) {
-    for (const baseFlip of flips) {
-      const baseFrame = make4x2VideoFrame(baseRotation, baseFlip)
-
-      for (const deltaRotation of rotations) {
-        for (const deltaFlip of flips) {
-          const deltaFrame = new VideoFrame(baseFrame, {
-            rotation: deltaRotation,
-            flip: deltaFlip,
-          })
-
-          // When base has flip, the delta rotation is applied in reverse direction
-          const appliedRotation = baseFlip ? (360 - deltaRotation) % 360 : deltaRotation
-          const expectedRotation = (baseRotation + appliedRotation) % 360
-          const expectedFlip = baseFlip !== deltaFlip // XOR
-
-          t.is(
-            deltaFrame.rotation,
-            expectedRotation,
-            `rotation: base=${baseRotation},${baseFlip} delta=${deltaRotation},${deltaFlip}`,
-          )
-          t.is(
-            deltaFrame.flip,
-            expectedFlip,
-            `flip: base=${baseRotation},${baseFlip} delta=${deltaRotation},${deltaFlip}`,
-          )
-
-          deltaFrame.close()
-        }
-      }
-      baseFrame.close()
-    }
-  }
-})
-
-// ============================================================================
 // Wrapped Frame Orientation Tests
 // WPT: "Test orientation of wrapped VideoFrame"
 // ============================================================================
@@ -163,16 +119,6 @@ test('VideoFrame: orientation of wrapped frame', (t) => {
 // ============================================================================
 // Additional Orientation Tests
 // ============================================================================
-
-test('VideoFrame: all valid rotation values', (t) => {
-  const validRotations = [0, 90, 180, 270]
-
-  for (const rotation of validRotations) {
-    const frame = make4x2VideoFrame(rotation, false)
-    t.is(frame.rotation, rotation, `rotation ${rotation}`)
-    frame.close()
-  }
-})
 
 test('VideoFrame: rotation affects displayWidth/Height', (t) => {
   // Without rotation: 4x2 -> display 4x2

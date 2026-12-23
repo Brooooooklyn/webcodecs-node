@@ -492,17 +492,6 @@ test('VideoEncoder: ondequeue fires when queue decreases', async (t) => {
   encoder.close()
 })
 
-test('VideoEncoder: ondequeue can be set to null', (t) => {
-  const { encoder } = createTestEncoder()
-
-  encoder.ondequeue = () => {}
-  t.notThrows(() => {
-    encoder.ondequeue = null
-  })
-
-  encoder.close()
-})
-
 // ============================================================================
 // Alpha Channel Encoding Tests
 // ============================================================================

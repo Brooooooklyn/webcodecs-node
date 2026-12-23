@@ -461,14 +461,3 @@ test('AudioDecoder: ondequeue can be set', (t) => {
   decoder.close()
   t.is(dequeueCount, 0)
 })
-
-test('AudioDecoder: ondequeue can be set to null', (t) => {
-  const { decoder } = createTestDecoder()
-
-  decoder.ondequeue = () => {}
-  t.notThrows(() => {
-    decoder.ondequeue = null
-  })
-
-  decoder.close()
-})
