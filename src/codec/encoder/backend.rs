@@ -373,6 +373,17 @@ impl EncoderCandidate {
     {
       return Some(format!("{} has no per-frame quantizer", self.name));
     }
+    // The limit is that of the encoder of the colours. The one of the alpha picture stays at `crf`.
+    if settings.alpha
+      && settings.rate_control == RateControl::Quantizer
+      && self.capabilities.frame_quantizer == FrameQuantizer::MaxQuantizer
+    {
+      return Some(format!(
+        "{} here cannot give the alpha picture the quantizer of a frame. Set bitrateMode to \
+         \"variable\" or \"constant\", or alpha to \"discard\"",
+        self.name
+      ));
+    }
     if settings.temporal_layers > 1
       && self.capabilities.temporal_layers == TemporalLayers::Unsupported
     {
@@ -466,6 +477,24 @@ mod tests {
     settings.temporal_layers = 1;
     settings.rate_control = RateControl::Quantizer;
     assert!(rav1e.reason_against(&settings, &codec).is_some());
+  }
+
+  #[test]
+  fn alpha_needs_an_encoder_that_gives_it_the_quantizer_too() {
+    let mut settings = test_settings(VideoCodec::Vp9);
+    settings.alpha = true;
+    let (mut encoder, codec) = EncoderCandidate::find("libvpx-vp9").unwrap();
+    for (quantizer, is_taken) in [
+      (FrameQuantizer::FrameQp, true),
+      (FrameQuantizer::MaxQuantizer, false),
+    ] {
+      encoder.capabilities.frame_quantizer = quantizer;
+      settings.rate_control = RateControl::Quantizer;
+      let reason = encoder.reason_against(&settings, &codec);
+      assert_eq!(reason.is_none(), is_taken, "{quantizer:?}: {reason:?}");
+      settings.rate_control = RateControl::Variable(600_000);
+      assert_eq!(encoder.reason_against(&settings, &codec), None);
+    }
   }
 
   #[test]
