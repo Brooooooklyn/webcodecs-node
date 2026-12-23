@@ -1143,12 +1143,13 @@ test('Mp4Muxer: hvc1 strip preserves edit-list trimming of a discarded keyframe'
   const elstMediaTime = (mp4: Uint8Array): number => {
     const text = Buffer.from(mp4).toString('latin1')
     const view = new DataView(mp4.buffer, mp4.byteOffset)
-    return view.getUint32(text.indexOf('elst') + 16)
+    // In units of the track
+    return view.getUint32(text.indexOf('elst') + 16) / view.getUint32(text.indexOf('mdhd') + 16)
   }
 
   const control = elstMediaTime(muxWith(hvccWithoutPps(hvcc)))
   const hvc1 = elstMediaTime(muxWith(hvcc))
-  t.is(control, 512, 'control should keep the one-frame head trim')
+  t.is(control, 1 / 30, 'control should keep the one-frame head trim')
   t.is(hvc1, control, 'hvc1 strip must preserve the trimmed head keyframe')
 })
 

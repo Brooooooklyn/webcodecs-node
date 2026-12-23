@@ -342,6 +342,9 @@ pub struct EncodedAudio {
   pub timestamp: i64,
   /// Microseconds
   pub duration: i64,
+  /// Microseconds by which the sound comes later than `timestamp`, out of a decoder that discards
+  /// nothing
+  pub delay: i64,
 }
 
 #[derive(Debug)]
@@ -552,6 +555,7 @@ impl AudioEncoderSession {
         data,
         timestamp,
         duration: samples_to_us(samples, sample_rate),
+        delay: samples_to_us(delay, sample_rate),
       });
       Ok(())
     };

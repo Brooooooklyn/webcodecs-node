@@ -644,6 +644,11 @@ export declare class MkvDemuxer {
    *
    * If count is specified, reads up to that many packets.
    * Otherwise, reads all packets until end of stream.
+   *
+   * Each chunk is read after the output callback has returned for the one
+   * before. A callback that needs longer can return a promise: when 64 of
+   * them are pending, no more chunks are read until one is settled. A
+   * promise that is rejected ends demuxing with an error, like an exception.
    */
   demux(count?: number | undefined | null): void
   /**
@@ -651,7 +656,8 @@ export declare class MkvDemuxer {
    *
    * If count is specified, reads up to that many packets.
    * Otherwise, reads all packets until end of stream.
-   * Returns a Promise that resolves when demuxing is complete.
+   * Returns a Promise that resolves when all chunks were passed to the
+   * output callbacks. It does not wait for promises that these returned.
    *
    * This method is useful when you want to wait for demuxing to finish
    * before proceeding with other operations.
@@ -718,11 +724,12 @@ export declare class MkvMuxer {
    */
   addAudioChunk(chunk: EncodedAudioChunk, metadata?: EncodedAudioChunkMetadataJs | undefined | null): void
   /**
-   * Flush any buffered data
+   * Write everything that was added so far
    *
-   * Only needed in streaming mode, to read what was added so far. The file
-   * header is written by then, so a track without a chunk has to have its
-   * description in the track config.
+   * Only needed in streaming mode, to read it at once: this ends the
+   * fragment (MP4) or cluster (WebM and Matroska), which otherwise takes
+   * about a second of media. The file header is written by then, so a
+   * track without a chunk has to have its description in the track config.
    */
   flush(): void
   /**
@@ -822,6 +829,11 @@ export declare class Mp4Demuxer {
    *
    * If count is specified, reads up to that many packets.
    * Otherwise, reads all packets until end of stream.
+   *
+   * Each chunk is read after the output callback has returned for the one
+   * before. A callback that needs longer can return a promise: when 64 of
+   * them are pending, no more chunks are read until one is settled. A
+   * promise that is rejected ends demuxing with an error, like an exception.
    */
   demux(count?: number | undefined | null): void
   /**
@@ -829,7 +841,8 @@ export declare class Mp4Demuxer {
    *
    * If count is specified, reads up to that many packets.
    * Otherwise, reads all packets until end of stream.
-   * Returns a Promise that resolves when demuxing is complete.
+   * Returns a Promise that resolves when all chunks were passed to the
+   * output callbacks. It does not wait for promises that these returned.
    *
    * This method is useful when you want to wait for demuxing to finish
    * before proceeding with other operations.
@@ -894,11 +907,12 @@ export declare class Mp4Muxer {
    */
   addAudioChunk(chunk: EncodedAudioChunk, metadata?: EncodedAudioChunkMetadataJs | undefined | null): void
   /**
-   * Flush any buffered data
+   * Write everything that was added so far
    *
-   * Only needed in streaming mode, to read what was added so far. The file
-   * header is written by then, so a track without a chunk has to have its
-   * description in the track config.
+   * Only needed in streaming mode, to read it at once: this ends the
+   * fragment (MP4) or cluster (WebM and Matroska), which otherwise takes
+   * about a second of media. The file header is written by then, so a
+   * track without a chunk has to have its description in the track config.
    */
   flush(): void
   /**
@@ -1280,6 +1294,11 @@ export declare class WebMDemuxer {
    *
    * If count is specified, reads up to that many packets.
    * Otherwise, reads all packets until end of stream.
+   *
+   * Each chunk is read after the output callback has returned for the one
+   * before. A callback that needs longer can return a promise: when 64 of
+   * them are pending, no more chunks are read until one is settled. A
+   * promise that is rejected ends demuxing with an error, like an exception.
    */
   demux(count?: number | undefined | null): void
   /**
@@ -1287,7 +1306,8 @@ export declare class WebMDemuxer {
    *
    * If count is specified, reads up to that many packets.
    * Otherwise, reads all packets until end of stream.
-   * Returns a Promise that resolves when demuxing is complete.
+   * Returns a Promise that resolves when all chunks were passed to the
+   * output callbacks. It does not wait for promises that these returned.
    *
    * This method is useful when you want to wait for demuxing to finish
    * before proceeding with other operations.
@@ -1354,11 +1374,12 @@ export declare class WebMMuxer {
    */
   addAudioChunk(chunk: EncodedAudioChunk, metadata?: EncodedAudioChunkMetadataJs | undefined | null): void
   /**
-   * Flush any buffered data
+   * Write everything that was added so far
    *
-   * Only needed in streaming mode, to read what was added so far. The file
-   * header is written by then, so a track without a chunk has to have its
-   * description in the track config.
+   * Only needed in streaming mode, to read it at once: this ends the
+   * fragment (MP4) or cluster (WebM and Matroska), which otherwise takes
+   * about a second of media. The file header is written by then, so a
+   * track without a chunk has to have its description in the track config.
    */
   flush(): void
   /**

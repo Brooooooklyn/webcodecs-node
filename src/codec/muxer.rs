@@ -7,20 +7,20 @@ use super::demuxer::StreamColor;
 use super::io_buffer::StreamingBuffer;
 use super::{CodecError, Packet};
 use crate::ffi::accessors::{
-  ffcodecpar_set_channels, ffcodecpar_set_codec_id, ffcodecpar_set_codec_tag,
-  ffcodecpar_set_codec_type, ffcodecpar_set_color_primaries, ffcodecpar_set_color_range,
-  ffcodecpar_set_color_space, ffcodecpar_set_color_trc, ffcodecpar_set_extradata,
-  ffcodecpar_set_format, ffcodecpar_set_frame_size, ffcodecpar_set_height,
-  ffcodecpar_set_sample_rate, ffcodecpar_set_width, fffmt_get_stream, fffmt_set_pb,
-  ffstream_get_codecpar, ffstream_get_index, ffstream_get_time_base, ffstream_set_avg_frame_rate,
-  ffstream_set_time_base,
+  ffcodecpar_set_bits_per_raw_sample, ffcodecpar_set_channels, ffcodecpar_set_codec_id,
+  ffcodecpar_set_codec_tag, ffcodecpar_set_codec_type, ffcodecpar_set_color_primaries,
+  ffcodecpar_set_color_range, ffcodecpar_set_color_space, ffcodecpar_set_color_trc,
+  ffcodecpar_set_extradata, ffcodecpar_set_format, ffcodecpar_set_frame_size,
+  ffcodecpar_set_height, ffcodecpar_set_initial_padding, ffcodecpar_set_sample_rate,
+  ffcodecpar_set_width, fffmt_get_stream, fffmt_set_pb, ffstream_get_codecpar, ffstream_get_index,
+  ffstream_get_time_base, ffstream_set_avg_frame_rate, ffstream_set_time_base,
 };
 use crate::ffi::avformat::{
-  AVCodecParameters, AVFormatContext, AVStream, av_interleaved_write_frame, av_write_trailer,
-  avformat_alloc_output_context2, avformat_free_context, avformat_new_stream,
+  AVCodecParameters, AVFormatContext, AVStream, av_interleaved_write_frame, av_write_frame,
+  av_write_trailer, avformat_alloc_output_context2, avformat_free_context, avformat_new_stream,
   avformat_write_header, media_type,
 };
-use crate::ffi::avutil::{av_opt_set, opt_flag};
+use crate::ffi::avutil::{av_opt_set, av_rescale_q, opt_flag};
 use crate::ffi::{AVCodecID, AVPixelFormat, AVRational, AVSampleFormat, FFmpegError, check_error};
 use std::ffi::CStr;
 use std::os::raw::c_int;
@@ -54,11 +54,6 @@ impl ContainerFormat {
       ContainerFormat::WebM => "WebM",
       ContainerFormat::Mkv => "Matroska",
     }
-  }
-
-  /// Whether two packets of a stream may have the same decode timestamp
-  pub fn allows_equal_timestamps(self) -> bool {
-    self != ContainerFormat::Mp4
   }
 }
 
@@ -106,6 +101,10 @@ pub struct AudioStreamConfig {
   pub sample_format: AVSampleFormat,
   /// Frame size (samples per frame, for codecs like AAC)
   pub frame_size: Option<u32>,
+  /// Samples from the encoder's delay at the start, which are not part of the audio
+  pub priming: u32,
+  /// Bits of a sample, for the lossless codecs
+  pub bits_per_sample: Option<u8>,
   /// Codec extradata
   pub extradata: Option<Vec<u8>>,
 }
@@ -115,14 +114,13 @@ pub struct AudioStreamConfig {
 pub enum Layout {
   /// MP4 with one `moov`, after the media data or (fast start) before it
   Mp4 { fast_start: bool },
-  /// MP4 whose media data comes in fragments
+  /// MP4 whose media data comes in fragments. Key frames start them.
   FragmentedMp4 {
-    /// Whether the first timestamps need an edit list: pictures are reordered,
-    /// or the track starts before zero. FFmpeg only knows its values once the
-    /// first fragment is there, so the `moov` is written then.
-    edit_list: bool,
-    /// Whether there is a video track, whose key frames start the fragments
-    has_video: bool,
+    /// Whether they also end after a second. Without that, a file without key frames is one
+    /// fragment, which nobody can read before the end.
+    timed: bool,
+    /// Whether to leave out the index of the fragments at the end
+    skip_index: bool,
   },
   /// WebM or Matroska. Live ones are written without seeking back.
   Matroska { live: bool },
@@ -136,22 +134,18 @@ impl Layout {
       // pictures without a shift of the whole track
       Self::Mp4 { fast_start: false } => vec![(c"movflags", c"negative_cts_offsets")],
       Self::Mp4 { fast_start: true } => vec![(c"movflags", c"faststart+negative_cts_offsets")],
-      Self::FragmentedMp4 {
-        edit_list,
-        has_video,
-      } => {
-        let movflags = if edit_list {
-          // Not signed composition offsets: FFmpeg's own demuxer reads them
-          // wrong in fragments
-          c"frag_keyframe+default_base_moof+delay_moov"
-        } else {
-          // frag_discont: fragments keep the time the track starts at
-          c"frag_keyframe+default_base_moof+empty_moov+frag_discont+negative_cts_offsets"
-        };
-        let mut options = vec![(c"movflags", movflags)];
-        if !has_video {
-          // Without video key frames nothing else would end a fragment
+      Self::FragmentedMp4 { timed, skip_index } => {
+        // Not signed composition offsets: FFmpeg's own demuxer reads them
+        // wrong in fragments
+        let mut options = vec![(
+          c"movflags",
+          c"frag_keyframe+default_base_moof+delay_moov+frag_discont",
+        )];
+        if timed {
           options.push((c"frag_duration", c"1000000"));
+        }
+        if skip_index {
+          options.push((c"movflags", c"+skip_trailer"));
         }
         options
       }
@@ -169,6 +163,8 @@ pub struct MuxerContext {
   ptr: NonNull<AVFormatContext>,
   /// The output. Dropped after the context that writes to it.
   io: CustomIOContext,
+  /// How the header was written. `None` before.
+  layout: Option<Layout>,
 }
 
 impl MuxerContext {
@@ -190,7 +186,11 @@ impl MuxerContext {
       fffmt_set_pb(ptr.as_ptr(), io.as_ptr());
       restrict_io(ptr.as_ptr());
     }
-    Ok(Self { ptr, io })
+    Ok(Self {
+      ptr,
+      io,
+      layout: None,
+    })
   }
 
   /// Add a video stream and return its index. Must be called before `write_header`.
@@ -230,6 +230,10 @@ impl MuxerContext {
       ffcodecpar_set_format(codecpar, config.sample_format as c_int);
       if let Some(frame_size) = config.frame_size {
         ffcodecpar_set_frame_size(codecpar, frame_size as c_int);
+      }
+      ffcodecpar_set_initial_padding(codecpar, config.priming as c_int);
+      if let Some(bits) = config.bits_per_sample {
+        ffcodecpar_set_bits_per_raw_sample(codecpar, bits.into());
       }
       ffstream_set_time_base(stream, 1, config.sample_rate as c_int);
       Ok(ffstream_get_index(stream))
@@ -273,19 +277,56 @@ impl MuxerContext {
   /// Write the container header
   ///
   /// Must be called after adding streams and before writing packets.
-  pub fn write_header(&mut self, layout: Layout) -> Result<(), CodecError> {
+  ///
+  /// `starts` has the earliest decode timestamp of each stream, zero or less, in microseconds.
+  /// Fragments cannot hold negative ones, so their header says how far they are shifted.
+  pub fn write_header(&mut self, layout: Layout, starts: &[i64]) -> Result<(), CodecError> {
     for (name, value) in layout.options() {
-      check_error(unsafe {
-        av_opt_set(
-          self.ptr.as_ptr().cast(),
-          name.as_ptr(),
-          value.as_ptr(),
-          opt_flag::SEARCH_CHILDREN,
-        )
-      })?;
+      self.set_option(name, value)?;
     }
     check_error(unsafe { avformat_write_header(self.ptr.as_ptr(), ptr::null_mut()) })?;
+    self.layout = Some(layout);
+    if let Layout::FragmentedMp4 { .. } = layout {
+      for (index, &start) in (0..).zip(starts) {
+        self.set_fragments_start(index, start)?;
+      }
+      // Now it has what it needs for the header
+      self.write_unqueued(None)?;
+    }
     self.check_output()
+  }
+
+  /// Tell the MP4 muxer at which decode timestamp a stream starts. It would take that of the first
+  /// packet, and say in the header how much later than zero that is. Players of live streams
+  /// overlook this. From an earlier start it counts the time in the fragments instead, and a track
+  /// that starts after the header is written gets the right time too.
+  fn set_fragments_start(&mut self, stream_index: i32, start: i64) -> Result<(), CodecError> {
+    let Some(time_base) = self.time_base(stream_index) else {
+      return Ok(());
+    };
+    let start = unsafe { av_rescale_q(start.min(0), AVRational::MICROSECONDS, time_base) };
+    // The start comes with an empty packet. The second one only makes FFmpeg accept a first real
+    // packet with the same timestamp, which it does when the last one was zero.
+    for dts in [start, 0] {
+      let mut packet = Packet::new()?;
+      packet.set_stream_index(stream_index);
+      packet.set_pts(0);
+      packet.set_dts(dts);
+      self.write_unqueued(Some(&mut packet))?;
+    }
+    Ok(())
+  }
+
+  fn set_option(&mut self, name: &CStr, value: &CStr) -> Result<(), CodecError> {
+    check_error(unsafe {
+      av_opt_set(
+        self.ptr.as_ptr().cast(),
+        name.as_ptr(),
+        value.as_ptr(),
+        opt_flag::SEARCH_CHILDREN,
+      )
+    })?;
+    Ok(())
   }
 
   /// The time base of a stream, which is final once the header is written.
@@ -301,14 +342,41 @@ impl MuxerContext {
   /// The packet's stream_index must match a stream added to this muxer, and
   /// the header must be written.
   pub fn write_packet(&mut self, packet: &mut Packet) -> Result<(), CodecError> {
+    if let Some(Layout::FragmentedMp4 { .. }) = self.layout {
+      // A fragment starts where the last one ended, going by the duration of its last packet.
+      // That may be wrong, so ask for the packet's own time. FFmpeg forgets this each time.
+      self.set_option(c"movflags", c"+frag_discont")?;
+    }
     check_error(unsafe { av_interleaved_write_frame(self.ptr.as_ptr(), packet.as_mut_ptr()) })?;
     self.check_output()
   }
 
   /// Write the packets that wait for those of the other streams
-  pub fn flush(&mut self) -> Result<(), CodecError> {
+  pub fn write_queued(&mut self) -> Result<(), CodecError> {
     check_error(unsafe { av_interleaved_write_frame(self.ptr.as_ptr(), ptr::null_mut()) })?;
     self.check_output()
+  }
+
+  /// Write a packet past the queue, or without one end the fragment or cluster.
+  fn write_unqueued(&mut self, packet: Option<&mut Packet>) -> Result<(), CodecError> {
+    let packet = packet.map_or(ptr::null_mut(), Packet::as_mut_ptr);
+    check_error(unsafe { av_write_frame(self.ptr.as_ptr(), packet) })?;
+    self.check_output()
+  }
+
+  /// Write all packets, and end the fragment or cluster that they are in, so that they can be
+  /// read. `last_audio` is the stream and the decode timestamp of the last audio packet.
+  pub fn flush(&mut self, last_audio: Option<(i32, i64)>) -> Result<(), CodecError> {
+    self.write_queued()?;
+    if let (Some(Layout::Matroska { .. }), Some((stream_index, dts))) = (self.layout, last_audio) {
+      // FFmpeg keeps an audio packet until the next one, which may be empty
+      let mut packet = Packet::new()?;
+      packet.set_stream_index(stream_index);
+      packet.set_pts(dts);
+      packet.set_dts(dts);
+      self.write_unqueued(Some(&mut packet))?;
+    }
+    self.write_unqueued(None)
   }
 
   /// Write the trailer. Must be called once, after the header and all packets.
@@ -364,12 +432,12 @@ mod tests {
       Layout::Mp4 { fast_start: false },
       Layout::Mp4 { fast_start: true },
       Layout::FragmentedMp4 {
-        edit_list: true,
-        has_video: true,
+        timed: true,
+        skip_index: true,
       },
       Layout::FragmentedMp4 {
-        edit_list: false,
-        has_video: false,
+        timed: false,
+        skip_index: false,
       },
     ];
     let matroska = [false, true].map(|live| Layout::Matroska { live });
@@ -387,19 +455,24 @@ mod tests {
           channels: 2,
           sample_format: AVSampleFormat::Fltp,
           frame_size: Some(960),
+          priming: 312,
+          bits_per_sample: None,
           extradata: Some(b"OpusHead\x01\x02\0\0\x80\xBB\0\0\0\0\0".to_vec()),
         })
         .unwrap();
       muxer
-        .write_header(layout)
+        .write_header(layout, &[-6_500])
         .unwrap_or_else(|e| panic!("{format:?} {layout:?}: {e}"));
       let mut packet = Packet::new().unwrap();
       packet.copy_data_from(&[0xFC, 0xFF, 0xFE]).unwrap();
       packet.set_stream_index(index);
-      packet.set_pts(0);
-      packet.set_dts(0);
+      let time_base = muxer.time_base(index).unwrap();
+      let start = unsafe { av_rescale_q(-6_500, AVRational::MICROSECONDS, time_base) };
+      packet.set_pts(start);
+      packet.set_dts(start);
       packet.set_duration(960);
       muxer.write_packet(&mut packet).unwrap();
+      muxer.flush(Some((index, start))).unwrap();
       muxer.write_trailer().unwrap();
       assert!(!muxer.take_buffer().unwrap().is_empty());
     }
@@ -411,7 +484,7 @@ mod tests {
     let mut muxer = MuxerContext::new(ContainerFormat::Mkv, MuxerOutput::Buffer).unwrap();
     assert!(
       muxer
-        .write_header(Layout::Mp4 { fast_start: true })
+        .write_header(Layout::Mp4 { fast_start: true }, &[])
         .is_err()
     );
   }

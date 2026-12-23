@@ -4,7 +4,8 @@
 //! containers. `muxer_members!` gives each of them its members, over the shared
 //! `MuxerInner`.
 
-use crate::codec::decode_order::{DecodeOrder, Timeline};
+use crate::codec::audio::OpusHead;
+use crate::codec::decode_order::{DecodeOrder, TimeError, Timeline, TimelineRules};
 use crate::codec::demuxer::StreamColor;
 use crate::codec::io_buffer::StreamingBuffer;
 use crate::codec::muxer::{
@@ -23,8 +24,8 @@ use crate::webcodecs::encoded_audio_chunk::EncodedAudioChunk;
 use crate::webcodecs::encoded_video_chunk::{EncodedVideoChunk, EncodedVideoChunkType};
 use crate::webcodecs::hevc_sample_entry::{HevcSampleEntry, Hvc1Context};
 use crate::webcodecs::muxer_extradata::{
-  AudioTrackParameters, adts_header_len, audio_extradata, needs_description, same_configuration,
-  video_extradata,
+  AudioTrackParameters, adts_header_len, audio_extradata, bits_per_sample, needs_description,
+  same_configuration, video_extradata,
 };
 use crate::webcodecs::video_frame::VideoColorSpaceInit;
 use napi::bindgen_prelude::*;
@@ -35,10 +36,10 @@ use std::sync::{Mutex, MutexGuard};
 /// Default size of a streaming read
 const DEFAULT_CHUNK_SIZE: u32 = 256 * 1024;
 
-/// Frame rate that a video track without one is taken to have
-const DEFAULT_FRAMERATE: f64 = 30.0;
+/// Duration of a frame that nothing tells the duration of, in microseconds
+const DEFAULT_FRAME_DURATION: i64 = 33_333;
 
-/// How much media may wait for the first chunk of another track, in microseconds
+/// How much media may wait for a chunk of another track, in microseconds
 const MAX_WAIT: i64 = 10_000_000;
 
 fn failed(message: impl Into<String>) -> Error {
@@ -312,24 +313,75 @@ impl Target {
   }
 }
 
+/// Convert microseconds to units of `time_base`.
+fn from_microseconds(time: i64, time_base: AVRational) -> i64 {
+  // SAFETY: only computes
+  unsafe { av_rescale_q(time, AVRational::MICROSECONDS, time_base) }
+}
+
 /// Where the packets of a track go, once the header is written
 struct TrackOutput {
   stream_index: i32,
   time_base: AVRational,
   timeline: Timeline,
+  /// Time that the container adds to all timestamps, in microseconds. They are rounded after that.
+  offset: i64,
+  /// Duration of a packet that does not tell it, in units of the stream. `None` when the
+  /// container can do without.
+  default_duration: Option<i64>,
 }
 
 impl TrackOutput {
+  /// `start`: the earliest decode timestamp that the file header leaves room for
+  fn new(
+    target: Target,
+    stream_index: i32,
+    time_base: AVRational,
+    start: i64,
+    offset: i64,
+  ) -> Self {
+    let is_mp4 = target.format == ContainerFormat::Mp4;
+    let rules = TimelineRules {
+      min_step: is_mp4.into(),
+      // FFmpeg's MP4 muxer makes up a time when it is longer
+      max_step: if is_mp4 { i32::MAX.into() } else { i64::MAX },
+      earliest: if target.fragmented {
+        from_microseconds(start, time_base)
+      } else {
+        i64::MIN + 1
+      },
+      tolerance: from_microseconds(1_000, time_base).max(1),
+    };
+    Self {
+      stream_index,
+      time_base,
+      timeline: Timeline::new(rules),
+      offset,
+      default_duration: is_mp4.then(|| from_microseconds(DEFAULT_FRAME_DURATION, time_base)),
+    }
+  }
+
   /// Convert the times of a packet from microseconds to those of the stream.
-  fn fit(&mut self, packet: &mut Packet) {
-    let convert = |time| unsafe { av_rescale_q(time, AVRational::MICROSECONDS, self.time_base) };
+  fn fit(&mut self, packet: &mut Packet) -> std::result::Result<(), TimeError> {
+    let units = |time| from_microseconds(time, self.time_base);
+    let convert = |time: i64| units(time.saturating_add(self.offset)) - units(self.offset);
+    let last = self.timeline.last();
     let (pts, dts) = self
       .timeline
-      .fit(convert(packet.pts()), convert(packet.dts()));
+      .fit(convert(packet.pts()), convert(packet.dts()))?;
+    let duration = match (packet.duration(), &mut self.default_duration) {
+      (0, Some(default)) => {
+        // As long as the last one
+        *default = last.map_or(*default, |last| dts - last);
+        *default
+      }
+      (duration, _) => units(duration),
+    };
     packet.set_pts(pts);
     packet.set_dts(dts);
-    packet.set_duration(convert(packet.duration()));
+    packet.set_duration(duration);
     packet.set_stream_index(self.stream_index);
+    Ok(())
   }
 }
 
@@ -543,10 +595,12 @@ impl VideoTrack {
       if let Some(color) = config.and_then(|c| c.color_space.as_ref()) {
         self.color = StreamColor::from_webcodecs(color);
       }
+      self.order.declare_depth(self.reorder_depth());
     } else if given.is_some() && given != self.track.announced {
       let extradata = video_extradata(self.track.codec_id, given.as_deref(), packet.as_slice())
         .map_err(failed)?;
       self.track.adopt(target, muxer, packet, extradata)?;
+      self.order.declare_depth(self.reorder_depth());
     }
     self.track.announced = given.or(self.track.announced.take());
     if let Some((length_size, _)) =
@@ -594,41 +648,45 @@ impl VideoTrack {
     Ok(None)
   }
 
+  /// How many pictures can come before one that is shown earlier, if the stream says it.
+  fn reorder_depth(&self) -> Option<u8> {
+    if Self::reorders(self.track.codec_id) {
+      reorder_depth(self.track.codec_id, self.track.extradata.as_deref()?)
+    } else {
+      Some(0)
+    }
+  }
+
+  /// The decode timestamp to expect of a first chunk that is shown at zero.
+  fn expected_start(&self) -> i64 {
+    let duration = match self.duration_of_framerate() {
+      0 => DEFAULT_FRAME_DURATION,
+      duration => duration,
+    };
+    -i64::from(self.reorder_depth().unwrap_or(0)) * duration
+  }
+
   /// The frame rate of the track config, if it can be used.
-  fn known_framerate(&self) -> Option<f64> {
+  fn known_framerate(&self) -> Option<AVRational> {
     self
       .framerate
       .filter(|rate| (1.0..=1_000_000.0).contains(rate))
+      .map(rational_framerate)
   }
 
-  /// Duration in microseconds of a chunk that does not tell it.
-  fn default_duration(&self, target: Target) -> i64 {
-    let framerate = match self.framerate {
-      // The last frame of an MP4 file has no other way to get a duration
-      None if target.format == ContainerFormat::Mp4 => Some(DEFAULT_FRAMERATE),
-      _ => self.known_framerate(),
-    };
-    framerate.map_or(0, |rate| (1_000_000.0 / rate).round() as i64)
+  /// Duration in microseconds of a frame, or 0 if nobody said.
+  fn duration_of_framerate(&self) -> i64 {
+    self.known_framerate().map_or(0, |rate| {
+      let (num, den) = (i64::from(rate.num), i64::from(rate.den));
+      (1_000_000 * den + num / 2) / num
+    })
   }
 
   fn stream_config(&self) -> VideoStreamConfig {
-    // Twice the frame rate until it is fine enough, as FFmpeg does, so that
-    // frames start on whole ticks
-    let time_base = match self.framerate {
-      Some(_) => self.known_framerate(),
-      None => Some(DEFAULT_FRAMERATE),
-    }
-    .map_or(AVRational::MICROSECONDS, |framerate| {
-      let mut timescale = framerate.round() as i32;
-      while timescale < 10_000 {
-        timescale *= 2;
-      }
-      AVRational::new(1, timescale)
-    });
     // Matroska readers take the frame duration from it, so a guess is worse
     // than nothing
     let frame_rate = match (self.known_framerate(), self.first_duration) {
-      (Some(rate), _) => Some(AVRational::new((rate * 1000.0).round() as i32, 1000)),
+      (Some(rate), _) => Some(rate),
       (None, Some(duration @ 1..=10_000_000)) => Some(AVRational::new(1_000_000, duration as i32)),
       _ => None,
     };
@@ -641,7 +699,9 @@ impl VideoTrack {
       } else {
         AVPixelFormat::Yuv420p
       },
-      time_base,
+      time_base: self
+        .known_framerate()
+        .map_or(AVRational::MICROSECONDS, video_time_base),
       frame_rate,
       color: self.color,
       extradata: self.track.first_extradata.clone(),
@@ -650,24 +710,89 @@ impl VideoTrack {
   }
 }
 
+/// The exact rate that `rate` stands for: NTSC rates are 1000/1001 of a whole one.
+fn rational_framerate(rate: f64) -> AVRational {
+  let whole = rate.round();
+  if rate == whole {
+    AVRational::new(whole as i32, 1)
+  } else if (whole * 1000.0 / 1001.0 - rate).abs() < 0.005 {
+    AVRational::new(whole as i32 * 1000, 1001)
+  } else {
+    AVRational::new((rate * 1000.0).round() as i32, 1000)
+  }
+}
+
+/// A time base in which frames of this rate start on whole ticks, and other times come out a few
+/// microseconds off at most. Finer ones would keep the rounding of timestamps to microseconds.
+fn video_time_base(rate: AVRational) -> AVRational {
+  let mut timescale = rate.num;
+  while timescale <= 200_000 {
+    timescale *= 2;
+  }
+  AVRational::new(1, timescale)
+}
+
 struct AudioTrack {
   track: Track,
   codec: String,
   sample_rate: u32,
   channels: u32,
+  /// Microseconds by which the sound comes later than the timestamp of a chunk that does not say
+  /// it itself
+  delay: i64,
+  /// Microseconds at the start that come from the encoder's delay, and are not to be heard
+  priming: i64,
 }
 
 impl AudioTrack {
+  /// Settle from the first chunk what its timestamps mean. An encoder gives a chunk the timestamp
+  /// of its input, but its sound comes later by the encoder's delay. Files have the time of the
+  /// sound, and say how much is to be skipped, so that it plays together with the pictures.
+  fn start_timing(&mut self, timestamp: i64, delay: Option<i64>) {
+    let pre_skip = self.pre_skip();
+    // Timestamps before zero are those of a file already
+    self.delay = delay.unwrap_or(if timestamp < 0 { 0 } else { pre_skip });
+    self.priming = match (pre_skip, self.delay) {
+      (0, 0) => timestamp.min(0).saturating_neg(),
+      (0, delay) => delay,
+      _ => pre_skip,
+    };
+  }
+
+  /// Microseconds that the description of an Opus track says to skip at the start.
+  fn pre_skip(&self) -> i64 {
+    let extradata = self.track.extradata.as_deref().unwrap_or_default();
+    let is_opus = self.track.codec_id == AVCodecID::Opus;
+    is_opus
+      .then(|| OpusHead::parse(extradata))
+      .flatten()
+      .map_or(0, |head| i64::from(head.pre_skip) * 1_000_000 / 48_000)
+  }
+
+  /// The timestamp to expect of a first chunk whose sound starts at zero.
+  fn expected_start(&self) -> i64 {
+    // The usual delay of the encoders for a codec
+    let samples = match self.track.codec_id {
+      AVCodecID::Aac => 1024,
+      AVCodecID::Mp3 => 1105,
+      _ => 0,
+    };
+    -(samples * 1_000_000 / i64::from(self.sample_rate)).max(self.priming)
+  }
+
   fn extradata(
     &self,
     description: Option<&[u8]>,
     first_chunk: Option<&[u8]>,
+    delay: Option<i64>,
   ) -> std::result::Result<Option<Vec<u8>>, String> {
+    let pre_skip = delay.unwrap_or(0) * 48_000 / 1_000_000;
     let parameters = AudioTrackParameters {
       codec_id: self.track.codec_id,
       codec: &self.codec,
       sample_rate: self.sample_rate,
       channels: self.channels,
+      pre_skip: u16::try_from(pre_skip).unwrap_or(0),
     };
     audio_extradata(&parameters, description, first_chunk)
   }
@@ -678,6 +803,7 @@ impl AudioTrack {
     target: Target,
     muxer: &mut MuxerContext,
     packet: &mut Packet,
+    delay: Option<i64>,
     config: Option<&AudioDecoderConfigJs>,
   ) -> Result<()> {
     let given = self
@@ -686,11 +812,13 @@ impl AudioTrack {
     if !self.track.has_chunks {
       let description = self.track.first_description(given.as_deref());
       let extradata = self
-        .extradata(description, Some(packet.as_slice()))
+        .extradata(description, Some(packet.as_slice()), delay)
         .map_err(failed)?;
       self.track.adopt(target, muxer, packet, extradata)?;
     } else if given.is_some() && given != self.track.announced {
-      let extradata = self.extradata(given.as_deref(), None).map_err(failed)?;
+      let extradata = self
+        .extradata(given.as_deref(), None, delay)
+        .map_err(failed)?;
       self.track.adopt(target, muxer, packet, extradata)?;
     }
     self.track.announced = given.or(self.track.announced.take());
@@ -706,6 +834,7 @@ impl AudioTrack {
   }
 
   fn stream_config(&self) -> AudioStreamConfig {
+    let sample_time = AVRational::new(1, self.sample_rate as i32);
     AudioStreamConfig {
       codec_id: self.track.codec_id,
       sample_rate: self.sample_rate,
@@ -713,6 +842,12 @@ impl AudioTrack {
       sample_format: sample_format(self.track.codec_id),
       frame_size: audio_frame_size(self.track.codec_id),
       extradata: self.track.first_extradata.clone(),
+      // More than FFmpeg can note is no delay of an encoder
+      priming: u32::try_from(from_microseconds(self.priming, sample_time))
+        .ok()
+        .filter(|&samples| samples <= i32::MAX as u32)
+        .unwrap_or(0),
+      bits_per_sample: bits_per_sample(self.track.codec_id, self.track.first_extradata.as_deref()),
     }
   }
 }
@@ -731,6 +866,19 @@ fn block_additional(alpha: &[u8]) -> Cow<'_, [u8]> {
 
 fn codec_error(error: CodecError) -> Error {
   failed(error.to_string())
+}
+
+/// Why the chunk of a track with this timestamp cannot be written.
+fn time_error(kind: TrackKind, timestamp: i64, error: TimeError) -> Error {
+  let kind = kind.name();
+  failed(match error {
+    TimeError::GoesBack => format!(
+      "The {kind} chunk with timestamp {timestamp} is shown before others that were written already. Chunks have to come in decode order, and their description has to say how far pictures are reordered"
+    ),
+    TimeError::Gap => format!(
+      "The {kind} chunk with timestamp {timestamp} comes too long after the last one for the time scale of the MP4 track. It is coarser when the track config has a framerate"
+    ),
+  })
 }
 
 // ============================================================================
@@ -752,6 +900,8 @@ pub struct MuxerInner {
   /// the description, and shows how the track starts.
   waiting: Vec<(TrackKind, Packet)>,
   header_written: bool,
+  /// The track that got the last packets, and the time of the first of them
+  alone: Option<(TrackKind, i64)>,
   /// Why the output is beyond repair
   broken: Option<String>,
 }
@@ -792,6 +942,7 @@ impl MuxerInner {
       audio: None,
       waiting: Vec::new(),
       header_written: false,
+      alone: None,
       broken: None,
     })
   }
@@ -847,7 +998,7 @@ impl MuxerInner {
       hvc1,
       color: StreamColor::default(),
       first_duration: None,
-      order: DecodeOrder::new(VideoTrack::reorders(codec_id)),
+      order: DecodeOrder::default(),
     });
     Ok(())
   }
@@ -876,6 +1027,8 @@ impl MuxerInner {
       codec: config.codec,
       sample_rate: config.sample_rate,
       channels: config.number_of_channels,
+      delay: 0,
+      priming: 0,
     });
     Ok(())
   }
@@ -907,6 +1060,7 @@ impl MuxerInner {
     // Chunks from an encoder or a demuxer know when they are decoded. The time
     // is relative to the encoder's own presentation time.
     let dts = match (chunk.dts()?, chunk.original_pts()?) {
+      _ if !VideoTrack::reorders(video.track.codec_id) => AV_NOPTS_VALUE,
       (Some(dts), Some(pts)) => dts.saturating_add(timestamp.saturating_sub(pts)),
       (Some(dts), None) => dts,
       (None, _) => AV_NOPTS_VALUE,
@@ -935,21 +1089,13 @@ impl MuxerInner {
     }
     packet.set_pts(timestamp);
     packet.set_dts(dts);
-    packet.set_duration(duration.unwrap_or_else(|| video.default_duration(self.target)));
+    packet.set_duration(duration.unwrap_or_else(|| video.duration_of_framerate()));
     if chunk.chunk_type()? == EncodedVideoChunkType::Key {
       packet.set_flags(packet.flags() | pkt_flag::KEY);
     }
     if !video.track.has_chunks {
       video.track.has_chunks = true;
       video.first_duration = duration;
-      if let Some(depth) = video
-        .track
-        .extradata
-        .as_deref()
-        .and_then(|sets| reorder_depth(video.track.codec_id, sets))
-      {
-        video.order.declare_depth(depth);
-      }
       video.alpha |= packet.get_matroska_blockadditional().is_some();
     }
     self.state = MuxerState::Muxing;
@@ -971,14 +1117,20 @@ impl MuxerInner {
 
     let timestamp = chunk.timestamp()?;
     let duration = chunk.duration()?;
+    let delay = chunk.delay()?;
     let mut packet = chunk.get_packet_for_muxing()?;
     audio.accept(
       self.target,
       &mut self.muxer,
       &mut packet,
+      delay,
       metadata.and_then(|m| m.decoder_config.as_ref()),
     )?;
-    audio.track.has_chunks = true;
+    if !audio.track.has_chunks {
+      audio.track.has_chunks = true;
+      audio.start_timing(timestamp, delay);
+    }
+    let timestamp = timestamp.saturating_sub(delay.unwrap_or(audio.delay));
     packet.set_pts(timestamp);
     packet.set_dts(timestamp);
     packet.set_duration(duration.unwrap_or(0));
@@ -1003,27 +1155,33 @@ impl MuxerInner {
     if self.header_written {
       return self.write_now(kind, packet);
     }
-    let timestamp = packet.pts();
+    // One track may go far ahead, and the other never come
+    let newest = packet.pts();
+    let oldest = self.waiting.first().map_or(newest, |(_, p)| p.pts());
+    let waits_long = newest.saturating_sub(oldest) > MAX_WAIT;
+    // But a header that lacks a description is of no use
+    let undescribed = self
+      .undescribed()
+      .filter(|_| waits_long && !self.target.has_late_header());
+    if let (Some(missing), true) = (undescribed, self.is_streaming()) {
+      return Err(failed(format!(
+        "The file header cannot be written, and more than {} s of media wait for it: the {} track has neither a chunk nor a description",
+        MAX_WAIT / 1_000_000,
+        missing.name()
+      )));
+    }
     self.waiting.push((kind, packet));
-    if self.can_write_header(timestamp) {
+    if self.has_first_chunks() || (waits_long && undescribed.is_none()) {
       self.start()?;
     }
     Ok(())
   }
 
-  /// Whether to write the header, now that a packet with timestamp `newest` waits.
-  fn can_write_header(&self, newest: i64) -> bool {
+  /// Whether a packet of every track waits.
+  fn has_first_chunks(&self) -> bool {
     let has_video = |video: &VideoTrack| video.track.has_chunks && !video.order.is_holding();
-    if self.video.as_ref().is_none_or(has_video)
+    self.video.as_ref().is_none_or(has_video)
       && self.audio.as_ref().is_none_or(|a| a.track.has_chunks)
-    {
-      return true;
-    }
-    // One track went far ahead, and the other may never come. But a header
-    // that lacks a description is of no use.
-    let oldest = self.waiting.first().map_or(newest, |(_, p)| p.pts());
-    newest.saturating_sub(oldest) > MAX_WAIT
-      && (self.target.has_late_header() || self.undescribed().is_none())
   }
 
   /// The track that keeps the header from being written, if any.
@@ -1051,12 +1209,10 @@ impl MuxerInner {
   fn write_header(&mut self) -> std::result::Result<(), CodecError> {
     let layout = match self.target.format {
       ContainerFormat::Mp4 if self.target.fragmented => Layout::FragmentedMp4 {
-        edit_list: self
-          .waiting
-          .iter()
-          .any(|(_, p)| p.pts() < 0 || p.dts() != p.pts())
-          || self.video.as_ref().is_some_and(|v| v.order.is_holding()),
-        has_video: self.video.is_some(),
+        // Without a stream nobody reads a fragment before the end
+        timed: self.is_streaming() || self.video.is_none(),
+        // A stream has no end to look for the index at, which would grow in memory
+        skip_index: self.is_streaming(),
       },
       ContainerFormat::Mp4 => Layout::Mp4 {
         fast_start: self.options.fast_start,
@@ -1066,6 +1222,13 @@ impl MuxerInner {
       },
     };
 
+    // When the first packet of a track is decoded, or will be
+    let first = |kind: TrackKind| {
+      let packets = self.waiting.iter().filter(|(track, _)| *track == kind);
+      packets.map(|(_, packet)| packet.dts()).min()
+    };
+    let (first_video, first_audio) = (first(TrackKind::Video), first(TrackKind::Audio));
+    let mut starts = Vec::new();
     let video = match self.video.as_mut() {
       Some(video) => {
         if !video.track.has_chunks
@@ -1075,7 +1238,9 @@ impl MuxerInner {
             .map_err(CodecError::InvalidConfig)?;
           video.track.start_with(extradata);
         }
-        Some(self.muxer.add_video_stream(&video.stream_config())?)
+        let start = first_video.unwrap_or_else(|| video.expected_start()).min(0);
+        starts.push(start);
+        Some((self.muxer.add_video_stream(&video.stream_config())?, start))
       }
       None => None,
     };
@@ -1085,31 +1250,36 @@ impl MuxerInner {
           && let Some(description) = &audio.track.description
         {
           let extradata = audio
-            .extradata(Some(description), None)
+            .extradata(Some(description), None, None)
             .map_err(CodecError::InvalidConfig)?;
           audio.track.start_with(extradata);
+          audio.priming = audio.pre_skip();
         }
-        Some(self.muxer.add_audio_stream(&audio.stream_config())?)
+        let start = first_audio.unwrap_or_else(|| audio.expected_start()).min(0);
+        starts.push(start);
+        Some((self.muxer.add_audio_stream(&audio.stream_config())?, start))
       }
       None => None,
     };
-    self.muxer.write_header(layout)?;
+    self.muxer.write_header(layout, &starts)?;
     self.header_written = true;
 
-    let output = |stream_index| {
-      Some(TrackOutput {
+    let output = |(stream_index, start), offset| {
+      // The container chose the time base
+      let time_base = self.muxer.time_base(stream_index)?;
+      Some(TrackOutput::new(
+        self.target,
         stream_index,
-        // The container chose it
-        time_base: self.muxer.time_base(stream_index)?,
-        timeline: Timeline::new(self.target.format.allows_equal_timestamps()),
-      })
+        time_base,
+        start,
+        offset,
+      ))
     };
-    let (video_output, audio_output) = (video.and_then(output), audio.and_then(output));
-    if let Some(video) = self.video.as_mut() {
-      video.track.output = video_output;
+    if let (Some(track), Some(stream)) = (self.video.as_mut(), video) {
+      track.track.output = output(stream, 0);
     }
-    if let Some(audio) = self.audio.as_mut() {
-      audio.track.output = audio_output;
+    if let (Some(track), Some(stream)) = (self.audio.as_mut(), audio) {
+      track.track.output = output(stream, track.priming);
     }
     Ok(())
   }
@@ -1123,14 +1293,24 @@ impl MuxerInner {
       TrackKind::Video => self.video.as_mut().map(|video| &mut video.track),
       TrackKind::Audio => self.audio.as_mut().map(|audio| &mut audio.track),
     };
+    let (timestamp, time) = (packet.pts(), packet.dts());
     track
       .and_then(|track| track.output.as_mut())
       .ok_or_else(|| failed("The track is not in the file"))?
-      .fit(&mut packet);
-    self
-      .muxer
-      .write_packet(&mut packet)
-      .map_err(|e| failed(format!("Failed to write packet: {e}")))
+      .fit(&mut packet)
+      .map_err(|error| time_error(kind, timestamp, error))?;
+    let write_error = |e| failed(format!("Failed to write packet: {e}"));
+    self.muxer.write_packet(&mut packet).map_err(write_error)?;
+    // FFmpeg keeps the packets of one track until the other one has some too. It has a limit, but
+    // not when the other one is VP8 or VP9.
+    let since = match self.alone {
+      Some((track, since)) if track == kind => since,
+      _ => self.alone.insert((kind, time)).1,
+    };
+    if time.saturating_sub(since) > MAX_WAIT {
+      self.muxer.write_queued().map_err(write_error)?;
+    }
+    Ok(())
   }
 
   /// Remember that the output is beyond repair, and end a stream of it.
@@ -1171,11 +1351,10 @@ impl MuxerInner {
       return Ok(());
     }
     self.check_accepts_chunks()?;
+    let written = self.write_held();
     if !self.header_written {
-      // Chunks held back to find out how pictures are reordered stay: their
-      // timestamps would be a guess
       if self.waiting.is_empty() {
-        return Ok(());
+        return written;
       }
       if let Some(kind) = self
         .undescribed()
@@ -1188,10 +1367,24 @@ impl MuxerInner {
       }
       self.start()?;
     }
-    self
+    let audio = self.audio.as_ref().and_then(|a| a.track.output.as_ref());
+    let last_audio = audio.and_then(|a| Some((a.stream_index, a.timeline.last()?)));
+    let flushed = self
       .muxer
-      .flush()
-      .map_err(|e| failed(format!("Failed to flush: {e}")))
+      .flush(last_audio)
+      .map_err(|e| failed(format!("Failed to flush: {e}")));
+    written.and(flushed)
+  }
+
+  /// Write the video packets that were held back to see how pictures are reordered.
+  fn write_held(&mut self) -> Result<()> {
+    let held = self.video.as_mut().map(|video| video.order.drain());
+    self.write_all(
+      held
+        .into_iter()
+        .flatten()
+        .map(|packet| (TrackKind::Video, packet)),
+    )
   }
 
   /// Finalize the muxer and return the buffer data
@@ -1209,10 +1402,7 @@ impl MuxerInner {
       return Err(failed("No tracks added to muxer"));
     }
 
-    if let Some(video) = self.video.as_mut() {
-      let held = video.order.drain();
-      self.write_all(held.into_iter().map(|packet| (TrackKind::Video, packet)))?;
-    }
+    self.write_held()?;
     if !self.header_written {
       // An MP4 file leaves out empty tracks by itself
       if !self.target.has_late_header() {
@@ -1344,11 +1534,12 @@ macro_rules! muxer_members {
         })
       }
 
-      /// Flush any buffered data
+      /// Write everything that was added so far
       ///
-      /// Only needed in streaming mode, to read what was added so far. The file
-      /// header is written by then, so a track without a chunk has to have its
-      /// description in the track config.
+      /// Only needed in streaming mode, to read it at once: this ends the
+      /// fragment (MP4) or cluster (WebM and Matroska), which otherwise takes
+      /// about a second of media. The file header is written by then, so a
+      /// track without a chunk has to have its description in the track config.
       #[napi]
       pub fn flush(&self) -> Result<()> {
         with_muxer(&self.inner, MuxerInner::flush)
@@ -1468,6 +1659,72 @@ mod tests {
     }
     for codec in ["pcm-s8", "", "aacx"] {
       assert!(audio_codec_id(Mkv, codec).is_err(), "{codec}");
+    }
+  }
+
+  #[test]
+  fn frames_start_on_whole_ticks_of_the_video_time_base() {
+    for (given, num, den) in [
+      (25.0, 25, 1),
+      (29.97, 30_000, 1001),
+      (30_000.0 / 1001.0, 30_000, 1001),
+      (23.976, 24_000, 1001),
+      (59.94, 60_000, 1001),
+      (12.5, 12_500, 1000),
+      (1.0, 1, 1),
+    ] {
+      let rate = rational_framerate(given);
+      assert_eq!((rate.num, rate.den), (num, den), "{given}");
+      let time_base = video_time_base(rate);
+      let ticks = i64::from(time_base.den) * i64::from(rate.den);
+      assert_eq!(ticks % i64::from(rate.num), 0, "{given}");
+      // 5 microseconds at most, and 90 minutes fit in 31 bits
+      assert!((200_001..=400_000).contains(&time_base.den), "{given}");
+    }
+  }
+
+  #[test]
+  fn an_encoder_delay_moves_the_sound_to_its_time() {
+    let mut opus_head = b"OpusHead\x01\x02".to_vec();
+    opus_head.extend([0x38, 0x01, 0x80, 0xBB, 0, 0, 0, 0, 0]);
+    let track = |codec_id, extradata: Option<&[u8]>| {
+      let mut track = Track::new(codec_id, None);
+      track.extradata = extradata.map(<[u8]>::to_vec);
+      AudioTrack {
+        track,
+        codec: String::new(),
+        sample_rate: 48_000,
+        channels: 2,
+        delay: 0,
+        priming: 0,
+      }
+    };
+    for (codec_id, extradata, timestamp, delay, expected) in [
+      // From our encoders
+      (AVCodecID::Aac, None, 0, Some(21_333), (21_333, 21_333)),
+      (
+        AVCodecID::Opus,
+        Some(&opus_head),
+        0,
+        Some(6500),
+        (6500, 6500),
+      ),
+      (AVCodecID::Flac, None, 0, Some(0), (0, 0)),
+      // From other encoders, where only Opus tells
+      (AVCodecID::Aac, None, 0, None, (0, 0)),
+      (AVCodecID::Opus, Some(&opus_head), 0, None, (6500, 6500)),
+      // From files
+      (AVCodecID::Aac, None, -21_333, Some(0), (0, 21_333)),
+      (AVCodecID::Opus, Some(&opus_head), -6500, Some(0), (0, 6500)),
+      (AVCodecID::Opus, Some(&opus_head), -6500, None, (0, 6500)),
+    ] {
+      let mut track = track(codec_id, extradata.map(|head| &head[..]));
+      track.start_timing(timestamp, delay);
+      assert_eq!(
+        (track.delay, track.priming),
+        expected,
+        "{codec_id:?} {timestamp} {delay:?}"
+      );
     }
   }
 }

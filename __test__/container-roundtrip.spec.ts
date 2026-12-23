@@ -35,6 +35,11 @@ const VIDEO_CODECS = {
   av1: 'av01.0.04M.08',
 }
 const AUDIO_CODECS = { aac: 'mp4a.40.2', opus: 'opus', mp3: 'mp3', flac: 'flac', vorbis: 'vorbis' }
+/**
+ * Samples at the start that come from the encoder. Its chunks have the timestamp of the input, but
+ * their sound comes that much later. A file has the time of the sound.
+ */
+const ENCODER_DELAY = { aac: 1024, opus: 312, mp3: 1105, flac: 0, vorbis: 0 }
 type VideoCodec = keyof typeof VIDEO_CODECS
 type AudioCodec = keyof typeof AUDIO_CODECS
 
@@ -48,8 +53,8 @@ const CONTAINERS = [
     audio: ['aac', 'opus', 'mp3', 'flac'],
     layouts: { default: {}, 'fast start': { fastStart: true }, fragmented: { fragmented: true } },
     streamed: { fragmented: true, streaming },
-    // Half a tick of the video time base, 1/12800 s
-    tolerance: 40,
+    // Half a sample of audio at 48 kHz. Video timestamps are exact.
+    tolerance: 11,
   },
   {
     name: 'WebM',
@@ -176,13 +181,14 @@ for (const { name, Muxer, Demuxer, video, audio, layouts, streamed, tolerance } 
 
         // An encoder may end with a chunk that only says how long the stream is
         const chunks = encoded.map(({ chunk }) => chunk).filter((chunk) => chunk.byteLength > 0)
+        const delay = (ENCODER_DELAY[codec] * 1_000_000) / sampleRate!
         t.deepEqual(
           file.audio.map((chunk) => storedData(chunk, codec)),
           chunks.map((chunk) => storedData(chunk, codec)),
         )
         t.true(
           drift(
-            chunks.map((chunk) => chunk.timestamp),
+            chunks.map((chunk) => chunk.timestamp - delay),
             file.audio.map((chunk) => chunk.timestamp),
           ) <= tolerance,
         )

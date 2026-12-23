@@ -118,6 +118,8 @@ pub(crate) struct EncodedAudioChunkInner {
   chunk_type: EncodedAudioChunkType,
   timestamp_us: i64,
   duration_us: Option<i64>,
+  /// See `EncodedAudio::delay`. `None` when it is not known.
+  delay_us: Option<i64>,
 }
 
 // SAFETY: EncodedAudioChunkInner can be safely sent and shared between threads.
@@ -156,6 +158,8 @@ impl EncodedAudioChunk {
   #[napi(constructor)]
   pub fn new(init: EncodedAudioChunkInit) -> Result<Self> {
     let inner = EncodedAudioChunkInner {
+      // Only a demuxer makes a chunk of a packet, and containers take the delay off
+      delay_us: matches!(init.data, Either::B(_)).then_some(0),
       data: init.data,
       chunk_type: init.chunk_type,
       timestamp_us: init.timestamp,
@@ -177,6 +181,7 @@ impl EncodedAudioChunk {
       chunk_type: EncodedAudioChunkType::Key,
       timestamp_us: encoded.timestamp,
       duration_us: Some(encoded.duration),
+      delay_us: Some(encoded.delay),
     };
     Self {
       inner: Arc::new(RwLock::new(Some(inner))),
@@ -243,6 +248,12 @@ impl EncodedAudioChunk {
   /// Get timestamp for decoder
   pub fn get_timestamp(&self) -> Result<i64> {
     self.with_inner(|inner| Ok(inner.timestamp_us))
+  }
+
+  /// Microseconds by which the sound in this chunk comes later than its timestamp, because of the
+  /// encoder's delay. `None` when nobody said.
+  pub(crate) fn delay(&self) -> Result<Option<i64>> {
+    self.with_inner(|inner| Ok(inner.delay_us))
   }
 
   /// Check if this is a key frame
