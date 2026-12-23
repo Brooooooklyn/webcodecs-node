@@ -30,6 +30,15 @@ pub enum RateControl {
   Quantizer,
 }
 
+impl RateControl {
+  pub fn bit_rate(self) -> Option<u32> {
+    match self {
+      Self::Constant(rate) | Self::Variable(rate) => Some(rate),
+      Self::Quantizer => None,
+    }
+  }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ContentHint {
   #[default]
@@ -72,7 +81,7 @@ pub enum LevelVariant {
   HevcHighTier,
 }
 
-const DEFAULT_FRAME_RATE: AVRational = AVRational::new(30, 1);
+pub const DEFAULT_FRAME_RATE: AVRational = AVRational::new(30, 1);
 
 /// Rate control buffers hold two seconds, so a longer frame has no larger budget, and libvpx
 /// refuses frames of an hour.

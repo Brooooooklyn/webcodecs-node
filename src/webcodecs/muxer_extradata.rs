@@ -5,7 +5,7 @@
 //! not there: then the first key chunk, or the config itself, has what a
 //! decoder needs.
 
-use crate::codec::audio::OpusHead;
+use crate::codec::audio::{OpusHead, aac};
 use crate::ffi::AVCodecID;
 use crate::webcodecs::bitstream;
 use crate::webcodecs::bitstream::av1::{av1c_obus, is_av1c, sequence_header};
@@ -14,12 +14,6 @@ use crate::webcodecs::bitstream::h264::{self, Avcc};
 use crate::webcodecs::bitstream::hevc::{self, Hvcc};
 use crate::webcodecs::bitstream::nal::{annexb_nals, has_start_code, to_annexb};
 use crate::webcodecs::container_codec::FLAC_STREAMINFO_LEN;
-
-/// Sampling rates in the order that an AAC AudioSpecificConfig numbers them
-const AAC_SAMPLE_RATES: [u32; 13] = [
-  96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025, 8_000,
-  7_350,
-];
 
 /// The extradata of a video track, or `None` when the codec has none.
 ///
@@ -249,19 +243,9 @@ fn aac_config(track: &AudioTrackParameters) -> Option<[u8; 2]> {
     // SBR and the later object types need more than two bytes
     Some(_) => return None,
   };
-  let rate_index = AAC_SAMPLE_RATES
-    .iter()
-    .position(|&rate| rate == track.sample_rate)?;
-  let channels = match track.channels {
-    8 => 7,
-    channels @ 1..=6 => channels as u8,
-    _ => return None,
-  };
-  Some(audio_specific_config(
-    object_type,
-    rate_index as u8,
-    channels,
-  ))
+  let rate_index = aac::sample_rate_index(track.sample_rate)?;
+  let channels = aac::channel_configuration(track.channels)?;
+  Some(audio_specific_config(object_type, rate_index, channels))
 }
 
 fn audio_specific_config(object_type: u8, rate_index: u8, channels: u8) -> [u8; 2] {

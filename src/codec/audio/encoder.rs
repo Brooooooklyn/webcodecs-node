@@ -351,7 +351,7 @@ impl AudioEncoderSettings {
 
 /// The start of a FLAC file: the magic and the only metadata block, STREAMINFO,
 /// which is all FFmpeg gives
-fn flac_stream_header(stream_info: &[u8]) -> Vec<u8> {
+pub fn flac_stream_header(stream_info: &[u8]) -> Vec<u8> {
   const LAST_BLOCK: u8 = 0x80;
   let mut header = b"fLaC".to_vec();
   header.extend_from_slice(&[LAST_BLOCK, 0, 0, stream_info.len() as u8]);

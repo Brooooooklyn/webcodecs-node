@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 
 use crate::ffi::{AV_NOPTS_VALUE, AVRational};
 
-use super::settings::LONGEST_FRAME_SECONDS;
+use super::settings::{DEFAULT_FRAME_RATE, LONGEST_FRAME_SECONDS};
 
 /// Timestamps closer together than this repeat, or do not count in microseconds.
 const SHORTEST_FRAME: i64 = 1_000;
@@ -155,7 +155,7 @@ impl Timeline {
       (Some(rate), None) => rate,
       (Some(rate), Some(seen)) if is_close(frame_time(rate), seen) => rate,
       (_, Some(seen)) => AVRational::new(1_000_000, seen as i32),
-      (None, None) => AVRational::new(30, 1),
+      (None, None) => DEFAULT_FRAME_RATE,
     }
   }
 

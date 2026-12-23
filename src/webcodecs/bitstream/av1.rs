@@ -411,9 +411,8 @@ pub fn starts_sequence(data: &[u8]) -> bool {
   let Some(&frame) = frame.as_ref().and_then(|frame| frame.payload.first()) else {
     return false;
   };
-  // reduced_still_picture_header: always a shown key frame. Else show_existing_frame (0),
-  // frame_type (KEY_FRAME) and show_frame (1).
-  header & 0x08 != 0 || frame >> 4 == 0b0001
+  // show_existing_frame (0), frame_type (KEY_FRAME) and show_frame (1)
+  is_reduced_still_picture(header) || frame >> 4 == 0b0001
 }
 
 #[cfg(test)]

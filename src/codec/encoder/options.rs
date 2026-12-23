@@ -115,12 +115,8 @@ pub fn rate_options(settings: &VideoEncoderSettings) -> Vec<EncoderOption> {
 
 /// The bit rate to tell an encoder. `None` in quantizer mode.
 pub fn target_rate(settings: &VideoEncoderSettings) -> Option<u32> {
-  match settings.rate_control {
-    RateControl::Constant(rate) | RateControl::Variable(rate) => {
-      Some(bitrate_in_range(rate, settings))
-    }
-    RateControl::Quantizer => None,
-  }
+  let rate = settings.rate_control.bit_rate()?;
+  Some(bitrate_in_range(rate, settings))
 }
 
 /// The buffer holds one second (two at a variable rate, whose peak is twice the target) and
@@ -556,10 +552,7 @@ const AV1_LEVELS: [Av1Level; 12] = [
 /// The lowest level the stream fits, or none.
 fn av1_level(settings: &VideoEncoderSettings) -> Option<u8> {
   let [width, height] = [settings.width, settings.height].map(f64::from);
-  let bit_rate = match settings.rate_control {
-    RateControl::Constant(rate) | RateControl::Variable(rate) => f64::from(rate),
-    RateControl::Quantizer => 0.0,
-  };
+  let bit_rate = settings.rate_control.bit_rate().map_or(0.0, f64::from);
   let samples = width * height;
   let rate = samples * settings.encoder_frame_rate().as_f64();
   let needs = [samples, width, height, rate, bit_rate];

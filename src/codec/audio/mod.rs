@@ -5,7 +5,7 @@
 //! encoder delay and timestamps. The WebCodecs classes only configure sessions,
 //! feed them and deliver what they return.
 
-mod aac;
+pub mod aac;
 mod decoder;
 mod encoder;
 mod mp3;
@@ -16,7 +16,7 @@ mod refusal;
 pub use decoder::{AudioDecoderSession, AudioDecoderSettings, DecodedAudio};
 pub use encoder::{
   AacFormat, AudioEncoderCodec, AudioEncoderSession, AudioEncoderSettings, EncodedAudio,
-  OpusApplication, OpusEncoderSettings, OpusSignal, PcmFormat,
+  OpusApplication, OpusEncoderSettings, OpusSignal, PcmFormat, flac_stream_header,
 };
 pub use opus::OpusHead;
 pub use refusal::{explain_decoder, explain_encoder};
