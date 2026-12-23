@@ -121,14 +121,38 @@ for (const [name, options] of [
       ],
     },
   ],
+  [
+    'planes that overlap',
+    {
+      layout: [
+        { offset: 0, stride: 4 },
+        { offset: 8, stride: 2 },
+        { offset: 8, stride: 2 },
+      ],
+    },
+  ],
+  [
+    'interleaved planes',
+    {
+      layout: [
+        { offset: 0, stride: 4 },
+        { offset: 8, stride: 4 },
+        { offset: 10, stride: 4 },
+      ],
+    },
+  ],
   ['Test empty rect.', { rect: { x: 0, y: 0, width: 4, height: 0 } }],
   ['Test invalid rect.', { rect: { x: 0, y: 0, width: 4, height: 4 } }],
 ] as const) {
   test(`WPT copyTo: ${name}`, async (t) => {
     const frame = makeI420_4x2()
     throwsTypeError(t, 'allocationSize', () => allocationSize(frame, options))
-    await rejectsTypeError(t, 'copyTo', frame, new Uint8Array(12), options)
+    await rejectsTypeError(t, 'copyTo', frame, new Uint8Array(24), options)
     frame.close()
+    if ('layout' in options) {
+      const init = { format: 'I420', codedWidth: 4, codedHeight: 2, timestamp: 0, ...options } as const
+      throwsTypeError(t, 'constructor', () => new VideoFrame(new Uint8Array(24), init))
+    }
   })
 }
 

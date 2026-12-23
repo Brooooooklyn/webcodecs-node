@@ -3425,36 +3425,6 @@ impl VideoFrame {
     frame_height.div_ceil(sample_height)
   }
 
-  /// Validate custom layout for copyTo
-  fn validate_copy_layout(
-    layout: &[PlaneLayout],
-    format: VideoPixelFormat,
-    width: u32,
-  ) -> Result<()> {
-    let num_planes = Self::get_number_of_planes(format);
-
-    if layout.len() != num_planes as usize {
-      return Err(type_error(&format!(
-        "layout must have {} entries for format {:?}, got {}",
-        num_planes,
-        format,
-        layout.len()
-      )));
-    }
-
-    for (i, plane) in layout.iter().enumerate() {
-      let min_stride = Self::get_min_plane_stride(format, width, i as u32);
-      if plane.stride < min_stride {
-        return Err(type_error(&format!(
-          "stride {} for plane {} is less than minimum required stride {}",
-          plane.stride, i, min_stride
-        )));
-      }
-    }
-
-    Ok(())
-  }
-
   /// Copy cropped region from frame to buffer (row-by-row per plane)
   fn copy_cropped_data(
     frame: &Frame,
@@ -3546,31 +3516,48 @@ impl VideoFrame {
   }
 
   /// The planes of a `width` x `height` buffer and its size in bytes: `custom` once it is
-  /// checked, or tightly packed planes.
+  /// checked, or tightly packed planes. WebCodecs' "Compute Layout and Allocation Size".
   fn resolve_layout(
     format: VideoPixelFormat,
     width: u32,
     height: u32,
     custom: Option<Vec<PlaneLayout>>,
   ) -> Result<(Vec<PlaneLayout>, usize)> {
-    let layout = match custom {
-      Some(layout) => {
-        Self::validate_copy_layout(&layout, format, width)?;
-        layout
+    let packed = Self::get_plane_layouts(format, width, height);
+    let layout = custom.unwrap_or_else(|| packed.clone());
+    if layout.len() != packed.len() {
+      return Err(type_error(&format!(
+        "layout must have {} entries for format {format:?}, got {}",
+        packed.len(),
+        layout.len()
+      )));
+    }
+
+    let mut planes: Vec<Range<u32>> = Vec::with_capacity(layout.len());
+    for (index, (plane, packed)) in layout.iter().zip(&packed).enumerate() {
+      if plane.stride < packed.stride {
+        return Err(type_error(&format!(
+          "stride {} for plane {index} is less than minimum required stride {}",
+          plane.stride, packed.stride
+        )));
       }
-      None => Self::get_plane_layouts(format, width, height),
-    };
-    let size = (0u32..)
-      .zip(&layout)
-      .map(|(plane, PlaneLayout { offset, stride })| {
-        let rows = Self::get_plane_height(format, height, plane);
-        u64::from(*offset) + u64::from(*stride) * u64::from(rows)
-      })
-      .max()
-      .unwrap_or(0);
-    // Chrome sizes the buffer in 32 bits too.
-    let size = u32::try_from(size)
-      .map_err(|_| type_error("layout is too large: the planes end past 2^32 - 1 bytes"))?;
+      // Chrome sizes the buffer in 32 bits too.
+      let end = plane
+        .stride
+        .checked_mul(Self::get_plane_height(format, height, index as u32))
+        .and_then(|size| size.checked_add(plane.offset))
+        .ok_or_else(|| type_error("layout is too large: the planes end past 2^32 - 1 bytes"))?;
+      if let Some(other) = planes
+        .iter()
+        .position(|other| plane.offset < other.end && other.start < end)
+      {
+        return Err(type_error(&format!(
+          "layout planes {other} and {index} overlap"
+        )));
+      }
+      planes.push(plane.offset..end);
+    }
+    let size = planes.iter().map(|plane| plane.end).max().unwrap_or(0);
     Ok((layout, size as usize))
   }
 
@@ -3986,6 +3973,30 @@ mod tests {
     let (padded, size) = VideoFrame::resolve_layout(format, 4, 4, Some(padded)).unwrap();
     assert_eq!(size, 30);
     assert_eq!(ranges(&padded), [0..16, 20..26, 27..29]);
+  }
+
+  #[test]
+  fn planes_must_not_overlap() {
+    let layout = |planes: [(u32, u32); 3]| {
+      let layout = planes
+        .map(|(offset, stride)| PlaneLayout { offset, stride })
+        .to_vec();
+      VideoFrame::resolve_layout(VideoPixelFormat::I420, 4, 4, Some(layout))
+        .map(|(_, size)| size)
+        .map_err(|error| error.reason.to_string())
+    };
+    // Planes may come in any order and touch.
+    assert_eq!(layout([(8, 4), (4, 2), (0, 2)]), Ok(24));
+    for (planes, pair) in [
+      ([(0, 4), (16, 2), (16, 2)], "1 and 2"),
+      ([(0, 4), (15, 2), (20, 2)], "0 and 1"),
+      ([(8, 4), (0, 2), (3, 2)], "1 and 2"),
+      // Interleaved, but the row of one plane includes the other.
+      ([(0, 4), (16, 4), (18, 4)], "1 and 2"),
+    ] {
+      let error = layout(planes).unwrap_err();
+      assert_eq!(error, format!("TypeError: layout planes {pair} overlap"));
+    }
   }
 
   #[test]

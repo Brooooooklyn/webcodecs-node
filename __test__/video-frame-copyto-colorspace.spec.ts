@@ -514,12 +514,12 @@ test('copyTo RGBA saturates 10-bit luma and alpha samples above 1023', async (t)
 })
 
 /** First frame of an MP4 fixture, decoded in software. */
-async function decodeFirstFrame(file: string): Promise<VideoFrame> {
+async function decodeFirstFrame(file: string, colorSpace?: VideoColorSpaceInit): Promise<VideoFrame> {
   const errors: Error[] = []
   const chunks: EncodedVideoChunk[] = []
   const demuxer = new Mp4Demuxer({ videoOutput: (chunk) => chunks.push(chunk), error: (e) => errors.push(e) })
   await demuxer.load(join(__dirname, 'fixtures', file))
-  const config = demuxer.videoDecoderConfig!
+  const config = { ...demuxer.videoDecoderConfig!, colorSpace }
   await demuxer.demuxAsync()
   demuxer.close()
   const frames: VideoFrame[] = []
@@ -537,7 +537,8 @@ async function decodeFirstFrame(file: string): Promise<VideoFrame> {
 }
 
 test('copyTo RGBA of an interlaced H.264 frame matches libyuv I601', async (t) => {
-  const frame = await decodeFirstFrame('wpt/h264_interlaced.mp4')
+  const bt601 = { primaries: 'smpte170m', transfer: 'smpte170m', matrix: 'smpte170m', fullRange: false } as const
+  const frame = await decodeFirstFrame('wpt/h264_interlaced.mp4', bt601)
   try {
     const { codedWidth: width, codedHeight: height } = frame
     const full = { x: 0, y: 0, width, height }
