@@ -200,7 +200,12 @@ test('x264 receives the rate control, latency and profile of the config', async 
   t.is(constant.rc_lookahead, '0')
   t.is(constant.bframes, '0')
   const variable = await settings({ bitrateMode: 'variable', latencyMode: 'quality', bitrate: 500_000 })
-  t.is(variable.rc, 'abr')
+  // With a peak above its bit rate x264 could never change that again. The buffer sets how far a
+  // variable rate may vary.
+  t.is(variable.rc, 'cbr')
+  t.is(variable.vbv_maxrate, '500')
+  t.is(constant.vbv_bufsize, '500')
+  t.is(variable.vbv_bufsize, '2000')
   t.is(variable.bframes, '0')
 })
 

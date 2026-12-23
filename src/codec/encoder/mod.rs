@@ -11,6 +11,7 @@ mod picture;
 mod session;
 mod settings;
 mod timeline;
+mod x264_rate;
 
 pub use backend::{EncoderBackend, EncoderCandidate};
 pub use level::fits_size;

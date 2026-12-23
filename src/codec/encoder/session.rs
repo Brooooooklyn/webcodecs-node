@@ -7,17 +7,18 @@ use crate::codec::{
   Packet,
 };
 use crate::ffi::accessors::{
-  ffctx_set_framerate, ffctx_set_height, ffctx_set_pix_fmt, ffctx_set_qmax, ffctx_set_time_base,
-  ffctx_set_width,
+  ffctx_set_bit_rate, ffctx_set_framerate, ffctx_set_height, ffctx_set_pix_fmt, ffctx_set_qmax,
+  ffctx_set_rc_buffer_size, ffctx_set_rc_max_rate, ffctx_set_time_base, ffctx_set_width,
 };
 use crate::ffi::log::QuietLog;
 use crate::ffi::{AVHWDeviceType, AVPictureType, AVPixelFormat, AVRational};
 
-use super::backend::{EncoderBackend, EncoderCandidate, FrameQuantizer, TemporalLayers};
+use super::backend::{EncoderBackend, EncoderCandidate, FrameQuantizer};
 use super::options::{self, DEFAULT_Q_INDEX, DEFAULT_QP, EncoderOption, ROI_BASE_QP};
 use super::picture::{PictureConverter, is_rgb};
 use super::settings::{ColorTags, FrameParams, RateControl, VideoCodec, VideoEncoderSettings};
-use super::timeline::Timeline;
+use super::timeline::{Slot, Timeline, frame_time, is_close};
+use super::x264_rate::{self, FrameRate, X264Rate};
 
 /// Keeps a hardware encoder slot taken until it is dropped.
 pub type HardwarePermit = Box<dyn Send>;
@@ -149,7 +150,10 @@ impl EncoderSession {
         } else {
           self.finish(out)?;
         }
-      } else if params.key_frame && !open.encoder.can_force_key_frames() && open.has_input {
+      } else if open.has_input
+        && (params.key_frame && !open.encoder.can_force_key_frames()
+          || open.has_lost_pace(&self.timeline, &self.plan.settings))
+      {
         self.finish(out)?;
       }
     }
@@ -172,13 +176,16 @@ impl EncoderSession {
     plan: EncoderPlan,
     out: &mut Vec<EncodedPacket>,
   ) -> Result<(), SessionError> {
+    if self.plan.settings.frame_rate != plan.settings.frame_rate {
+      self.timeline.forget_pace();
+    }
     if self.plan.differs_only_in_rate(&plan)
       && let Some(open) = &mut self.open
       && open
         .encoder
         .takes_live_rate(&self.plan.settings, &plan.settings)
     {
-      open.set_rate(&plan.settings)?;
+      open.set_rate(&self.plan.settings, &plan.settings)?;
       self.plan = plan;
       return Ok(());
     }
@@ -209,7 +216,7 @@ impl EncoderSession {
     out: &mut Vec<EncodedPacket>,
   ) -> Result<(), SessionError> {
     if self.open.is_none() {
-      self.open = Some(self.open_encoder(frame.format(), params.color)?);
+      self.open = Some(self.open_encoder(frame.format(), &params)?);
     }
     let Some(open) = &mut self.open else {
       return Ok(());
@@ -232,7 +239,7 @@ impl EncoderSession {
       .map_err(|error| open.encoder.failed(error))?;
     input.set_pts(slot.position);
     input.set_duration(slot.duration);
-    open.send(input, &params, settings, &mut self.timeline, out)
+    open.send(input, &params, slot, settings, &mut self.timeline, out)
   }
 
   fn drain(&mut self, out: &mut Vec<EncodedPacket>) -> Result<(), SessionError> {
@@ -301,9 +308,18 @@ impl EncoderSession {
   fn open_encoder(
     &mut self,
     format: AVPixelFormat,
-    color: ColorTags,
+    &FrameParams {
+      color, duration, ..
+    }: &FrameParams,
   ) -> Result<OpenEncoder, SessionError> {
-    let settings = &self.plan.settings;
+    let settings = VideoEncoderSettings {
+      frame_rate: Some(
+        self
+          .timeline
+          .frame_rate(duration, self.plan.settings.frame_rate),
+      ),
+      ..self.plan.settings.clone()
+    };
     if let Some(hardware) = &self.plan.hardware {
       for (position, encoder) in hardware.encoders.iter().enumerate() {
         if position < self.hardware_out {
@@ -312,7 +328,7 @@ impl EncoderSession {
         let Some(permit) = hardware.gate.admit(encoder) else {
           continue;
         };
-        match OpenEncoder::try_open(*encoder, settings, format, color) {
+        match OpenEncoder::try_open(*encoder, &settings, format, color) {
           Ok(mut open) => {
             open.trial = Some(Trial {
               gate: hardware.gate.clone(),
@@ -334,7 +350,7 @@ impl EncoderSession {
       }
     }
     let software = self.plan.software;
-    OpenEncoder::try_open(software, settings, format, color).map_err(|error| SessionError::Open {
+    OpenEncoder::try_open(software, &settings, format, color).map_err(|error| SessionError::Open {
       encoder: software.name,
       error,
     })
@@ -362,14 +378,28 @@ impl EncoderCandidate {
       .filter(|_| self.backend != EncoderBackend::Rav1e)
   }
 
-  /// Whether the encoder can go from the rates of `old` to those of `new` between two frames.
+  /// Whether the rate control goes by the durations of the frames. The other encoders count
+  /// frames, at the rate they were opened with.
+  fn follows_time(&self) -> bool {
+    use EncoderBackend::{Aom, Vpx8, Vpx9, X264};
+    matches!(self.backend, X264 | Vpx8 | Vpx9 | Aom)
+  }
+
+  /// Whether the encoder can go from the rates of `old` to those of `new` between two frames, and
+  /// the stream follows within about a second.
   fn takes_live_rate(&self, old: &VideoEncoderSettings, new: &VideoEncoderSettings) -> bool {
-    self.capabilities.live_rate
-      && (self.capabilities.live_frame_rate
-        || old.encoder_frame_rate() == new.encoder_frame_rate())
-      // The rates inside `ts-parameters` are only read when the encoder is opened.
-      && (new.temporal_layers == 1
-        || self.capabilities.temporal_layers == TemporalLayers::Native)
+    let same_bit_rate = old.rate_control == new.rate_control;
+    match self.backend {
+      EncoderBackend::X264 => true,
+      // At a variable rate VP8 gets neither to another bit rate nor to another frame rate.
+      EncoderBackend::Vpx8 if !new.holds_rate() => false,
+      _ if self.follows_time() => same_bit_rate || self.capabilities.live_rate,
+      _ => {
+        self.capabilities.live_rate
+          && (self.capabilities.live_frame_rate
+            || old.encoder_frame_rate() == new.encoder_frame_rate())
+      }
+    }
   }
 
   /// Frames a working hardware encoder may hold back before its first packet.
@@ -403,6 +433,10 @@ struct OpenEncoder {
   /// The format of the frames the encoder, or its upload, takes.
   input_format: AVPixelFormat,
   frames: Option<HwFrameContext>,
+  /// The frame rate it was opened with.
+  frame_rate: AVRational,
+  /// Only for x264 with a bit rate.
+  x264_rate: Option<X264Rate>,
   stream: Arc<StreamInfo>,
   /// Packets since the last key frame, for encoders that do not tell the layer.
   layer_index: usize,
@@ -463,6 +497,14 @@ impl OpenEncoder {
       None
     };
     context.open()?;
+    let x264_rate = match options::target_rate(settings) {
+      Some(bit_rate) if encoder.backend == EncoderBackend::X264 => {
+        // x264 keeps the peak at the bit rate by itself.
+        unsafe { ffctx_set_rc_max_rate(context.as_mut_ptr(), x264_rate::MOST_BITS as i64) };
+        Some(X264Rate::new(rate.as_f64(), bit_rate))
+      }
+      _ => None,
+    };
     tracing::debug!(
       target: "webcodecs",
       "Opened {} for {:?} {}x{}", encoder.name, settings.codec, settings.width, settings.height
@@ -477,6 +519,8 @@ impl OpenEncoder {
       context,
       input_format,
       frames,
+      frame_rate: settings.frame_rate_or_default(),
+      x264_rate,
       layer_index: 0,
       has_input: false,
       trial: None,
@@ -484,7 +528,28 @@ impl OpenEncoder {
     })
   }
 
-  fn set_rate(&mut self, settings: &VideoEncoderSettings) -> Result<(), SessionError> {
+  /// Whether the frames come at another rate than this encoder counts with.
+  fn has_lost_pace(&self, timeline: &Timeline, settings: &VideoEncoderSettings) -> bool {
+    matches!(
+      self.encoder.backend,
+      EncoderBackend::X265 | EncoderBackend::Rav1e
+    ) && settings.rate_control != RateControl::Quantizer
+      && timeline
+        .measured_duration()
+        .is_some_and(|duration| !is_close(duration, frame_time(self.frame_rate)))
+  }
+
+  fn set_rate(
+    &mut self,
+    old: &VideoEncoderSettings,
+    settings: &VideoEncoderSettings,
+  ) -> Result<(), SessionError> {
+    // x264 gets its rates with every frame.
+    if self.encoder.backend == EncoderBackend::X264
+      || self.encoder.follows_time() && old.rate_control == settings.rate_control
+    {
+      return Ok(());
+    }
     let rate = self.encoder.frame_rate(settings);
     unsafe { ffctx_set_framerate(self.context.as_mut_ptr(), rate.num, rate.den) };
     options::apply(
@@ -506,10 +571,24 @@ impl OpenEncoder {
     &mut self,
     mut frame: Frame,
     params: &FrameParams,
+    slot: Slot,
     settings: &VideoEncoderSettings,
     timeline: &mut Timeline,
     out: &mut Vec<EncodedPacket>,
   ) -> Result<(), SessionError> {
+    if let Some(x264) = &mut self.x264_rate
+      && let Some(target) = options::target_rate(settings)
+    {
+      let FrameRate {
+        bit_rate,
+        buffer_size,
+      } = x264.next(target, options::x264_buffer(settings), slot);
+      let ctx = self.context.as_mut_ptr();
+      unsafe {
+        ffctx_set_bit_rate(ctx, bit_rate);
+        ffctx_set_rc_buffer_size(ctx, buffer_size);
+      }
+    }
     self
       .prepare(&mut frame, params, settings)
       .map_err(|error| self.encoder.failed(error))?;
@@ -1179,6 +1258,41 @@ mod tests {
     assert_eq!((count(&gate.succeeded), count(&gate.failed)), (0, 0));
   }
 
+  /// Whether the running encoder takes another bit rate, and another frame rate.
+  fn live(backend: EncoderBackend, patched: bool, settings: &VideoEncoderSettings) -> [bool; 2] {
+    let mut encoder = EncoderCandidate::software(&test_settings(VideoCodec::H264)).unwrap();
+    encoder.backend = backend;
+    encoder.capabilities.live_rate = patched;
+    let mut bitrate = settings.clone();
+    bitrate.rate_control = match settings.rate_control {
+      RateControl::Constant(_) => RateControl::Constant(100_000),
+      _ => RateControl::Variable(100_000),
+    };
+    let mut frame_rate = settings.clone();
+    frame_rate.frame_rate = Some(AVRational::new(60, 1));
+    [bitrate, frame_rate].map(|new| encoder.takes_live_rate(settings, &new))
+  }
+
+  #[test]
+  fn encoders_go_on_with_new_rates_where_they_reach_them() {
+    use EncoderBackend::{Aom, Vpx8, Vpx9, X264, X265};
+    let mut settings = test_settings(VideoCodec::Vp9);
+    for patched in [false, true] {
+      for realtime in [false, true] {
+        settings.realtime = realtime;
+        settings.rate_control = RateControl::Variable(500_000);
+        assert_eq!(live(X264, patched, &settings), [true, true]);
+        assert_eq!(live(X265, false, &settings), [false, false]);
+        assert_eq!(live(Vpx8, patched, &settings), [false, false]);
+        assert_eq!(live(Vpx9, patched, &settings), [patched, true]);
+        settings.rate_control = RateControl::Constant(500_000);
+        assert_eq!(live(Vpx8, patched, &settings), [patched, true]);
+        assert_eq!(live(Vpx9, patched, &settings), [patched, true]);
+        assert_eq!(live(Aom, patched, &settings), [patched, true]);
+      }
+    }
+  }
+
   #[test]
   fn nvenc_takes_a_bitrate_but_no_frame_rate_between_two_frames() {
     let old = test_settings(VideoCodec::H264);
@@ -1187,6 +1301,7 @@ mod tests {
     let mut frame_rate = bitrate.clone();
     frame_rate.frame_rate = Some(AVRational::new(60, 1));
     let mut encoder = EncoderCandidate::software(&old).unwrap();
+    encoder.backend = EncoderBackend::Nvenc;
     encoder.capabilities.live_frame_rate = false;
     assert!(encoder.takes_live_rate(&old, &bitrate));
     assert!(!encoder.takes_live_rate(&old, &frame_rate));
