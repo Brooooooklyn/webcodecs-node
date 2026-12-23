@@ -55,6 +55,29 @@ runTest('VideoFrame: constructor from Canvas with valid timestamp', (t) => {
   frame.close()
 })
 
+runTest("VideoFrame: alpha 'discard' makes the pixels of a Canvas opaque, and only in the frame", async (t) => {
+  // 77 pixels: more than whole vectors
+  const canvas = createCanvas(11, 7)
+  const ctx = canvas.getContext('2d')
+  ctx.fillStyle = 'rgb(10 200 30)'
+  ctx.fillRect(0, 0, 11, 3)
+  ctx.fillStyle = 'rgb(255 0 255 / 0.4)'
+  ctx.fillRect(0, 3, 11, 2)
+  const before = canvas.data()
+
+  const frame = new VideoFrame(canvas, { timestamp: 0, alpha: 'discard' })
+  t.is(frame.format, 'RGBX')
+  const pixels = Buffer.alloc(frame.allocationSize())
+  await frame.copyTo(pixels)
+  frame.close()
+
+  t.deepEqual(
+    pixels,
+    before.map((byte, i) => (i % 4 === 3 ? 255 : byte)),
+  )
+  t.deepEqual(canvas.data(), before)
+})
+
 runTest('VideoFrame: Canvas requires timestamp in init', (t) => {
   const canvas = createCanvas(100, 100)
 
