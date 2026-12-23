@@ -8,9 +8,6 @@
  */
 
 import test from 'ava'
-import { readFileSync } from 'node:fs'
-import { dirname, join } from 'node:path'
-import { fileURLToPath } from 'node:url'
 
 import { AudioData, AudioDecoder, AudioEncoder, EncodedAudioChunk, resetHardwareFallbackState } from '../../index.js'
 import type { AudioDecoderConfig } from '../../standard.js'
@@ -21,21 +18,15 @@ import {
   createErrorTrackingCodecInit,
   endAfterEventLoopTurn,
   getDefaultCodecInit,
-  isErrorOfType,
   testClosedCodec,
   testUnconfiguredCodec,
   waitFor,
 } from '../helpers/wpt-utils.js'
 
-const __filename = fileURLToPath(import.meta.url)
-const __dirname = dirname(__filename)
-
 // Reset hardware fallback state before each test
 test.beforeEach(() => {
   resetHardwareFallbackState()
 })
-
-const fixturesPath = join(__dirname, '../fixtures/wpt')
 
 // Helper to create encoded audio chunks from an encoder
 async function createEncodedChunks(
@@ -72,6 +63,7 @@ async function createEncodedChunks(
   await encoder.flush()
   encoder.close()
 
+  if (chunks.length < count) throw new Error(`encoder made ${chunks.length} chunks of ${count}`)
   return { chunks, config: decoderConfig! }
 }
 
@@ -104,11 +96,6 @@ test('AudioDecoder: construction with valid init', async (t) => {
 test('AudioDecoder: decode and flush', async (t) => {
   const { chunks, config } = await createEncodedChunks('opus', 48000, 2, 3)
 
-  if (chunks.length === 0) {
-    t.pass('No chunks produced - codec may not be supported')
-    return
-  }
-
   const { init, outputs } = createCollectingCodecInit<AudioData>()
 
   const decoder = new AudioDecoder({
@@ -127,17 +114,12 @@ test('AudioDecoder: decode and flush', async (t) => {
 
   await decoder.flush()
 
-  t.true(outputs.length > 0, 'should produce outputs')
+  t.is(outputs.length, chunks.length)
   decoder.close()
 })
 
 test('AudioDecoder: decode single chunk', async (t) => {
   const { chunks, config } = await createEncodedChunks('opus', 48000, 2, 1)
-
-  if (chunks.length === 0) {
-    t.pass('No chunks produced')
-    return
-  }
 
   const { init, outputs } = createCollectingCodecInit<AudioData>()
 
@@ -154,7 +136,7 @@ test('AudioDecoder: decode single chunk', async (t) => {
 
   await decoder.flush()
 
-  t.true(outputs.length >= 1, 'output count')
+  t.is(outputs.length, 1, 'output count')
 
   decoder.close()
 })
@@ -165,11 +147,6 @@ test('AudioDecoder: decode single chunk', async (t) => {
 
 test('AudioDecoder: reset suppresses outputs', async (t) => {
   const { chunks, config } = await createEncodedChunks('opus', 48000, 2, 10)
-
-  if (chunks.length < 5) {
-    t.pass('Not enough chunks produced')
-    return
-  }
 
   let outputs = 0
   let resetDone = false
@@ -205,17 +182,12 @@ test('AudioDecoder: reset suppresses outputs', async (t) => {
 
   await decoder.flush()
 
-  t.true(outputs >= 1)
+  t.is(outputs, 2, 'one output before reset() and one after')
   decoder.close()
 })
 
 test('AudioDecoder: reset during flush', async (t) => {
   const { chunks, config } = await createEncodedChunks('opus', 48000, 2, 3)
-
-  if (chunks.length < 2) {
-    t.pass('Not enough chunks produced')
-    return
-  }
 
   let outputs = 0
   let flushPromise: Promise<void> | null = null
@@ -245,10 +217,8 @@ test('AudioDecoder: reset during flush', async (t) => {
   t.true(flushError instanceof DOMException)
   t.is(flushError.name, 'AbortError')
 
-  // Note: With native addon multi-threaded implementation, callbacks that were
-  // already queued before reset() may still fire. The key test is that flush()
-  // is aborted with AbortError.
-  t.true(outputs >= 1, 'at least one output before reset')
+  await endAfterEventLoopTurn()
+  t.is(outputs, 1, 'no output after reset()')
 
   decoder.close()
 })
@@ -259,11 +229,6 @@ test('AudioDecoder: reset during flush', async (t) => {
 
 test('AudioDecoder: closed decoder operations', async (t) => {
   const { chunks, config } = await createEncodedChunks('opus', 48000, 2, 1)
-
-  if (chunks.length === 0) {
-    t.pass('No chunks produced')
-    return
-  }
 
   const decoder = new AudioDecoder(getDefaultCodecInit(t))
 
@@ -276,11 +241,6 @@ test('AudioDecoder: closed decoder operations', async (t) => {
 
 test('AudioDecoder: unconfigured decoder operations', async (t) => {
   const { chunks } = await createEncodedChunks('opus', 48000, 2, 1)
-
-  if (chunks.length === 0) {
-    t.pass('No chunks produced')
-    return
-  }
 
   const decoder = new AudioDecoder(getDefaultCodecInit(t))
 
@@ -295,11 +255,6 @@ test('AudioDecoder: unconfigured decoder operations', async (t) => {
 
 test('AudioDecoder: decodeQueueSize tracking', async (t) => {
   const { chunks, config } = await createEncodedChunks('opus', 48000, 2, 10)
-
-  if (chunks.length === 0) {
-    t.pass('No chunks produced')
-    return
-  }
 
   const decoder = new AudioDecoder({
     output: (data) => data.close(),
@@ -360,52 +315,35 @@ test('AudioDecoder: decodeQueueSize tracking', async (t) => {
 test('AudioDecoder: decode with negative timestamp', async (t) => {
   const { chunks, config } = await createEncodedChunks('opus', 48000, 2, 1)
 
-  if (chunks.length === 0) {
-    t.pass('No chunks produced')
-    return
-  }
-
-  // Create new chunk with negative timestamp
   const originalData = new Uint8Array(chunks[0].byteLength)
   chunks[0].copyTo(originalData)
 
-  const negativeChunk = new EncodedAudioChunk({
-    type: 'key',
-    timestamp: -42,
-    data: originalData,
-  })
+  // The decoder drops the pre-skip of the description, which takes up time
+  // only before zero
+  const preSkip = Buffer.from(config.description as Uint8Array).readUInt16LE(10)
+  t.true(preSkip > 0)
+  const discarded = Math.round((preSkip / 48000) * 1_000_000)
 
-  const { init, outputs } = createCollectingCodecInit<AudioData>()
+  for (const [timestamp, expected] of [
+    [-42, -42 + discarded],
+    [42, 42],
+  ]) {
+    const { init, outputs } = createCollectingCodecInit<AudioData>()
+    const decoder = new AudioDecoder({ output: (data) => outputs.push(data), error: init.error })
+    decoder.configure(config)
+    decoder.decode(new EncodedAudioChunk({ type: 'key', timestamp, data: originalData }))
+    await decoder.flush()
 
-  const decoder = new AudioDecoder({
-    output: (data) => {
-      outputs.push(data)
-    },
-    error: init.error,
-  })
-
-  decoder.configure(config)
-  decoder.decode(negativeChunk)
-
-  await decoder.flush()
-
-  t.true(outputs.length >= 1, 'output count')
-  // Note: FFmpeg may not preserve exact negative timestamps - just verify output is produced
-  // The timestamp may be mangled by the codec (e.g., returning INT64_MIN for negative values)
-  t.true(typeof outputs[0].timestamp === 'number', 'timestamp is a number')
-
-  outputs[0].close()
-  decoder.close()
+    t.is(outputs.length, 1, 'output count')
+    t.is(outputs[0].timestamp, expected)
+    outputs[0].close()
+    decoder.close()
+  }
 })
 
 // WPT: "Decode a delta frame without keyframe" — first chunk must be key
 test('AudioDecoder: decode delta chunk first throws DataError', async (t) => {
   const { chunks, config } = await createEncodedChunks('opus', 48000, 2, 1)
-
-  if (chunks.length === 0) {
-    t.pass('No chunks produced')
-    return
-  }
 
   // Re-wrap real encoded bytes as 'delta' — type is caller-controlled
   const data = new Uint8Array(chunks[0].byteLength)
@@ -432,11 +370,6 @@ test('AudioDecoder: decode delta chunk first throws DataError', async (t) => {
 test('AudioDecoder: decode delta chunk after key is accepted', async (t) => {
   const { chunks, config } = await createEncodedChunks('opus', 48000, 2, 1)
 
-  if (chunks.length === 0) {
-    t.pass('No chunks produced')
-    return
-  }
-
   const data = new Uint8Array(chunks[0].byteLength)
   chunks[0].copyTo(data)
   const deltaChunk = new EncodedAudioChunk({ type: 'delta', timestamp: 1000, data })
@@ -456,11 +389,6 @@ test('AudioDecoder: decode delta chunk after key is accepted', async (t) => {
 // Spec: flush() synchronously sets [[key chunk required]] = true
 test('AudioDecoder: decode delta chunk after flush throws DataError', async (t) => {
   const { chunks, config } = await createEncodedChunks('opus', 48000, 2, 1)
-
-  if (chunks.length === 0) {
-    t.pass('No chunks produced')
-    return
-  }
 
   const data = new Uint8Array(chunks[0].byteLength)
   chunks[0].copyTo(data)
@@ -487,11 +415,6 @@ test('AudioDecoder: decode delta chunk after flush throws DataError', async (t) 
 // Spec: configure() synchronously sets [[key chunk required]] = true
 test('AudioDecoder: decode delta chunk after reconfigure throws DataError', async (t) => {
   const { chunks, config } = await createEncodedChunks('opus', 48000, 2, 1)
-
-  if (chunks.length === 0) {
-    t.pass('No chunks produced')
-    return
-  }
 
   const data = new Uint8Array(chunks[0].byteLength)
   chunks[0].copyTo(data)
@@ -521,11 +444,6 @@ test('AudioDecoder: decode delta chunk after reconfigure throws DataError', asyn
 // step must not clear a key chunk already accepted by decode()
 test('AudioDecoder: reconfigure does not clobber accepted key chunk', async (t) => {
   const { chunks, config } = await createEncodedChunks('opus', 48000, 2, 1)
-
-  if (chunks.length === 0) {
-    t.pass('No chunks produced')
-    return
-  }
 
   const data = new Uint8Array(chunks[0].byteLength)
   chunks[0].copyTo(data)
@@ -563,11 +481,6 @@ test('AudioDecoder: reconfigure does not clobber accepted key chunk', async (t) 
 test('AudioDecoder: decode empty chunk triggers error', async (t) => {
   const { chunks, config } = await createEncodedChunks('opus', 48000, 2, 1)
 
-  if (chunks.length === 0) {
-    t.pass('No chunks produced')
-    return
-  }
-
   const { init, outputs, gotError } = createErrorTrackingCodecInit<AudioData>()
 
   const decoder = new AudioDecoder({
@@ -589,21 +502,12 @@ test('AudioDecoder: decode empty chunk triggers error', async (t) => {
   })
   decoder.decode(emptyChunk)
 
-  // Errors can be either native DOMException (from flush early check) or standard Error (from worker)
-  let flushError: Error | undefined
-  try {
-    await decoder.flush()
-    t.fail('flush should reject with EncodingError')
-  } catch (error) {
-    flushError = error as Error
-    t.true(error instanceof Error, 'flush error should be Error')
-    t.true(isErrorOfType(flushError, 'EncodingError'), 'flush error should be EncodingError')
-  }
+  await t.throwsAsync(decoder.flush(), { instanceOf: DOMException, name: 'EncodingError' })
 
   const error = await gotError
-  // Error callbacks receive a real DOMException (WebCodecsErrorCallback)
   t.true(error instanceof DOMException)
-  t.true(isErrorOfType(error, 'EncodingError'), 'error should be EncodingError')
+  t.is(error.name, 'EncodingError')
+  t.is(outputs.length, 1, 'the good chunk before it is delivered')
   t.is(decoder.state, 'closed', 'decoder closed after error')
 })
 
@@ -613,11 +517,6 @@ test('AudioDecoder: decode empty chunk triggers error', async (t) => {
 
 test('AudioDecoder: decoding after flush', async (t) => {
   const { chunks, config } = await createEncodedChunks('opus', 48000, 2, 2)
-
-  if (chunks.length === 0) {
-    t.pass('No chunks produced')
-    return
-  }
 
   const { init, outputs } = createCollectingCodecInit<AudioData>()
 
@@ -633,12 +532,11 @@ test('AudioDecoder: decoding after flush', async (t) => {
   decoder.decode(chunks[0])
 
   await decoder.flush()
-  const firstFlushCount = outputs.length
-  t.true(firstFlushCount >= 1, 'first decode')
+  t.is(outputs.length, 1, 'first decode')
 
   decoder.decode(chunks[0])
   await decoder.flush()
-  t.true(outputs.length > firstFlushCount, 'second decode after flush')
+  t.is(outputs.length, 2, 'second decode after flush')
 
   decoder.close()
 })
@@ -649,11 +547,6 @@ test('AudioDecoder: decoding after flush', async (t) => {
 
 test('AudioDecoder: configure, reset, configure does not stall', async (t) => {
   const { chunks, config } = await createEncodedChunks('opus', 48000, 2, 1)
-
-  if (chunks.length === 0) {
-    t.pass('No chunks produced')
-    return
-  }
 
   const { init, outputs } = createCollectingCodecInit<AudioData>()
 
@@ -672,7 +565,7 @@ test('AudioDecoder: configure, reset, configure does not stall', async (t) => {
 
   await decoder.flush()
 
-  t.true(outputs.length >= 1, 'output after reset and reconfigure')
+  t.is(outputs.length, 1, 'output after reset and reconfigure')
 
   decoder.close()
 })
@@ -683,11 +576,6 @@ test('AudioDecoder: configure, reset, configure does not stall', async (t) => {
 
 test('AudioDecoder: new flush after reset in callback', async (t) => {
   const { chunks, config } = await createEncodedChunks('opus', 48000, 2, 2)
-
-  if (chunks.length === 0) {
-    t.pass('No chunks produced')
-    return
-  }
 
   let firstFlushPromise: Promise<void>
   let secondFlushPromise: Promise<void> | null = null
@@ -724,9 +612,7 @@ test('AudioDecoder: new flush after reset in callback', async (t) => {
   // eslint-disable-next-line @typescript-eslint/await-thenable -- type narrowing limitation
   if (secondFlushPromise) await secondFlushPromise
 
-  // Due to timing, outputs may arrive before or after reset.
-  // The key test is that the second flush completes successfully.
-  t.true(outputs >= 1 && outputs <= 2, 'got one or two outputs')
+  t.is(outputs, 2, 'one output for each flush')
 
   decoder.close()
 })
@@ -737,11 +623,6 @@ test('AudioDecoder: new flush after reset in callback', async (t) => {
 
 test('AudioDecoder: output matches decoder config sample rate', async (t) => {
   const { chunks, config } = await createEncodedChunks('opus', 48000, 2, 1)
-
-  if (chunks.length === 0) {
-    t.pass('No chunks produced')
-    return
-  }
 
   let outputData: AudioData | null = null
 
@@ -758,7 +639,6 @@ test('AudioDecoder: output matches decoder config sample rate', async (t) => {
   await decoder.flush()
 
   t.truthy(outputData)
-  // Opus typically decodes at 48000Hz
   t.is(outputData!.sampleRate, 48000, 'sample rate matches')
   t.is(outputData!.numberOfChannels, 2, 'channel count matches')
 
@@ -767,48 +647,11 @@ test('AudioDecoder: output matches decoder config sample rate', async (t) => {
 })
 
 // ============================================================================
-// File-Based Decoding Tests
-// ============================================================================
-
-test('AudioDecoder: decode from opus file', async (t) => {
-  let opusData: Buffer
-  try {
-    opusData = readFileSync(join(fixturesPath, 'sfx-opus.ogg'))
-  } catch {
-    t.pass('Opus fixture not available')
-    return
-  }
-
-  // Note: Decoding raw container data requires demuxing first
-  // This test just verifies we can read the fixture file
-  t.true(opusData.length > 0, 'fixture file loaded')
-})
-
-test('AudioDecoder: decode from aac file', async (t) => {
-  let aacData: Buffer
-  try {
-    aacData = readFileSync(join(fixturesPath, 'sfx.adts'))
-  } catch {
-    t.pass('AAC fixture not available')
-    return
-  }
-
-  // Note: Decoding raw container data requires demuxing first
-  // This test just verifies we can read the fixture file
-  t.true(aacData.length > 0, 'fixture file loaded')
-})
-
-// ============================================================================
 // Multiple Decode Sessions Tests
 // ============================================================================
 
 test('AudioDecoder: multiple decode sessions', async (t) => {
   const { chunks, config } = await createEncodedChunks('opus', 48000, 2, 3)
-
-  if (chunks.length === 0) {
-    t.pass('No chunks produced')
-    return
-  }
 
   let totalOutputs = 0
 
@@ -834,7 +677,8 @@ test('AudioDecoder: multiple decode sessions', async (t) => {
   decoder.decode(chunks[1])
   await decoder.flush()
 
-  t.true(totalOutputs > firstSessionOutputs, 'second session produced more outputs')
+  t.is(firstSessionOutputs, 1)
+  t.is(totalOutputs, 3)
 
   decoder.close()
 })

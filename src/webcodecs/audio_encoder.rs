@@ -3,11 +3,9 @@
 //! Provides audio encoding functionality using FFmpeg.
 //! See: https://w3c.github.io/webcodecs/#audioencoder-interface
 
-use crate::codec::{
-  AudioEncoderConfig as InternalAudioEncoderConfig, AudioSampleBuffer, CodecContext, Frame, Packet,
-  Resampler, context::get_audio_encoder_name,
-};
-use crate::ffi::{AVCodecID, AVSampleFormat};
+use crate::codec::audio::{AudioEncoderSession, AudioEncoderSettings, EncodedAudio};
+use crate::codec::{CodecError, CodecResult, Frame};
+use crate::webcodecs::audio_config::{ConfigError, fill_encoder_defaults, resolve_encoder};
 use crate::webcodecs::codec_epoch::{
   CancelToken, CodecEpoch, ErrorOrigin, GatedOutput, buffered_output, gated_output,
 };
@@ -19,9 +17,7 @@ use crate::webcodecs::event_target::CodecEventState;
 use crate::webcodecs::flush_tracker::{FlushAbort, FlushTracker};
 use crate::webcodecs::output_delivery::{DeliveryCompletion, OutputDelivery};
 use crate::webcodecs::promise_reject::{reject_with_dom_exception_async, reject_with_type_error};
-use crate::webcodecs::{
-  AacBitstreamFormat, AudioData, AudioEncoderConfig, AudioEncoderSupport, EncodedAudioChunk,
-};
+use crate::webcodecs::{AudioData, AudioEncoderConfig, AudioEncoderSupport, EncodedAudioChunk};
 use crossbeam::channel::{self, Receiver, Sender};
 use napi::bindgen_prelude::*;
 use napi::threadsafe_function::UnknownReturnValue;
@@ -151,26 +147,42 @@ enum EncoderCommand {
   Encode { frame: Frame, timestamp: i64 },
   /// Flush the encoder and send result back via response channel
   Flush(Sender<Result<()>>),
-  /// Reconfigure the encoder with a new configuration
-  Reconfigure(AudioEncoderConfig),
+  /// Replace the encoder
+  Reconfigure(Configuration),
+}
+
+/// A resolved `configure()` call
+struct Configuration {
+  /// The codec string as given, repeated in the decoder config
+  codec: String,
+  settings: AudioEncoderSettings,
+}
+
+impl Configuration {
+  /// Open the encoder, and prepare what its first output tells the decoder
+  fn open(self) -> CodecResult<(AudioEncoderSession, AudioDecoderConfigOutput)> {
+    let sample_rate = self.settings.sample_rate;
+    let channels = self.settings.channels;
+    let session = AudioEncoderSession::open(self.settings)?;
+    let decoder_config = AudioDecoderConfigOutput {
+      codec: self.codec,
+      sample_rate: Some(sample_rate as f64),
+      number_of_channels: Some(channels),
+      description: session
+        .description()
+        .map(|description| Uint8Array::from(description.to_vec())),
+    };
+    Ok((session, decoder_config))
+  }
 }
 
 /// Internal encoder state
 struct AudioEncoderInner {
   state: CodecState,
-  /// Most recently requested configuration. `encode()` uses this immediately
-  /// so calls made after a queued reconfigure prepare input for the new codec.
-  config: Option<AudioEncoderConfig>,
-  /// Configuration currently installed on the worker. Output produced before
-  /// a queued reconfigure must continue to advertise this configuration.
-  active_config: Option<AudioEncoderConfig>,
-  context: Option<CodecContext>,
-  resampler: Option<Resampler>,
-  sample_buffer: Option<AudioSampleBuffer>,
-  frame_count: u64,
-  extradata_sent: bool,
-  /// Target sample format for encoder
-  target_format: AVSampleFormat,
+  /// The configured encoder, replaced on the worker when its turn comes
+  session: Option<AudioEncoderSession>,
+  /// Decoder config of `session`, until its first output takes it along
+  decoder_config: Option<AudioDecoderConfigOutput>,
   /// Number of pending encode operations (for encodeQueueSize)
   encode_queue_size: u32,
   /// Output callback (required per spec)
@@ -181,34 +193,14 @@ struct AudioEncoderInner {
   event_state: Arc<RwLock<CodecEventState>>,
   /// Pending flush operations, tracked independently for overlapping calls.
   flushes: FlushTracker,
-  /// Queue of input timestamps for correlation with output packets
-  /// (needed because FFmpeg may buffer frames internally)
-  timestamp_queue: std::collections::VecDeque<TimestampWithPhase>,
-  /// Exact timing of the last output, used when the timestamp queue is empty.
-  last_output: Option<LastOutputTiming>,
   /// Outputs sent through the threadsafe output callback, awaited by flush().
   output_delivery: Arc<OutputDelivery>,
-  /// Base timestamp from the first input AudioData (for timestamp calculation)
-  base_timestamp: Option<i64>,
-  /// W3C spec: Flag to suppress output delivery after reset()
-  /// When true, pending outputs are not delivered to the user callback
-  #[allow(dead_code)]
-  output_suppressed: bool,
   /// Queue of encoded chunks waiting to be delivered via output callback
   /// Worker pushes chunks here during flush; flush() drains them synchronously via FunctionRef
   pending_chunks: Vec<(EncodedAudioChunk, EncodedAudioChunkMetadata)>,
   /// Name of the error that closed the encoder; a flush issued before the
   /// error callback runs rejects with it instead of InvalidStateError
   failure_name: Option<DOMExceptionName>,
-  /// AAC-specific: Whether to use ADTS format (headers prepended to each frame)
-  use_adts: bool,
-  /// Cached AAC parameters for ADTS header generation
-  /// (sample_rate_index, channel_config)
-  adts_params: Option<(u8, u8)>,
-  /// Cached decoder config for FLAC - W3C FLAC codec spec requires decoderConfig on every chunk
-  /// See: https://w3c.github.io/webcodecs/flac_codec_registration.html
-  /// Stores (codec, sample_rate, number_of_channels, description_bytes)
-  cached_flac_decoder_config: Option<(String, f64, u32, Option<Vec<u8>>)>,
   /// Shared with the codec, its workers and its gated callbacks
   epoch: CodecEpoch,
   /// Generation this state serves. Outputs and errors are tagged with it;
@@ -257,17 +249,35 @@ impl AudioEncoderInner {
       Some(name) => self.flushes.fail_all(name),
       None => self.flushes.abort_all(),
     }
-    self.context = None;
-    self.resampler = None;
-    self.sample_buffer = None;
-    self.config = None;
-    self.active_config = None;
+    self.session = None;
+    self.decoder_config = None;
     self.state = CodecState::Closed;
     self.failure_name = failure;
     self.pending_chunks.clear();
     let cleared_queue = self.encode_queue_size as usize;
     self.encode_queue_size = 0;
     CodecEventState::clear_queue(event_state, env, cleared_queue);
+  }
+
+  /// Worker: hand finished chunks to JS, or keep them for the flush that waits
+  /// for them
+  fn deliver(&mut self, chunks: Vec<EncodedAudio>, for_flush: bool) {
+    for chunk in chunks {
+      let chunk = EncodedAudioChunk::from_encoded(chunk);
+      let metadata = EncodedAudioChunkMetadata {
+        decoder_config: self.decoder_config.take(),
+      };
+      if for_flush || self.flushes.should_buffer_outputs() {
+        self.pending_chunks.push((chunk, metadata));
+      } else if !self.is_stale() {
+        self.epoch.send_output(
+          &self.output_callback,
+          self.generation,
+          buffered_output(FnArgs::from((chunk, metadata))),
+          &self.output_delivery,
+        );
+      }
+    }
   }
 }
 
@@ -329,121 +339,6 @@ impl Drop for AudioEncoder {
     if let Some(handle) = self.worker_handle.take() {
       let _ = handle.join();
     }
-
-    // Drain encoder to ensure codec threads finish before context drops.
-    // This prevents potential SIGSEGV with codecs that use internal threads.
-    if let Ok(mut inner) = self.inner.lock()
-      && let Some(ctx) = inner.context.as_mut()
-    {
-      ctx.flush();
-      let _ = ctx.send_frame(None);
-      while ctx.receive_packet().ok().flatten().is_some() {}
-    }
-  }
-}
-
-#[derive(Clone, Copy)]
-struct TimestampWithPhase {
-  timestamp: i64,
-  /// Fractional microseconds, expressed as a numerator over the sample rate.
-  phase: i64,
-}
-
-#[derive(Clone, Copy)]
-struct LastOutputTiming {
-  timestamp: i64,
-  phase: i64,
-  duration_samples: i64,
-}
-
-fn output_timestamp_overflow() -> Error {
-  Error::new(
-    Status::GenericFailure,
-    "EncodingError: Audio output timestamp overflow",
-  )
-}
-
-fn output_duration_overflow() -> Error {
-  Error::new(
-    Status::GenericFailure,
-    "EncodingError: Audio output duration overflow",
-  )
-}
-
-fn timestamp_with_phase(
-  timestamp: i64,
-  frame_count: u64,
-  frame_size: i64,
-  sample_rate: i64,
-) -> TimestampWithPhase {
-  let rate = sample_rate as i128;
-  // Reduce each factor before multiplying so large input offsets cannot overflow.
-  let frames = frame_count as i128 % rate;
-  let frame_size = frame_size as i128 % rate;
-  let input_offset = (frames * frame_size) % rate;
-  let phase = (input_offset * (1_000_000i128 % rate)) % rate;
-  TimestampWithPhase {
-    timestamp,
-    phase: phase as i64,
-  }
-}
-
-fn samples_to_microseconds(duration_samples: i64, sample_rate: i64) -> Result<i64> {
-  let duration = (duration_samples as i128 * 1_000_000i128) / (sample_rate as i128);
-  i64::try_from(duration).map_err(|_| output_duration_overflow())
-}
-
-impl AudioEncoderInner {
-  fn next_output_timestamp(
-    &mut self,
-    duration_samples: i64,
-    sample_rate: i64,
-  ) -> Result<Option<i64>> {
-    let (timestamp, phase) = if let Some(queued) = self.timestamp_queue.pop_front() {
-      (queued.timestamp, queued.phase)
-    } else {
-      let Some(previous) = self.last_output else {
-        return Ok(None);
-      };
-      let rate = sample_rate as i128;
-      let numerator = previous.phase as i128 + previous.duration_samples as i128 * 1_000_000i128;
-      let whole = numerator / rate;
-      let phase = numerator % rate;
-      let timestamp = (previous.timestamp as i128)
-        .checked_add(whole)
-        .ok_or_else(output_timestamp_overflow)?;
-      let timestamp = i64::try_from(timestamp).map_err(|_| output_timestamp_overflow())?;
-      let phase = i64::try_from(phase).map_err(|_| output_timestamp_overflow())?;
-      (timestamp, phase)
-    };
-
-    self.last_output = Some(LastOutputTiming {
-      timestamp,
-      phase,
-      duration_samples,
-    });
-    Ok(Some(timestamp))
-  }
-
-  fn next_output_timing(
-    &mut self,
-    packet: &Packet,
-    fallback_duration_samples: i64,
-    sample_rate: i64,
-  ) -> Result<(Option<i64>, Option<i64>)> {
-    let native_duration = packet.duration();
-    let duration_samples = if native_duration > 0 {
-      Some(native_duration)
-    } else if packet.is_empty() {
-      None
-    } else {
-      Some(fallback_duration_samples)
-    };
-    let duration_us = duration_samples
-      .map(|duration| samples_to_microseconds(duration, sample_rate))
-      .transpose()?;
-    let timestamp = self.next_output_timestamp(duration_samples.unwrap_or(0), sample_rate)?;
-    Ok((timestamp, duration_us))
   }
 }
 
@@ -463,28 +358,15 @@ impl AudioEncoder {
     let event_state = Arc::new(RwLock::new(CodecEventState::default()));
     let inner = AudioEncoderInner {
       state: CodecState::Unconfigured,
-      config: None,
-      active_config: None,
-      context: None,
-      resampler: None,
-      sample_buffer: None,
-      frame_count: 0,
-      extradata_sent: false,
-      target_format: AVSampleFormat::Fltp,
+      session: None,
+      decoder_config: None,
       encode_queue_size: 0,
       output_callback: init.output,
       event_state: event_state.clone(),
       flushes: FlushTracker::default(),
-      timestamp_queue: std::collections::VecDeque::new(),
-      last_output: None,
       output_delivery: OutputDelivery::new(&env)?,
-      base_timestamp: None,
-      output_suppressed: false,
       pending_chunks: Vec::new(),
       failure_name: None,
-      use_adts: false,
-      adts_params: None,
-      cached_flac_decoder_config: None,
       epoch: init.epoch.clone(),
       generation: init.epoch.current(),
     };
@@ -560,8 +442,8 @@ impl AudioEncoder {
             flush.send();
           }
         }
-        EncoderCommand::Reconfigure(config) => {
-          Self::process_reconfigure(&inner, &config, &cancel);
+        EncoderCommand::Reconfigure(configuration) => {
+          Self::process_reconfigure(&inner, &event_state, configuration, &cancel);
         }
       }
     }
@@ -598,232 +480,15 @@ impl AudioEncoder {
       return;
     }
 
-    // Track base timestamp from first input for output timestamp calculation
-    if guard.base_timestamp.is_none() {
-      guard.base_timestamp = Some(timestamp);
-    }
-
-    // Get config info (unwrap validated config values)
-    let codec_string = match guard.active_config.as_ref() {
-      Some(config) => config.codec.clone().unwrap_or_default(),
-      None => {
-        Self::close_with_error(&mut guard, event_state, "No encoder config");
-        return;
-      }
+    let mut chunks = Vec::new();
+    let result = match guard.session.as_mut() {
+      Some(session) => session.encode(&frame, timestamp, &mut chunks),
+      None => Err(CodecError::NotConfigured),
     };
-
-    // Add frame to sample buffer
-    {
-      let sample_buffer = match guard.sample_buffer.as_mut() {
-        Some(buf) => buf,
-        None => {
-          Self::close_with_error(&mut guard, event_state, "No sample buffer");
-          return;
-        }
-      };
-
-      if let Err(e) = sample_buffer.add_frame(&frame) {
-        Self::close_with_error(
-          &mut guard,
-          event_state,
-          &format!("Failed to add samples: {}", e),
-        );
-        return;
-      }
-    }
-
-    // Check if codec is FLAC - W3C FLAC spec requires decoderConfig on every chunk
-    let is_flac = codec_string.to_lowercase() == "flac";
-
-    // Get extradata before encoding first frame
-    // For FLAC, prepend the "fLaC" header since FFmpeg only returns raw STREAMINFO
-    // Note: For FLAC, we always try to get extradata because it may not be available
-    // until after encoding starts, but we need it on every chunk per W3C spec
-    // For ADTS AAC, description is not needed (metadata embedded in frame headers)
-    let extradata = if guard.use_adts {
-      None // ADTS format: No description needed (self-describing)
-    } else if !guard.extradata_sent || is_flac {
-      let raw_extradata = guard
-        .context
-        .as_ref()
-        .and_then(|ctx| ctx.extradata().map(|d| d.to_vec()));
-
-      raw_extradata.map(|data| {
-        if is_flac {
-          prepend_flac_header(&data)
-        } else {
-          data
-        }
-      })
-    } else {
-      None
-    };
-
-    // Process complete frames
-    loop {
-      // Check if we have a full frame and get buffer info
-      let (has_frame, frame_size, sample_rate) = match guard.sample_buffer.as_ref() {
-        Some(buf) => (
-          buf.has_full_frame(),
-          buf.frame_size() as i64,
-          buf.sample_rate() as i64,
-        ),
-        None => {
-          Self::close_with_error(&mut guard, event_state, "No sample buffer");
-          return;
-        }
-      };
-
-      if !has_frame {
-        break;
-      }
-
-      // Take frame from buffer
-      let mut frame_to_encode = {
-        let sample_buffer = match guard.sample_buffer.as_mut() {
-          Some(buf) => buf,
-          None => {
-            Self::close_with_error(&mut guard, event_state, "No sample buffer");
-            return;
-          }
-        };
-        match sample_buffer.take_frame() {
-          Ok(Some(f)) => f,
-          Ok(None) => {
-            Self::close_with_error(&mut guard, event_state, "No frame available");
-            return;
-          }
-          Err(e) => {
-            Self::close_with_error(
-              &mut guard,
-              event_state,
-              &format!("Failed to get frame: {}", e),
-            );
-            return;
-          }
-        }
-      };
-
-      // Calculate timestamp based on base_timestamp (from first input) + frame offset
-      // This ensures timestamps are continuous and the first output has the first input's timestamp
-      let base_ts = guard.base_timestamp.unwrap_or(0);
-      let frame_timestamp =
-        base_ts + (guard.frame_count as i64 * frame_size * 1_000_000) / sample_rate;
-      frame_to_encode.set_pts(frame_timestamp);
-
-      // Push timestamp to queue BEFORE encoding (for output correlation)
-      let queued_timestamp =
-        timestamp_with_phase(frame_timestamp, guard.frame_count, frame_size, sample_rate);
-      guard.timestamp_queue.push_back(queued_timestamp);
-
-      // Encode the frame
-      let context = match guard.context.as_mut() {
-        Some(ctx) => ctx,
-        None => {
-          Self::close_with_error(&mut guard, event_state, "No encoder context");
-          return;
-        }
-      };
-
-      let packets = match context.encode(Some(&frame_to_encode)) {
-        Ok(pkts) => pkts,
-        Err(e) => {
-          Self::close_with_error(&mut guard, event_state, &format!("Encode failed: {}", e));
-          return;
-        }
-      };
-
-      guard.frame_count += 1;
-
-      // Process output packets - call callback for each
-      // Pop timestamp from queue to preserve original input timestamp
-      let adts_params = if guard.use_adts {
-        guard.adts_params
-      } else {
-        None
-      };
-      for packet in packets {
-        let (output_timestamp, duration_us) =
-          match guard.next_output_timing(&packet, frame_size, sample_rate) {
-            Ok(timing) => timing,
-            Err(error) => {
-              Self::close_with_error(&mut guard, event_state, &error.reason);
-              return;
-            }
-          };
-        let chunk = EncodedAudioChunk::from_packet_with_adts(
-          packet,
-          duration_us,
-          output_timestamp,
-          adts_params,
-        );
-
-        // Create metadata
-        // W3C FLAC codec spec requires decoderConfig on every chunk
-        // See: https://w3c.github.io/webcodecs/flac_codec_registration.html
-        let metadata = if is_flac {
-          // FLAC: Always include decoderConfig with fresh extradata on every chunk
-          let (target_sample_rate, target_channels) = guard
-            .active_config
-            .as_ref()
-            .map(|c| {
-              (
-                c.sample_rate.unwrap_or(48000.0),
-                c.number_of_channels.unwrap_or(2),
-              )
-            })
-            .unwrap_or((48000.0, 2));
-
-          guard.extradata_sent = true;
-          EncodedAudioChunkMetadata {
-            decoder_config: Some(AudioDecoderConfigOutput {
-              codec: codec_string.clone(),
-              sample_rate: Some(target_sample_rate),
-              number_of_channels: Some(target_channels),
-              description: extradata.clone().map(Uint8Array::from),
-            }),
-          }
-        } else if !guard.extradata_sent {
-          // Non-FLAC: Only send decoderConfig on first chunk
-          guard.extradata_sent = true;
-          let (target_sample_rate, target_channels) = guard
-            .active_config
-            .as_ref()
-            .map(|c| {
-              (
-                c.sample_rate.unwrap_or(48000.0),
-                c.number_of_channels.unwrap_or(2),
-              )
-            })
-            .unwrap_or((48000.0, 2));
-
-          EncodedAudioChunkMetadata {
-            decoder_config: Some(AudioDecoderConfigOutput {
-              codec: codec_string.clone(),
-              sample_rate: Some(target_sample_rate),
-              number_of_channels: Some(target_channels),
-              description: extradata.clone().map(Uint8Array::from),
-            }),
-          }
-        } else {
-          EncodedAudioChunkMetadata {
-            decoder_config: None,
-          }
-        };
-
-        // During flush, queue chunks for synchronous delivery in resolver
-        // Otherwise, use NonBlocking callback for immediate delivery
-        if guard.flushes.should_buffer_outputs() {
-          guard.pending_chunks.push((chunk, metadata));
-        } else if !guard.is_stale() {
-          guard.epoch.send_output(
-            &guard.output_callback,
-            guard.generation,
-            buffered_output(FnArgs::from((chunk, metadata))),
-            &guard.output_delivery,
-          );
-        }
-      }
+    guard.deliver(chunks, false);
+    if let Err(error) = result {
+      Self::close_with_error(&mut guard, event_state, &format!("Encode failed: {error}"));
+      return;
     }
 
     // Decrement queue size and fire dequeue event (only if queue was not empty)
@@ -838,286 +503,56 @@ impl AudioEncoder {
     _event_state: &Arc<RwLock<CodecEventState>>,
     cancel: &CancelToken,
   ) -> Result<()> {
-    let active_config = {
-      let mut guard = inner
-        .lock()
-        .map_err(|_| Error::new(Status::GenericFailure, "Lock poisoned"))?;
+    let mut guard = inner
+      .lock()
+      .map_err(|_| Error::new(Status::GenericFailure, "Lock poisoned"))?;
 
-      if cancel.is_cancelled() {
-        return Err(Error::new(
-          Status::GenericFailure,
-          "AbortError: The operation was aborted",
-        ));
-      }
-
-      // W3C spec: a flush pending when an error closed the encoder rejects
-      // with that error. This must be checked first to return the correct error type.
-      if guard.state == CodecState::Closed
-        && let Some(name) = guard.failure_name
-      {
-        return Err(Error::new(
-          Status::GenericFailure,
-          format!("{}: Encode error occurred", name.as_str()),
-        ));
-      }
-
-      // Per W3C spec: state check happens on main thread (in flush() method).
-      // If state changed after that check (e.g., reconfigure failed but no encode error),
-      // silently succeed. The error callback has already been invoked by the failing operation.
-      // This is consistent with process_encode() which silently discards when state is wrong.
-      if guard.state != CodecState::Configured {
-        return Ok(());
-      }
-
-      // Check if FLAC - W3C FLAC spec requires decoderConfig on every chunk
-      let is_flac = guard
-        .active_config
-        .as_ref()
-        .is_some_and(|c| c.codec.as_deref().unwrap_or("").to_lowercase() == "flac");
-
-      // Get config info for FLAC metadata
-      let (codec_string, target_sample_rate, target_channels) = guard
-        .active_config
-        .as_ref()
-        .map(|c| {
-          (
-            c.codec.clone().unwrap_or_default(),
-            c.sample_rate.unwrap_or(48000.0),
-            c.number_of_channels.unwrap_or(2),
-          )
-        })
-        .unwrap_or_default();
-
-      // Helper to get FLAC extradata with header
-      let get_flac_extradata =
-        |ctx: &CodecContext| -> Option<Vec<u8>> { ctx.extradata().map(prepend_flac_header) };
-
-      // Flush any remaining samples in buffer.
-      let (remainder, frame_size, sample_rate) = match guard.sample_buffer.as_mut() {
-        Some(sample_buffer) => {
-          let frame_size = sample_buffer.frame_size() as i64;
-          let sample_rate = sample_buffer.sample_rate() as i64;
-          let remainder = match sample_buffer.flush() {
-            Ok(frame) => frame,
-            Err(error) => {
-              let message = format!("Failed to flush buffered audio: {}", error);
-              Self::report_error(&mut guard, &message);
-              return Err(Error::new(
-                Status::GenericFailure,
-                format!("EncodingError: {}", message),
-              ));
-            }
-          };
-          (remainder, frame_size, sample_rate)
-        }
-        None => (None, 0, 1),
-      };
-      if let Some(mut frame) = remainder {
-        // Set timestamp using base_timestamp
-        let base_ts = guard.base_timestamp.unwrap_or(0);
-        let frame_timestamp =
-          base_ts + (guard.frame_count as i64 * frame_size * 1_000_000) / sample_rate;
-        frame.set_pts(frame_timestamp);
-
-        // Push timestamp to queue for output correlation
-        let queued_timestamp =
-          timestamp_with_phase(frame_timestamp, guard.frame_count, frame_size, sample_rate);
-        guard.timestamp_queue.push_back(queued_timestamp);
-
-        let context = match guard.context.as_mut() {
-          Some(ctx) => ctx,
-          None => {
-            let message = "No encoder context";
-            Self::report_error(&mut guard, message);
-            return Err(Error::new(
-              Status::GenericFailure,
-              format!("EncodingError: {}", message),
-            ));
-          }
-        };
-
-        let packets = match context.encode(Some(&frame)) {
-          Ok(packets) => packets,
-          Err(error) => {
-            let message = format!("Failed to encode buffered audio: {}", error);
-            Self::report_error(&mut guard, &message);
-            return Err(Error::new(
-              Status::GenericFailure,
-              format!("EncodingError: {}", message),
-            ));
-          }
-        };
-        let remainder_duration_samples = frame.nb_samples() as i64;
-        let adts_params = if guard.use_adts {
-          guard.adts_params
-        } else {
-          None
-        };
-        for packet in packets {
-          let (output_timestamp, duration_us) =
-            match guard.next_output_timing(&packet, remainder_duration_samples, sample_rate) {
-              Ok(timing) => timing,
-              Err(error) => {
-                Self::report_error(&mut guard, &error.reason);
-                return Err(error);
-              }
-            };
-          let chunk = EncodedAudioChunk::from_packet_with_adts(
-            packet,
-            duration_us,
-            output_timestamp,
-            adts_params,
-          );
-          // Create decoderConfig: FLAC on every chunk, others only on first chunk
-          let decoder_config = if is_flac {
-            // FLAC: Always include decoderConfig with fresh extradata
-            let extradata = guard.context.as_ref().and_then(get_flac_extradata);
-            Some(AudioDecoderConfigOutput {
-              codec: codec_string.clone(),
-              sample_rate: Some(target_sample_rate),
-              number_of_channels: Some(target_channels),
-              description: extradata.map(Uint8Array::from),
-            })
-          } else if !guard.extradata_sent {
-            // First chunk: Include decoderConfig
-            guard.extradata_sent = true;
-            // ADTS format: No description (metadata in frame headers)
-            // Raw AAC: Include AudioSpecificConfig
-            let extradata = if guard.use_adts {
-              None
-            } else {
-              guard
-                .context
-                .as_ref()
-                .and_then(|ctx| ctx.extradata().map(|d| d.to_vec()))
-            };
-            Some(AudioDecoderConfigOutput {
-              codec: codec_string.clone(),
-              sample_rate: Some(target_sample_rate),
-              number_of_channels: Some(target_channels),
-              description: extradata.map(Uint8Array::from),
-            })
-          } else {
-            None
-          };
-          let metadata = EncodedAudioChunkMetadata { decoder_config };
-          // Always queue during flush for synchronous delivery
-          guard.pending_chunks.push((chunk, metadata));
-        }
-      }
-
-      // Flush encoder
-      let context = match guard.context.as_mut() {
-        Some(ctx) => ctx,
-        None => {
-          let message = "No encoder context";
-          Self::report_error(&mut guard, message);
-          return Err(Error::new(
-            Status::GenericFailure,
-            format!("EncodingError: {}", message),
-          ));
-        }
-      };
-
-      let packets = match context.flush_encoder() {
-        Ok(pkts) => pkts,
-        Err(e) => {
-          let message = format!("Flush failed: {}", e);
-          Self::report_error(&mut guard, &message);
-          return Err(Error::new(
-            Status::GenericFailure,
-            format!("EncodingError: {}", message),
-          ));
-        }
-      };
-
-      // Queue remaining packets for synchronous delivery in resolver
-      let adts_params = if guard.use_adts {
-        guard.adts_params
-      } else {
-        None
-      };
-      for packet in packets {
-        // Packet durations are in the encoder time base of 1/sample_rate.
-        // A nonempty drain packet without one still represents one encoder frame.
-        let (output_timestamp, duration_us) =
-          match guard.next_output_timing(&packet, frame_size, sample_rate) {
-            Ok(timing) => timing,
-            Err(error) => {
-              Self::report_error(&mut guard, &error.reason);
-              return Err(error);
-            }
-          };
-        let chunk = EncodedAudioChunk::from_packet_with_adts(
-          packet,
-          duration_us,
-          output_timestamp,
-          adts_params,
-        );
-        // Create decoderConfig: FLAC on every chunk, others only on first chunk
-        let decoder_config = if is_flac {
-          // FLAC: Always include decoderConfig with fresh extradata
-          let extradata = guard.context.as_ref().and_then(get_flac_extradata);
-          Some(AudioDecoderConfigOutput {
-            codec: codec_string.clone(),
-            sample_rate: Some(target_sample_rate),
-            number_of_channels: Some(target_channels),
-            description: extradata.map(Uint8Array::from),
-          })
-        } else if !guard.extradata_sent {
-          // First chunk: Include decoderConfig
-          guard.extradata_sent = true;
-          // ADTS format: No description (metadata in frame headers)
-          // Raw AAC: Include AudioSpecificConfig
-          let extradata = if guard.use_adts {
-            None
-          } else {
-            guard
-              .context
-              .as_ref()
-              .and_then(|ctx| ctx.extradata().map(|d| d.to_vec()))
-          };
-          Some(AudioDecoderConfigOutput {
-            codec: codec_string.clone(),
-            sample_rate: Some(target_sample_rate),
-            number_of_channels: Some(target_channels),
-            description: extradata.map(Uint8Array::from),
-          })
-        } else {
-          None
-        };
-        let metadata = EncodedAudioChunkMetadata { decoder_config };
-        // Always queue during flush for synchronous delivery
-        guard.pending_chunks.push((chunk, metadata));
-      }
-      guard.active_config.clone()
-    }; // mutex released here
-
-    // FFmpeg audio encoders enter EOF after flush_encoder(); avcodec_flush_buffers
-    // does not make all of them reusable. Recreate the active context before
-    // resolving flush so the configured encoder can accept more AudioData.
-    if let Some(config) = active_config {
-      Self::process_reconfigure(inner, &config, cancel);
-
-      let guard = inner
-        .lock()
-        .map_err(|_| Error::new(Status::GenericFailure, "Lock poisoned"))?;
-      if let Some(name) = guard.failure_name {
-        return Err(Error::new(
-          Status::GenericFailure,
-          format!("{}: Failed to restore encoder after flush", name.as_str()),
-        ));
-      }
+    if cancel.is_cancelled() {
+      return Err(Error::new(
+        Status::GenericFailure,
+        "AbortError: The operation was aborted",
+      ));
     }
 
-    Ok(())
+    // W3C spec: a flush pending when an error closed the encoder rejects
+    // with that error. This must be checked first to return the correct error type.
+    if guard.state == CodecState::Closed
+      && let Some(name) = guard.failure_name
+    {
+      return Err(Error::new(
+        Status::GenericFailure,
+        format!("{}: Encode error occurred", name.as_str()),
+      ));
+    }
+
+    // Per W3C spec: state check happens on main thread (in flush() method).
+    // If state changed after that check (e.g., reconfigure failed but no encode error),
+    // silently succeed. The error callback has already been invoked by the failing operation.
+    // This is consistent with process_encode() which silently discards when state is wrong.
+    if guard.state != CodecState::Configured {
+      return Ok(());
+    }
+
+    let mut chunks = Vec::new();
+    let result = match guard.session.as_mut() {
+      Some(session) => session.flush(&mut chunks),
+      None => Err(CodecError::NotConfigured),
+    };
+    // Always keep them for the resolver, which delivers them synchronously
+    guard.deliver(chunks, true);
+    result.map_err(|error| {
+      let message = format!("EncodingError: Flush failed: {error}");
+      Self::report_error(&mut guard, &message);
+      Error::new(Status::GenericFailure, message)
+    })
   }
 
-  /// Process a reconfigure command on the worker thread
-  /// Drains old context, clears work state, and creates new encoder context
+  /// Process a reconfigure command on the worker thread: finish what was
+  /// accepted before it, then replace the encoder
   fn process_reconfigure(
     inner: &Arc<Mutex<AudioEncoderInner>>,
-    config: &AudioEncoderConfig,
+    event_state: &Arc<RwLock<CodecEventState>>,
+    configuration: Configuration,
     cancel: &CancelToken,
   ) {
     let mut guard = match inner.lock() {
@@ -1125,145 +560,31 @@ impl AudioEncoder {
       Err(_) => return, // Lock poisoned
     };
 
-    if cancel.is_cancelled() {
+    // An error may have closed the encoder while the command waited
+    if cancel.is_cancelled() || guard.state != CodecState::Configured {
       return;
     }
 
-    // Drain old context (codec thread safety)
-    if let Some(ctx) = guard.context.as_mut() {
-      ctx.flush();
-      let _ = ctx.send_frame(None);
-      while ctx.receive_packet().ok().flatten().is_some() {}
+    // encode_queue_size stays: encode() calls made after configure() are
+    // counted already.
+    if let Some(mut session) = guard.session.take() {
+      let mut chunks = Vec::new();
+      let result = session.flush(&mut chunks);
+      guard.deliver(chunks, false);
+      if let Err(error) = result {
+        Self::close_with_error(&mut guard, event_state, &format!("Encode failed: {error}"));
+        return;
+      }
     }
 
-    // Clear codec-local work state. Do not reset encode_queue_size here:
-    // main-thread encode() calls after this FIFO command are already counted.
-    guard.timestamp_queue.clear();
-    guard.last_output = None;
-    guard.frame_count = 0;
-    guard.extradata_sent = false;
-    guard.base_timestamp = None;
-
-    // Parse codec string to determine codec ID
-    let codec = match &config.codec {
-      Some(c) if !c.is_empty() => c.clone(),
-      _ => {
-        Self::report_error(&mut guard, "codec is required");
-        return;
+    match configuration.open() {
+      Ok((session, decoder_config)) => {
+        guard.session = Some(session);
+        guard.decoder_config = Some(decoder_config);
       }
-    };
-
-    let sample_rate = match config.sample_rate {
-      Some(sr) if sr > 0.0 => sr,
-      _ => {
-        Self::report_error(&mut guard, "sampleRate is required and must be > 0");
-        return;
-      }
-    };
-
-    let number_of_channels = match config.number_of_channels {
-      Some(nc) if nc > 0 => nc,
-      _ => {
-        Self::report_error(&mut guard, "numberOfChannels is required and must be > 0");
-        return;
-      }
-    };
-
-    let codec_id = match parse_audio_codec_string(&codec) {
-      Ok(id) => id,
-      Err(e) => {
-        Self::report_error(
-          &mut guard,
-          &format!("NotSupportedError: Invalid codec: {}", e),
-        );
-        return;
-      }
-    };
-
-    // Get encoder name (prefer external libraries for better quality)
-    let encoder_name = get_audio_encoder_name(codec_id);
-
-    // Create encoder context
-    let mut context = match if let Some(name) = encoder_name {
-      CodecContext::new_encoder_by_name(name).or_else(|_| CodecContext::new_encoder(codec_id))
-    } else {
-      CodecContext::new_encoder(codec_id)
-    } {
-      Ok(ctx) => ctx,
-      Err(e) => {
-        Self::report_error(&mut guard, &format!("Failed to create encoder: {}", e));
-        return;
-      }
-    };
-
-    // Determine target sample format based on codec
-    let target_format = get_encoder_sample_format(codec_id);
-
-    // Configure encoder (cast f64 sample_rate to u32 for FFmpeg)
-    let encoder_config = InternalAudioEncoderConfig {
-      sample_rate: sample_rate as u32,
-      channels: number_of_channels,
-      sample_format: target_format,
-      bitrate: config.bitrate.unwrap_or(128_000.0) as u64,
-      thread_count: 0,
-    };
-
-    if let Err(e) = context.configure_audio_encoder(&encoder_config) {
-      Self::report_error(&mut guard, &format!("Failed to configure encoder: {}", e));
-      return;
+      // Queued work: a reset() before the error callback drops this error
+      Err(error) => Self::close_with_error(&mut guard, event_state, &unsupported_message(&error)),
     }
-
-    // Open the encoder
-    if let Err(e) = context.open() {
-      Self::report_error(&mut guard, &format!("Failed to open encoder: {}", e));
-      return;
-    }
-
-    // Get the actual frame size from the encoder
-    let frame_size = context.frame_size();
-    let frame_size = if frame_size == 0 {
-      // Some encoders don't set frame_size, use codec default
-      AudioSampleBuffer::frame_size_for_codec(&codec)
-    } else {
-      frame_size as usize
-    };
-
-    // Create sample buffer
-    let sample_buffer = AudioSampleBuffer::new(
-      frame_size,
-      number_of_channels,
-      sample_rate as u32,
-      target_format,
-    );
-
-    // Check if AAC ADTS format is requested
-    let is_aac = codec.to_lowercase().starts_with("mp4a.40") || codec.to_lowercase() == "aac";
-    let use_adts = is_aac
-      && config
-        .aac
-        .as_ref()
-        .and_then(|aac| aac.format)
-        .map(|f| f == AacBitstreamFormat::Adts)
-        .unwrap_or(false);
-
-    // Cache ADTS parameters if needed
-    let adts_params = if use_adts {
-      let sample_rate_index = get_aac_sample_rate_index(sample_rate as u32);
-      let channel_config = std::cmp::min(number_of_channels, 7) as u8;
-      Some((sample_rate_index, channel_config))
-    } else {
-      None
-    };
-
-    // Update state
-    guard.context = Some(context);
-    guard.sample_buffer = Some(sample_buffer);
-    guard.target_format = target_format;
-    guard.resampler = None;
-    guard.use_adts = use_adts;
-    guard.adts_params = adts_params;
-    guard.active_config = Some(config.clone());
-    guard.cached_flac_decoder_config = None;
   }
 
   /// Report an error via callback and close the encoder
@@ -1383,32 +704,11 @@ impl AudioEncoder {
     // W3C WebCodecs spec: Validate config synchronously, throw TypeError for invalid
     // https://w3c.github.io/webcodecs/#dom-audioencoder-configure
 
-    // Validate codec - must be present and not empty
-    let codec = match &config.codec {
-      Some(c) if !c.is_empty() => c.clone(),
-      _ => return throw_type_error_unit(&env, "codec is required"),
+    let settings = match resolve_encoder(&config) {
+      Ok(settings) => Ok(settings),
+      Err(ConfigError::Invalid(message)) => return throw_type_error_unit(&env, &message),
+      Err(ConfigError::Unsupported(message)) => Err(message),
     };
-
-    // Validate sample rate - must be present and greater than 0
-    let sample_rate = match config.sample_rate {
-      Some(sr) if sr > 0.0 => sr,
-      Some(_) => return throw_type_error_unit(&env, "sampleRate must be greater than 0"),
-      None => return throw_type_error_unit(&env, "sampleRate is required"),
-    };
-
-    // Validate number of channels - must be present and greater than 0
-    let number_of_channels = match config.number_of_channels {
-      Some(nc) if nc > 0 => nc,
-      Some(_) => return throw_type_error_unit(&env, "numberOfChannels must be greater than 0"),
-      None => return throw_type_error_unit(&env, "numberOfChannels is required"),
-    };
-
-    // Validate bitrate if specified
-    if let Some(bitrate) = config.bitrate
-      && bitrate <= 0.0
-    {
-      return throw_type_error_unit(&env, "bitrate must be greater than 0");
-    }
 
     let mut inner = self
       .inner
@@ -1420,36 +720,31 @@ impl AudioEncoder {
       return throw_invalid_state_error(&env, "Encoder is closed");
     }
 
+    let configuration = match settings {
+      Ok(settings) => Configuration {
+        codec: config.codec.unwrap_or_default(),
+        settings,
+      },
+      Err(message) => {
+        Self::report_configure_error(&mut inner, &unsupported_message(&message));
+        return Ok(());
+      }
+    };
+
     // If already configured, queue reconfigure via microtask for W3C spec FIFO ordering
     // This ensures pending encode commands are processed before reconfiguration
     if inner.state == CodecState::Configured {
-      // Validate codec synchronously before queueing
-      let codec_id = match parse_audio_codec_string(&codec) {
-        Ok(id) => id,
-        Err(e) => {
-          Self::report_configure_error(
-            &mut inner,
-            &format!("NotSupportedError: Invalid codec: {}", e),
-          );
-          return Ok(());
-        }
-      };
-
-      // Prepare subsequent inputs for the requested configuration immediately;
-      // the worker keeps its old active_config until this FIFO reconfigure runs.
-      inner.config = Some(config.clone());
-      inner.target_format = get_encoder_sample_format(codec_id);
-      inner.resampler = None;
-
-      // Queue reconfigure via microtask (runs AFTER pending encode microtasks)
       // Use Weak reference to allow close() to immediately close channel without deadlock
       drop(inner); // Release lock before microtask
       if let Some(ref sender) = self.command_sender {
         let weak_sender = Arc::downgrade(sender);
+        let cancel = self.cancel.clone();
         PromiseRaw::resolve(&env, ())?.then(move |_| {
-          // Only send if encoder hasn't been closed (weak reference can still upgrade)
-          if let Some(sender) = weak_sender.upgrade() {
-            let _ = sender.send(EncoderCommand::Reconfigure(config));
+          // Skip if reset()/close() ran since, then check the channel is still open
+          if !cancel.is_cancelled()
+            && let Some(sender) = weak_sender.upgrade()
+          {
+            let _ = sender.send(EncoderCommand::Reconfigure(configuration));
           }
           Ok(())
         })?;
@@ -1457,81 +752,18 @@ impl AudioEncoder {
       return Ok(());
     }
 
-    // Parse codec string to determine codec ID
-    let codec_id = match parse_audio_codec_string(&codec) {
-      Ok(id) => id,
-      Err(e) => {
-        Self::report_configure_error(
-          &mut inner,
-          &format!("NotSupportedError: Invalid codec: {}", e),
-        );
+    let (session, decoder_config) = match configuration.open() {
+      Ok(opened) => opened,
+      Err(error) => {
+        // Chrome finds this while the codec starts, which reset() cancels
+        Self::report_error_from(&mut inner, &unsupported_message(&error), ErrorOrigin::Work);
         return Ok(());
       }
     };
 
-    // Get encoder name (prefer external libraries for better quality)
-    let encoder_name = get_audio_encoder_name(codec_id);
-
-    // Create encoder context
-    let mut context = match if let Some(name) = encoder_name {
-      CodecContext::new_encoder_by_name(name).or_else(|_| CodecContext::new_encoder(codec_id))
-    } else {
-      CodecContext::new_encoder(codec_id)
-    } {
-      Ok(ctx) => ctx,
-      Err(e) => {
-        Self::report_configure_error(&mut inner, &format!("Failed to create encoder: {}", e));
-        return Ok(());
-      }
-    };
-
-    // Determine target sample format based on codec
-    let target_format = get_encoder_sample_format(codec_id);
-
-    // Configure encoder (cast f64 sample_rate to u32 for FFmpeg)
-    let encoder_config = InternalAudioEncoderConfig {
-      sample_rate: sample_rate as u32,
-      channels: number_of_channels,
-      sample_format: target_format,
-      bitrate: config.bitrate.unwrap_or(128_000.0) as u64,
-      thread_count: 0,
-    };
-
-    if let Err(e) = context.configure_audio_encoder(&encoder_config) {
-      Self::report_configure_error(&mut inner, &format!("Failed to configure encoder: {}", e));
-      return Ok(());
-    }
-
-    // Open the encoder
-    if let Err(e) = context.open() {
-      Self::report_configure_error(&mut inner, &format!("Failed to open encoder: {}", e));
-      return Ok(());
-    }
-
-    // Get the actual frame size from the encoder
-    let frame_size = context.frame_size();
-    let frame_size = if frame_size == 0 {
-      // Some encoders don't set frame_size, use codec default
-      AudioSampleBuffer::frame_size_for_codec(&codec)
-    } else {
-      frame_size as usize
-    };
-
-    // Create sample buffer
-    let sample_buffer = AudioSampleBuffer::new(
-      frame_size,
-      number_of_channels,
-      sample_rate as u32,
-      target_format,
-    );
-
-    inner.context = Some(context);
-    inner.sample_buffer = Some(sample_buffer);
-    inner.target_format = target_format;
+    inner.session = Some(session);
+    inner.decoder_config = Some(decoder_config);
     inner.state = CodecState::Configured;
-    inner.extradata_sent = false;
-    inner.frame_count = 0;
-    inner.resampler = None;
     let cleared_queue = inner.encode_queue_size as usize;
     inner.encode_queue_size = 0;
     if cleared_queue > 0
@@ -1539,28 +771,6 @@ impl AudioEncoder {
     {
       es.note_queue_cleared(&env, cleared_queue);
     }
-
-    // Check if AAC ADTS format is requested
-    let is_aac = codec.to_lowercase().starts_with("mp4a.40") || codec.to_lowercase() == "aac";
-    inner.use_adts = is_aac
-      && config
-        .aac
-        .as_ref()
-        .and_then(|aac| aac.format)
-        .map(|f| f == AacBitstreamFormat::Adts)
-        .unwrap_or(false);
-
-    // Cache ADTS parameters if needed
-    if inner.use_adts {
-      let sample_rate_index = get_aac_sample_rate_index(sample_rate as u32);
-      let channel_config = std::cmp::min(number_of_channels, 7) as u8;
-      inner.adts_params = Some((sample_rate_index, channel_config));
-    } else {
-      inner.adts_params = None;
-    }
-
-    inner.active_config = Some(config.clone());
-    inner.config = Some(config);
 
     // Create new channel and worker if needed (after reconfiguration)
     if self.command_sender.is_none() {
@@ -1586,8 +796,7 @@ impl AudioEncoder {
       return throw_type_error_unit(&env, "Cannot encode a closed AudioData");
     }
 
-    // Clone frame, resample if needed, and get timestamp on main thread
-    let (frame_to_send, timestamp) = {
+    let (frame, timestamp) = {
       let mut inner = self
         .inner
         .lock()
@@ -1601,125 +810,16 @@ impl AudioEncoder {
         return throw_invalid_state_error(&env, "Cannot encode with an unconfigured codec");
       }
 
-      // Get config info (unwrap validated config values)
-      let (target_sample_rate, target_channels) = match inner.config.as_ref() {
-        Some(config) => (
-          config.sample_rate.unwrap_or(48000.0),
-          config.number_of_channels.unwrap_or(2),
-        ),
-        None => {
-          Self::report_error(&mut inner, "No encoder config");
-          return Ok(());
-        }
-      };
-
-      // Get audio data properties
-      let src_format = match data.format() {
-        Ok(Some(fmt)) => fmt,
-        Ok(None) => {
-          Self::report_error(&mut inner, "AudioData has no format");
-          return Ok(());
-        }
-        Err(e) => {
-          Self::report_error(&mut inner, &format!("Failed to get format: {}", e));
-          return Ok(());
-        }
-      };
-      let src_sample_rate = match data.sample_rate() {
-        Ok(sr) => sr,
-        Err(e) => {
-          Self::report_error(&mut inner, &format!("Failed to get sample rate: {}", e));
-          return Ok(());
-        }
-      };
-      let src_channels = match data.number_of_channels() {
-        Ok(ch) => ch,
-        Err(e) => {
-          Self::report_error(&mut inner, &format!("Failed to get channels: {}", e));
-          return Ok(());
-        }
-      };
-      let timestamp = match data.timestamp() {
-        Ok(ts) => ts,
-        Err(e) => {
-          Self::report_error(&mut inner, &format!("Failed to get timestamp: {}", e));
-          return Ok(());
-        }
-      };
-
-      // Check if we need resampling (compare as u32 for FFmpeg)
-      let src_sample_rate_u32 = src_sample_rate as u32;
-      let target_sample_rate_u32 = target_sample_rate as u32;
-      let needs_resampling = src_sample_rate_u32 != target_sample_rate_u32
-        || src_channels != target_channels
-        || src_format.to_av_format() != inner.target_format;
-
-      // A resampler is valid only for the exact source and destination tuple.
-      // AudioEncoder accepts legal mixed-format input, so never reuse a
-      // converter created for an earlier AudioData object.
-      let resampler_matches = inner.resampler.as_ref().is_some_and(|resampler| {
-        resampler.src_channels() == src_channels
-          && resampler.src_sample_rate() == src_sample_rate_u32
-          && resampler.src_format() == src_format.to_av_format()
-          && resampler.dst_channels() == target_channels
-          && resampler.dst_sample_rate() == target_sample_rate_u32
-          && resampler.dst_format() == inner.target_format
-      });
-
-      if !needs_resampling {
-        inner.resampler = None;
-      } else if !resampler_matches {
-        match Resampler::new(
-          src_channels,
-          src_sample_rate_u32,
-          src_format.to_av_format(),
-          target_channels,
-          target_sample_rate_u32,
-          inner.target_format,
-        ) {
-          Ok(resampler) => inner.resampler = Some(resampler),
-          Err(e) => {
-            Self::report_error(&mut inner, &format!("Failed to create resampler: {}", e));
-            return Ok(());
-          }
-        }
-      }
-
-      // Get frame from AudioData using shallow_clone to share audio buffers via FFmpeg's
-      // atomic reference counting. This avoids copying audio sample data (can be 100s of KB).
-      //
-      // This is safe because:
-      // - Resampling: convert_alloc() takes &Frame (read-only) and creates a new output frame
-      // - No resampling: avcodec_send_frame() takes const AVFrame* (read-only)
-      // - FFmpeg's AVBufferRef handles concurrent access safely with atomic refcounting
-      let frame = match data.with_frame(|f| f.shallow_clone()) {
-        Ok(Ok(f)) => f,
-        Ok(Err(e)) => {
-          Self::report_error(&mut inner, &format!("Failed to reference frame: {}", e));
-          return Ok(());
-        }
-        Err(e) => {
-          Self::report_error(&mut inner, &format!("Failed to get frame: {}", e));
-          return Ok(());
-        }
-      };
-
-      // Resample if needed (creates new frame) or pass through (shared via refcount)
-      let frame_to_send = if needs_resampling {
-        let resampler = inner
-          .resampler
-          .as_mut()
-          .expect("resampler is created when conversion is required");
-        match resampler.convert_alloc(&frame) {
-          Ok(f) => f,
-          Err(e) => {
-            Self::report_error(&mut inner, &format!("Resampling failed: {}", e));
-            return Ok(());
-          }
-        }
-      } else {
-        frame
-      };
+      // Shares the samples with the AudioData; the worker only reads them
+      let frame = data
+        .with_frame(|frame| frame.shallow_clone())?
+        .map_err(|error| {
+          Error::new(
+            Status::GenericFailure,
+            format!("Failed to reference frame: {error}"),
+          )
+        })?;
+      let timestamp = data.timestamp()?;
 
       // Increment queue size (pending operation)
       inner.encode_queue_size += 1;
@@ -1727,7 +827,7 @@ impl AudioEncoder {
         es.note_enqueue(&env);
       }
 
-      (frame_to_send, timestamp)
+      (frame, timestamp)
     };
 
     // Send encode command via microtask for W3C spec FIFO ordering
@@ -1741,10 +841,7 @@ impl AudioEncoder {
         if !cancel.is_cancelled()
           && let Some(sender) = weak_sender.upgrade()
         {
-          let _ = sender.send(EncoderCommand::Encode {
-            frame: frame_to_send,
-            timestamp,
-          });
+          let _ = sender.send(EncoderCommand::Encode { frame, timestamp });
         }
         Ok(())
       })?;
@@ -1995,23 +1092,14 @@ impl AudioEncoder {
 
     inner.flushes.abort_all();
 
-    // Drop existing context
-    inner.context = None;
-    inner.resampler = None;
-    inner.sample_buffer = None;
-    inner.config = None;
-    inner.active_config = None;
+    // Drop existing encoder
+    inner.session = None;
+    inner.decoder_config = None;
     inner.state = CodecState::Unconfigured;
-    inner.frame_count = 0;
-    inner.extradata_sent = false;
-    inner.cached_flac_decoder_config = None;
     inner.failure_name = None;
     let cleared_queue = inner.encode_queue_size as usize;
     inner.encode_queue_size = 0;
     CodecEventState::clear_queue(&self.event_state, &env, cleared_queue);
-    inner.timestamp_queue.clear();
-    inner.last_output = None;
-    inner.base_timestamp = None;
     // Clear flush-related state
     inner.flushes.clear();
     inner.pending_chunks.clear();
@@ -2089,58 +1177,18 @@ impl AudioEncoder {
     // W3C WebCodecs spec: Validate config, reject with TypeError for invalid
     // https://w3c.github.io/webcodecs/#dom-audioencoder-isconfigsupported
 
-    // Validate codec - must be present and not empty
-    let codec = match &config.codec {
-      Some(c) if !c.is_empty() => c.clone(),
-      Some(_) => return reject_with_type_error(env, "codec is required"),
-      None => return reject_with_type_error(env, "codec is required"),
+    let settings = match resolve_encoder(&config) {
+      Ok(settings) => Some(settings),
+      Err(ConfigError::Invalid(message)) => return reject_with_type_error(env, &message),
+      Err(ConfigError::Unsupported(_)) => None,
     };
-
-    // Validate sample rate - must be present and greater than 0
-    match config.sample_rate {
-      Some(sr) if sr > 0.0 => {}
-      Some(_) => return reject_with_type_error(env, "sampleRate must be greater than 0"),
-      None => return reject_with_type_error(env, "sampleRate is required"),
-    }
-
-    // Validate number of channels - must be present and greater than 0
-    match config.number_of_channels {
-      Some(nc) if nc > 0 => {}
-      Some(_) => return reject_with_type_error(env, "numberOfChannels must be greater than 0"),
-      None => return reject_with_type_error(env, "numberOfChannels is required"),
-    }
-
-    // Validate bitrate if specified
-    if let Some(bitrate) = config.bitrate
-      && bitrate <= 0.0
-    {
-      return reject_with_type_error(env, "bitrate must be greater than 0");
-    }
+    let mut config = config;
+    fill_encoder_defaults(&mut config);
 
     env.spawn_future(async move {
-      // Parse codec string
-      let codec_id = match parse_audio_codec_string(&codec) {
-        Ok(id) => id,
-        Err(_) => {
-          return Ok(AudioEncoderSupport {
-            supported: false,
-            config,
-          });
-        }
-      };
-
-      // Try to find encoder
-      let encoder_name = get_audio_encoder_name(codec_id);
-      let result = if let Some(name) = encoder_name {
-        CodecContext::new_encoder_by_name(name).or_else(|_| CodecContext::new_encoder(codec_id))
-      } else {
-        CodecContext::new_encoder(codec_id)
-      };
-
-      Ok(AudioEncoderSupport {
-        supported: result.is_ok(),
-        config,
-      })
+      // The encoder itself decides about rates, channels, bitrates and options
+      let supported = settings.is_some_and(|settings| AudioEncoderSession::open(settings).is_ok());
+      Ok(AudioEncoderSupport { supported, config })
     })
   }
 
@@ -2197,123 +1245,7 @@ impl AudioEncoder {
   }
 }
 
-/// Parse WebCodecs audio codec string to FFmpeg codec ID
-fn parse_audio_codec_string(codec: &str) -> Result<AVCodecID> {
-  let codec_lower = codec.to_lowercase();
-
-  // AAC variants
-  if codec_lower.starts_with("mp4a.40") || codec_lower == "aac" {
-    return Ok(AVCodecID::Aac);
-  }
-
-  // Opus
-  if codec_lower == "opus" {
-    return Ok(AVCodecID::Opus);
-  }
-
-  // MP3
-  if codec_lower == "mp3" || codec_lower == "mp4a.6b" {
-    return Ok(AVCodecID::Mp3);
-  }
-
-  // FLAC
-  if codec_lower == "flac" {
-    return Ok(AVCodecID::Flac);
-  }
-
-  // Vorbis
-  if codec_lower == "vorbis" {
-    return Ok(AVCodecID::Vorbis);
-  }
-
-  // PCM variants
-  if codec_lower == "pcm-s16" || codec_lower == "pcm_s16le" {
-    return Ok(AVCodecID::PcmS16le);
-  }
-  if codec_lower == "pcm-f32" || codec_lower == "pcm_f32le" {
-    return Ok(AVCodecID::PcmF32le);
-  }
-
-  // AC3/E-AC3
-  if codec_lower == "ac3" || codec_lower == "ac-3" {
-    return Ok(AVCodecID::Ac3);
-  }
-
-  // ALAC (Apple Lossless)
-  if codec_lower == "alac" {
-    return Ok(AVCodecID::Alac);
-  }
-
-  Err(Error::new(
-    Status::GenericFailure,
-    format!("Unsupported audio codec: {}", codec),
-  ))
-}
-
-/// Get the preferred sample format for an encoder
-fn get_encoder_sample_format(codec_id: AVCodecID) -> AVSampleFormat {
-  match codec_id {
-    AVCodecID::Aac => AVSampleFormat::Fltp, // AAC prefers float planar
-    AVCodecID::Opus => AVSampleFormat::Flt, // Opus prefers float interleaved
-    AVCodecID::Mp3 => AVSampleFormat::S16p, // MP3 prefers s16 planar
-    AVCodecID::Flac => AVSampleFormat::S16, // FLAC prefers s16
-    AVCodecID::Vorbis => AVSampleFormat::Fltp, // Vorbis prefers float planar
-    AVCodecID::PcmS16le => AVSampleFormat::S16,
-    AVCodecID::PcmS16be => AVSampleFormat::S16,
-    AVCodecID::PcmF32le => AVSampleFormat::Flt,
-    AVCodecID::PcmF32be => AVSampleFormat::Flt,
-    AVCodecID::Ac3 => AVSampleFormat::Fltp,
-    AVCodecID::Alac => AVSampleFormat::S16p,
-    _ => AVSampleFormat::Fltp, // Default to float planar
-  }
-}
-
-/// Get AAC sample rate index for ADTS header
-/// Returns the index corresponding to the sample rate in the ADTS header's
-/// sampling_frequency_index field (4 bits, values 0-12)
-fn get_aac_sample_rate_index(sample_rate: u32) -> u8 {
-  match sample_rate {
-    96000 => 0,
-    88200 => 1,
-    64000 => 2,
-    48000 => 3,
-    44100 => 4,
-    32000 => 5,
-    24000 => 6,
-    22050 => 7,
-    16000 => 8,
-    12000 => 9,
-    11025 => 10,
-    8000 => 11,
-    7350 => 12,
-    _ => 15, // 15 means frequency is explicitly specified (not used in simple ADTS)
-  }
-}
-
-/// Prepend FLAC stream header to raw STREAMINFO block from FFmpeg.
-/// FFmpeg returns just the 34-byte STREAMINFO block, but the W3C spec expects
-/// the full FLAC header including "fLaC" magic and metadata block header.
-///
-/// FLAC stream format:
-/// - "fLaC" magic (4 bytes)
-/// - METADATA_BLOCK_HEADER: last-block-flag(1) + type(7) + length(24) (4 bytes)
-/// - METADATA_BLOCK_DATA (STREAMINFO = 34 bytes)
-fn prepend_flac_header(streaminfo: &[u8]) -> Vec<u8> {
-  // Only prepend if this looks like raw STREAMINFO (34 bytes, doesn't start with "fLaC")
-  if streaminfo.len() != 34 || streaminfo.starts_with(b"fLaC") {
-    return streaminfo.to_vec();
-  }
-
-  let mut result = Vec::with_capacity(4 + 4 + 34);
-  // "fLaC" magic
-  result.extend_from_slice(b"fLaC");
-  // METADATA_BLOCK_HEADER: 0x80 = last-metadata-block flag + type 0 (STREAMINFO)
-  // Length = 34 (0x000022)
-  result.push(0x80); // last-metadata-block = 1, type = 0 (STREAMINFO)
-  result.push(0x00);
-  result.push(0x00);
-  result.push(0x22); // length = 34
-  // STREAMINFO data
-  result.extend_from_slice(streaminfo);
-  result
+/// Error message for a configuration that is valid but cannot be used
+fn unsupported_message(reason: &impl std::fmt::Display) -> String {
+  format!("NotSupportedError: {reason}")
 }

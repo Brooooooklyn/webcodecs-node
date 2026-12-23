@@ -434,6 +434,15 @@ test('EncodedAudioChunk: copyTo destination too small throws', (t) => {
   )
 })
 
+test('EncodedAudioChunk: copyTo a detached destination throws', (t) => {
+  const chunk = new EncodedAudioChunk({ type: 'delta', timestamp: 100, data: new Uint8Array([0, 1, 2]) })
+  const buffer = new ArrayBuffer(3)
+  const view = new Uint8Array(buffer)
+  structuredClone(buffer, { transfer: [buffer] })
+  t.throws(() => chunk.copyTo(buffer), { instanceOf: TypeError })
+  t.throws(() => chunk.copyTo(view), { instanceOf: TypeError })
+})
+
 test('EncodedAudioChunk: copyTo with ArrayBuffer', (t) => {
   const chunk = new EncodedAudioChunk({
     type: 'key',

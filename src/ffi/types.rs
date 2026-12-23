@@ -69,6 +69,8 @@ pub enum AVCodecID {
   PcmU16be = 65539, // PCM unsigned 16-bit big-endian
   PcmS8 = 65540,    // PCM signed 8-bit
   PcmU8 = 65541,    // PCM unsigned 8-bit
+  PcmMulaw = 65542, // G.711 mu-law
+  PcmAlaw = 65543,  // G.711 A-law
   PcmF32le = 65557, // PCM 32-bit float little-endian
   PcmF32be = 65556, // PCM 32-bit float big-endian
   PcmF64le = 65559, // PCM 64-bit double little-endian
@@ -150,8 +152,14 @@ impl AVCodecID {
     if codec_lower == "pcm-f32" {
       return Some(Self::PcmF32le);
     }
-
-    None
+    match codec_lower.as_str() {
+      "pcm-u8" => Some(Self::PcmU8),
+      "pcm-s24" => Some(Self::PcmS24le),
+      "pcm-s32" => Some(Self::PcmS32le),
+      "ulaw" => Some(Self::PcmMulaw),
+      "alaw" => Some(Self::PcmAlaw),
+      _ => None,
+    }
   }
 
   /// Get the default WebCodecs codec string for this codec
@@ -184,6 +192,8 @@ impl AVCodecID {
       Self::PcmU16le | Self::PcmU16be => "pcm-u16",
       Self::PcmS8 => "pcm-s8",
       Self::PcmU8 => "pcm-u8",
+      Self::PcmMulaw => "ulaw",
+      Self::PcmAlaw => "alaw",
       Self::PcmF32le | Self::PcmF32be => "pcm-f32",
       Self::PcmF64le | Self::PcmF64be => "pcm-f64",
       Self::PcmS32le | Self::PcmS32be => "pcm-s32",
@@ -231,6 +241,8 @@ impl AVCodecID {
       65539 => Self::PcmU16be,
       65540 => Self::PcmS8,
       65541 => Self::PcmU8,
+      65542 => Self::PcmMulaw,
+      65543 => Self::PcmAlaw,
       65544 => Self::PcmS32le,
       65545 => Self::PcmS32be,
       65556 => Self::PcmF32be,

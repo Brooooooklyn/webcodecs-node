@@ -5,6 +5,7 @@
 
 pub(crate) mod after_task;
 mod apng;
+mod audio_config;
 mod audio_data;
 mod audio_decoder;
 mod audio_encoder;
