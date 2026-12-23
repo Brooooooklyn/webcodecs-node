@@ -41,6 +41,8 @@ interface TeardownCodec {
   close(): void
   reset(): void
   flush(): Promise<void>
+  addEventListener(type: string, listener: () => void): void
+  dispatchEvent(event: Event | string): boolean
 }
 
 // Lets the deferred send microtasks hand queued work to the worker.
@@ -680,6 +682,12 @@ test.serial('primitive output exceptions do not stop later outputs or the codec 
   }
 })
 
+// The exceptions of listeners are reported from a microtask, like those of other
+// EventTargets in Node, so page code that replaces queueMicrotask can get in the way.
+const failListener = (message: string) => () => {
+  throw new Error(message)
+}
+
 // A failed exception scheduler must not leave a second exception pending and
 // suppress the codec's own error callback. Report both exceptions.
 test.serial('a failed exception scheduler does not stop codec error callbacks', async (t) => {
@@ -696,10 +704,11 @@ test.serial('a failed exception scheduler does not stop codec error callbacks', 
           throw new Error('queue-microtask-getter')
         },
       })
-      const codec = failCase.run((entry) => {
+      const codec: TeardownCodec = failCase.run((entry) => {
         log.push(entry)
-        if (entry === 'output') throw new Error('output-threw')
+        if (entry === 'output') codec.dispatchEvent('output')
       }, 2)
+      codec.addEventListener('output', failListener('listener-threw'))
       await codec.flush().catch((error: unknown) => log.push(`flush:${(error as DOMException).name}`))
       await delay(20)
     } finally {
@@ -709,7 +718,7 @@ test.serial('a failed exception scheduler does not stop codec error callbacks', 
     t.deepEqual(log.filter((entry) => entry === 'output'), ['output', 'output'], failCase.name)
     t.deepEqual(
       log.filter((entry) => entry.startsWith('uncaught:')).sort(),
-      ['uncaught:output-threw', 'uncaught:output-threw', 'uncaught:queue-microtask-getter', 'uncaught:queue-microtask-getter'].sort(),
+      ['uncaught:listener-threw', 'uncaught:listener-threw', 'uncaught:queue-microtask-getter', 'uncaught:queue-microtask-getter'].sort(),
       failCase.name,
     )
     t.deepEqual(log.slice(-2), [`error:${failCase.error}`, `flush:${failCase.error}`], failCase.name)
@@ -719,7 +728,7 @@ test.serial('a failed exception scheduler does not stop codec error callbacks', 
 // A scheduler that returns without running its callback has not reported the exception. A native
 // backstop reports it after the current task, and a reporter retained by the scheduler is inert
 // after that backstop releases the native reference.
-test.serial('an unrun exception scheduler cannot suppress buffered output exceptions', async (t) => {
+test.serial('an unrun exception scheduler cannot suppress listener exceptions', async (t) => {
   const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'queueMicrotask')!
   for (const retain of [false, true]) {
     for (const failCase of await failAfterOutputCases()) {
@@ -737,14 +746,15 @@ test.serial('an unrun exception scheduler cannot suppress buffered output except
             if (retain) retainedReporters.push(reporter)
           },
         })
-        const codec = failCase.run((entry) => {
+        const codec: TeardownCodec = failCase.run((entry) => {
           log.push(entry)
-          if (entry === 'output') throw new Error('output-threw')
+          if (entry === 'output') codec.dispatchEvent('output')
         }, 2)
+        codec.addEventListener('output', failListener('listener-threw'))
         await codec.flush().catch((error: unknown) => log.push(`flush:${(error as DOMException).name}`))
         await waitFor(
           () => log.filter((entry) => entry.startsWith('uncaught:')).length >= 2,
-          `${label}: output exceptions`,
+          `${label}: listener exceptions`,
         )
         for (const reporter of retainedReporters) reporter()
         await delay(20)
@@ -759,14 +769,14 @@ test.serial('an unrun exception scheduler cannot suppress buffered output except
       )
       t.deepEqual(
         log.filter((entry) => entry.startsWith('uncaught:')),
-        ['uncaught:output-threw', 'uncaught:output-threw'],
+        ['uncaught:listener-threw', 'uncaught:listener-threw'],
         label,
       )
     }
   }
 })
 
-test.serial('an exception backstop runs while flush-buffered outputs wait for the error', async (t) => {
+test.serial('an exception backstop runs between the outputs of a pending flush', async (t) => {
   const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'queueMicrotask')!
   const good = 1100
   for (const failCase of await failAfterOutputCases(good, 64)) {
@@ -782,14 +792,15 @@ test.serial('an exception backstop runs while flush-buffered outputs wait for th
         writable: true,
         value: () => {},
       })
-      const codec = failCase.run((entry) => {
+      const codec: TeardownCodec = failCase.run((entry) => {
         if (entry === 'output') {
           outputs += 1
-          if (outputs === 1000) throw new Error('output-threw')
+          if (outputs === 1000) codec.dispatchEvent('output')
         } else {
           log.push(entry)
         }
       }, good)
+      codec.addEventListener('output', failListener('listener-threw'))
       await codec.flush().catch((error: unknown) => log.push(`flush:${(error as DOMException).name}`))
       await waitFor(() => uncaught.length > 0, `${failCase.name}: exception backstop`)
       await delay(20)
@@ -798,14 +809,14 @@ test.serial('an exception backstop runs while flush-buffered outputs wait for th
       Object.defineProperty(globalThis, 'queueMicrotask', descriptor)
     }
     t.is(outputs, good, failCase.name)
-    t.deepEqual(uncaught, ['output-threw'], failCase.name)
+    t.deepEqual(uncaught, ['listener-threw'], failCase.name)
     t.deepEqual(log, [`error:${failCase.error}`, `flush:${failCase.error}`], failCase.name)
   }
 })
 
 // A page-provided scheduler can invoke the native reporter synchronously, throw after it, or
-// invoke it again. Each output exception owns one native reference, however the scheduler behaves.
-test.serial('synchronous exception schedulers consume each output exception once', async (t) => {
+// invoke it again. Each listener exception owns one native reference, however the scheduler behaves.
+test.serial('synchronous exception schedulers consume each listener exception once', async (t) => {
   const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'queueMicrotask')!
   let retainedReporter: (() => void) | undefined
   let reentrantCalls = 0
@@ -831,14 +842,14 @@ test.serial('synchronous exception schedulers consume each output exception once
     {
       name: 'repeated synchronous reporter',
       run: (reporter) => {
-        let outputError: unknown
+        let listenerError: unknown
         try {
           reporter()
         } catch (error) {
-          outputError = error
+          listenerError = error
         }
         reporter()
-        throw outputError
+        throw listenerError
       },
     },
     {
@@ -879,10 +890,11 @@ test.serial('synchronous exception schedulers consume each output exception once
           writable: true,
           value: (reporter: () => void) => scheduler.run(reporter),
         })
-        const codec = failCase.run((entry) => {
+        const codec: TeardownCodec = failCase.run((entry) => {
           log.push(entry)
-          if (entry === 'output') throw new Error('output-threw')
+          if (entry === 'output') codec.dispatchEvent('output')
         }, 2)
+        codec.addEventListener('output', failListener('listener-threw'))
         await codec.flush().catch((error: unknown) => log.push(`flush:${(error as DOMException).name}`))
         await delay(20)
         if (scheduler.retain) {
@@ -895,19 +907,18 @@ test.serial('synchronous exception schedulers consume each output exception once
         Object.defineProperty(globalThis, 'queueMicrotask', descriptor)
       }
       t.deepEqual(log.filter((entry) => entry === 'output'), ['output', 'output'], label)
-      const expected = ['uncaught:output-threw', 'uncaught:output-threw']
+      const expected = ['uncaught:listener-threw', 'uncaught:listener-threw']
       t.deepEqual(log.filter((entry) => entry.startsWith('uncaught:')).sort(), expected.sort(), label)
       t.deepEqual(log.slice(-2), [`error:${failCase.error}`, `flush:${failCase.error}`], label)
     }
   }
 })
 
-// The flush rejection is built from the global DOMException, which page code can
-// replace. When the replacement throws, napi-rs cannot reject the promise while
-// that exception is pending, so the flush stayed pending forever. Now it rejects
-// with what was thrown, or with what a replaced constructor returned, as it is.
-// A value whose cause is itself crashed the process: napi-rs's Error::from
-// follows `cause` with no limit. (Chrome builds a native DOMException.)
+// The exceptions are built from the global DOMException, which page code can
+// replace. When the replacement throws, a flush that reset() or close() aborts
+// rejects with what was thrown, or with what a replaced constructor returned, as
+// it is. A value whose cause is itself must not crash the process: napi-rs's
+// Error::from follows `cause` with no limit. (Chrome builds a native DOMException.)
 interface DOMExceptionReplacement {
   name: string
   // Replaces the global DOMException and returns the value the flush must reject with.
@@ -959,6 +970,14 @@ const domExceptionReplacements: DOMExceptionReplacement[] = [
   },
 ]
 
+/** How a flush() ended: with the replaced DOMException's `value`, or with a `Native` one. */
+function rejection(error: unknown, value: unknown, Native: typeof DOMException): string {
+  if (error === value) return 'flush:rejected with that value'
+  return `flush:${error instanceof Native ? error.name : String(error)}`
+}
+
+// Like in Chrome the flush rejects with the exception that the error callback gets, so a
+// replacement made there comes too late for it.
 // Serial: the global stays replaced across an await.
 test.serial('a pending flush still settles when page code replaced DOMException in the error callback', async (t) => {
   const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'DOMException')!
@@ -978,7 +997,7 @@ test.serial('a pending flush still settles when page code replaced DOMException 
         }, 2)
         const flush = codec.flush().then(
           () => 'flush:resolved',
-          (error: unknown) => (error === expected ? 'flush:rejected with that value' : `flush:rejected:${String(error)}`),
+          (error: unknown) => rejection(error, expected, descriptor.value),
         )
         // Await the flush with no timer. A flush that never settles (the bug)
         // fails the test: ava reports "Promise returned by test never
@@ -993,7 +1012,7 @@ test.serial('a pending flush still settles when page code replaced DOMException 
       }
       t.deepEqual(
         log,
-        ['output', 'output', `error:${failCase.error}`, 'flush:rejected with that value'],
+        ['output', 'output', `error:${failCase.error}`, `flush:${failCase.error}`],
         `${replacement.name}: ${failCase.name}`,
       )
     }
@@ -1062,11 +1081,9 @@ test.serial('buffered outputs precede a throwing DOMException replacement and th
   }
 })
 
-// No flush pending: the outputs travel to JS on their own, the error on another
-// ThreadsafeFunction. Node runs at most 999 calls of one ThreadsafeFunction before
-// it moves on to the next, so with more outputs queued the error callback ran
-// first and closed the codec, and the gate dropped the rest. Chrome: all outputs,
-// then the error.
+// Node runs at most 999 calls of one ThreadsafeFunction before it moves on to the
+// next, so an error that takes another way to JS than the outputs would overtake
+// them. Chrome: all outputs, then the error.
 test('outputs queued behind more than 999 others still reach JS before the error callback', async (t) => {
   const good = 1100
   for (const failCase of await failAfterOutputCases(good, 64)) {
@@ -1239,7 +1256,8 @@ test('a failed-state flush from an output rejects after the outputs and error', 
         error: `error:${failCase.error}`,
         flushResult: failCase.error,
         flushAfterError: true,
-        dequeueAfterError: true,
+        // For the command that failed. As in Chrome a configure() is not in the queue.
+        dequeueAfterError: failCase.error !== 'NotSupportedError',
         state: 'closed',
       },
       failCase.name,
@@ -1553,10 +1571,8 @@ test.serial('close() drops the configure() NotSupportedError without reading the
 
 // The same as "a pending flush still settles when page code replaced DOMException in
 // the error callback", for a flush that is aborted by reset() or close(), or that fails
-// with the NotSupportedError of a configure() before it. That rejection was built
-// through napi-rs's Error::from too, so the flush stayed pending or the process
-// crashed. (Chrome rejects with a native AbortError, or with the NotSupportedError
-// before the error callback runs.)
+// with the NotSupportedError of a configure() before it. (Chrome aborts with a native
+// AbortError.)
 const abortTriggers = ['reset()', 'close()', 'unsupported configure()'] as const
 
 // Serial: the global stays replaced across an await.
@@ -1583,8 +1599,7 @@ test.serial('an aborted flush still settles when page code replaced DOMException
           if (trigger === 'unsupported configure()') config.configureBogus(codec)
           const flush = codec.flush().then(
             () => 'flush:resolved',
-            (error: unknown) =>
-              error === expected ? 'flush:rejected with that value' : `flush:rejected:${String(error)}`,
+            (error: unknown) => rejection(error, expected, descriptor.value),
           )
           if (trigger === 'reset()') {
             expected = replacement.install()
@@ -1602,7 +1617,7 @@ test.serial('an aborted flush still settles when page code replaced DOMException
         t.deepEqual(
           log,
           trigger === 'unsupported configure()'
-            ? [...Array.from({ length: queued }, () => 'output'), 'error:NotSupportedError:closed', 'flush:rejected with that value']
+            ? [...Array.from({ length: queued }, () => 'output'), 'error:NotSupportedError:closed', 'flush:NotSupportedError']
             : ['flush:rejected with that value'],
           `${trigger}: ${replacement.name}: ${config.name}`,
         )

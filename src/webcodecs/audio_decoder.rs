@@ -3,14 +3,14 @@
 //! Provides audio decoding functionality using FFmpeg.
 //! See: https://w3c.github.io/webcodecs/#audiodecoder-interface
 
+use crate::codec::Sink;
 use crate::codec::audio::{AudioDecoderSession, AudioDecoderSettings, DecodedAudio};
 use crate::webcodecs::audio_config::{ConfigError, check_decoder, resolve_decoder};
 use crate::webcodecs::codec_core::{Codec, CodecWork, unsupported};
-use crate::webcodecs::codec_epoch::{BufferedOutput, buffered_output};
 use crate::webcodecs::codec_object::CodecInit;
+use crate::webcodecs::codec_queue::Output;
 use crate::webcodecs::encoded_audio_chunk::EncodedAudioChunkInner;
 use crate::webcodecs::error::{throw_data_error, throw_type_error_unit};
-use crate::webcodecs::event_target::{self, CodecEventState};
 use crate::webcodecs::promise_reject::reject_with_type_error;
 use crate::webcodecs::{
   AudioData, AudioDecoderConfig, AudioDecoderSupport, CodecState, EncodedAudioChunk,
@@ -48,14 +48,13 @@ type DecodeRequest = (Arc<RwLock<Option<EncodedAudioChunkInner>>>, i64);
 
 impl CodecWork for DecoderWork {
   const NAME: &'static str = "AudioDecoder";
-  const FAILURE: &'static str = "Decode error occurred";
   type Config = AudioDecoderSettings;
   type Input = DecodeRequest;
 
   fn configure(
     &mut self,
     settings: std::result::Result<AudioDecoderSettings, String>,
-    outputs: &mut Vec<BufferedOutput>,
+    outputs: &mut dyn Sink<Output>,
   ) -> std::result::Result<(), String> {
     self.flush(outputs)?;
     self.session = None;
@@ -67,7 +66,7 @@ impl CodecWork for DecoderWork {
   fn process(
     &mut self,
     (chunk, timestamp): DecodeRequest,
-    outputs: &mut Vec<BufferedOutput>,
+    outputs: &mut dyn Sink<Output>,
   ) -> std::result::Result<(), String> {
     let chunk = chunk
       .read()
@@ -84,25 +83,23 @@ impl CodecWork for DecoderWork {
       return Err("EncodingError: Cannot decode empty audio chunk data".into());
     }
     let session = self.session.as_mut().ok_or("No decoder")?;
-    let mut decoded = Vec::new();
-    let result = session.decode(data, timestamp, &mut decoded);
-    outputs.extend(decoded.into_iter().map(audio_output));
+    let result = session.decode(data, timestamp, &mut |data| outputs.push(output(data)));
     result.map_err(|error| format!("Decode failed: {error}"))
   }
 
-  fn flush(&mut self, outputs: &mut Vec<BufferedOutput>) -> std::result::Result<(), String> {
+  fn flush(&mut self, outputs: &mut dyn Sink<Output>) -> std::result::Result<(), String> {
     let Some(session) = &mut self.session else {
       return Ok(());
     };
-    let mut decoded = Vec::new();
-    let result = session.flush(&mut decoded);
-    outputs.extend(decoded.into_iter().map(audio_output));
+    let result = session.flush(&mut |data| outputs.push(output(data)));
     result.map_err(|error| format!("EncodingError: Flush failed: {error}"))
   }
 }
 
-fn audio_output(decoded: DecodedAudio) -> BufferedOutput {
-  buffered_output(AudioData::from_internal(decoded.frame, decoded.timestamp))
+fn output(decoded: DecodedAudio) -> Output {
+  let bytes = decoded.frame.byte_size();
+  let data = AudioData::from_internal(decoded.frame, decoded.timestamp);
+  Output::new(bytes, data)
 }
 
 /// AudioDecoder - WebCodecs-compliant audio decoder
@@ -162,7 +159,7 @@ impl AudioDecoder {
 
   /// Get number of pending decode operations (per WebCodecs spec)
   #[napi(getter)]
-  pub fn decode_queue_size(&self) -> Result<u32> {
+  pub fn decode_queue_size(&self) -> u32 {
     self.codec.queue_size()
   }
 
@@ -177,10 +174,9 @@ impl AudioDecoder {
   pub fn set_ondequeue(
     &self,
     env: &Env,
-    this: This,
     callback: Option<FunctionRef<Unknown<'static>, UnknownReturnValue>>,
   ) -> Result<()> {
-    CodecEventState::set_ondequeue_handler(self.codec.events(), env, this.object, callback)
+    self.codec.set_ondequeue(env, callback)
   }
 
   /// Get the dequeue event handler (per WebCodecs spec)
@@ -189,7 +185,7 @@ impl AudioDecoder {
     &self,
     env: &'env Env,
   ) -> Result<Option<Function<'env, Unknown<'static>, UnknownReturnValue>>> {
-    CodecEventState::ondequeue_handler(self.codec.events(), env)
+    self.codec.ondequeue(env)
   }
 
   /// Configure the decoder
@@ -278,18 +274,15 @@ impl AudioDecoder {
   pub fn add_event_listener(
     &self,
     env: Env,
-    this: This,
     event_type: String,
     callback: FunctionRef<Unknown<'static>, UnknownReturnValue>,
     options: Option<AudioDecoderAddEventListenerOptions>,
   ) -> Result<()> {
     let options = options.unwrap_or_default();
-    CodecEventState::add_event_listener(
-      self.codec.events(),
+    self.codec.add_event_listener(
       &env,
-      this.object,
-      &event_type,
-      callback,
+      event_type,
+      &callback,
       options.once.unwrap_or(false),
       options.capture.unwrap_or(false),
     )
@@ -307,19 +300,16 @@ impl AudioDecoder {
     options: Option<AudioDecoderEventListenerOptions>,
   ) -> Result<()> {
     let capture = options.unwrap_or_default().capture.unwrap_or(false);
-    CodecEventState::remove_event_listener(
-      self.codec.events(),
-      &env,
-      &event_type,
-      &callback,
-      capture,
-    )
+    self
+      .codec
+      .remove_event_listener(&env, &event_type, &callback, capture);
+    Ok(())
   }
 
   /// Dispatch an event to all registered listeners
   #[napi]
   pub fn dispatch_event(&self, env: Env, event_type: String) -> Result<bool> {
-    event_target::dispatch(&env, self.codec.events(), &event_type);
+    self.codec.dispatch_event(&env, &event_type);
     Ok(true) // Event was not cancelled
   }
 }

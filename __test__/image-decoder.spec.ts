@@ -1398,14 +1398,17 @@ test('ImageDecoder: a streamed JPEG with a desired size below 1/64 of its area r
     [data.subarray(0, 300), data.subarray(300)],
     [withCom.subarray(0, sos), withCom.subarray(sos)],
   ]) {
+    let rest: NodeJS.Timeout | undefined
     const stream = new ReadableStream<Uint8Array>({
       start(controller) {
         controller.enqueue(chunks[0])
-        setTimeout(() => {
+        rest = setTimeout(() => {
           chunks.slice(1).forEach((chunk) => controller.enqueue(chunk))
           controller.close()
         }, 50)
       },
+      // The failed decoder cancels the stream.
+      cancel: () => clearTimeout(rest),
     })
     const decoder = new ImageDecoder({ data: stream, type: 'image/jpeg', desiredWidth: 39, desiredHeight: 30 })
     // Read now, awaited after it rejects: like Chrome, the rejection is not reported as unhandled.
@@ -1426,9 +1429,8 @@ test('ImageDecoder: a streamed JPEG with a desired size below 1/64 of its area r
 
 test('ImageDecoder: a close() in the decode() task or a microtask wins over a failed metadata, every time', async (t) => {
   // The worker thread can find the failed metadata before the JS task reaches close(). The close()
-  // still wins, as on main: like Chrome 155, decode() rejects with AbortError "Aborted by
-  // failure.", Chrome's message for a close(); ready and completed resolve (Chrome rejects them
-  // with that error too).
+  // still wins: like Chrome 155, decode() and ready reject with AbortError "Aborted by failure.",
+  // Chrome's message for a close(). completed resolves, as the data is a buffer.
   const badJpeg = new Uint8Array(readFileSync(join(__dirname, 'fixtures/wpt/four-colors.jpg')))
   const sof = badJpeg.findIndex((byte, i) => byte === 0xff && badJpeg[i + 1] === 0xc2)
   badJpeg.fill(0, sof + 7, sof + 9)
@@ -1534,7 +1536,9 @@ test('ImageDecoder: a close() in the decode() task or a microtask wins over a fa
       }
       t.deepEqual(
         seen,
-        { 'decode() DOMException AbortError: Aborted by failure. | ready resolves | completed resolves': 50 },
+        {
+          'decode() DOMException AbortError: Aborted by failure. | ready DOMException AbortError: Aborted by failure. | completed resolves': 50,
+        },
         `${name}, close() in ${when}`,
       )
     }
@@ -1603,7 +1607,7 @@ test('ImageDecoder: a close() in the decode() task or a microtask leaves the GIF
       }
       seen[`${name}, close() in ${when}`] = counts
       expected[`${name}, close() in ${when}`] = {
-        [`decode() AbortError: Aborted by failure. | ready resolves | ${built}`]: 50,
+        [`decode() AbortError: Aborted by failure. | ready AbortError: Aborted by failure. | ${built}`]: 50,
       }
     }
   }

@@ -549,7 +549,10 @@ export declare class ImageDecoder {
    * Clears cached frames - next decode() will re-decode from stored data
    */
   reset(): void
-  /** Close the decoder */
+  /**
+   * Close the decoder: what is pending rejects with AbortError, and a ReadableStream that has not
+   * ended is cancelled.
+   */
   close(): void
   /** Whether this ImageDecoder has been closed (W3C WebCodecs spec) */
   get closed(): boolean

@@ -3,40 +3,35 @@
 //!
 //! Each class adds its checks and a [`CodecWork`], which drives FFmpeg. That lives on the worker
 //! thread and not in the shared state, so the JS thread never waits for FFmpeg. close() and
-//! reset() can run during any FFmpeg call, so every result is published through
-//! `Worker::current()`, which refuses once they did.
+//! reset() can run during any FFmpeg call; `CodecQueue` then takes nothing more from the worker.
 
-use std::cell::RefCell;
-use std::sync::{Arc, RwLock};
-use std::thread::JoinHandle;
+use std::cell::Cell;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::thread::ThreadId;
 
-use crossbeam::channel::{self, Receiver, Sender};
-use crossbeam::select;
 use napi::bindgen_prelude::*;
-use parking_lot::{Mutex, MutexGuard};
+use napi::threadsafe_function::UnknownReturnValue;
 
 use super::CodecState;
-use super::codec_epoch::{
-  BufferedOutput, CancelToken, CodecEpoch, GatedOutput, call_output, gated_output,
+use super::codec_object::{
+  CodecInit, CodecObject, Wake, call, new_promise, reject, report, thrown_value, wake_js,
 };
-use super::codec_object::{CodecInit, CodecObject, FlushHold};
+use super::codec_queue::{CodecQueue, Item, Output};
+use super::env_workers;
 use super::error::{
-  DOMExceptionName, dom_exception_rejection_error, native_dom_exception_rejection_error,
+  abort_error, dom_exception_for_rejection, error_as_dom_exception, invalid_state_error,
   take_pending_exception, throw_invalid_state_error,
 };
-use super::event_target::CodecEventState;
-use super::flush_tracker::{FlushAbort, FlushTracker};
-use super::output_delivery::{DeliveryCompletion, OutputDelivery, WorkerGuard};
-use super::promise_reject::reject_with_dom_exception_async;
+use crate::codec::Sink;
 
-/// The FFmpeg side of a codec, unconfigured by default. Every method adds what is finished to
-/// `outputs`, also when it fails. An error message starts with the name of its DOMException, or
+/// The FFmpeg side of a codec, unconfigured by default. Every method hands over what is finished
+/// as it goes, also when it fails. An error message starts with the name of its DOMException, or
 /// means an EncodingError.
 pub(crate) trait CodecWork: Default + 'static {
   /// The class, for the log
   const NAME: &'static str;
-  /// Why a flush fails that an earlier error cut short
-  const FAILURE: &'static str;
   /// What configure() made of its config
   type Config: Send + 'static;
   /// An encode() or decode() call
@@ -47,16 +42,16 @@ pub(crate) trait CodecWork: Default + 'static {
   fn configure(
     &mut self,
     config: std::result::Result<Self::Config, String>,
-    outputs: &mut Vec<BufferedOutput>,
+    outputs: &mut dyn Sink<Output>,
   ) -> std::result::Result<(), String>;
 
   fn process(
     &mut self,
     input: Self::Input,
-    outputs: &mut Vec<BufferedOutput>,
+    outputs: &mut dyn Sink<Output>,
   ) -> std::result::Result<(), String>;
 
-  fn flush(&mut self, outputs: &mut Vec<BufferedOutput>) -> std::result::Result<(), String>;
+  fn flush(&mut self, outputs: &mut dyn Sink<Output>) -> std::result::Result<(), String>;
 }
 
 /// A NotSupportedError for [`CodecWork::configure`].
@@ -67,76 +62,58 @@ pub(crate) fn unsupported(reason: impl std::fmt::Display) -> String {
 enum Command<W: CodecWork> {
   Configure(Box<std::result::Result<W::Config, String>>),
   Process(W::Input),
-  /// Answered once everything before it is done
-  Flush(Sender<Result<()>>),
+  Flush,
 }
 
-/// What the JS thread and the worker share.
-struct Shared {
-  epoch: CodecEpoch,
-  /// Carries outputs and errors to JS, in order
-  callback: GatedOutput,
-  /// Outputs sent through `callback`, awaited by flush()
-  delivery: Arc<OutputDelivery>,
-  /// Listeners and the queue size. Has its own lock, so that listeners never wait for the flushes.
-  events: Arc<RwLock<CodecEventState>>,
-  flushing: Mutex<Flushing>,
-}
-
-#[derive(Default)]
-struct Flushing {
-  /// Pending flushes, tracked independently for overlapping calls
-  flushes: FlushTracker,
-  /// Outputs of a pending flush, which delivers them right before it settles
-  outputs: Vec<BufferedOutput>,
-}
-
-struct RunningWorker<W: CodecWork> {
-  /// The microtasks that send commands hold it weakly, so close() can end the channel at once.
-  sender: Arc<Sender<Command<W>>>,
-  cancel: CancelToken,
-  thread: JoinHandle<()>,
-}
+type Queue<W> = Arc<CodecQueue<Command<W>>>;
 
 /// The JS side of a codec. Its state is what the specification makes it: configure() sets it to
 /// "configured" also for a config that turns out not to be supported, and an error closes the
 /// codec when its callback runs, not when the worker finds it.
 pub(crate) struct Codec<W: CodecWork> {
-  shared: Arc<Shared>,
-  object: Arc<CodecObject>,
+  js: JsSide<W>,
+  wake: Arc<Wake>,
   /// Started by the first command, and again by the first one after reset()
-  worker: RefCell<Option<RunningWorker<W>>>,
+  worker: Cell<Option<ThreadId>>,
+  /// A microtask is on its way that lets the worker take the new commands
+  releasing: Rc<Cell<bool>>,
 }
 
 impl<W: CodecWork> Codec<W> {
   /// `this` is the object under construction.
   pub(crate) fn new(env: &Env, this: This, init: CodecInit) -> Result<Self> {
-    let object = CodecObject::new(env, this.object, init)?;
-    let epoch = CodecEpoch::default();
-    let callback = gated_output(env, &object, &epoch)?;
+    let js = JsSide {
+      queue: Queue::<W>::default(),
+      object: CodecObject::new(env, this.object, init)?,
+    };
+    let side = js.clone();
+    let deliver =
+      env.create_function_from_closure::<(), (), _>("codecCallback", move |context| {
+        side.deliver(context.env);
+        Ok(())
+      })?;
+    let wake =
+      unsafe { Function::<(), UnknownReturnValue>::from_napi_value(env.raw(), deliver.raw()) }?
+        .build_threadsafe_function()
+        .callee_handled::<false>()
+        .weak::<true>()
+        .build()?;
+    let wake = Arc::new(wake);
+    js.object.set_wake(&wake);
     Ok(Self {
-      shared: Arc::new(Shared {
-        epoch,
-        callback,
-        delivery: OutputDelivery::new(env)?,
-        events: Arc::default(),
-        flushing: Mutex::default(),
-      }),
-      object,
-      worker: RefCell::new(None),
+      js,
+      wake,
+      worker: Cell::default(),
+      releasing: Rc::default(),
     })
   }
 
   pub(crate) fn state(&self) -> CodecState {
-    self.object.state()
+    self.js.object.state()
   }
 
-  pub(crate) fn queue_size(&self) -> Result<u32> {
-    CodecEventState::visible_queue_size(&self.shared.events)
-  }
-
-  pub(crate) fn events(&self) -> &Arc<RwLock<CodecEventState>> {
-    &self.shared.events
+  pub(crate) fn queue_size(&self) -> u32 {
+    self.js.object.visible_size(self.js.queue.size())
   }
 
   /// Throws an InvalidStateError when the codec is closed.
@@ -164,392 +141,324 @@ impl<W: CodecWork> Codec<W> {
     env: &Env,
     config: std::result::Result<W::Config, String>,
   ) -> Result<()> {
-    self.enqueue(env, Command::Configure(Box::new(config)))?;
-    self.object.configured();
+    self.add(env, Command::Configure(Box::new(config)))?;
+    self.js.object.set_state(CodecState::Configured);
+    self.release(env);
     Ok(())
   }
 
   /// Queue an encode() or decode() call.
   pub(crate) fn process(&self, env: &Env, input: W::Input) -> Result<()> {
-    CodecEventState::note_enqueue(&self.shared.events, env)?;
-    self.enqueue(env, Command::Process(input))
-  }
-
-  /// Send a command to the worker from a microtask, so that commands keep the order of the calls
-  /// that made them. close() and reset() drop those still waiting.
-  fn enqueue(&self, env: &Env, command: Command<W>) -> Result<()> {
-    let (sender, cancel) = self.worker()?;
-    let sender = Arc::downgrade(&sender);
-    PromiseRaw::resolve(env, ())?.then(move |_| {
-      if !cancel.is_cancelled()
-        && let Some(sender) = sender.upgrade()
-      {
-        let _ = sender.send(command);
-      }
-      Ok(())
-    })?;
-    self.object.command(env);
+    self.add(env, Command::Process(input))?;
+    self.js.object.resize(|size| size + 1);
+    self.release(env);
     Ok(())
   }
 
-  /// The worker of the current generation, started if there is none.
-  fn worker(&self) -> Result<(Arc<Sender<Command<W>>>, CancelToken)> {
-    let mut slot = self.worker.borrow_mut();
-    if slot.is_none() {
-      let (sender, receiver) = channel::unbounded();
-      let cancel = self.shared.epoch.token();
-      let shared = self.shared.clone();
-      let worker_cancel = cancel.clone();
-      let guard = shared.delivery.worker_guard();
-      let thread = std::thread::Builder::new()
-        .name(W::NAME.to_owned())
-        .spawn(move || {
-          Worker::<W>::new(shared, worker_cancel).run(&receiver, &guard);
-        })
-        .map_err(|error| {
-          Error::new(
-            Status::GenericFailure,
-            format!("Failed to start the {} thread: {error}", W::NAME),
-          )
-        })?;
-      *slot = Some(RunningWorker {
-        sender: Arc::new(sender),
-        cancel,
-        thread,
-      });
+  /// Add a command for the worker, which gets it by `release`. Runs no user JS.
+  fn add(&self, env: &Env, command: Command<W>) -> Result<()> {
+    if self.worker.get().is_none() {
+      self.worker.set(Some(self.start_worker(env)?));
     }
-    let worker = slot.as_ref().expect("started above");
-    Ok((worker.sender.clone(), worker.cancel.clone()))
+    let counts = matches!(command, Command::Process(_));
+    self.js.queue.add(command, counts);
+    Ok(())
   }
 
-  /// Returns a Promise, also when flush() is not allowed.
-  ///
-  /// Its resolver runs on the JS thread and looks at the abort flag after every output callback, so
-  /// a reset() from one of them still rejects the flush.
-  pub(crate) fn flush<'env>(&self, env: &'env Env) -> Result<PromiseRaw<'env, Unknown<'env>>> {
-    let state = match self.state() {
-      CodecState::Configured => None,
-      CodecState::Unconfigured => Some("an unconfigured"),
-      CodecState::Closed => Some("a closed"),
+  /// Let the worker take the commands from a microtask on, so that close() and reset() drop the
+  /// work of the calls right before them. Making a promise can run user JS (async_hooks), which
+  /// can call back into the codec, so this comes last.
+  fn release(&self, env: &Env) {
+    if !self.releasing.replace(true) {
+      let queue = self.js.queue.clone();
+      let releasing = self.releasing.clone();
+      let release = move || {
+        releasing.set(false);
+        queue.release();
+      };
+      let microtask = release.clone();
+      let scheduled = PromiseRaw::resolve(env, ()).and_then(|promise| {
+        promise.then(move |_| {
+          microtask();
+          Ok(())
+        })
+      });
+      if scheduled.is_err() {
+        // Page code replaced Promise.prototype.then.
+        let _ = take_pending_exception(env);
+        release();
+      }
+    }
+    self.js.keep_alive(env);
+  }
+
+  fn start_worker(&self, env: &Env) -> Result<ThreadId> {
+    let worker = Worker::<W> {
+      generation: self.js.queue.generation(),
+      queue: self.js.queue.clone(),
+      wake: self.wake.clone(),
     };
-    if let Some(state) = state {
-      return reject_with_dom_exception_async(
-        env,
-        DOMExceptionName::InvalidStateError,
-        &format!("Cannot flush {state} codec"),
-      );
-    }
-
-    let abort = Arc::new(FlushAbort::default());
-    let (sender, response) = channel::bounded::<Result<()>>(1);
-    let id = self
-      .shared
-      .flushing
-      .lock()
-      .flushes
-      .register(sender.clone(), abort.clone());
-    if let Err(error) = self.enqueue(env, Command::Flush(sender)) {
-      self.shared.flushing.lock().flushes.finish(id);
-      return Err(error);
-    }
-
-    let shared = self.shared.clone();
-    let object = FlushHold::new(&self.object);
-    env.spawn_future_with_callback(
-      async move {
-        let result = spawn_blocking(move || {
-          response
-            .recv()
-            .map_err(|_| Error::new(Status::GenericFailure, "Worker thread terminated"))?
-        })
-        .await
-        .map_err(|error| Error::new(Status::GenericFailure, format!("Flush failed: {error}")))
-        .flatten();
-        Ok(result)
-      },
-      move |env, result| {
-        let mut result = Some(result);
-        let delivery = shared.delivery.clone();
-        delivery.after_delivered(env, abort.clone(), move |env| {
-          let Some(thrown) = shared.deliver_flush(env, &object, id, &abort) else {
-            return Ok(DeliveryCompletion::Retry);
-          };
-          thrown?;
-          // An abort wins over the answer of the worker
-          if abort.is_aborted() {
-            return Err(native_dom_exception_rejection_error(
-              env,
-              DOMExceptionName::AbortError,
-              "The operation was aborted",
-            )?);
-          }
-          match result.take() {
-            Some(Err(error)) => Err(dom_exception_rejection_error(env, error)?),
-            _ => Ok(DeliveryCompletion::Complete),
-          }
-        })
+    let queue = self.js.queue.clone();
+    env_workers::spawn(
+      env,
+      W::NAME,
+      move || worker.run(),
+      move || {
+        let _ = queue.clear();
       },
     )
   }
 
+  /// Returns a Promise, also when flush() is not allowed.
+  pub(crate) fn flush<'env>(&self, env: &'env Env) -> Result<PromiseRaw<'env, Unknown<'env>>> {
+    // Before the state is read, as this can run user JS (see `release`)
+    let (flush, promise) = new_promise(env)?;
+    let state = match self.state() {
+      CodecState::Configured => {
+        self.add(env, Command::Flush)?;
+        self.js.object.add_flush(flush);
+        self.release(env);
+        return Ok(promise);
+      }
+      CodecState::Unconfigured => "an unconfigured",
+      CodecState::Closed => "a closed",
+    };
+    let error = invalid_state_error(&format!("Cannot flush {state} codec"));
+    reject(env, [flush], dom_exception_for_rejection(env, error)?.raw());
+    Ok(promise)
+  }
+
   pub(crate) fn reset(&self, env: &Env) -> Result<()> {
     self.check_open(env, "reset")?;
-    // Let the old worker finish on its own: an FFmpeg call in progress can take a while.
-    drop(self.stop(env));
-    self.object.reset(env);
-    Ok(())
+    // The old worker finishes on its own: an FFmpeg call in progress can take a while.
+    self.worker.take();
+    self.js.stop();
+    self.js.object.set_state(CodecState::Unconfigured);
+    self.js.abort_flushes(env)
   }
 
   pub(crate) fn close(&self, env: &Env) -> Result<()> {
     self.check_open(env, "close")?;
-    let thread = self.stop(env);
-    self.object.close(env);
-    // Wait for it, so that its FFmpeg state is gone before the next codec is made.
-    if let Some(thread) = thread {
-      let _ = thread.join();
+    self.js.stop();
+    self.js.object.close(env);
+    // Wait for the worker, so that its FFmpeg state is gone before the next codec is made.
+    if let Some(worker) = self.worker.take() {
+      env_workers::join(env, worker);
     }
+    self.js.abort_flushes(env)
+  }
+
+  pub(crate) fn add_event_listener(
+    &self,
+    env: &Env,
+    event_type: String,
+    callback: &FunctionRef<Unknown<'static>, UnknownReturnValue>,
+    once: bool,
+    capture: bool,
+  ) -> Result<()> {
+    if let Some(codec) = self.js.object.codec(env) {
+      let listeners = &self.js.object.listeners;
+      listeners.add(env, codec, event_type, callback, once, capture)?;
+    }
+    self.js.keep_alive(env);
     Ok(())
   }
 
-  /// Drop all work, outputs and errors so far. The worker finishes at most the FFmpeg call in
-  /// progress. A dequeue event already scheduled still runs, as in Chrome (see
-  /// `CodecEventState::clear_queue`).
-  fn stop(&self, env: &Env) -> Option<JoinHandle<()>> {
-    self.shared.epoch.advance();
-    let worker = self.worker.borrow_mut().take();
-    let mut flushing = self.shared.flushing.lock();
-    // Also the flushes whose command never reached the worker
-    flushing.flushes.abort_all();
-    flushing.outputs.clear();
-    drop(flushing);
-    CodecEventState::clear_queue(&self.shared.events, env);
-    worker.map(|worker| worker.thread)
+  pub(crate) fn remove_event_listener(
+    &self,
+    env: &Env,
+    event_type: &str,
+    callback: &FunctionRef<Unknown<'static>, UnknownReturnValue>,
+    capture: bool,
+  ) {
+    let listeners = &self.js.object.listeners;
+    listeners.remove(env, event_type, callback, capture);
+    self.js.keep_alive(env);
+  }
+
+  pub(crate) fn set_ondequeue(
+    &self,
+    env: &Env,
+    handler: Option<FunctionRef<Unknown<'static>, UnknownReturnValue>>,
+  ) -> Result<()> {
+    if let Some(codec) = self.js.object.codec(env) {
+      let listeners = &self.js.object.listeners;
+      listeners.set_ondequeue(env, codec, handler)?;
+    }
+    self.js.keep_alive(env);
+    Ok(())
+  }
+
+  pub(crate) fn ondequeue<'env>(
+    &self,
+    env: &'env Env,
+  ) -> Result<Option<Function<'env, Unknown<'static>, UnknownReturnValue>>> {
+    self.js.object.listeners.ondequeue(env)
+  }
+
+  pub(crate) fn dispatch_event(&self, env: &Env, event_type: &str) {
+    self.js.object.dispatch(env, event_type);
+    self.js.keep_alive(env);
   }
 }
 
 /// The garbage collector drops the codec on the JS thread, so do not wait for the worker: freeing
-/// an encoder can take a while. It ends on its own, since dropping the slot closes its channel,
-/// and until then it uses nothing that goes away: it owns the FFmpeg state, shares `Shared`, and a
-/// ThreadsafeFunction refuses calls once its env is gone. The env itself waits for its workers
-/// (see `output_delivery::WorkerGuard`).
+/// an encoder can take a while. It ends on its own, and until then it uses nothing that goes away:
+/// it owns the FFmpeg state, and a ThreadsafeFunction refuses calls once its env is gone. The env
+/// itself waits for its workers.
 impl<W: CodecWork> Drop for Codec<W> {
   fn drop(&mut self) {
-    self.shared.epoch.advance();
+    let _ = self.js.queue.clear();
   }
 }
 
-impl Shared {
-  /// JS thread: call the output callback for the outputs a flush waited for. `None` when other
-  /// outputs have to reach JS first.
-  fn deliver_flush(
-    &self,
-    env: &Env,
-    object: &CodecObject,
-    id: u64,
-    abort: &FlushAbort,
-  ) -> Option<Result<()>> {
-    let mut outputs = {
-      let mut flushing = self.flushing.lock();
-      // A failing worker moves the buffered outputs to `callback` under this lock, so the check and
-      // the take below see the same state.
-      if !abort.is_aborted() && !self.delivery.is_delivered() {
-        return None;
-      }
-      flushing.flushes.begin_output_delivery(id);
-      if abort.is_aborted() {
-        Vec::new()
-      } else {
-        std::mem::take(&mut flushing.outputs)
-      }
-      .into_iter()
-    };
-
-    let mut result = Ok(());
-    // A callback can call reset() or close()
-    while !abort.is_aborted()
-      && let Some(output) = outputs.next()
-    {
-      if let Err(error) = call_output(env, object, output) {
-        result = Err(match take_pending_exception(env) {
-          Ok(Some(exception)) => Error::from_unknown_without_coercion(exception),
-          _ => error,
-        });
-        break;
-      }
-    }
-
-    let mut flushing = self.flushing.lock();
-    if result.is_err() && !abort.is_aborted() {
-      let generation = self.epoch.current();
-      self.epoch.recover_flush_outputs(
-        &self.callback,
-        generation,
-        outputs.collect(),
-        &self.delivery,
-      );
-      // This flush no longer keeps the codec alive for them
-      object.hold(env);
-      self
-        .epoch
-        .send_idle(&self.callback, generation, object.commands());
-    }
-    flushing.flushes.finish(id);
-    Some(result)
-  }
+/// What a codec shares with the callback that brings the worker's items to JS
+struct JsSide<W: CodecWork> {
+  queue: Queue<W>,
+  object: Rc<CodecObject>,
 }
 
-struct Worker<W> {
-  shared: Arc<Shared>,
-  cancel: CancelToken,
-  /// Or the name of the error that closed the codec
-  work: std::result::Result<W, DOMExceptionName>,
-}
-
-impl<W: CodecWork> Worker<W> {
-  fn new(shared: Arc<Shared>, cancel: CancelToken) -> Self {
+impl<W: CodecWork> Clone for JsSide<W> {
+  fn clone(&self) -> Self {
     Self {
-      shared,
-      cancel,
-      work: Ok(W::default()),
+      queue: self.queue.clone(),
+      object: self.object.clone(),
     }
   }
+}
 
-  /// Ends when the codec is reset, closed or collected, or when its env ends.
-  fn run(mut self, commands: &Receiver<Command<W>>, guard: &WorkerGuard) {
-    let mut finished = 0;
-    loop {
-      let command = select! {
-        recv(commands) -> command => command,
-        recv(guard.stop()) -> _ => break,
-      };
-      let Ok(command) = command else {
-        break;
-      };
-      if self.cancel.is_cancelled() || guard.is_stopped() {
-        break;
+impl<W: CodecWork> JsSide<W> {
+  /// One wakeup brings one item.
+  fn deliver(&self, env: &Env) {
+    if let Some(next) = self.queue.next() {
+      match next.item {
+        Item::Output(output) => {
+          let bytes = output.bytes();
+          self.object.output(env, output);
+          self.queue.output_done(next.generation, bytes);
+        }
+        Item::Dequeue => self.object.dequeue(env, next.size),
+        Item::Flushed => self.object.resolve_flush(env),
+        Item::Error(message) => self.fail(env, next.generation, message),
       }
-      match command {
-        Command::Configure(config) => self.configure(*config),
-        Command::Process(input) => self.process(input),
-        Command::Flush(response) => {
-          let result = self.flush();
-          if let Err(flush) = self.cancel.defer_flush(response, result) {
-            flush.send();
-          }
+    }
+    self.keep_alive(env);
+  }
+
+  /// An error closes the codec: as in Chrome the queue is empty when the error callback runs, and
+  /// one dequeue event follows for all of it. Pending flushes reject with the same exception.
+  fn fail(&self, env: &Env, generation: u64, message: String) {
+    // Visible even if the JS callback fails
+    tracing::warn!(target: "webcodecs", codec = W::NAME, error = message, "Codec error reported");
+    let error = Error::new(Status::GenericFailure, message);
+    // Runs page code if that replaced the global DOMException. It can call reset() or close().
+    let error = error_as_dom_exception(env, error).map_err(|error| thrown_value(env, error));
+    if self.queue.generation() != generation {
+      return;
+    }
+    self.stop();
+    let callback = self.object.close(env);
+    let flushes = self.object.take_flushes();
+    match error {
+      Ok(error) => {
+        reject(env, flushes, error.raw());
+        if let Some(callback) = callback {
+          call(env, callback, &[error.raw()]);
         }
       }
-      finished += 1;
-      if commands.is_empty() {
-        self
-          .shared
-          .epoch
-          .send_idle(&self.shared.callback, self.cancel.generation(), finished);
+      Err(thrown) => {
+        reject(env, flushes, thrown);
+        report(env, thrown);
       }
     }
   }
 
-  /// The shared state, unless close() or reset() moved the codec past this worker.
-  fn current(&self) -> Option<MutexGuard<'_, Flushing>> {
-    let guard = self.shared.flushing.lock();
-    (!self.cancel.is_cancelled()).then_some(guard)
+  /// Drop all work, outputs and errors so far. The worker finishes at most the FFmpeg call in
+  /// progress. A dequeue event already scheduled still runs, as in Chrome.
+  fn stop(&self) {
+    self.object.wake(self.queue.clear());
+    self.object.resize(|_| 0);
   }
 
-  fn configure(&mut self, config: std::result::Result<W::Config, String>) {
-    let Ok(work) = &mut self.work else {
-      return;
-    };
-    let mut outputs = Vec::new();
-    let result = work.configure(config, &mut outputs);
-    if let Some(flushing) = self.current() {
-      self.deliver(flushing, outputs);
+  /// close() and reset() abort the pending flushes.
+  fn abort_flushes(&self, env: &Env) -> Result<()> {
+    // Page code that replaced the global DOMException runs here and can call flush() again.
+    let flushes = self.object.take_flushes();
+    if !flushes.is_empty() {
+      let error = dom_exception_for_rejection(env, abort_error("The operation was aborted"))?;
+      reject(env, flushes, error.raw());
     }
-    if let Err(message) = result {
-      self.fail(message);
-    }
-  }
-
-  fn process(&mut self, input: W::Input) {
-    let Ok(work) = &mut self.work else {
-      // Every item still queued is dropped the same way, so take them all now: one dequeue event,
-      // as Chrome fires when it resets the queue.
-      if let Some(_current) = self.current() {
-        CodecEventState::dequeue_all(&self.shared.events);
-      }
-      return;
-    };
-    let mut outputs = Vec::new();
-    let result = work.process(input, &mut outputs);
-    if let Some(flushing) = self.current() {
-      if result.is_ok() {
-        CodecEventState::dequeue_one(&self.shared.events);
-      }
-      self.deliver(flushing, outputs);
-    }
-    if let Err(message) = result {
-      self.fail(message);
-    }
-  }
-
-  fn flush(&mut self) -> Result<()> {
-    let error = |message| Err(Error::new(Status::GenericFailure, message));
-    let work = match &mut self.work {
-      Ok(work) => work,
-      Err(name) => return error(format!("{}: {}", name.as_str(), W::FAILURE)),
-    };
-    let mut outputs = Vec::new();
-    let result = work.flush(&mut outputs);
-    // Always buffered: the flush delivers them right before it settles
-    if let Some(mut flushing) = self.current() {
-      flushing.outputs.extend(outputs);
-    }
-    if let Err(message) = result {
-      self.fail(message.clone());
-      return error(message);
-    }
+    self.keep_alive(env);
     Ok(())
   }
 
-  /// Hand over outputs. While a flush is pending they join its batch.
-  fn deliver(&self, mut flushing: MutexGuard<'_, Flushing>, outputs: Vec<BufferedOutput>) {
-    if flushing.flushes.should_buffer_outputs() {
-      flushing.outputs.extend(outputs);
-      return;
-    }
-    for output in outputs {
-      self.shared.epoch.send_output(
-        &self.shared.callback,
-        self.cancel.generation(),
-        output,
-        &self.shared.delivery,
-      );
+  /// Runs after everything that changes what the codec has to do or who listens.
+  fn keep_alive(&self, env: &Env) {
+    let listening = self.object.listeners.hears_dequeue();
+    self.object.wake(self.queue.set_listening(listening));
+    self.object.keep_alive(env, &self.queue.status());
+  }
+}
+
+/// A worker thread. It ends when its generation is over: the codec was reset, closed or collected,
+/// or its env ended. It also ends when the codec fails, which leaves nothing for it to do.
+struct Worker<W: CodecWork> {
+  generation: u64,
+  queue: Queue<W>,
+  wake: Arc<Wake>,
+}
+
+impl<W: CodecWork> Worker<W> {
+  fn run(&self) {
+    if catch_unwind(AssertUnwindSafe(|| self.work())).is_err() {
+      let message = "The codec's thread panicked".into();
+      self.send(false, Some(Item::Error(message)));
     }
   }
 
-  /// An error closes the codec once its callback runs. The FFmpeg state goes now, and so does
-  /// everything queued: as in Chrome, the queue is empty when the error callback runs, and one
-  /// dequeue event follows for all of it.
-  fn fail(&mut self, message: String) {
-    self.work = Err(DOMExceptionName::from_error_message(&message));
-    let Some(mut flushing) = self.current() else {
-      return;
-    };
-    // Visible even if the JS callback fails
-    tracing::warn!(target: "webcodecs", codec = W::NAME, error = message, "Codec error reported");
-    let shared = &self.shared;
-    for output in std::mem::take(&mut flushing.outputs) {
-      shared.epoch.send_flush_output(
-        &shared.callback,
-        self.cancel.generation(),
-        output,
-        &shared.delivery,
-      );
+  fn work(&self) {
+    let mut work = W::default();
+    while let Some(command) = self.queue.take(self.generation) {
+      let mut outputs = Outputs {
+        worker: self,
+        dequeue: matches!(command, Command::Process(_)),
+      };
+      let mut done = None;
+      let result = match command {
+        Command::Configure(config) => work.configure(*config, &mut outputs),
+        Command::Process(input) => work.process(input, &mut outputs),
+        Command::Flush => {
+          done = Some(Item::Flushed);
+          work.flush(&mut outputs)
+        }
+      };
+      if let Err(message) = result {
+        // Its memory is free when JS learns of the error.
+        drop(work);
+        self.send(outputs.dequeue, Some(Item::Error(message)));
+        return;
+      }
+      self.send(outputs.dequeue, done);
+      wake_js(&self.wake, self.queue.finish(self.generation));
     }
-    shared.epoch.send_error(
-      &shared.callback,
-      self.cancel.generation(),
-      CodecEventState::track_error(&shared.events),
-      message,
-    );
-    CodecEventState::dequeue_all(&shared.events);
+  }
+
+  fn send(&self, dequeued: bool, item: Option<Item>) {
+    wake_js(&self.wake, self.queue.send(self.generation, dequeued, item));
+  }
+}
+
+/// Sends the outputs of a command to JS.
+struct Outputs<'a, W: CodecWork> {
+  worker: &'a Worker<W>,
+  /// The command still counts in the queue size. It leaves the queue before its first output, as
+  /// programs look at the size in the output callback.
+  dequeue: bool,
+}
+
+impl<W: CodecWork> Sink<Output> for Outputs<'_, W> {
+  fn push(&mut self, output: Output) {
+    let dequeued = std::mem::take(&mut self.dequeue);
+    self.worker.send(dequeued, Some(Item::Output(output)));
   }
 }

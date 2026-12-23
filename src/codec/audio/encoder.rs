@@ -4,7 +4,7 @@ use super::aac::AdtsHeader;
 use super::options::{OptionValue, has_option, set_option};
 use super::{layout, opus, samples_to_us};
 use crate::codec::resampler::{AudioSpec, Resampler};
-use crate::codec::{AudioSampleBuffer, CodecContext, CodecError, CodecResult, Frame, Packet};
+use crate::codec::{AudioSampleBuffer, CodecContext, CodecError, CodecResult, Frame, Packet, Sink};
 use crate::ffi::{
   AVSampleFormat,
   accessors::{
@@ -406,7 +406,7 @@ impl AudioEncoderSession {
     &mut self,
     frame: &Frame,
     timestamp: i64,
-    output: &mut Vec<EncodedAudio>,
+    output: &mut dyn Sink<EncodedAudio>,
   ) -> CodecResult<()> {
     if frame.nb_samples() == 0 {
       return Ok(());
@@ -440,7 +440,7 @@ impl AudioEncoderSession {
   }
 
   /// Encode everything given so far. The session accepts more frames afterwards.
-  pub fn flush(&mut self, output: &mut Vec<EncodedAudio>) -> CodecResult<()> {
+  pub fn flush(&mut self, output: &mut dyn Sink<EncodedAudio>) -> CodecResult<()> {
     if self.base_timestamp.is_none() {
       return Ok(());
     }
@@ -454,7 +454,7 @@ impl AudioEncoderSession {
   }
 
   /// The converter holds samples back; encode them and drop it
-  fn drain_converter(&mut self, output: &mut Vec<EncodedAudio>) -> CodecResult<()> {
+  fn drain_converter(&mut self, output: &mut dyn Sink<EncodedAudio>) -> CodecResult<()> {
     match self.converter.take() {
       Some(converter) => self.encode_converted(&converter.drain()?, output),
       None => Ok(()),
@@ -464,7 +464,7 @@ impl AudioEncoderSession {
   /// libopus and the AC-3 encoder never give out the samples they hold back at the
   /// end. Silence as long as their delay pushes these out, and more of it fills the
   /// last chunk.
-  fn push_out(&mut self, output: &mut Vec<EncodedAudio>) -> CodecResult<()> {
+  fn push_out(&mut self, output: &mut dyn Sink<EncodedAudio>) -> CodecResult<()> {
     let encoder = self.encoder()?;
     let (frame_size, delay) = (encoder.frame_size, encoder.delay());
     let chunk_size = frame_size * self.packager.packets_per_chunk();
@@ -476,7 +476,7 @@ impl AudioEncoderSession {
 
   /// Encode the rest of the buffer and close the encoder: the others only give
   /// their last packets out at the end of the stream, which nothing can follow.
-  fn end_stream(&mut self, output: &mut Vec<EncodedAudio>) -> CodecResult<()> {
+  fn end_stream(&mut self, output: &mut dyn Sink<EncodedAudio>) -> CodecResult<()> {
     let rest = self.buffer.len();
     if rest > 0 {
       let frame = self.buffer.take(rest)?;
@@ -484,13 +484,17 @@ impl AudioEncoderSession {
     }
     if let Some(mut encoder) = self.encoder.take() {
       let packets = encoder.context.flush_encoder()?;
-      self.emit(packets, encoder.frame_size, output)?;
+      self.emit(packets, encoder.delay(), encoder.frame_size, output)?;
     }
     self.encoded_samples = 0;
     Ok(())
   }
 
-  fn encode_converted(&mut self, frame: &Frame, output: &mut Vec<EncodedAudio>) -> CodecResult<()> {
+  fn encode_converted(
+    &mut self,
+    frame: &Frame,
+    output: &mut dyn Sink<EncodedAudio>,
+  ) -> CodecResult<()> {
     let samples = frame.nb_samples() as usize;
     let frame_size = self.encoder()?.frame_size;
     // A frame of just the right size needs no copy
@@ -506,7 +510,7 @@ impl AudioEncoderSession {
     self.encode_full_frames(output)
   }
 
-  fn encode_full_frames(&mut self, output: &mut Vec<EncodedAudio>) -> CodecResult<()> {
+  fn encode_full_frames(&mut self, output: &mut dyn Sink<EncodedAudio>) -> CodecResult<()> {
     let frame_size = match self.encoder()?.frame_size {
       0 => self.buffer.len().max(1),
       frame_size => frame_size,
@@ -518,13 +522,17 @@ impl AudioEncoderSession {
     Ok(())
   }
 
-  fn encode_frame(&mut self, mut frame: Frame, output: &mut Vec<EncodedAudio>) -> CodecResult<()> {
+  fn encode_frame(
+    &mut self,
+    mut frame: Frame,
+    output: &mut dyn Sink<EncodedAudio>,
+  ) -> CodecResult<()> {
     frame.set_pts(self.encoded_samples);
     self.encoded_samples += frame.nb_samples() as i64;
     let encoder = self.encoder()?;
     let packets = encoder.context.encode(Some(&frame))?;
-    let frame_size = encoder.frame_size;
-    self.emit(packets, frame_size, output)
+    let (delay, frame_size) = (encoder.delay(), encoder.frame_size);
+    self.emit(packets, delay, frame_size, output)
   }
 
   fn encoder(&mut self) -> CodecResult<&mut OpenEncoder> {
@@ -540,11 +548,13 @@ impl AudioEncoderSession {
   fn emit(
     &mut self,
     packets: Vec<Packet>,
+    delay: usize,
     frame_size: usize,
-    output: &mut Vec<EncodedAudio>,
+    output: &mut dyn Sink<EncodedAudio>,
   ) -> CodecResult<()> {
     let sample_rate = self.settings.encoder_input().sample_rate;
     let base_timestamp = self.base_timestamp.unwrap_or(0);
+    let delay = samples_to_us(delay as i64, sample_rate);
     let mut add = |data, start, samples| {
       let timestamp = base_timestamp
         .checked_add(samples_to_us(start, sample_rate))
@@ -553,7 +563,7 @@ impl AudioEncoderSession {
         data,
         timestamp,
         duration: samples_to_us(samples, sample_rate),
-        delay: samples_to_us(delay, sample_rate),
+        delay,
       });
       Ok(())
     };

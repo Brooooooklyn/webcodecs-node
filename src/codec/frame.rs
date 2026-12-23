@@ -437,6 +437,14 @@ impl Frame {
     size.max(0) as usize
   }
 
+  /// About the memory the samples take
+  pub fn byte_size(&self) -> usize {
+    if self.is_audio() {
+      return self.audio_buffer_size();
+    }
+    (0..4).filter_map(|plane| self.plane_len(plane)).sum()
+  }
+
   // ========================================================================
   // Data Access
   // ========================================================================

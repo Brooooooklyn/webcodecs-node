@@ -6,11 +6,11 @@ use napi::bindgen_prelude::FnArgs;
 use parking_lot::RwLock;
 
 use crate::codec::encoder::{EncodedPacket, EncoderSession, FrameParams};
-use crate::codec::{CodecResult, Frame};
+use crate::codec::{CodecResult, Frame, Sink};
 use crate::ffi::AVPixelFormat;
 use crate::webcodecs::VideoColorSpaceInit;
 use crate::webcodecs::codec_core::{CodecWork, unsupported};
-use crate::webcodecs::codec_epoch::{BufferedOutput, buffered_output};
+use crate::webcodecs::codec_queue::Output;
 
 use super::config::ResolvedConfig;
 use super::output::{Orientation, OutputStream, color_tags};
@@ -45,14 +45,13 @@ pub(super) struct EncoderWork {
 
 impl CodecWork for EncoderWork {
   const NAME: &'static str = "VideoEncoder";
-  const FAILURE: &'static str = "Encode error occurred";
   type Config = ResolvedConfig;
   type Input = EncodeRequest;
 
   fn configure(
     &mut self,
     config: Result<ResolvedConfig, String>,
-    outputs: &mut Vec<BufferedOutput>,
+    outputs: &mut dyn Sink<Output>,
   ) -> Result<(), String> {
     if let Some(encoder) = &mut self.encoder {
       return encoder.reconfigure(config, outputs);
@@ -68,7 +67,7 @@ impl CodecWork for EncoderWork {
   fn process(
     &mut self,
     request: EncodeRequest,
-    outputs: &mut Vec<BufferedOutput>,
+    outputs: &mut dyn Sink<Output>,
   ) -> Result<(), String> {
     match &mut self.encoder {
       Some(encoder) => encoder.encode(request, outputs),
@@ -76,7 +75,7 @@ impl CodecWork for EncoderWork {
     }
   }
 
-  fn flush(&mut self, outputs: &mut Vec<BufferedOutput>) -> Result<(), String> {
+  fn flush(&mut self, outputs: &mut dyn Sink<Output>) -> Result<(), String> {
     match &mut self.encoder {
       Some(encoder) => encoder.flush(outputs),
       None => Ok(()),
@@ -91,7 +90,7 @@ impl Encoder {
   fn reconfigure(
     &mut self,
     config: Result<ResolvedConfig, String>,
-    outputs: &mut Vec<BufferedOutput>,
+    outputs: &mut dyn Sink<Output>,
   ) -> Result<(), String> {
     match config {
       Ok(ResolvedConfig { plan, format }) if format == self.output.format => self
@@ -115,7 +114,7 @@ impl Encoder {
   fn encode(
     &mut self,
     request: EncodeRequest,
-    outputs: &mut Vec<BufferedOutput>,
+    outputs: &mut dyn Sink<Output>,
   ) -> Result<(), String> {
     let frame = request.frame.map_err(|error| {
       if error.reason.starts_with("NotSupportedError:") {
@@ -151,24 +150,23 @@ impl Encoder {
     })
   }
 
-  fn flush(&mut self, outputs: &mut Vec<BufferedOutput>) -> Result<(), String> {
+  fn flush(&mut self, outputs: &mut dyn Sink<Output>) -> Result<(), String> {
     self.run(outputs, EncoderSession::flush)
   }
 
-  /// Run one session call and convert its packets, also when it fails.
-  fn run<F>(&mut self, outputs: &mut Vec<BufferedOutput>, call: F) -> Result<(), String>
+  /// Run one session call and convert its packets.
+  fn run<F>(&mut self, outputs: &mut dyn Sink<Output>, call: F) -> Result<(), String>
   where
     F: FnOnce(
       &mut EncoderSession,
-      &mut Vec<EncodedPacket>,
+      &mut dyn Sink<EncodedPacket>,
     ) -> Result<(), crate::codec::encoder::SessionError>,
   {
-    let mut packets = Vec::new();
-    let result = call(&mut self.session, &mut packets);
-    let converted = packets
-      .into_iter()
-      .map(|packet| buffered_output(FnArgs::from(self.output.convert(packet))));
-    outputs.extend(converted);
+    let stream = &mut self.output;
+    let result = call(&mut self.session, &mut |packet: EncodedPacket| {
+      let bytes = packet.packet.as_slice().len();
+      outputs.push(Output::new(bytes, FnArgs::from(stream.convert(packet))));
+    });
     result.map_err(|error| {
       format!(
         "OperationError: {} {error}",

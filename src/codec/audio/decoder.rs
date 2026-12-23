@@ -3,7 +3,7 @@
 use super::mp3;
 use super::options::{OptionValue, set_option};
 use super::{opus::OpusHead, samples_to_us};
-use crate::codec::{CodecContext, CodecError, CodecResult, Frame, Packet};
+use crate::codec::{CodecContext, CodecError, CodecResult, Frame, Packet, Sink};
 use crate::ffi::{
   self, AV_NOPTS_VALUE, AVCodecID,
   accessors::{
@@ -98,7 +98,7 @@ impl AudioDecoderSession {
     &mut self,
     data: &[u8],
     timestamp: i64,
-    output: &mut Vec<DecodedAudio>,
+    output: &mut dyn Sink<DecodedAudio>,
   ) -> CodecResult<()> {
     if std::mem::take(&mut self.interrupted) {
       self.timeline = Timeline::starting_at(timestamp);
@@ -123,7 +123,7 @@ impl AudioDecoderSession {
   }
 
   /// Get the last samples out. The session accepts more chunks afterwards.
-  pub fn flush(&mut self, output: &mut Vec<DecodedAudio>) -> CodecResult<()> {
+  pub fn flush(&mut self, output: &mut dyn Sink<DecodedAudio>) -> CodecResult<()> {
     self.context.send_packet(None)?;
     self.receive(output)?;
     self.context.flush();
@@ -131,7 +131,7 @@ impl AudioDecoderSession {
     Ok(())
   }
 
-  fn receive(&mut self, output: &mut Vec<DecodedAudio>) -> CodecResult<()> {
+  fn receive(&mut self, output: &mut dyn Sink<DecodedAudio>) -> CodecResult<()> {
     while let Some(frame) = self.context.receive_frame()? {
       let samples = frame.nb_samples();
       let sample_rate = frame.sample_rate();

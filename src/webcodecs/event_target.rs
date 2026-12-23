@@ -1,38 +1,29 @@
 //! Shared EventTarget dispatch for WebCodecs codec classes.
 //!
-//! Each codec keeps a registry of JS listener callbacks plus a weak reference
-//! to the codec's own JS object (captured via `this`). Worker threads fire
-//! through a single ThreadsafeFunction whose JS-side closure dispatches one
-//! Event to all listeners, so every listener observes the same event identity
-//! and `event.target`/`event.currentTarget`/`this` resolve to the codec
-//! object, matching DOM EventTarget semantics.
+//! Each codec keeps a registry of JS listener callbacks, for the JS thread only. A dispatch calls
+//! them all with one Event, so every listener observes the same event identity and
+//! `event.target`/`event.currentTarget`/`this` resolve to the codec object, matching DOM
+//! EventTarget semantics.
 
 use napi::Env;
 use napi::PropertyAttributes;
 use napi::bindgen_prelude::*;
 use napi::check_status;
 use napi::sys;
-use napi::threadsafe_function::{
-  ThreadsafeFunction, ThreadsafeFunctionCallMode, UnknownReturnValue,
-};
-use std::cell::RefCell;
+use napi::threadsafe_function::UnknownReturnValue;
+use std::cell::{RefCell, RefMut};
 use std::collections::HashMap;
 use std::ptr;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock, RwLockWriteGuard};
 
 use super::after_task::after_task_with_napi;
 use super::error::new_event;
 
-/// Dispatcher commands, sent as three u32 args (a pointer cannot cross the JS
-/// boundary as a single number without f64 truncation).
-/// - (CMD_DISPATCH, hi, lo): dispatch a dequeue event, taking ownership of the
-///   `Arc<RwLock<CodecEventState>>` leaked at that pointer — a queued dispatch
-///   keeps the state alive until it runs.
-/// - (CMD_DELETE_REF, hi, lo): delete the raw napi_ref at that pointer —
-///   off-thread drops of WeakCodecRef route handle release through here.
-const CMD_DELETE_REF: u32 = 1;
-const CMD_DISPATCH: u32 = 2;
+/// The one event that a codec fires itself
+pub(crate) const DEQUEUE: &str = "dequeue";
+
+type Listener = FunctionRef<Unknown<'static>, UnknownReturnValue>;
 
 /// A registered event listener. `callback` is a WEAK napi_ref — the JS
 /// callback is kept alive by the per-env anchor store (see [`AnchorStore`]),
@@ -46,828 +37,228 @@ struct EventListenerEntry {
   callback: usize,
 }
 
-/// Weak reference to the codec's JS object.
+/// The event listeners of a codec.
 ///
-/// A strong napi_ref would create a reference cycle (codec object → Rust state
-/// → napi_ref → codec object) and pin the codec against GC forever, so this
-/// uses a zero-refcount (weak) reference: once the codec is collected,
-/// `get()` returns None and dispatches degrade to a null target.
-struct WeakCodecRef {
-  raw_ref: sys::napi_ref,
-  env: sys::napi_env,
-  /// Thread this ref was created on (the JS thread). Used to decide whether
-  /// drop can delete the ref directly.
-  js_thread: std::thread::ThreadId,
-  /// Dispatcher TSF used to release this ref on the JS thread when the final
-  /// drop lands on a worker thread. Optional because the dispatcher is created
-  /// lazily after the ref itself.
-  gc: Option<Arc<DispatcherTsf>>,
-}
-
-// The napi_ref is only ever dereferenced or deleted on the JS thread, so
-// sharing the handle across threads is sound.
-unsafe impl Send for WeakCodecRef {}
-unsafe impl Sync for WeakCodecRef {}
-
-impl WeakCodecRef {
-  fn new(env: &Env, obj: Object) -> Result<Self> {
-    let mut raw_ref = ptr::null_mut();
-    check_status!(unsafe { sys::napi_create_reference(env.raw(), obj.raw(), 0, &mut raw_ref) })?;
-    Ok(Self {
-      raw_ref,
-      env: env.raw(),
-      js_thread: std::thread::current().id(),
-      gc: None,
-    })
-  }
-
-  /// Get the codec object on the JS thread; None once the codec is GC'd.
-  fn get<'env>(&self, env: &'env Env) -> Option<Object<'env>> {
-    let mut value = ptr::null_mut();
-    let status = unsafe { sys::napi_get_reference_value(env.raw(), self.raw_ref, &mut value) };
-    if status != sys::Status::napi_ok || value.is_null() {
-      return None;
-    }
-    unsafe { Object::from_napi_value(env.raw(), value).ok() }
-  }
-}
-
-impl Drop for WeakCodecRef {
-  fn drop(&mut self) {
-    if self.raw_ref.is_null() {
-      return;
-    }
-    if std::thread::current().id() == self.js_thread {
-      // Dropped on the JS thread: delete the ref directly.
-      unsafe {
-        sys::napi_delete_reference(self.env, self.raw_ref);
-      }
-    } else if let Some(gc) = self.gc.take() {
-      // Dropped on a worker thread: napi_delete_reference must run on the
-      // owning JS thread, so route the handle through the dispatcher. If the
-      // TSFN is already closing (env teardown), the handle is reclaimed by
-      // Node anyway — leaking is safe in that path.
-      let addr = self.raw_ref as usize as u64;
-      gc.call(
-        FnArgs::from((
-          CMD_DELETE_REF,
-          ((addr >> 32) & 0xffff_ffff) as u32,
-          addr as u32,
-        )),
-        ThreadsafeFunctionCallMode::NonBlocking,
-      );
-    }
-    // No dispatcher available on a worker-thread drop: the codec was dropped
-    // without ever registering a listener — the raw handle slot leaks, but it
-    // does not keep the JS object alive.
-  }
-}
-
-// The payload must be FnArgs — a plain tuple goes through the ToNapiValue
-// blanket impl and arrives as a single Array argument, not three args.
-type DispatcherTsf =
-  ThreadsafeFunction<FnArgs<(u32, u32, u32)>, (), FnArgs<(u32, u32, u32)>, Status, false, true>;
-
-/// Per-codec event state shared between the JS thread and the worker thread.
-///
-/// Nothing that holds its lock may run user JS: user JS can call back into the
-/// same codec, and the lock is not reentrant. The steps that can run user JS
-/// (see [`CodecEventState::lock_for_registration`]) run with the lock released.
+/// Nothing that borrows the registry may run user JS, which can call back into the same codec:
+/// neither the calls of the listeners nor linking a new holder from the codec (the
+/// `WeakMap.prototype.set` captured at load, which is user JS if `WeakMap` was replaced before the
+/// module loaded).
 #[derive(Default)]
-pub struct CodecEventState {
-  listeners: HashMap<String, Vec<Arc<EventListenerEntry>>>,
+pub(crate) struct EventListeners(RefCell<Registry>);
+
+#[derive(Default)]
+struct Registry {
+  listeners: HashMap<String, Vec<EventListenerEntry>>,
   /// The codec's anchor holder (see [`AnchorStore`]).
   holder: HolderRef,
   next_listener_id: u64,
-  /// Registered once-listeners not yet fired. While there are any and a dequeue
-  /// event is still to come, the dispatcher TSFN is ref'd (strong) so Node
-  /// cannot exit before they run. An idle or closed codec must not keep the
-  /// process alive: its event may never come.
-  once_pending: usize,
-  /// Weak ref to the codec's JS object (`this`), captured lazily on the first
-  /// event-related call so dispatched events expose it as target/currentTarget.
-  codec_obj: Option<WeakCodecRef>,
   /// The ondequeue event handler property value (weak napi_ref, kept alive by
   /// the anchor store like ordinary listeners), plus its registration-order
   /// id — an event handler participates in listener ordering, so assigning it
   /// after addEventListener must run it after earlier registrations.
   ondequeue: Option<usize>,
   ondequeue_id: u64,
-  /// encodeQueueSize or decodeQueueSize: queued work items the worker has not
-  /// taken yet.
-  queue_size: usize,
-  /// Enqueued work items whose dequeue dispatch has not been delivered (or
-  /// discarded) yet. While >0 the codec_obj ref is held strong so a queued
-  /// dispatch always finds a live event target — the codec cannot be GC'd
-  /// between the worker's dequeue and delivery on the JS thread. Returns to
-  /// weak when the count drains to zero.
-  outstanding: usize,
-  /// WebCodecs "schedule dequeue event": true while a dequeue dispatch is
-  /// queued on the dispatcher and has not started yet. Dequeues in that window
-  /// join the queued dispatch instead of queueing another event, so one native
-  /// step that dequeues N items fires one event, as in Chrome.
-  dequeue_scheduled: bool,
-  /// Dequeued items the queued dispatch covers. They stay in `outstanding`
-  /// until that dispatch is delivered.
-  scheduled_items: usize,
-  /// The queue size JS sees while the listeners of a dequeue event run: what
-  /// the queue held when the event started, plus what was queued since. The
-  /// worker goes on meanwhile, but what it dequeues then has an event of its
-  /// own, whose listeners must see a smaller queue. `None` between events.
-  size_during_event: Option<usize>,
-  /// Errors sent to the codec's error callback that have not run yet (see
-  /// [`Self::track_error`]). While >0 a scheduled dequeue event waits, and
-  /// is queued after the error callback returns.
-  errors_pending: usize,
-  /// Single dispatcher invoked from the worker thread; runs the whole
-  /// dispatch on the JS thread in one call.
-  dispatcher: Option<Arc<DispatcherTsf>>,
-  /// Registrations making the first dispatcher with the lock released (see
-  /// [`Self::lock_for_registration`]). While >0, a dequeue with no dispatcher
-  /// is scheduled and waits for it instead of being dropped.
-  making_dispatcher: usize,
 }
 
-impl CodecEventState {
-  /// Capture the codec's JS object (`this`) as the event target. JS thread,
-  /// runs no JS.
-  fn capture_codec(&mut self, env: &Env, this: Object) -> Result<()> {
-    if self.codec_obj.is_none() {
-      let mut codec = WeakCodecRef::new(env, this)?;
-      // Lets the ref route its deletion through the dispatcher when the final
-      // drop lands on a worker thread.
-      codec.gc = self.dispatcher.clone();
-      self.codec_obj = Some(codec);
-      // A listener registered while work is already in flight must find the
-      // codec pinned, matching what note_enqueue does for later enqueues.
-      if self.outstanding > 0 {
-        self.set_codec_strong(env, true);
-      }
-    }
-    Ok(())
+impl EventListeners {
+  /// Whether anything runs for a dequeue event
+  pub(crate) fn hears_dequeue(&self) -> bool {
+    let registry = self.0.borrow();
+    registry.ondequeue.is_some() || registry.listeners.contains_key(DEQUEUE)
   }
 
-  /// Install a dispatcher made by [`Self::create_dispatcher`], unless a call
-  /// that ran while it was being made installed one first; that one is handed
-  /// back, for the caller to drop once the lock is released. JS thread.
-  #[must_use]
-  fn install_dispatcher(&mut self, dispatcher: DispatcherTsf) -> Option<DispatcherTsf> {
-    if self.dispatcher.is_some() {
-      return Some(dispatcher);
-    }
-    let dispatcher = Arc::new(dispatcher);
-    // Let the codec-obj ref route its deletion through this dispatcher when it
-    // drops on a worker thread.
-    if let Some(ref mut codec) = self.codec_obj {
-      codec.gc = Some(dispatcher.clone());
-    }
-    self.dispatcher = Some(dispatcher);
-    None
+  /// Whether a once-listener waits for a dequeue event
+  pub(crate) fn awaits_dequeue(&self) -> bool {
+    let registry = self.0.borrow();
+    let listeners = registry.listeners.get(DEQUEUE);
+    listeners.is_some_and(|listeners| listeners.iter().any(|listener| listener.once))
   }
 
-  /// Make the worker→JS dispatcher. JS thread, without the state lock:
-  /// creating a thread-safe function runs `async_hooks` init hooks, which are
-  /// user JS.
-  fn create_dispatcher(env: &Env) -> Result<DispatcherTsf> {
-    // The closure captures no state: each dispatch payload carries ownership
-    // of a strong Arc<RwLock<CodecEventState>> (leaked via Arc::into_raw in
-    // queue_dispatch()), so a queued dispatch keeps the state alive until it runs —
-    // without the dispatcher retaining the state permanently.
-    let dispatch_fn = env.create_function_from_closure(
-      "codecDispatch",
-      |ctx: FunctionCallContext| -> Result<()> {
-        let cmd = ctx.get::<u32>(0).unwrap_or(0);
-        let ptr =
-          ((ctx.get::<u32>(1).unwrap_or(0) as u64) << 32) | ctx.get::<u32>(2).unwrap_or(0) as u64;
-        match cmd {
-          CMD_DISPATCH => {
-            let shared = unsafe { Arc::from_raw(ptr as usize as *const RwLock<CodecEventState>) };
-            CodecEventState::deliver_scheduled(ctx.env, &shared);
-          }
-          CMD_DELETE_REF => {
-            // Delete a napi_ref handle on the JS thread (see WeakCodecRef::drop)
-            unsafe {
-              sys::napi_delete_reference(ctx.env.raw(), ptr as usize as sys::napi_ref);
-            }
-          }
-          _ => {}
-        }
-        Ok(())
-      },
-    )?;
-    dispatch_fn
-      .build_threadsafe_function()
-      .callee_handled::<false>()
-      .weak::<true>()
-      .build()
-  }
-
-  /// JS thread: get the state ready for a callback registered on the codec
-  /// `this`, and return it locked, with the holder to anchor the callback in
-  /// (None: no store, so the callback falls back to a strong ref).
-  ///
-  /// The two steps that can run user JS run while the lock is released, so
-  /// that JS can call back into this codec: creating the dispatcher (its
-  /// `async_hooks` init hooks), and linking a new holder from the codec (the
-  /// `WeakMap.prototype.set` captured at load, which is user JS if `WeakMap`
-  /// was replaced before the module loaded). A call that runs in between
-  /// finds the holder already recorded and uses it without linking again.
-  ///
-  /// A dequeue on a worker while the dispatcher is being made waits for it
-  /// (see [`Self::fire_n`]), and its event is queued once it is installed: the
-  /// queue size already dropped, and the listener being added must see that.
-  fn lock_for_registration<'a>(
-    shared: &'a Arc<RwLock<Self>>,
+  /// Borrow the registry with its holder to anchor a callback in, linked from the codec first if
+  /// it is new. No holder: there is no store, so the callback falls back to a strong ref.
+  fn with_holder(
+    &self,
     env: &Env,
-    this: Object,
-  ) -> Result<(RwLockWriteGuard<'a, Self>, Option<sys::napi_value>)> {
-    let (need_dispatcher, anchor) = {
-      let mut state = write_state(shared)?;
-      state.capture_codec(env, this)?;
-      let anchor = state.holder.prepare(env)?;
-      let need_dispatcher = state.dispatcher.is_none();
-      if need_dispatcher {
-        state.making_dispatcher += 1;
-      }
-      (need_dispatcher, anchor)
-    };
-    let linked = (|| {
-      let dispatcher = if need_dispatcher {
-        Some(Self::create_dispatcher(env)?)
-      } else {
-        None
-      };
-      if let Some(ref anchor) = anchor {
-        link_holder(env, this.raw(), anchor)?;
-      }
-      Ok(dispatcher)
-    })();
-    let dispatcher = match linked {
-      Ok(dispatcher) => dispatcher,
-      Err(error) => {
-        if let Ok(mut state) = shared.write() {
-          // A holder that is not linked from the codec would not keep
-          // callbacks alive: forget it, so the next registration makes a new
-          // one.
-          if anchor.as_ref().is_some_and(|anchor| anchor.link.is_some()) {
-            state.holder.clear(env.raw());
-          }
-          if need_dispatcher {
-            state.making_dispatcher = state.making_dispatcher.saturating_sub(1);
-            if state.making_dispatcher == 0
-              && state.dispatcher.is_none()
-              && state.dequeue_scheduled
-              && state.errors_pending == 0
-            {
-              // No dispatcher after all: drop the dequeues that waited for it,
-              // as fire_n does with no dispatcher.
-              let waited = state.take_scheduled();
-              state.note_queue_cleared(env, waited);
-            }
-          }
-        }
-        return Err(error);
-      }
-    };
-    if let Some(dispatcher) = dispatcher {
-      let unused = {
-        let mut state = write_state(shared)?;
-        state.making_dispatcher = state.making_dispatcher.saturating_sub(1);
-        let unused = state.install_dispatcher(dispatcher);
-        // Queue the event of dequeues that waited for this dispatcher. One that
-        // waits for an error callback is queued after it (see track_error).
-        if unused.is_none()
-          && state.dequeue_scheduled
-          && state.errors_pending == 0
-          && let Some(installed) = state.dispatcher.clone()
-        {
-          state.queue_dispatch(shared, &installed);
-        }
-        unused
-      };
-      drop(unused);
+    codec: Object,
+  ) -> Result<(RefMut<'_, Registry>, Option<sys::napi_value>)> {
+    // A call that runs while the holder is linked finds it recorded and does not link it again.
+    let anchor = self.0.borrow_mut().holder.prepare(env)?;
+    if let Some(anchor) = &anchor
+      && let Err(error) = link_holder(env, codec.raw(), anchor)
+    {
+      // It would not keep callbacks alive: the next registration makes a new one.
+      self.0.borrow_mut().holder.clear(env.raw());
+      return Err(error);
     }
-    Ok((write_state(shared)?, anchor.map(|anchor| anchor.holder)))
+    Ok((self.0.borrow_mut(), anchor.map(|anchor| anchor.holder)))
   }
 
-  /// DOM addEventListener on a codec (JS thread).
-  pub fn add_event_listener(
-    shared: &Arc<RwLock<Self>>,
+  /// DOM addEventListener. Re-registering the identical callback with the same capture flag for
+  /// the same type is a no-op per DOM spec.
+  pub(crate) fn add(
+    &self,
     env: &Env,
-    this: Object,
-    event_type: &str,
-    callback: FunctionRef<Unknown<'static>, UnknownReturnValue>,
+    codec: Object,
+    event_type: String,
+    callback: &Listener,
     once: bool,
     capture: bool,
   ) -> Result<()> {
-    let (mut state, holder) = Self::lock_for_registration(shared, env, this)?;
-    state.add_listener(env, holder, event_type, callback, once, capture)
-  }
-
-  /// DOM removeEventListener on a codec (JS thread). Runs no JS.
-  pub fn remove_event_listener(
-    shared: &RwLock<Self>,
-    env: &Env,
-    event_type: &str,
-    callback: &FunctionRef<Unknown<'static>, UnknownReturnValue>,
-    capture: bool,
-  ) -> Result<()> {
-    let mut state = write_state(shared)?;
-    let holder = state.holder.get(env);
-    state.remove_listener(env, holder, event_type, callback, capture);
-    Ok(())
-  }
-
-  /// The codec's `ondequeue` setter (JS thread).
-  pub fn set_ondequeue_handler(
-    shared: &Arc<RwLock<Self>>,
-    env: &Env,
-    this: Object,
-    handler: Option<FunctionRef<Unknown<'static>, UnknownReturnValue>>,
-  ) -> Result<()> {
-    if handler.is_none() {
-      let mut state = write_state(shared)?;
-      let holder = state.holder.get(env);
-      return state.set_ondequeue(env, holder, None);
-    }
-    let (mut state, holder) = Self::lock_for_registration(shared, env, this)?;
-    state.set_ondequeue(env, holder, handler)
-  }
-
-  /// JS thread: a work item was enqueued, so a dequeue dispatch will follow.
-  /// Retains the codec object strongly until that dispatch is delivered so
-  /// listeners observe a live target/currentTarget/this.
-  pub fn note_enqueue(shared: &RwLock<Self>, env: &Env) -> Result<()> {
-    let mut state = write_state(shared)?;
-    state.queue_size += 1;
-    state.outstanding += 1;
-    if state.outstanding == 1 {
-      state.set_codec_strong(env, true);
-      state.sync_once_ref(env);
-    }
-    if let Some(size) = state.size_during_event.as_mut() {
-      *size += 1;
-    }
-    Ok(())
-  }
-
-  /// JS thread: the queue size to show JS (see [`Self::size_during_event`]).
-  pub fn visible_queue_size(shared: &RwLock<Self>) -> Result<u32> {
-    let state = shared
-      .read()
-      .map_err(|_| Error::new(Status::GenericFailure, "Lock poisoned"))?;
-    Ok(state.size_during_event.unwrap_or(state.queue_size) as u32)
-  }
-
-  /// JS thread: queued work was discarded without dequeue dispatches, because
-  /// there is no dispatcher. `cleared` is the number of dropped items; items
-  /// already fired but undelivered stay outstanding until delivered.
-  fn note_queue_cleared(&mut self, env: &Env, cleared: usize) {
-    self.outstanding = self.outstanding.saturating_sub(cleared);
-    if self.outstanding == 0 {
-      self.set_codec_strong(env, false);
-      self.sync_once_ref(env);
-    }
-  }
-
-  /// Any thread: work items completed without producing a dispatch (no
-  /// dispatcher existed, or the TSFN was already closing). Only adjusts the
-  /// counter — with no dispatcher there is no codec ref, and a closing TSFN
-  /// means the env is tearing down, so no unref is required here.
-  fn note_undelivered(&mut self, items: usize) {
-    self.outstanding = self.outstanding.saturating_sub(items);
-  }
-
-  /// JS thread: a queued dequeue dispatch finished delivery — the `items` it
-  /// covered are no longer outstanding.
-  fn note_delivery(&mut self, env: &Env, items: usize) {
-    if items == 0 || self.outstanding == 0 {
-      return;
-    }
-    self.outstanding = self.outstanding.saturating_sub(items);
-    if self.outstanding == 0 {
-      self.set_codec_strong(env, false);
-      self.sync_once_ref(env);
-    }
-  }
-
-  /// Bump/lower the codec_obj ref between strong and weak. JS thread only.
-  fn set_codec_strong(&mut self, env: &Env, strong: bool) {
-    if let Some(ref codec) = self.codec_obj {
-      let mut count = 0u32;
-      unsafe {
-        if strong {
-          sys::napi_reference_ref(env.raw(), codec.raw_ref, &mut count);
-        } else {
-          sys::napi_reference_unref(env.raw(), codec.raw_ref, &mut count);
-        }
-      }
-    }
-  }
-
-  /// Ref the dispatcher TSFN while a once-listener waits for an event that will
-  /// come (see `once_pending`). JS thread only.
-  fn sync_once_ref(&mut self, env: &Env) {
-    if let Some(ref dispatcher) = self.dispatcher {
-      unsafe {
-        if self.once_pending > 0 && self.outstanding > 0 {
-          sys::napi_ref_threadsafe_function(env.raw(), dispatcher.handle.get_raw());
-        } else {
-          sys::napi_unref_threadsafe_function(env.raw(), dispatcher.handle.get_raw());
-        }
-      }
-    }
-  }
-
-  /// Register an event listener (DOM addEventListener), anchored in `holder`.
-  /// Re-registering the identical callback with the same capture flag for the
-  /// same type is a no-op per DOM spec. Runs no JS.
-  fn add_listener(
-    &mut self,
-    env: &Env,
-    holder: Option<sys::napi_value>,
-    event_type: &str,
-    callback: FunctionRef<Unknown<'static>, UnknownReturnValue>,
-    once: bool,
-    capture: bool,
-  ) -> Result<()> {
-    let callback_raw = callback.borrow_back(env)?.raw();
-    let dup = self
-      .listeners
-      .get(event_type)
-      .map(|ls| {
-        ls.iter().any(|entry| {
-          entry.capture == capture
-            && match (
-              upgrade_ref(env, entry.callback).ok().flatten(),
-              callback.borrow_back(env).ok(),
-            ) {
-              (Some(registered), Some(passed)) => {
-                env.strict_equals(registered, passed).unwrap_or(false)
-              }
-              _ => false,
-            }
-        })
-      })
-      .unwrap_or(false);
-    if dup {
+    let (mut registry, holder) = self.with_holder(env, codec)?;
+    if registry
+      .position(env, &event_type, callback, capture)
+      .is_some()
+    {
       return Ok(());
     }
-    let id = self.next_listener_id;
-    self.next_listener_id += 1;
-    let refr = anchor_callback(env, holder, id, callback_raw)?;
-    self
+    let id = registry.new_id();
+    let callback = anchor_callback(env, holder, id, callback.borrow_back(env)?.raw())?;
+    registry
       .listeners
-      .entry(event_type.to_string())
+      .entry(event_type)
       .or_default()
-      .push(Arc::new(EventListenerEntry {
+      .push(EventListenerEntry {
         id,
         once,
         capture,
-        callback: refr,
-      }));
-    // Only once-listeners for 'dequeue' — the codec's sole automatic event —
-    // keep the process alive. A once-listener for a type the codec never
-    // emits on its own would pin the process forever.
-    if once && event_type == "dequeue" {
-      self.once_pending += 1;
-      self.sync_once_ref(env);
-    }
+        callback,
+      });
     Ok(())
   }
 
-  /// Remove the first registered listener whose callback strict-equals the
-  /// one passed with a matching capture flag (DOM removeEventListener). Runs
-  /// no JS.
-  fn remove_listener(
-    &mut self,
-    env: &Env,
-    holder: Option<sys::napi_value>,
-    event_type: &str,
-    callback: &FunctionRef<Unknown<'static>, UnknownReturnValue>,
-    capture: bool,
-  ) {
-    let mut removed_once = false;
-    if let Some(listeners) = self.listeners.get_mut(event_type)
-      && let Some(pos) = listeners.iter().position(|entry| {
-        entry.capture == capture
-          && match (
-            upgrade_ref(env, entry.callback).ok().flatten(),
-            callback.borrow_back(env).ok(),
-          ) {
-            (Some(registered), Some(passed)) => {
-              env.strict_equals(registered, passed).unwrap_or(false)
-            }
-            _ => false,
-          }
-      })
-    {
-      let removed = listeners.remove(pos);
-      removed_once = removed.once;
-      release_callback(env, holder, removed.id, removed.callback);
-      if listeners.is_empty() {
-        self.listeners.remove(event_type);
-      }
-    }
-    if removed_once && event_type == "dequeue" {
-      self.once_pending = self.once_pending.saturating_sub(1);
-      self.sync_once_ref(env);
+  /// DOM removeEventListener: remove the listener whose callback strict-equals the one passed with
+  /// a matching capture flag.
+  pub(crate) fn remove(&self, env: &Env, event_type: &str, callback: &Listener, capture: bool) {
+    let mut registry = self.0.borrow_mut();
+    if let Some(index) = registry.position(env, event_type, callback, capture) {
+      registry.remove(env, event_type, index);
     }
   }
 
-  /// Replace the ondequeue event handler, anchoring a new one in `holder`.
-  /// Each non-null assignment counts as a fresh registration for ordering
-  /// purposes (DOM event-handler semantics). Runs no JS.
-  fn set_ondequeue(
-    &mut self,
+  /// The codec's `ondequeue` setter. Replacing a handler keeps its place among the listeners; only
+  /// a null -> non-null transition is a new registration (DOM event-handler semantics).
+  pub(crate) fn set_ondequeue(
+    &self,
     env: &Env,
-    holder: Option<sys::napi_value>,
-    handler: Option<FunctionRef<Unknown<'static>, UnknownReturnValue>>,
+    codec: Object,
+    handler: Option<Listener>,
   ) -> Result<()> {
-    // Re-assigning while a handler is set replaces the callback in the same
-    // slot (DOM event-handler semantics); only a null -> non-null transition
-    // creates a new registration.
-    let replacing = self.ondequeue.is_some();
-    if let Some(old) = self.ondequeue.take() {
-      release_callback(env, holder, self.ondequeue_id, old);
-    }
-    if let Some(h) = handler {
-      if !replacing {
-        self.ondequeue_id = self.next_listener_id;
-        self.next_listener_id += 1;
+    let Some(handler) = handler else {
+      let mut registry = self.0.borrow_mut();
+      let holder = registry.holder.get(env);
+      if let Some(old) = registry.ondequeue.take() {
+        release_callback(env, holder, registry.ondequeue_id, old);
       }
-      self.ondequeue = Some(anchor_callback(
-        env,
-        holder,
-        self.ondequeue_id,
-        h.borrow_back(env)?.raw(),
-      )?);
+      return Ok(());
+    };
+    let (mut registry, holder) = self.with_holder(env, codec)?;
+    match registry.ondequeue.take() {
+      Some(old) => release_callback(env, holder, registry.ondequeue_id, old),
+      None => registry.ondequeue_id = registry.new_id(),
     }
+    let handler = handler.borrow_back(env)?.raw();
+    registry.ondequeue = Some(anchor_callback(
+      env,
+      holder,
+      registry.ondequeue_id,
+      handler,
+    )?);
     Ok(())
   }
 
-  /// The codec's `ondequeue` getter (JS thread).
-  pub fn ondequeue_handler<'env>(
-    shared: &RwLock<Self>,
+  /// The codec's `ondequeue` getter
+  pub(crate) fn ondequeue<'env>(
+    &self,
     env: &'env Env,
   ) -> Result<Option<Function<'env, Unknown<'static>, UnknownReturnValue>>> {
-    let state = shared
-      .read()
-      .map_err(|_| Error::new(Status::GenericFailure, "Lock poisoned"))?;
-    match state.ondequeue {
-      Some(refr) => upgrade_ref(env, refr)?
-        .map(|handler| unsafe { handler.cast() })
-        .transpose(),
-      None => Ok(None),
-    }
-  }
-
-  /// Worker: it took one item off the queue; fire the dequeue event for it
-  /// (see [`Self::fire_n`]).
-  pub fn dequeue_one(shared: &Arc<RwLock<CodecEventState>>) {
-    if let Ok(mut state) = shared.write()
-      && state.queue_size > 0
-    {
-      state.queue_size -= 1;
-      state.fire_n(shared, 1);
-    }
-  }
-
-  /// Worker: empty the queue in one step and fire one dequeue for everything
-  /// it held. Used when an error closes the codec, and when queued work
-  /// reaches a codec that an error closed — in both cases every queued item is
-  /// dropped, which Chrome reports with one event.
-  pub fn dequeue_all(shared: &Arc<RwLock<CodecEventState>>) {
-    if let Ok(mut state) = shared.write() {
-      let dropped = std::mem::take(&mut state.queue_size);
-      state.fire_n(shared, dropped);
-    }
-  }
-
-  /// JS thread: close(), reset() or an error drops the queued items. Chrome
-  /// keeps one dequeue event pending at a time and does not cancel it: a
-  /// dequeue event that is scheduled and has not started still runs after
-  /// close() or reset(), and the dropped items join it. Otherwise one dequeue
-  /// event follows when anything was dropped.
-  pub fn clear_queue(shared: &Arc<RwLock<CodecEventState>>, env: &Env) {
-    let Ok(mut state) = shared.write() else {
-      return;
+    let Some(handler) = self.0.borrow().ondequeue else {
+      return Ok(None);
     };
-    if let Some(size) = state.size_during_event.as_mut() {
-      *size = 0;
-    }
-    let cleared = std::mem::take(&mut state.queue_size);
-    if cleared == 0 {
-      return;
-    }
-    if state.dispatcher.is_none() {
-      // No dispatcher, so no listener to tell: only unpin the codec.
-      state.note_queue_cleared(env, cleared);
-    } else {
-      state.fire_n(shared, cleared);
-    }
+    upgrade_ref(env, handler)?
+      .map(|handler| unsafe { handler.cast() })
+      .transpose()
   }
 
-  /// Schedule the dequeue event for `items` dequeued items (any thread,
-  /// non-blocking). WebCodecs "schedule dequeue event": while a dispatch is
-  /// queued and has not started, the items join it and no new event is
-  /// queued. A strong Arc is leaked into the payload and reclaimed by the JS
-  /// callback, so a queued dispatch keeps the state (and its listeners) alive
-  /// even if the codec wrapper and worker are gone by the time it runs.
-  /// `self` is the state `shared` holds.
-  fn fire_n(&mut self, shared: &Arc<RwLock<CodecEventState>>, items: usize) {
-    if items == 0 {
-      return;
+  /// The codec goes away. Runs in a finalizer, so it touches no JS object.
+  pub(crate) fn delete_refs(&mut self, env: sys::napi_env) {
+    let mut registry = self.0.take();
+    let listeners = registry.listeners.values().flatten();
+    let callbacks = listeners.map(|listener| listener.callback);
+    for callback in callbacks.chain(registry.ondequeue) {
+      unsafe { sys::napi_delete_reference(env, callback as sys::napi_ref) };
     }
-    let Some(dispatcher) = self.dispatcher.clone() else {
-      if self.making_dispatcher > 0 {
-        // A listener is being added and its dispatcher is being made, with the
-        // lock released (see lock_for_registration). Schedule the items: the
-        // event is queued once that dispatcher is installed.
-        self.dequeue_scheduled = true;
-        self.scheduled_items += items;
-        return;
-      }
-      // No dispatcher: the items completed without a dispatch. Drain them so
-      // a listener registered later doesn't see a stale outstanding count —
-      // with no dispatcher there is no codec ref to unpin anyway.
-      self.note_undelivered(items);
-      return;
-    };
-    if self.dequeue_scheduled {
-      self.scheduled_items += items;
-      return;
-    }
-    self.dequeue_scheduled = true;
-    self.scheduled_items = items;
-    self.queue_dispatch(shared, &dispatcher);
-  }
-
-  /// Queue the dispatch payload for the scheduled dequeue event. The call
-  /// only queues the payload (NonBlocking, unbounded queue), so it is safe
-  /// while holding the state lock; holding it means no other fire can join a
-  /// dispatch that turns out not to be queued.
-  fn queue_dispatch(&mut self, shared: &Arc<RwLock<CodecEventState>>, dispatcher: &DispatcherTsf) {
-    let ptr = Arc::into_raw(Arc::clone(shared)) as usize as u64;
-    let status = dispatcher.call(
-      FnArgs::from((CMD_DISPATCH, (ptr >> 32) as u32, ptr as u32)),
-      ThreadsafeFunctionCallMode::NonBlocking,
-    );
-    if status != Status::Ok {
-      // TSFN already closing — reclaim the leaked Arc and drain the items;
-      // the env is tearing down so no unref is needed on this thread.
-      unsafe {
-        drop(Arc::from_raw(
-          ptr as usize as *const RwLock<CodecEventState>,
-        ));
-      }
-      let undelivered = self.take_scheduled();
-      self.note_undelivered(undelivered);
-    }
-  }
-
-  /// Start delivering the scheduled dequeue event: returns the items it
-  /// covers. The flag is cleared before listeners run: a dequeue on the
-  /// worker while they run may come after they read the queue size, so it
-  /// needs an event of its own.
-  fn take_scheduled(&mut self) -> usize {
-    self.dequeue_scheduled = false;
-    std::mem::take(&mut self.scheduled_items)
-  }
-
-  /// JS thread: run the scheduled dequeue event, unless it waits for an error
-  /// callback, or already ran after one (see track_error).
-  fn deliver_scheduled(env: &Env, shared: &Arc<RwLock<CodecEventState>>) {
-    let covered = match shared.write() {
-      Ok(mut state) if state.errors_pending == 0 && state.dequeue_scheduled => {
-        let covered = state.take_scheduled();
-        state.size_during_event = Some(state.outstanding.saturating_sub(covered));
-        covered
-      }
-      _ => return,
-    };
-    dispatch(env, shared, "dequeue");
-    if let Ok(mut state) = shared.write() {
-      state.size_during_event = None;
-      state.note_delivery(env, covered);
-    }
-  }
-
-  /// Hold dequeue events behind an error whose callback is deferred by the codec epoch.
-  pub(crate) fn track_error(shared: &Arc<RwLock<CodecEventState>>) -> ErrorDelivery {
-    if let Ok(mut state) = shared.write() {
-      state.errors_pending += 1;
-    }
-    ErrorDelivery(Some(Arc::clone(shared)))
+    registry.holder.clear(env);
   }
 }
 
-/// Settles one pending error: on the JS thread after the error callback ran,
-/// or on drop when its queued error tail will not run.
-pub(crate) struct ErrorDelivery(Option<Arc<RwLock<CodecEventState>>>);
-
-impl ErrorDelivery {
-  /// JS thread, before the error callback: the error drops all queued work.
-  pub(crate) fn clear_queue(&self, env: &Env) {
-    if let Some(shared) = &self.0 {
-      CodecEventState::clear_queue(shared, env);
-    }
+/// Runs no JS.
+impl Registry {
+  fn new_id(&mut self) -> u64 {
+    self.next_listener_id += 1;
+    self.next_listener_id
   }
 
-  /// JS thread, after the error callback: queue a waiting dequeue event when
-  /// this was the last pending error.
-  pub(crate) fn delivered(mut self) {
-    let Some(shared) = self.0.take() else {
-      return;
-    };
-    let Ok(mut state) = shared.write() else {
-      return;
-    };
-    state.errors_pending = state.errors_pending.saturating_sub(1);
-    if state.errors_pending == 0
-      && state.dequeue_scheduled
-      && let Some(dispatcher) = state.dispatcher.clone()
-    {
-      // Leave the schedule intact for the dispatcher, whether its original
-      // payload was consumed while waiting or is still queued.
-      state.queue_dispatch(&shared, &dispatcher);
-    }
+  fn position(
+    &self,
+    env: &Env,
+    event_type: &str,
+    callback: &Listener,
+    capture: bool,
+  ) -> Option<usize> {
+    let callback = callback.borrow_back(env).ok()?.to_unknown();
+    let listeners = self.listeners.get(event_type)?;
+    listeners.iter().position(|listener| {
+      listener.capture == capture
+        && upgrade_ref(env, listener.callback)
+          .ok()
+          .flatten()
+          .is_some_and(|registered| env.strict_equals(registered, callback).unwrap_or(false))
+    })
   }
-}
 
-impl Drop for ErrorDelivery {
-  /// The error callback will not run: hand a waiting dequeue event to the
-  /// dispatcher instead (any thread).
-  fn drop(&mut self) {
-    let Some(shared) = self.0.take() else {
+  fn remove(&mut self, env: &Env, event_type: &str, index: usize) {
+    let holder = self.holder.get(env);
+    let Some(listeners) = self.listeners.get_mut(event_type) else {
       return;
     };
-    let Ok(mut state) = shared.write() else {
-      return;
-    };
-    state.errors_pending = state.errors_pending.saturating_sub(1);
-    if state.errors_pending == 0
-      && state.dequeue_scheduled
-      && let Some(dispatcher) = state.dispatcher.clone()
-    {
-      // A payload consumed while the event waited does not run again.
-      state.queue_dispatch(&shared, &dispatcher);
+    let removed = listeners.remove(index);
+    if listeners.is_empty() {
+      self.listeners.remove(event_type);
     }
+    release_callback(env, holder, removed.id, removed.callback);
   }
-}
 
-impl Drop for CodecEventState {
-  /// Delete listener callback napi_ref handles. Only the JS thread may call
-  /// napi_delete_reference — a drop landing on a worker routes each handle
-  /// through the dispatcher, matching WeakCodecRef's release path.
-  fn drop(&mut self) {
-    let mut refs: Vec<usize> = self
-      .listeners
-      .values()
-      .flatten()
-      .map(|e| e.callback)
-      .collect();
-    if let Some(r) = self.ondequeue {
-      refs.push(r);
-    }
-    refs.extend(self.holder.take());
-    if refs.is_empty() {
-      return;
-    }
-    let on_js_thread = self
-      .codec_obj
-      .as_ref()
-      .map(|c| c.js_thread == std::thread::current().id())
-      .unwrap_or(false);
-    if on_js_thread {
-      let env = self.codec_obj.as_ref().unwrap().env;
-      for r in refs {
-        unsafe { sys::napi_delete_reference(env, r as sys::napi_ref) };
+  /// Remove what a snapshot item stands for.
+  fn forget(&mut self, env: &Env, event_type: &str, item: &DispatchItem) {
+    if item.is_ondequeue {
+      if let Some(handler) = self.ondequeue.take() {
+        release_callback(env, self.holder.get(env), item.id, handler);
       }
-    } else if let Some(ref dispatcher) = self.dispatcher {
-      for r in refs {
-        let addr = r as u64;
-        dispatcher.call(
-          FnArgs::from((
-            CMD_DELETE_REF,
-            ((addr >> 32) & 0xffff_ffff) as u32,
-            addr as u32,
-          )),
-          ThreadsafeFunctionCallMode::NonBlocking,
-        );
-      }
+      return;
     }
-    // No dispatcher on a worker-thread drop: handles leak harmlessly. Listeners
-    // only exist once the dispatcher is installed; a holder ref without one
-    // means making the dispatcher failed.
+    let listeners = self.listeners.get(event_type);
+    let index = listeners.and_then(|all| all.iter().position(|listener| listener.id == item.id));
+    if let Some(index) = index {
+      self.remove(env, event_type, index);
+    }
+  }
+
+  /// The callback of a snapshot item, unless it was removed since. For the ondequeue slot this is
+  /// the current handler: an earlier listener may have replaced it in place.
+  fn current(&self, event_type: &str, item: &DispatchItem) -> Option<usize> {
+    if item.is_ondequeue {
+      return self.ondequeue.filter(|_| self.ondequeue_id == item.id);
+    }
+    let listeners = self.listeners.get(event_type)?;
+    let listener = listeners.iter().find(|listener| listener.id == item.id)?;
+    Some(listener.callback)
   }
 }
 
-/// Snapshot item: listener id plus the weak napi_ref handle to invoke.
+/// A listener at the start of a dispatch
 struct DispatchItem {
   id: u64,
   once: bool,
-  callback: usize,
   /// True for the ondequeue handler pseudo-entry
   is_ondequeue: bool,
 }
@@ -881,34 +272,33 @@ struct DispatchItem {
 /// added during dispatch do not run in this dispatch; listeners removed
 /// before their turn are skipped; `once` listeners are removed before
 /// invocation so a re-entrant dispatchEvent cannot observe them again.
-pub fn dispatch(env: &Env, shared: &Arc<RwLock<CodecEventState>>, event_type: &str) {
-  let (codec_obj, snapshot) = {
-    let Ok(state) = shared.read() else {
-      return;
-    };
-    let mut snapshot: Vec<DispatchItem> = Vec::new();
+pub(crate) fn dispatch(
+  env: &Env,
+  listeners: &EventListeners,
+  codec_obj: Option<Object>,
+  event_type: &str,
+) {
+  let snapshot = {
+    let registry = listeners.0.borrow();
+    let entries = registry.listeners.get(event_type).into_iter().flatten();
+    let mut snapshot: Vec<DispatchItem> = entries
+      .map(|entry| DispatchItem {
+        id: entry.id,
+        once: entry.once,
+        is_ondequeue: false,
+      })
+      .collect();
     // The ondequeue handler only applies to "dequeue" events; it participates
     // in registration order with ordinary listeners.
-    if event_type == "dequeue" && state.ondequeue.is_some() {
+    if event_type == DEQUEUE && registry.ondequeue.is_some() {
       snapshot.push(DispatchItem {
-        id: state.ondequeue_id,
+        id: registry.ondequeue_id,
         once: false,
-        callback: state.ondequeue.unwrap_or(0),
         is_ondequeue: true,
       });
     }
-    if let Some(listeners) = state.listeners.get(event_type) {
-      for entry in listeners {
-        snapshot.push(DispatchItem {
-          id: entry.id,
-          once: entry.once,
-          callback: entry.callback,
-          is_ondequeue: false,
-        });
-      }
-    }
     snapshot.sort_by_key(|i| i.id);
-    (state.codec_obj.as_ref().and_then(|r| r.get(env)), snapshot)
+    snapshot
   };
 
   if snapshot.is_empty() {
@@ -1064,77 +454,20 @@ pub fn dispatch(env: &Env, shared: &Arc<RwLock<CodecEventState>>, event_type: &s
 
   let mut thrown: Vec<sys::napi_value> = Vec::new();
   for item in &snapshot {
-    // DOM: skip listeners removed between snapshot and invocation. For the
-    // ondequeue slot, match by registration id and resolve the CURRENT
-    // handler — an earlier listener may have replaced the callback in-place
-    // (which keeps the slot), and the replacement must run.
-    let invoke_cb = {
-      let Ok(state) = shared.read() else {
-        break;
-      };
-      if item.is_ondequeue {
-        if state.ondequeue_id == item.id {
-          state.ondequeue
-        } else {
-          None
-        }
-      } else {
-        let live = state
-          .listeners
-          .get(event_type)
-          .map(|l| l.iter().any(|e| e.id == item.id))
-          .unwrap_or(false);
-        if live { Some(item.callback) } else { None }
-      }
-    };
-    let Some(callback) = invoke_cb else {
+    // DOM: skip listeners removed between snapshot and invocation.
+    let Some(callback) = listeners.0.borrow().current(event_type, item) else {
       continue;
     };
     // Upgrade BEFORE the once-removal below deletes the ref handle — the
     // upgraded local handle stays valid until this handle scope ends, while
     // the deleted ref would be unusable.
     let func = upgrade_ref(env, callback).ok().flatten();
-    if func.is_none() && !item.once {
-      // The weak ref was emptied — only possible if code that ran before this
-      // module loaded intercepted the anchor store (see [`AnchorStore`]).
-      // Drop the dead entry so it can't wedge dispatch.
-      if let Ok(mut state) = shared.write() {
-        if item.is_ondequeue {
-          if state.ondequeue == Some(callback) {
-            state.ondequeue = None;
-          }
-        } else if let Some(listeners) = state.listeners.get_mut(event_type) {
-          listeners.retain(|e| e.id != item.id);
-          if listeners.is_empty() {
-            state.listeners.remove(event_type);
-          }
-        }
-      }
-      unsafe { sys::napi_delete_reference(env.raw(), callback as sys::napi_ref) };
-      if stop_immediate.load(Ordering::SeqCst) {
-        break;
-      }
-      continue;
-    }
     // DOM spec: remove "once" listeners before invoking so a re-entrant
-    // dispatchEvent inside the listener cannot observe it again.
-    if item.once
-      && let Ok(mut state) = shared.write()
-    {
-      let holder = state.holder.get(env);
-      if let Some(listeners) = state.listeners.get_mut(event_type) {
-        if let Some(pos) = listeners.iter().position(|e| e.id == item.id) {
-          let removed = listeners.remove(pos);
-          release_callback(env, holder, removed.id, removed.callback);
-        }
-        if listeners.is_empty() {
-          state.listeners.remove(event_type);
-        }
-        if event_type == "dequeue" {
-          state.once_pending = state.once_pending.saturating_sub(1);
-          state.sync_once_ref(env);
-        }
-      }
+    // dispatchEvent inside the listener cannot observe it again. A weak ref is
+    // empty only if code that ran before this module loaded intercepted the
+    // anchor store (see [`AnchorStore`]): drop that dead entry as well.
+    if item.once || func.is_none() {
+      listeners.0.borrow_mut().forget(env, event_type, item);
     }
     if let Some(func) = func {
       // this = the codec object (or undefined if it is gone).
@@ -1341,13 +674,6 @@ pub(crate) fn upgrade_ref(env: &Env, refr: usize) -> Result<Option<Unknown<'stat
   })))
 }
 
-/// Write lock on a codec's event state.
-fn write_state(shared: &RwLock<CodecEventState>) -> Result<RwLockWriteGuard<'_, CodecEventState>> {
-  shared
-    .write()
-    .map_err(|_| Error::new(Status::GenericFailure, "Lock poisoned"))
-}
-
 /// Keep `fn_raw` alive through `holder` (see [`AnchorStore`]) and return a
 /// weak napi_ref for invoking it. Without a holder (no store), falls back to a
 /// strong ref so the callback stays callable, trading collectability for
@@ -1530,8 +856,8 @@ fn anchor_store(
 }
 
 /// An owner's weak napi_ref to its holder (see [`AnchorStore`]), so finding
-/// the holder runs no JS. JS thread only; the owner deletes the ref (with
-/// [`Self::clear`] or [`Self::take`]) when it goes away.
+/// the holder runs no JS. JS thread only; the owner deletes the ref with
+/// [`Self::clear`] when it goes away.
 #[derive(Default)]
 pub(crate) struct HolderRef(Option<usize>);
 
@@ -1592,11 +918,6 @@ impl HolderRef {
     if let Some(r) = self.0.take() {
       unsafe { sys::napi_delete_reference(env, r as sys::napi_ref) };
     }
-  }
-
-  /// Hand the raw ref to a caller that deletes it.
-  pub(crate) fn take(&mut self) -> Option<usize> {
-    self.0.take()
   }
 }
 
