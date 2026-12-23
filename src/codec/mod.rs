@@ -17,6 +17,7 @@ pub mod io_buffer;
 pub mod jpeg;
 pub mod muxer;
 pub mod packet;
+mod picture_buffer;
 pub mod resampler;
 pub mod scaler;
 

@@ -228,6 +228,28 @@ const scenarios = {
     return { major: major(), states: [...new Set(kept.map((codec) => codec.state))] }
   },
 
+  /** The MB of the process after 4 encoders with short queues of pictures in 1080p are done */
+  async pictures(format) {
+    const [width, height, count] = [1920, 1080, 60]
+    const data = new Uint8Array(width * height * (format === 'RGBA' ? 4 : 1.5))
+    const encode = async () => {
+      const encoder = new VideoEncoder({ output: () => {}, error: fail })
+      encoder.configure({ codec: 'avc1.420028', width, height, latencyMode: 'realtime' })
+      for (let i = 0; i < count; i++) {
+        const frame = new VideoFrame(data, { format, codedWidth: width, codedHeight: height, timestamp: i * 33_333 })
+        encoder.encode(frame)
+        frame.close()
+        while (encoder.encodeQueueSize > 4) {
+          await new Promise((resolve) => encoder.addEventListener('dequeue', resolve, { once: true }))
+        }
+      }
+      await encoder.flush()
+      encoder.close()
+    }
+    await Promise.all(Array.from({ length: 4 }, encode))
+    return { left: Math.round(process.memoryUsage.rss() / MB) }
+  },
+
   /** Envs that end with objects of every kind: in use, closed and collected */
   async envs() {
     const codes = []

@@ -59,6 +59,16 @@ for (const [way, state] of Object.entries(ends)) {
   })
 }
 
+// Other systems count memory in use in ways of their own.
+const testLinux = process.platform === 'linux' ? test : test.skip
+
+for (const format of ['I420', 'RGBA']) {
+  testLinux(`the memory of ${format} pictures goes back to the system`, async (t) => {
+    const { left } = await probe<{ left: number }>('pictures', format)
+    t.true(left < 300, `${left} MB in use after 4 encoders were closed`)
+  })
+}
+
 test('a program that opens and closes the same few frames causes no full collections', async (t) => {
   const { batches, major } = await probe<{ batches: number; major: number }>('batches')
   t.true(major < batches / 4, `${major} in ${batches} batches of 8 pictures in 4K`)
