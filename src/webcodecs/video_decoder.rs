@@ -30,6 +30,7 @@ use crate::webcodecs::{
   CodecState, EncodedVideoChunk, EncodedVideoChunkType, VideoDecoderConfig, VideoFrame,
 };
 use bitstream::{NalFraming, is_key_frame, to_framing};
+pub(crate) use config::DEVICES;
 use config::{DecoderPlan, invalid_config};
 use crossbeam::channel::{self, Sender};
 use napi::bindgen_prelude::*;

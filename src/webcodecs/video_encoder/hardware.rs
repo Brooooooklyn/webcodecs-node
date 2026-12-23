@@ -7,6 +7,7 @@ use crate::codec::encoder::{
   VideoEncoderSettings,
 };
 use crate::codec::{CodecError, HwDeviceContext};
+use crate::ffi::AVHWDeviceType;
 use crate::ffi::error::AVERROR_ENOSYS;
 use crate::webcodecs::HardwareAcceleration;
 use crate::webcodecs::codec_pressure;
@@ -36,6 +37,11 @@ const ENCODERS: &[EncoderBackend] = if cfg!(target_os = "macos") {
 /// Only the encoder of macOS has been validated with this package. Everywhere else hardware is for
 /// those who ask for it with "prefer-hardware": "no-preference" means software there.
 const VALIDATED: bool = cfg!(target_os = "macos");
+
+/// The devices of those encoders, in the same order.
+pub(crate) fn devices() -> impl Iterator<Item = AVHWDeviceType> {
+  ENCODERS.iter().filter_map(|encoder| encoder.device())
+}
 
 /// The hardware encoders to try before the software one, if there are any.
 ///

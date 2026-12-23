@@ -213,33 +213,18 @@ test('platform: macOS should report videotoolbox', (t) => {
   }
 })
 
-test('platform: preferred accelerator matches platform', (t) => {
-  const preferred = getPreferredHardwareAccelerator()
-
-  if (preferred === null) {
-    t.pass('No hardware accelerator available')
-    return
+test('platform: preferred accelerator is the first one that prefer-hardware tries', (t) => {
+  const order: Partial<Record<NodeJS.Platform, string[]>> = {
+    darwin: ['videotoolbox'],
+    // NVDEC and VAAPI for both directions, Quick Sync for encoding
+    linux: ['cuda', 'vaapi', 'qsv'],
+    // Decoders start with Direct3D. AMF and Quick Sync are for encoding.
+    win32: ['d3d11va', 'cuda', 'amf', 'qsv'],
   }
+  const available = getAvailableHardwareAccelerators()
+  const expected = order[process.platform]?.find((name) => available.includes(name))
 
-  switch (process.platform) {
-    case 'darwin':
-      // macOS should prefer videotoolbox
-      t.is(preferred, 'videotoolbox', 'macOS should prefer videotoolbox')
-      break
-    case 'linux':
-      // Linux could prefer vaapi or cuda
-      t.true(['vaapi', 'cuda', 'qsv'].includes(preferred), `Linux should prefer vaapi, cuda, or qsv, got ${preferred}`)
-      break
-    case 'win32':
-      // Windows could prefer d3d11va, dxva2, cuda, or qsv
-      t.true(
-        ['d3d11va', 'dxva2', 'cuda', 'qsv'].includes(preferred),
-        `Windows should prefer d3d11va, dxva2, cuda, or qsv, got ${preferred}`,
-      )
-      break
-    default:
-      t.pass(`Unknown platform: ${process.platform}`)
-  }
+  t.is(getPreferredHardwareAccelerator(), expected ?? null)
 })
 
 // ============================================================================
