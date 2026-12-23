@@ -41,10 +41,9 @@ fn canvas_source<'env>(source: &Unknown<'env>) -> Option<Object<'env>> {
 
 impl VideoFrame {
   pub(super) fn from_source(env: Env, source: Unknown, init: Unknown) -> Result<Self> {
-    // Try VideoFrame first. This is a real `instanceof` check rather than a probe for
-    // `codedWidth`: any object could carry that property, and unwrapping a non-VideoFrame
-    // would blindly cast a foreign pointer to `&VideoFrame`.
-    let is_video_frame = VideoFrame::instance_of(&env, &source).unwrap_or(false);
+    // The type tag tells a VideoFrame, also one of a second copy of this package. `instanceof` would
+    // only know the class of this copy.
+    let is_video_frame = Instance::<VideoFrame>::convert(source).is_ok();
     let buffer_source = || unsafe { buffer_source::inspect(env.raw(), source.raw()) };
     // Only the kind of source counts here: the init getters below can change the bytes.
     let is_buffer = !is_video_frame && buffer_source()?.is_some();
@@ -59,6 +58,10 @@ impl VideoFrame {
       )
     };
     if !is_video_frame && !is_buffer && canvas.is_none() {
+      // Something that only inherits from VideoFrame gets an error of its own.
+      if VideoFrame::instance_of(&env, &source)? {
+        Instance::<VideoFrame>::convert(source)?;
+      }
       return Err(not_a_source());
     }
     // The source picks the dictionary, which is converted before any step below.
@@ -152,10 +155,7 @@ impl VideoFrame {
     }
 
     let inner = VideoFrameInner {
-      resource: VideoFrameResource::Software {
-        frame: Arc::new(frame),
-        format,
-      },
+      resource: VideoFrameResource::from_frame(Arc::new(frame), format),
       visible,
       display_width,
       display_height,
@@ -319,7 +319,7 @@ impl VideoFrame {
 impl VideoFrameInner {
   /// All of `frame`, upright and in its own size.
   fn of_frame(frame: Arc<Frame>, format: VideoPixelFormat, color_space: VideoColorSpace) -> Self {
-    let resource = VideoFrameResource::Software { frame, format };
+    let resource = VideoFrameResource::from_frame(frame, format);
     let (width, height) = resource.dimensions();
     Self {
       resource,

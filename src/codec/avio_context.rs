@@ -122,15 +122,14 @@ impl CustomIOContext {
   }
 
   /// The first bytes of the input, as far as it can be read again.
-  pub fn input_head(&mut self) -> Vec<u8> {
+  pub fn input_head(&mut self) -> Option<Vec<u8>> {
+    let IoTarget::Input(input) = self.target() else {
+      return None;
+    };
     let mut head = Vec::new();
-    if let IoTarget::Input(input) = self.target()
-      && input.stream.rewind().is_ok()
-    {
-      // Only used to explain an error that is already known
-      let _ = input.stream.as_mut().take(16).read_to_end(&mut head);
-    }
-    head
+    input.stream.rewind().ok()?;
+    let read = input.stream.as_mut().take(16).read_to_end(&mut head);
+    read.ok().map(|_| head)
   }
 
   /// Take the written bytes. `None` unless this writes to memory.

@@ -532,7 +532,7 @@ test('VideoDecoder and AudioDecoder reject a description detached by a later get
           detach(videoDescription.buffer as ArrayBuffer)
           return 0
         },
-      } as VideoDecoderConfigWithRotation),
+      }),
     { instanceOf: TypeError, message: 'Invalid config, description is detached.' },
   )
   t.is(videoDecoder.state, 'unconfigured')
@@ -561,8 +561,6 @@ test('VideoDecoder and AudioDecoder reject a description detached by a later get
   )
   audioDecoder.close()
 })
-
-type VideoDecoderConfigWithRotation = Parameters<VideoDecoder['configure']>[0] & { rotation?: number }
 
 test('AudioDecoder rejects description: null with a TypeError, like Chrome', async (t) => {
   const config = { codec: 'opus', sampleRate: 48000, numberOfChannels: 2 }
@@ -745,7 +743,7 @@ test('load and loadBuffer take one load at a time, and a failed load lets a late
     [WebMDemuxer, mkvPath],
   ] as const) {
     const demuxer = new Demuxer({ videoOutput: () => {}, error: () => {} })
-    await t.throwsAsync(demuxer.load('/nonexistent/file.mp4'), { message: /^Failed to open file/ })
+    await t.throwsAsync(demuxer.load('/nonexistent/file.mp4'), { message: /^Failed to open '\/nonexistent\/file\.mp4': / })
     await t.throwsAsync(demuxer.loadBuffer(new Uint8Array(16)), { message: /^Failed to open buffer/ })
     t.is(demuxer.state, 'unloaded', Demuxer.name)
     // A second call while the first still runs is rejected.

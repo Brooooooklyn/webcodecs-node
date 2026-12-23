@@ -12,13 +12,15 @@ use crate::webcodecs::codec_core::{Codec, CodecWork, unsupported};
 use crate::webcodecs::codec_object::CodecInit;
 use crate::webcodecs::codec_queue::Output;
 use crate::webcodecs::error::{throw_type_error, type_error};
-use crate::webcodecs::event_target::{AddEventListenerOptions, EventListenerOptions};
-use crate::webcodecs::webidl::{FromDictionary, Instance, check_new, promise};
+use crate::webcodecs::event_target::{
+  AddEventListenerOptions, DispatchedEvent, EventHandler, EventListener, EventListenerOptions,
+};
+use crate::webcodecs::external_memory::Reporting;
+use crate::webcodecs::webidl::{DomString, FromDictionary, Instance, check_new, promise};
 use crate::webcodecs::{
   AudioData, AudioEncoderConfig, AudioEncoderSupport, CodecState, EncodedAudioChunk,
 };
 use napi::bindgen_prelude::*;
-use napi::threadsafe_function::UnknownReturnValue;
 use napi_derive::napi;
 use std::sync::Arc;
 
@@ -35,9 +37,9 @@ pub struct AudioDecoderConfigOutput {
   /// Codec string
   pub codec: String,
   /// Sample rate - W3C spec uses float
-  pub sample_rate: Option<f64>,
+  pub sample_rate: f64,
   /// Number of channels
-  pub number_of_channels: Option<u32>,
+  pub number_of_channels: u32,
   /// Codec description (e.g., AudioSpecificConfig for AAC) - Uint8Array per spec
   pub description: Option<Uint8Array>,
 }
@@ -68,7 +70,7 @@ fn output(encoded: EncodedAudio, decoder_config: Option<AudioDecoderConfigOutput
   let bytes = encoded.data.as_slice().len();
   let chunk = EncodedAudioChunk::from(encoded);
   let metadata = EncodedAudioChunkMetadata { decoder_config };
-  Output::new(bytes, FnArgs::from((chunk, metadata)))
+  Output::new(bytes, FnArgs::from((Reporting(chunk), metadata)))
 }
 
 impl CodecWork for EncoderWork {
@@ -91,8 +93,8 @@ impl CodecWork for EncoderWork {
       .map_err(|error| unsupported(explain_encoder(&settings, error)))?;
     self.decoder_config = Some(AudioDecoderConfigOutput {
       codec,
-      sample_rate: Some(sample_rate as f64),
-      number_of_channels: Some(channels),
+      sample_rate: f64::from(sample_rate),
+      number_of_channels: channels,
       description: session
         .description()
         .map(|description| Uint8Array::from(description.to_vec())),
@@ -194,11 +196,7 @@ impl AudioEncoder {
     setter,
     ts_args_type = "callback: ((event: Event) => unknown) | undefined | null"
   )]
-  pub fn set_ondequeue(
-    &self,
-    env: &Env,
-    callback: Option<FunctionRef<Unknown<'static>, UnknownReturnValue>>,
-  ) -> Result<()> {
+  pub fn set_ondequeue(&self, env: &Env, callback: EventHandler) -> Result<()> {
     self.codec.set_ondequeue(env, callback)
   }
 
@@ -208,10 +206,7 @@ impl AudioEncoder {
     getter,
     ts_return_type = "((event: Event) => unknown) | null"
   )]
-  pub fn get_ondequeue<'env>(
-    &self,
-    env: &'env Env,
-  ) -> Result<Option<Function<'env, Unknown<'static>, UnknownReturnValue>>> {
+  pub fn get_ondequeue(&self, env: &Env) -> Result<Option<Unknown<'static>>> {
     self.codec.ondequeue(env)
   }
 
@@ -274,7 +269,13 @@ impl AudioEncoder {
   ///
   /// W3C WebCodecs spec: Rejects with TypeError for invalid configs,
   /// returns { supported: false } for valid but unsupported configs.
-  #[napi(catch_unwind, ts_args_type = "config: AudioEncoderConfig")]
+  #[napi(
+    catch_unwind,
+    writable,
+    enumerable,
+    configurable,
+    ts_args_type = "config: AudioEncoderConfig"
+  )]
   pub fn is_config_supported<'env>(
     env: &'env Env,
     config: Unknown,
@@ -308,41 +309,42 @@ impl AudioEncoder {
   /// Add an event listener for the specified event type
   #[napi(
     catch_unwind,
-    ts_args_type = "eventType: string, callback: (event: Event) => unknown, options?: AddEventListenerOptions | boolean | undefined | null"
+    ts_args_type = "eventType: string, callback: ((event: Event) => unknown) | { handleEvent(event: Event): unknown } | null | undefined, options?: AddEventListenerOptions | boolean | undefined | null"
   )]
   pub fn add_event_listener(
     &self,
     env: Env,
-    event_type: String,
-    callback: FunctionRef<Unknown<'static>, UnknownReturnValue>,
+    event_type: DomString,
+    callback: EventListener,
     options: AddEventListenerOptions,
   ) -> Result<()> {
     self
       .codec
-      .add_event_listener(&env, event_type, &callback, options)
+      .add_event_listener(&env, event_type.0, callback, options)
   }
 
   /// Remove an event listener for the specified event type
   #[napi(
     catch_unwind,
-    ts_args_type = "eventType: string, callback: (event: Event) => unknown, options?: EventListenerOptions | boolean | undefined | null"
+    ts_args_type = "eventType: string, callback: ((event: Event) => unknown) | { handleEvent(event: Event): unknown } | null | undefined, options?: EventListenerOptions | boolean | undefined | null"
   )]
   pub fn remove_event_listener(
     &self,
     env: Env,
-    event_type: String,
-    callback: FunctionRef<Unknown<'static>, UnknownReturnValue>,
+    event_type: DomString,
+    callback: EventListener,
     options: EventListenerOptions,
   ) {
     self
       .codec
-      .remove_event_listener(&env, &event_type, &callback, options);
+      .remove_event_listener(&env, &event_type.0, callback, options);
   }
 
-  /// Dispatch an event to all registered listeners
-  #[napi(catch_unwind)]
-  pub fn dispatch_event(&self, env: Env, event_type: String) -> bool {
-    self.codec.dispatch_event(&env, &event_type);
-    true // Event was not cancelled
+  /// Dispatch an event to all registered listeners. A string stands for an event of that type.
+  ///
+  /// Returns false if a listener canceled the event.
+  #[napi(catch_unwind, ts_args_type = "event: Event | string")]
+  pub fn dispatch_event(&self, env: Env, event: DispatchedEvent) -> Result<bool> {
+    self.codec.dispatch_event(&env, event)
   }
 }

@@ -16,14 +16,15 @@ mod worker;
 use crate::webcodecs::codec_core::Codec;
 use crate::webcodecs::codec_object::CodecInit;
 use crate::webcodecs::error::{throw_data_error, throw_type_error, type_error};
-use crate::webcodecs::event_target::{AddEventListenerOptions, EventListenerOptions};
-use crate::webcodecs::webidl::{FromDictionary, Instance, check_new, promise};
+use crate::webcodecs::event_target::{
+  AddEventListenerOptions, DispatchedEvent, EventHandler, EventListener, EventListenerOptions,
+};
+use crate::webcodecs::webidl::{DomString, FromDictionary, Instance, check_new, promise};
 use crate::webcodecs::{CodecState, EncodedVideoChunk, EncodedVideoChunkType, VideoDecoderConfig};
 pub(crate) use config::DEVICES;
 use config::{DecoderPlan, invalid_config};
 use key_chunk::{KeyChunkCheck, REQUIRED};
 use napi::bindgen_prelude::*;
-use napi::threadsafe_function::UnknownReturnValue;
 use napi_derive::napi;
 use session::DecoderSession;
 use std::cell::{Cell, RefCell};
@@ -110,11 +111,7 @@ impl VideoDecoder {
     setter,
     ts_args_type = "callback: ((event: Event) => unknown) | undefined | null"
   )]
-  pub fn set_ondequeue(
-    &self,
-    env: &Env,
-    callback: Option<FunctionRef<Unknown<'static>, UnknownReturnValue>>,
-  ) -> Result<()> {
+  pub fn set_ondequeue(&self, env: &Env, callback: EventHandler) -> Result<()> {
     self.codec.set_ondequeue(env, callback)
   }
 
@@ -124,10 +121,7 @@ impl VideoDecoder {
     getter,
     ts_return_type = "((event: Event) => unknown) | null"
   )]
-  pub fn get_ondequeue<'env>(
-    &self,
-    env: &'env Env,
-  ) -> Result<Option<Function<'env, Unknown<'static>, UnknownReturnValue>>> {
+  pub fn get_ondequeue(&self, env: &Env) -> Result<Option<Unknown<'static>>> {
     self.codec.ondequeue(env)
   }
 
@@ -204,7 +198,13 @@ impl VideoDecoder {
   ///
   /// W3C WebCodecs spec: Throws TypeError for invalid configs,
   /// returns { supported: false } for valid but unsupported configs.
-  #[napi(catch_unwind, ts_args_type = "config: VideoDecoderConfig")]
+  #[napi(
+    catch_unwind,
+    writable,
+    enumerable,
+    configurable,
+    ts_args_type = "config: VideoDecoderConfig"
+  )]
   pub fn is_config_supported<'env>(
     env: &'env Env,
     config: Unknown,
@@ -218,7 +218,7 @@ impl VideoDecoder {
       env.spawn_future(async move {
         // What configure() does: resolve the config, then open a decoder for it.
         let supported = match DecoderPlan::resolve(&config) {
-          Ok(plan) => spawn_blocking(move || DecoderSession::open(plan).is_ok())
+          Ok(plan) => tokio::task::spawn_blocking(move || DecoderSession::open(plan).is_ok())
             .await
             .map_err(|error| Error::from_reason(error.to_string()))?,
           Err(_) => false,
@@ -235,41 +235,42 @@ impl VideoDecoder {
   /// Add an event listener for the specified event type
   #[napi(
     catch_unwind,
-    ts_args_type = "eventType: string, callback: (event: Event) => unknown, options?: AddEventListenerOptions | boolean | undefined | null"
+    ts_args_type = "eventType: string, callback: ((event: Event) => unknown) | { handleEvent(event: Event): unknown } | null | undefined, options?: AddEventListenerOptions | boolean | undefined | null"
   )]
   pub fn add_event_listener(
     &self,
     env: Env,
-    event_type: String,
-    callback: FunctionRef<Unknown<'static>, UnknownReturnValue>,
+    event_type: DomString,
+    callback: EventListener,
     options: AddEventListenerOptions,
   ) -> Result<()> {
     self
       .codec
-      .add_event_listener(&env, event_type, &callback, options)
+      .add_event_listener(&env, event_type.0, callback, options)
   }
 
   /// Remove an event listener for the specified event type
   #[napi(
     catch_unwind,
-    ts_args_type = "eventType: string, callback: (event: Event) => unknown, options?: EventListenerOptions | boolean | undefined | null"
+    ts_args_type = "eventType: string, callback: ((event: Event) => unknown) | { handleEvent(event: Event): unknown } | null | undefined, options?: EventListenerOptions | boolean | undefined | null"
   )]
   pub fn remove_event_listener(
     &self,
     env: Env,
-    event_type: String,
-    callback: FunctionRef<Unknown<'static>, UnknownReturnValue>,
+    event_type: DomString,
+    callback: EventListener,
     options: EventListenerOptions,
   ) {
     self
       .codec
-      .remove_event_listener(&env, &event_type, &callback, options);
+      .remove_event_listener(&env, &event_type.0, callback, options);
   }
 
-  /// Dispatch an event to all registered listeners
-  #[napi(catch_unwind)]
-  pub fn dispatch_event(&self, env: Env, event_type: String) -> bool {
-    self.codec.dispatch_event(&env, &event_type);
-    true // Event was not cancelled
+  /// Dispatch an event to all registered listeners. A string stands for an event of that type.
+  ///
+  /// Returns false if a listener canceled the event.
+  #[napi(catch_unwind, ts_args_type = "event: Event | string")]
+  pub fn dispatch_event(&self, env: Env, event: DispatchedEvent) -> Result<bool> {
+    self.codec.dispatch_event(&env, event)
   }
 }

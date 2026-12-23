@@ -402,7 +402,7 @@ runTest('Mp4Demuxer: error on invalid file path', async (t) => {
   })
 
   await t.throwsAsync(() => demuxer.load('/nonexistent/path/file.mp4'), {
-    message: /Failed to open file/,
+    message: /^Failed to open '\/nonexistent\/path\/file\.mp4': /,
   })
 
   demuxer.close()

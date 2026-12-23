@@ -10,6 +10,7 @@ use crate::ffi::AVPixelFormat;
 use crate::webcodecs::VideoColorSpaceInit;
 use crate::webcodecs::codec_core::{CodecWork, unsupported};
 use crate::webcodecs::codec_queue::Output;
+use crate::webcodecs::external_memory::Reporting;
 
 use super::config::ResolvedConfig;
 use super::output::{Orientation, OutputStream, color_tags};
@@ -164,7 +165,9 @@ impl Encoder {
     let stream = &mut self.output;
     let result = call(&mut self.session, &mut |packet: EncodedPacket| {
       let bytes = packet.packet.as_slice().len();
-      outputs.push(Output::new(bytes, FnArgs::from(stream.convert(packet))));
+      let (chunk, metadata) = stream.convert(packet);
+      let output = FnArgs::from((Reporting(chunk), metadata));
+      outputs.push(Output::new(bytes, output));
     });
     result.map_err(|error| {
       format!(

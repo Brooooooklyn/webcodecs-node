@@ -5,6 +5,7 @@
 
 use crate::codec::EncodedData;
 use crate::webcodecs::buffer_source::{self, BufferSource, TransferList};
+use crate::webcodecs::external_memory::{ExternalMemory, KeepsMemory};
 use crate::webcodecs::video_frame::VideoColorSpaceInit;
 use crate::webcodecs::webidl::{
   Dictionary, FromDictionary, boolean, check_new, dictionary_arguments, double, enforced_long_long,
@@ -138,13 +139,21 @@ pub(crate) struct EncodedVideoChunkInner {
 #[napi]
 pub struct EncodedVideoChunk {
   pub(crate) inner: Arc<EncodedVideoChunkInner>,
+  memory: ExternalMemory,
 }
 
 impl From<EncodedVideoChunkInner> for EncodedVideoChunk {
   fn from(inner: EncodedVideoChunkInner) -> Self {
     Self {
       inner: Arc::new(inner),
+      memory: ExternalMemory::default(),
     }
+  }
+}
+
+impl KeepsMemory for EncodedVideoChunk {
+  fn report_memory(&self, env: napi::sys::napi_env) {
+    self.memory.report(env, self.inner.data.as_slice().len());
   }
 }
 
@@ -154,13 +163,15 @@ impl EncodedVideoChunk {
   #[napi(catch_unwind, constructor)]
   pub fn new(env: Env, this: This, init: EncodedVideoChunkInit) -> Result<Self> {
     check_new::<Self>(&env, &this)?;
-    Ok(Self::from(EncodedVideoChunkInner {
+    let chunk = Self::from(EncodedVideoChunkInner {
       data: EncodedData::Bytes(init.data),
       chunk_type: init.chunk_type,
       timestamp_us: init.timestamp,
       duration_us: init.duration,
       dts_us: None,
-    }))
+    });
+    chunk.report_memory(env.raw());
+    Ok(chunk)
   }
 
   /// Get the chunk type

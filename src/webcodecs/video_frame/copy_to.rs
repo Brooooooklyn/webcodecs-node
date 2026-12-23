@@ -33,7 +33,7 @@ pub struct VideoFrameCopyToOptions {
   pub color_space: Option<PredefinedColorSpace>,
   /// Target pixel format (for format conversion)
   pub format: Option<VideoPixelFormat>,
-  /// Region to copy (not yet implemented)
+  /// The part of the coded area to copy, instead of `visibleRect`
   pub rect: Option<DOMRectInit>,
   /// Layout for output planes
   pub layout: Option<Vec<PlaneLayout>>,

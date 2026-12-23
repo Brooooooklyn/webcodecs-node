@@ -206,6 +206,8 @@ primitive_arguments! {
   UnsignedLong(u32) = enforced_unsigned_long;
   /// `[EnforceRange] long long`
   LongLong(i64) = enforced_long_long;
+  /// `DOMString`
+  DomString(String) = string;
   /// A string, and nothing that could be converted to one
   StrictString(String) = |value: Unknown| match value.get_type()? {
     ValueType::String => string(value),

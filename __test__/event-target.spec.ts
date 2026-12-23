@@ -7,6 +7,7 @@
  */
 
 import { execFileSync } from 'node:child_process'
+import { once } from 'node:events'
 
 import test from 'ava'
 
@@ -882,6 +883,122 @@ for (const Codec of [VideoEncoder, VideoDecoder, AudioEncoder, AudioDecoder]) {
   })
 }
 
+for (const Codec of [VideoEncoder, VideoDecoder, AudioEncoder, AudioDecoder]) {
+  test(`${Codec.name}: listeners, signals and events work as on an EventTarget`, (t) => {
+    /** What the methods do with odd and with ordinary arguments */
+    const use = (target: Pick<EventTarget, 'addEventListener' | 'removeEventListener' | 'dispatchEvent'>) => {
+      const seen: unknown[] = []
+      const add = (options?: AddEventListenerOptions) => {
+        const name = seen.length
+        target.addEventListener('test', () => seen.push(name), options)
+      }
+      const dispatch = (init?: { detail?: unknown; cancelable?: boolean }) => {
+        const event = new CustomEvent('test', init)
+        seen.push(['returned', target.dispatchEvent(event)], event.target === target, event.currentTarget)
+      }
+      const fails = (call: () => unknown) => {
+        seen.push((t.throws(call, { any: true }) as Error).constructor.name)
+      }
+
+      const controller = new AbortController()
+      const { signal } = controller
+      add({ signal })
+      add({ signal, once: true })
+      add({ signal, capture: true })
+      add()
+      dispatch()
+      controller.abort()
+      dispatch()
+      // Aborted before
+      add({ signal })
+      dispatch()
+      // Aborted while the event is under way
+      const during = new AbortController()
+      target.addEventListener('test', () => during.abort())
+      add({ signal: during.signal })
+      dispatch()
+
+      const object = {
+        handleEvent(event: Event) {
+          seen.push(this === object, event.type, (event as CustomEvent).detail)
+          event.preventDefault()
+        },
+      }
+      target.addEventListener('test', object)
+      target.addEventListener('test', object)
+      dispatch({ detail: 5 })
+      dispatch({ detail: 6, cancelable: true })
+      target.removeEventListener('test', object)
+      dispatch()
+
+      target.addEventListener('test', null as never)
+      target.addEventListener('test', undefined as never)
+      target.removeEventListener('test', null as never)
+      fails(() => target.addEventListener('test', () => {}, { signal: null as never }))
+      fails(() => target.addEventListener('test', () => {}, { signal: {} as never }))
+      fails(() => target.dispatchEvent(null as never))
+      fails(() => target.dispatchEvent({ type: 'test' } as never))
+      dispatch()
+      return seen
+    }
+    const codec = new Codec({ output: () => {}, error: () => {} })
+    t.deepEqual(use(codec), use(new EventTarget()))
+    for (const callback of [5, 'callback', true]) {
+      t.throws(() => codec.addEventListener('test', callback as never), { instanceOf: TypeError })
+    }
+
+    // The signal of a listener that was there already means nothing. (Node.js removes it.)
+    const controller = new AbortController()
+    let calls = 0
+    const listener = () => calls++
+    codec.addEventListener('again', listener)
+    codec.addEventListener('again', listener, { signal: controller.signal })
+    controller.abort()
+    codec.dispatchEvent('again')
+    t.is(calls, 1)
+    codec.close()
+  })
+
+  test(`${Codec.name}: ondequeue takes any object, and null for everything else`, (t) => {
+    const codec = new Codec({ output: () => {}, error: () => {} })
+    for (const value of [5, 'handler', true, Symbol('handler')]) {
+      codec.ondequeue = () => t.fail()
+      codec.ondequeue = value as unknown as null
+      t.is(codec.ondequeue, null)
+    }
+    const object = { handleEvent: () => t.fail('only listeners have that') }
+    codec.ondequeue = object as never
+    t.is(codec.ondequeue as unknown, object)
+    t.true(codec.dispatchEvent('dequeue'))
+    codec.close()
+  })
+}
+
+test('an event cannot be dispatched by its own listener', (t) => {
+  const codec = new VideoEncoder({ output: () => {}, error: () => {} })
+  const event = new Event('test')
+  let error: unknown
+  codec.addEventListener('test', () => {
+    error = t.throws(() => codec.dispatchEvent(event), { any: true })
+  })
+  codec.dispatchEvent(event)
+  t.true(error instanceof DOMException)
+  t.is((error as DOMException).name, 'InvalidStateError')
+  t.true(codec.dispatchEvent(event), 'and again later')
+  codec.close()
+})
+
+test('events.once() and events.on() work with a codec', async (t) => {
+  const codec = new VideoEncoder({ output: () => {}, error: () => {} })
+  const controller = new AbortController()
+  const heard = once(codec, 'test', { signal: controller.signal })
+  codec.dispatchEvent('test')
+  t.is(((await heard) as Event[])[0].type, 'test')
+  controller.abort()
+  await t.throwsAsync(once(codec, 'test', { signal: controller.signal }), { name: 'AbortError' })
+  codec.close()
+})
+
 test('VideoEncoder: capture flag is part of listener identity', async (t) => {
   const encoder = new VideoEncoder({
     output: () => {},
@@ -1325,7 +1442,7 @@ test('VideoEncoder: extracted composedPath stays safe and forwards natively', (t
   let retained: Event | null = null
   encoder.addEventListener('dequeue', (event: Event) => {
     retained = event
-    saved = event.composedPath
+    saved = Reflect.get(event, 'composedPath') as typeof saved
     t.is(event.composedPath().length, 1, 'during dispatch: [codec]')
   })
   encoder.dispatchEvent('dequeue')
@@ -1470,7 +1587,7 @@ test('VideoEncoder: extracted stopImmediatePropagation forwards to native after 
   let retained: Event | null = null
   encoder.addEventListener('dequeue', (event: Event) => {
     retained = event
-    saved = event.stopImmediatePropagation as (this: Event) => void
+    saved = Reflect.get(event, 'stopImmediatePropagation') as typeof saved
   })
   encoder.dispatchEvent('dequeue')
 

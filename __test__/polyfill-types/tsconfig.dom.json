@@ -1,0 +1,13 @@
+{
+  "extends": "../../tsconfig.json",
+  "compilerOptions": {
+    "composite": true,
+    "lib": ["ES2023", "DOM"],
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "outDir": "../../dist/polyfill-types/dom",
+    "skipLibCheck": false
+  },
+  "include": ["usage.ts", "../../index.d.ts", "../../polyfill.d.ts", "../../standard.d.ts"],
+  "exclude": []
+}

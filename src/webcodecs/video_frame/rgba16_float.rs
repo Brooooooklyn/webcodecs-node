@@ -4,7 +4,8 @@ use napi::bindgen_prelude::*;
 use napi_derive::napi;
 
 use crate::webcodecs::encoded_video_chunk::AlphaOption;
-use crate::webcodecs::error::{not_supported_error, throw_as_native_error, type_error};
+use crate::webcodecs::error::{throw_as_native_error, type_error};
+use crate::webcodecs::external_memory::KeepsMemory;
 use crate::webcodecs::webidl::{Dictionary, FromDictionary, Instance, enumeration};
 
 use super::geometry::{Rect, parse_display_size, parse_rotation, parse_visible_rect};
@@ -34,7 +35,9 @@ pub fn create_video_frame_from_rgba16_float(
     };
     // Read the typed array only after `init` is converted: its getters may detach the buffer.
     let data = unsafe { Uint16Array::from_napi_value(env.raw(), data.raw())? };
-    VideoFrame::from_rgba16_float(data, init)
+    let frame = VideoFrame::from_rgba16_float(data, init)?;
+    frame.report_memory(env.raw());
+    Ok(frame)
   };
   create().map_err(|error| throw_as_native_error(&env, error))
 }
@@ -87,11 +90,7 @@ impl VideoFrame {
     let (display_width, display_height) =
       parse_display_size(init.display_width, init.display_height)?
         .unwrap_or((visible.width, visible.height));
-    let resource = VideoFrameResource::Rgba16Float {
-      width,
-      height,
-      pixels: data.to_vec().into(),
-    };
+    let resource = VideoFrameResource::from_rgba16_float((width, height), data.to_vec().into());
     let resource = match init.alpha {
       Some(AlphaOption::Discard) => resource.discard_alpha()?,
       _ => resource,
@@ -114,11 +113,6 @@ impl VideoFrame {
 
   /// Native consumer interop; returns an independent copy without changing public copyTo.
   fn copy_rgba16_float(&self) -> Result<Uint16Array> {
-    self.with_inner(|inner| match &inner.resource {
-      VideoFrameResource::Rgba16Float { pixels, .. } => Ok(Uint16Array::new(pixels.to_vec())),
-      _ => Err(not_supported_error(
-        "VideoFrame does not contain an rgba16float image",
-      )),
-    })
+    self.with_inner(|inner| Ok(Uint16Array::new(inner.resource.rgba16_float()?.to_vec())))
   }
 }

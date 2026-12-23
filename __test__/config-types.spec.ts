@@ -9,9 +9,12 @@ import { fileURLToPath } from 'node:url'
 import test from 'ava'
 
 import {
+  AudioData,
   AudioDecoder,
+  AudioEncoder,
   EncodedAudioChunk,
   ImageDecoder,
+  Mp4Muxer,
   VideoEncoder,
   VideoFrame,
   type VideoFrameBufferInit,
@@ -67,4 +70,39 @@ test('audio chunks, descriptions and images may come in shared memory', async (t
   t.true(image.codedWidth > 0)
   image.close()
   images.close()
+})
+
+test('the decoderConfig of an AudioEncoder configures an AudioDecoder and a muxer', async (t) => {
+  let decoded = 0
+  const decoder = new AudioDecoder({
+    output: (data) => {
+      decoded += data.numberOfFrames
+      data.close()
+    },
+    error: (error) => t.fail(error.message),
+  })
+  const muxer = new Mp4Muxer()
+  const encoder = new AudioEncoder({
+    output: (chunk, metadata) => {
+      if (metadata?.decoderConfig) {
+        decoder.configure(metadata.decoderConfig)
+        muxer.addAudioTrack(metadata.decoderConfig)
+      }
+      decoder.decode(chunk)
+      muxer.addAudioChunk(chunk)
+    },
+    error: (error) => t.fail(error.message),
+  })
+  encoder.configure({ codec: 'mp4a.40.2', sampleRate: 48000, numberOfChannels: 2 })
+  const init = { format: 'f32-planar', sampleRate: 48000, numberOfFrames: 4800, numberOfChannels: 2 } as const
+  const data = new AudioData({ ...init, timestamp: 0, data: new Float32Array(9600) })
+  encoder.encode(data)
+  data.close()
+  await encoder.flush()
+  await decoder.flush()
+  t.true(decoded >= 4800)
+  t.true(muxer.finalize().byteLength > 0)
+  encoder.close()
+  decoder.close()
+  muxer.close()
 })

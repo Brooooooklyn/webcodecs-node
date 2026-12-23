@@ -77,8 +77,9 @@ test('an image is no movie', async (t) => {
       message: 'Failed to open buffer: The input is an AVIF or HEIF image, not an MP4 movie',
     })
     t.is(demuxer.state, 'unloaded')
-    await t.throwsAsync(demuxer.load(fileURLToPath(avif(name))), {
-      message: 'Failed to open file: The input is an AVIF or HEIF image, not an MP4 movie',
+    const file = fileURLToPath(avif(name))
+    await t.throwsAsync(demuxer.load(file), {
+      message: `Failed to open '${file}': The input is an AVIF or HEIF image, not an MP4 movie`,
     })
     demuxer.close()
   }

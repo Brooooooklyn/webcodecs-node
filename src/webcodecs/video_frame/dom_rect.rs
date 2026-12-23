@@ -62,9 +62,8 @@ const DOM_RECT_READ_ONLY_MEMBERS: [&str; 10] = [
 ];
 
 /// Gives the exported DOMRectReadOnly class the shape Chrome's has: prototype members in IDL
-/// order (what `for...in` and `Object.getOwnPropertyNames` list) and a `Symbol.toStringTag`
-/// of "DOMRectReadOnly".
-fn install_dom_rect_read_only_shape(env: &Env, exports: &Object) -> Result<()> {
+/// order (what `for...in` and `Object.getOwnPropertyNames` list).
+pub(crate) fn install_dom_rect_read_only_shape(env: &Env, exports: &Object) -> Result<()> {
   // The class is a function, which `get_named_property::<Object>` rejects.
   let class = exports
     .get_named_property::<Unknown>("DOMRectReadOnly")?
@@ -91,25 +90,7 @@ fn install_dom_rect_read_only_shape(env: &Env, exports: &Object) -> Result<()> {
     let key = env.create_string(name)?.to_unknown();
     define_property.call((prototype, key, descriptor).into())?;
   }
-  let to_string_tag: Unknown = global
-    .get_named_property::<Unknown>("Symbol")?
-    .coerce_to_object()?
-    .get_named_property("toStringTag")?;
-  let mut tag = Object::new(env)?;
-  tag.set_named_property("value", "DOMRectReadOnly")?;
-  tag.set_named_property("configurable", true)?;
-  define_property.call((prototype, to_string_tag, tag.to_unknown()).into())?;
   Ok(())
-}
-
-/// [`install_dom_rect_read_only_shape`] for the load hook: a failure is logged and cleared, so
-/// it does not make the module fail to load.
-pub(crate) fn try_install_dom_rect_read_only_shape(env: &Env, exports: &Object) {
-  if let Err(error) = install_dom_rect_read_only_shape(env, exports) {
-    tracing::warn!(target: "webcodecs", error = %error, "DOMRectReadOnly shape not installed");
-    let mut exception = std::ptr::null_mut();
-    unsafe { napi::sys::napi_get_and_clear_last_exception(env.raw(), &mut exception) };
-  }
 }
 
 #[napi]
@@ -146,6 +127,9 @@ impl DOMRectReadOnly {
   /// Create a DOMRectReadOnly from a DOMRectInit dictionary (Geometry Interfaces `fromRect`)
   #[napi(
     catch_unwind,
+    writable,
+    enumerable,
+    configurable,
     js_name = "fromRect",
     ts_args_type = "other?: DOMRectInit"
   )]

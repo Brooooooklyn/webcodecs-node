@@ -10,7 +10,7 @@ import path from 'node:path'
 
 import test from 'ava'
 
-import { MkvDemuxer, MkvMuxer, Mp4Demuxer } from '../index.js'
+import { EncodedAudioChunk, EncodedVideoChunk, MkvDemuxer, MkvMuxer, Mp4Demuxer } from '../index.js'
 import { demuxAll } from './helpers/containers.js'
 import { encodeVideo, FRAME_DURATION, HEIGHT, WIDTH } from './helpers/media.js'
 
@@ -18,11 +18,11 @@ const BUNNY = path.join(import.meta.dirname, 'fixtures', 'small_buck_bunny.mp4')
 const ROOT = path.join(import.meta.dirname, '..')
 
 /** Run a script to its natural end and return what it printed. It fails when that takes too long. */
-function run(script: string): string {
+function run(script: string, ...nodeArgs: string[]): string {
   const env = { ...process.env }
   delete env.WEBCODECS_LOG
   const source = `const lib = require('./index.js'); const fs = require('node:fs'); (async () => { ${script} })()`
-  return execFileSync(process.execPath, ['-e', source], { cwd: ROOT, env, timeout: 90_000, encoding: 'utf8' })
+  return execFileSync(process.execPath, [...nodeArgs, '-e', source], { cwd: ROOT, env, timeout: 90_000, encoding: 'utf8' })
 }
 
 function inDirectory<T>(task: (directory: string) => T): T {
@@ -117,9 +117,87 @@ testPipe('close() ends a load() of a file that never opens', (t) => {
   })
 })
 
+testPipe('seek() does not wait long for an input that stalls', (t) => {
+  inDirectory((directory) => {
+    const pipe = path.join(directory, 'pipe')
+    execFileSync('mkfifo', [pipe])
+    const output = run(`
+      const muxer = new lib.MkvMuxer()
+      muxer.addVideoTrack({ codec: 'vp8', width: 16, height: 16 })
+      for (let i = 0; i < 100; i++) {
+        const data = new Uint8Array(20_000).map((_, n) => n * n * i)
+        muxer.addVideoChunk(new lib.EncodedVideoChunk({ type: 'key', timestamp: i * 100_000, data }))
+      }
+      const bytes = muxer.finalize()
+      const writer = await fs.promises.open(${JSON.stringify(pipe)}, 'r+')
+      const written = writer.write(bytes.subarray(0, 1_000_000))
+      const d = new lib.MkvDemuxer({ error() {} })
+      await d.load(${JSON.stringify(pipe)})
+      const seen = []
+      const seek = (timestamp) => {
+        try { d.seek(timestamp) } catch (error) { seen.push(error.message) }
+      }
+      // It has to read what is not there yet
+      seek(9_000_000)
+      // This one never starts, and neither does it later
+      seek(0)
+      const iterator = d[Symbol.asyncIterator]()
+      const next = iterator.next()
+      await written
+      const rest = writer.write(bytes.subarray(1_000_000))
+      let { timestamp } = (await next).value.videoChunk
+      seen.push(timestamp >= 9_000_000, d.state)
+      while (timestamp < 9_900_000) ({ timestamp } = (await iterator.next()).value.videoChunk)
+      d.close()
+      await rest
+      await writer.close()
+      console.log(JSON.stringify(seen))
+    `)
+    t.deepEqual(JSON.parse(output), [
+      'Seek has not finished within 1 s. Reads wait for it',
+      'Cannot seek: a read of the input has not finished within 1 s',
+      true,
+      'demuxing',
+    ])
+  })
+})
+
 // ============================================================================
 // Several things at once
 // ============================================================================
+
+test('demuxers that wait for JS leave the threads to others', async (t) => {
+  const file = path.join(ROOT, '__test__', 'fixtures', 'animated.gif')
+  // As many as there are threads for blocking work
+  const output = run(`
+    const muxer = new lib.MkvMuxer()
+    muxer.addVideoTrack({ codec: 'vp8', width: 16, height: 16 })
+    for (let i = 0; i < 100; i++) {
+      muxer.addVideoChunk(new lib.EncodedVideoChunk({ type: 'key', timestamp: i * 1000, data: new Uint8Array(10) }))
+    }
+    const file = muxer.finalize()
+    let waiting = 0
+    let goOn
+    const gate = new Promise((resolve) => (goOn = resolve))
+    const sessions = []
+    for (let i = 0; i < 512; i++) {
+      const d = new lib.MkvDemuxer({ videoOutput: () => (waiting++, gate), error(error) { throw error } })
+      await d.loadBuffer(file)
+      sessions.push(d.demuxAsync())
+    }
+    while (waiting < 512 * 64) await new Promise((resolve) => setTimeout(resolve, 10))
+    const images = new lib.ImageDecoder({ data: fs.readFileSync(${JSON.stringify(file)}), type: 'image/gif' })
+    await images.decode()
+    const other = new lib.MkvDemuxer({ error() {} })
+    await other.loadBuffer(file)
+    await other[Symbol.asyncIterator]().next()
+    other.seek(0)
+    goOn()
+    await Promise.all(sessions)
+    console.log(waiting)
+  `)
+  t.is(output, `${512 * 100}\n`)
+})
 
 for (const read of ['demux()', 'demuxAsync()']) {
   test(`${read} as the last statement of a script reads the whole file`, async (t) => {
@@ -163,6 +241,123 @@ test('next() calls get their chunks in the order in which they were made', async
     t.is(start, expected[0])
     demuxer.close()
   }
+})
+
+test('every chunk comes once, however a demuxer is asked for them', async (t) => {
+  const { video } = await demuxAll(Mp4Demuxer, BUNNY)
+  const expected = video.map((chunk) => chunk.timestamp)
+  const seen: number[] = []
+  let fails = false
+  const demuxer = new Mp4Demuxer({
+    videoOutput: ({ timestamp }) => {
+      seen.push(timestamp)
+      if (fails) return Promise.reject(new Error('disk full'))
+    },
+    error: () => {},
+  })
+  await demuxer.load(BUNNY)
+  demuxer.selectAudioTrack(demuxer.tracks.find((track) => track.trackType === 'audio')!.index)
+  const iterator = demuxer[Symbol.asyncIterator]()
+  // Ends that leave the demuxer in the middle of what it read at once
+  for (let round = 0; seen.length < 60; round++) {
+    fails = round % 3 === 1
+    await (fails ? t.throwsAsync(demuxer.demuxAsync()) : demuxer.demuxAsync(1 + round * 3))
+    fails = false
+    const { value } = await iterator.next()
+    if (value?.videoChunk) seen.push(value.videoChunk.timestamp)
+  }
+  t.deepEqual(seen, expected.slice(0, seen.length))
+  demuxer.seek(0)
+  seen.length = 0
+  await demuxer.demuxAsync()
+  t.deepEqual(seen, expected)
+  t.is(demuxer.state, 'ended')
+  demuxer.close()
+})
+
+test('no chunk comes after close() in a callback', async (t) => {
+  const muxer = new MkvMuxer()
+  muxer.addVideoTrack({ codec: 'vp8', width: WIDTH, height: HEIGHT })
+  muxer.addAudioTrack({ codec: 'opus', sampleRate: 48_000, numberOfChannels: 1 })
+  for (let i = 0; i < 20; i++) {
+    const init = { type: 'key', timestamp: i * 20_000, data: new Uint8Array(10) } as const
+    muxer.addVideoChunk(new EncodedVideoChunk(init))
+    muxer.addAudioChunk(new EncodedAudioChunk(init))
+  }
+  const file = muxer.finalize()
+  muxer.close()
+  const seen: string[] = []
+  const output = (kind: string) => () => {
+    seen.push(kind)
+    if (seen.length === 5) demuxer.close()
+  }
+  const demuxer: MkvDemuxer = new MkvDemuxer({
+    videoOutput: output('video'),
+    audioOutput: output('audio'),
+    error: (error) => t.fail(error.message),
+  })
+  await demuxer.loadBuffer(file)
+  await demuxer.demuxAsync()
+  // close() in a callback is the last word, whatever was read already
+  t.is(seen.length, 5)
+})
+
+// ============================================================================
+// What keeps a demuxer alive
+// ============================================================================
+
+test('a demuxer and what its callbacks refer to are collected without close()', (t) => {
+  const output = run(
+    `
+    const muxer = new lib.MkvMuxer()
+    muxer.addVideoTrack({ codec: 'vp8', width: 16, height: 16 })
+    for (let i = 0; i < 10; i++) {
+      muxer.addVideoChunk(new lib.EncodedVideoChunk({ type: 'key', timestamp: i * 1000, data: new Uint8Array(10) }))
+    }
+    const file = muxer.finalize()
+    const uses = {
+      made: () => {},
+      loaded: (d) => d.loadBuffer(file),
+      ended: (d) => d.loadBuffer(file).then(() => d.demuxAsync()),
+      iterated: (d) => d.loadBuffer(file).then(() => d[Symbol.asyncIterator]().next()),
+      failed: (d) => d.loadBuffer(file.subarray(0, 100)).catch(() => {}),
+      unsettled: (d, unsettled) => (unsettled.on = true, d.loadBuffer(file).then(() => d.demuxAsync())),
+      // Nothing refers to it while it works, and all chunks come.
+      dropped: (d, _, ended) => d.loadBuffer(file).then(() => { d.demux(); return ended }),
+    }
+    const left = {}
+    for (const [name, use] of Object.entries(uses)) {
+      const refs = []
+      for (let i = 0; i < 10; i++) {
+        await (() => {
+          let count = 0
+          let end
+          const ended = new Promise((resolve) => (end = resolve))
+          const unsettled = { on: false }
+          const d = new lib.MkvDemuxer({
+            videoOutput: () => {
+              if (++count === 10) end(d.state)
+              if (unsettled.on) return new Promise(() => {})
+            },
+            error: () => d.state,
+          })
+          refs.push(new WeakRef(d))
+          return use(d, unsettled, ended)
+        })()
+      }
+      const alive = () => refs.filter((ref) => ref.deref()).length
+      for (let round = 0; round < 40 && alive(); round++) {
+        await new Promise((resolve) => setTimeout(resolve, 5))
+        global.gc()
+      }
+      left[name] = alive()
+    }
+    console.log(JSON.stringify(left))
+    `,
+    '--expose-gc',
+  )
+  const left = { made: 0, loaded: 0, ended: 0, iterated: 0, failed: 0, unsettled: 0, dropped: 0 }
+  t.deepEqual(JSON.parse(output), left)
 })
 
 // ============================================================================

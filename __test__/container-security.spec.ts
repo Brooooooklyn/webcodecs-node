@@ -7,7 +7,7 @@ import test from 'ava'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 import {
   type EncodedVideoChunkMetadata,
@@ -88,9 +88,10 @@ for (const [name, text] of Object.entries(PLAYLISTS)) {
     fs.writeFileSync(file, text)
     for (const Demuxer of DEMUXERS) {
       const fromBuffer = await errorOf(demuxAll(Demuxer, Buffer.from(text)))
-      t.regex(fromBuffer?.message ?? 'loaded', /^Failed to open buffer: .*Invalid data/, Demuxer.name)
+      const what = Demuxer === Mp4Demuxer ? 'an MP4 file' : 'a Matroska or WebM file'
+      t.is(fromBuffer?.message, `Failed to open buffer: The input is not ${what}`, Demuxer.name)
       const fromFile = await errorOf(demuxAll(Demuxer, file))
-      t.regex(fromFile?.message ?? 'loaded', /^Failed to open file: .*Invalid data/, Demuxer.name)
+      t.is(fromFile?.message, `Failed to open '${file}': The input is not ${what}`, Demuxer.name)
     }
   })
 }
@@ -216,6 +217,7 @@ test('MkvDemuxer: attachments and linked segments are not opened', async (t) => 
 
 for (const url of [
   `file:${MP4}`,
+  pathToFileURL(MP4).href,
   `concat:${MP4}|${MP4}`,
   `subfile:,,start,0,end,0,,:${MP4}`,
   `cache:${MP4}`,
@@ -230,11 +232,19 @@ for (const url of [
   'tcp://127.0.0.1:9',
   'rtmp://127.0.0.1:9/x',
 ]) {
-  test(`load() takes ${url.slice(0, url.indexOf(':') + 1)} as a file name`, async (t) => {
+  test(`load() takes ${/^[^:]*:(\/\/)?/.exec(url)![0]} as a file name`, async (t) => {
     for (const Demuxer of DEMUXERS) {
       const error = await errorOf(demuxAll(Demuxer, url))
+      const { message } = error ?? new Error('loaded')
+      t.true(message.startsWith(`Failed to open '${url}': `), message)
       // Windows does not allow the colon in a name
-      t.regex(error?.message ?? 'loaded', /^Failed to open file: .*(os error \d+)/, Demuxer.name)
+      t.regex(message, /\(os error \d+\)/, Demuxer.name)
+      let advice = ''
+      if (url.includes('://')) advice = '. load() takes file names only, use loadBuffer() for downloaded data'
+      if (url.startsWith('file://')) {
+        advice = '. load() takes file names only, fileURLToPath() turns a file: URL into one'
+      }
+      t.is(message.replace(/.*\(os error \d+\)/, ''), advice)
     }
   })
 }
@@ -253,7 +263,7 @@ testOddNames('load() opens a file whose name looks like a URL', async (t) => {
 test('load() rejects a directory and a name with a NUL', async (t) => {
   for (const name of [directory, `${MP4}\0.txt`]) {
     const error = await errorOf(demuxAll(Mp4Demuxer, name))
-    t.regex(error?.message ?? 'loaded', /^Failed to open file: /)
+    t.true(error?.message.startsWith(`Failed to open '${name}': `), error?.message)
   }
 })
 
@@ -267,14 +277,17 @@ test('the error names the container that was given', async (t) => {
   t.is(wrongMkv?.message, 'Failed to open buffer: The input is a Matroska or WebM file, not MP4')
   for (const Demuxer of [WebMDemuxer, MkvDemuxer]) {
     const error = await errorOf(demuxAll(Demuxer, mp4))
-    t.is(error?.message, 'Failed to open buffer: The input is a MP4 file, not Matroska or WebM')
+    t.is(error?.message, 'Failed to open buffer: The input is an MP4 file, not Matroska or WebM')
     const fromFile = await errorOf(demuxAll(Demuxer, MP4))
-    t.is(fromFile?.message, 'Failed to open file: The input is a MP4 file, not Matroska or WebM')
+    t.is(fromFile?.message, `Failed to open '${MP4}': The input is an MP4 file, not Matroska or WebM`)
   }
-  for (const other of ['sfx.mp3', 'sfx.flac', 'sfx-opus.ogg', 'sfx-pcm-s16.wav', 'h264.annexb', 'sfx.adts']) {
+  const files = ['sfx.mp3', 'sfx.flac', 'sfx-opus.ogg', 'sfx-pcm-s16.wav', 'h264.annexb', 'sfx.adts']
+  const others = files.map((name) => fs.readFileSync(path.join(FIXTURES, 'wpt', name)))
+  for (const other of [...others, Buffer.alloc(0), Buffer.alloc(100_000, 7)]) {
     for (const Demuxer of DEMUXERS) {
-      const error = await errorOf(demuxAll(Demuxer, path.join(FIXTURES, 'wpt', other)))
-      t.regex(error?.message ?? 'loaded', /Invalid data/, `${Demuxer.name} ${other}`)
+      const error = await errorOf(demuxAll(Demuxer, other))
+      const what = Demuxer === Mp4Demuxer ? 'an MP4 file' : 'a Matroska or WebM file'
+      t.is(error?.message, `Failed to open buffer: The input is not ${what}`)
     }
   }
 })

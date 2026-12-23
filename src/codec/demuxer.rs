@@ -21,7 +21,7 @@ use crate::ffi::avformat::{
   disposition, media_type, seek_flag,
 };
 use crate::ffi::avutil::av_opt_set;
-use crate::ffi::error::AVERROR_EOF;
+use crate::ffi::error::{AVERROR_EOF, AVERROR_INVALIDDATA};
 use crate::ffi::{
   AVCodecID, AVColorPrimaries, AVColorRange, AVColorSpace, AVColorTransferCharacteristic,
   AVPixelFormat, FFmpegError,
@@ -80,6 +80,13 @@ impl InputContainer {
     match self {
       Self::IsoBmff => "MP4",
       Self::Matroska => "Matroska or WebM",
+    }
+  }
+
+  fn file(self) -> &'static str {
+    match self {
+      Self::IsoBmff => "an MP4 file",
+      Self::Matroska => "a Matroska or WebM file",
     }
   }
 
@@ -279,16 +286,19 @@ impl DemuxerContext {
     // Frees the context when it fails, but never our I/O
     let ret = unsafe { avformat_open_input(&mut ctx, c"".as_ptr(), format, ptr::null_mut()) };
     if ret < 0 {
-      let error = FFmpegError::from_code(ret);
-      return Err(match InputContainer::detect(&io.input_head()) {
-        Some(found) if found != container && io.error().is_none() => {
-          CodecError::Container(format!(
-            "The input is a {} file, not {}",
-            found.name(),
-            container.name()
-          ))
+      let has_read = io.error().is_none();
+      let found = io.input_head().map(|head| InputContainer::detect(&head));
+      return Err(match found {
+        Some(Some(found)) if found != container && has_read => CodecError::Container(format!(
+          "The input is {}, not {}",
+          found.file(),
+          container.name()
+        )),
+        // With a start that belongs to the container, the file is only damaged
+        Some(None) if ret == AVERROR_INVALIDDATA && has_read => {
+          CodecError::Container(format!("The input is not {}", container.file()))
         }
-        _ => error.into(),
+        _ => FFmpegError::from_code(ret).into(),
       });
     }
 

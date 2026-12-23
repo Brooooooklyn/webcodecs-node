@@ -7,6 +7,7 @@ use crate::codec::Frame;
 use crate::ffi::AVSampleFormat;
 use crate::webcodecs::buffer_source::{self, BufferSource, RawBufferSource, TransferList};
 use crate::webcodecs::error::{native_range_error, throw_invalid_state_error, throw_type_error};
+use crate::webcodecs::external_memory::{ExternalMemory, KeepsMemory};
 use crate::webcodecs::webidl::{
   Dictionary, FromDictionary, check_new, dictionary_arguments, enforced_long_long,
   enforced_unsigned_long, enumeration, float,
@@ -326,11 +327,35 @@ pub struct AudioDataCopyToOptions {
 /// This is a WebCodecs-compliant AudioData implementation backed by FFmpeg.
 #[napi]
 pub struct AudioData {
-  /// The samples, which clones share. `None` once closed.
-  frame: Mutex<Option<Arc<Frame>>>,
+  /// `None` once closed
+  samples: Mutex<Option<Samples>>,
   format: AudioSampleFormat,
   /// Timestamp is preserved after close per W3C spec
   timestamp_us: i64,
+}
+
+/// The samples of an AudioData, which its clones share
+#[derive(Clone)]
+struct Samples {
+  frame: Arc<Frame>,
+  memory: Arc<ExternalMemory>,
+}
+
+impl Samples {
+  fn new(frame: Frame) -> Self {
+    Self {
+      frame: Arc::new(frame),
+      memory: Arc::default(),
+    }
+  }
+}
+
+impl KeepsMemory for AudioData {
+  fn report_memory(&self, env: napi::sys::napi_env) {
+    if let Some(samples) = &*self.samples.lock() {
+      samples.memory.report_open(env, samples.frame.byte_size());
+    }
+  }
 }
 
 #[napi]
@@ -390,11 +415,13 @@ impl AudioData {
       transfer.detach(&env)?;
     }
 
-    Ok(Self {
-      frame: Mutex::new(Some(Arc::new(frame))),
+    let data = Self {
+      samples: Mutex::new(Some(Samples::new(frame))),
       format: init.format,
       timestamp_us: init.timestamp,
-    })
+    };
+    data.report_memory(env.raw());
+    Ok(data)
   }
 
   /// Create an AudioData from an internal Frame (for decoder output)
@@ -402,7 +429,7 @@ impl AudioData {
     let format = AudioSampleFormat::from_av_format(frame.sample_format());
     Self {
       format: format.unwrap_or(AudioSampleFormat::F32),
-      frame: Mutex::new(Some(Arc::new(frame))),
+      samples: Mutex::new(Some(Samples::new(frame))),
       timestamp_us,
     }
   }
@@ -582,8 +609,12 @@ impl AudioData {
   /// Create a copy of this AudioData
   #[napi(catch_unwind, js_name = "clone")]
   pub fn clone_audio_data(&self, env: Env) -> Result<AudioData> {
+    let samples = self.samples.lock().clone();
+    if samples.is_none() {
+      return throw_invalid_state_error(&env, "AudioData is closed");
+    }
     Ok(AudioData {
-      frame: Mutex::new(Some(self.open_frame(&env)?)),
+      samples: Mutex::new(samples),
       format: self.format,
       timestamp_us: self.timestamp_us,
     })
@@ -592,7 +623,7 @@ impl AudioData {
   /// Close and release resources
   #[napi(catch_unwind)]
   pub fn close(&self) {
-    *self.frame.lock() = None;
+    *self.samples.lock() = None;
   }
 
   // ========================================================================
@@ -601,7 +632,8 @@ impl AudioData {
 
   /// The samples, shared and not copied. `None` once closed.
   pub(crate) fn frame(&self) -> Option<Arc<Frame>> {
-    self.frame.lock().clone()
+    let samples = self.samples.lock();
+    samples.as_ref().map(|samples| samples.frame.clone())
   }
 
   fn open_frame(&self, env: &Env) -> Result<Arc<Frame>> {

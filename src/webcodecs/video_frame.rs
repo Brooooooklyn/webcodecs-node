@@ -22,7 +22,7 @@ pub use color_space::{
   VideoColorPrimaries, VideoColorSpace, VideoColorSpaceInit, VideoMatrixCoefficients,
   VideoTransferCharacteristics,
 };
-pub(crate) use dom_rect::try_install_dom_rect_read_only_shape;
+pub(crate) use dom_rect::install_dom_rect_read_only_shape;
 pub use dom_rect::{DOMRectInit, DOMRectReadOnly};
 pub use layout::PlaneLayout;
 pub use pixel_format::VideoPixelFormat;
@@ -36,6 +36,7 @@ use parking_lot::Mutex;
 
 use crate::codec::Frame;
 use crate::webcodecs::error::{invalid_state_error, throw_as_native_error};
+use crate::webcodecs::external_memory::KeepsMemory;
 use crate::webcodecs::webidl::{check_new, promise};
 
 use geometry::{Rect, is_display_size_within_limits, natural_size_for_display_aspect};
@@ -90,6 +91,12 @@ pub struct VideoFrame {
   duration_us: Option<i64>,
 }
 
+impl KeepsMemory for VideoFrame {
+  fn report_memory(&self, env: napi::sys::napi_env) {
+    self.if_open(|inner| inner.resource.report_memory(env));
+  }
+}
+
 #[napi]
 impl VideoFrame {
   fn from_inner(timestamp_us: i64, duration_us: Option<i64>, inner: VideoFrameInner) -> Self {
@@ -114,7 +121,10 @@ impl VideoFrame {
   )]
   pub fn new(env: Env, this: This, source: Unknown, init: Unknown) -> Result<Self> {
     check_new::<Self>(&env, &this)?;
-    Self::from_source(env, source, init).map_err(|error| throw_as_native_error(&env, error))
+    let frame =
+      Self::from_source(env, source, init).map_err(|error| throw_as_native_error(&env, error))?;
+    frame.report_memory(env.raw());
+    Ok(frame)
   }
 
   /// Get the pixel format
@@ -270,8 +280,8 @@ impl VideoFrame {
 
   /// Clone this VideoFrame
   ///
-  /// This creates a new VideoFrame that shares the underlying pixel data with the original.
-  /// Both frames will reference the same Arc<RwLock<Frame>>, so no pixel data is copied.
+  /// The new VideoFrame shares the pixels with this one, so nothing is copied. Each of the two
+  /// needs its own close().
   #[napi(catch_unwind, js_name = "clone")]
   pub fn clone_frame(&self, env: Env) -> Result<VideoFrame> {
     let inner = self.with_inner(|inner| Ok(inner.clone()));

@@ -18,6 +18,7 @@ use super::tracks::{ImageTrackData, ImageTrackList, signal_tracks_ready, wait_fo
 use crate::ffi::AVCodecID;
 use crate::webcodecs::buffer_source::{self, Uint8ArrayCopy};
 use crate::webcodecs::error::{invalid_state_error, throw_invalid_state_error, throw_type_error};
+use crate::webcodecs::external_memory::KeepsMemory;
 use crate::webcodecs::webidl::{FromDictionary, check_new, promise, string};
 use futures::future::{Either, select};
 use napi::bindgen_prelude::*;
@@ -428,9 +429,12 @@ impl ImageDecoder {
           return Ok(());
         }
         let value = match result {
-          // SAFETY: on the JS thread, with its env
-          Ok(result) => unsafe { ImageDecodeResult::to_napi_value(env.raw(), result) }
-            .map_err(|error| decode_rejection(env, error)),
+          Ok(result) => {
+            result.image.report_memory(env.raw());
+            // SAFETY: on the JS thread, with its env
+            unsafe { ImageDecodeResult::to_napi_value(env.raw(), result) }
+              .map_err(|error| decode_rejection(env, error))
+          }
           Err(error) => Err(decode_rejection(env, error)),
         };
         settle_listed_call(env, id, ticket, value);
@@ -515,7 +519,13 @@ impl ImageDecoder {
   }
 
   /// Check if a MIME type is supported
-  #[napi(catch_unwind, ts_args_type = "mimeType: string")]
+  #[napi(
+    catch_unwind,
+    writable,
+    enumerable,
+    configurable,
+    ts_args_type = "mimeType: string"
+  )]
   pub fn is_type_supported<'env>(
     env: &'env Env,
     mime_type: Unknown,

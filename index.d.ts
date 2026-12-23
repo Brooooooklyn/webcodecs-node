@@ -56,6 +56,8 @@ export interface AddEventListenerOptions {
   capture?: boolean
   once?: boolean
   passive?: boolean
+  /** Removes the listener when it is aborted */
+  signal?: AbortSignal
 }
 
 /** Options for removeEventListener (W3C DOM spec) */
@@ -346,17 +348,21 @@ export declare class AudioDecoder {
   /** Add an event listener for the specified event type */
   addEventListener(
     eventType: string,
-    callback: (event: Event) => unknown,
+    callback: ((event: Event) => unknown) | { handleEvent(event: Event): unknown } | null | undefined,
     options?: AddEventListenerOptions | boolean | undefined | null,
   ): void
   /** Remove an event listener for the specified event type */
   removeEventListener(
     eventType: string,
-    callback: (event: Event) => unknown,
+    callback: ((event: Event) => unknown) | { handleEvent(event: Event): unknown } | null | undefined,
     options?: EventListenerOptions | boolean | undefined | null,
   ): void
-  /** Dispatch an event to all registered listeners */
-  dispatchEvent(eventType: string): boolean
+  /**
+   * Dispatch an event to all registered listeners. A string stands for an event of that type.
+   *
+   * Returns false if a listener canceled the event.
+   */
+  dispatchEvent(event: Event | string): boolean
 }
 
 /**
@@ -435,17 +441,21 @@ export declare class AudioEncoder {
   /** Add an event listener for the specified event type */
   addEventListener(
     eventType: string,
-    callback: (event: Event) => unknown,
+    callback: ((event: Event) => unknown) | { handleEvent(event: Event): unknown } | null | undefined,
     options?: AddEventListenerOptions | boolean | undefined | null,
   ): void
   /** Remove an event listener for the specified event type */
   removeEventListener(
     eventType: string,
-    callback: (event: Event) => unknown,
+    callback: ((event: Event) => unknown) | { handleEvent(event: Event): unknown } | null | undefined,
     options?: EventListenerOptions | boolean | undefined | null,
   ): void
-  /** Dispatch an event to all registered listeners */
-  dispatchEvent(eventType: string): boolean
+  /**
+   * Dispatch an event to all registered listeners. A string stands for an event of that type.
+   *
+   * Returns false if a listener canceled the event.
+   */
+  dispatchEvent(event: Event | string): boolean
 }
 
 /**
@@ -660,9 +670,9 @@ export declare class MkvDemuxer {
    * If count is specified, reads up to that many packets.
    * Otherwise, reads all packets until end of stream.
    *
-   * Each chunk is read after the output callback has returned for the one
+   * Each chunk is passed on after the output callback has returned for the one
    * before. A callback that needs longer can return a promise: when 64 of
-   * them are pending, no more chunks are read until one is settled. A
+   * them are pending, no more chunks come until one is settled. A
    * promise that is rejected ends demuxing with an error, like an exception.
    */
   demux(count?: number | undefined | null): void
@@ -857,9 +867,9 @@ export declare class Mp4Demuxer {
    * If count is specified, reads up to that many packets.
    * Otherwise, reads all packets until end of stream.
    *
-   * Each chunk is read after the output callback has returned for the one
+   * Each chunk is passed on after the output callback has returned for the one
    * before. A callback that needs longer can return a promise: when 64 of
-   * them are pending, no more chunks are read until one is settled. A
+   * them are pending, no more chunks come until one is settled. A
    * promise that is rejected ends demuxing with an error, like an exception.
    */
   demux(count?: number | undefined | null): void
@@ -1077,17 +1087,21 @@ export declare class VideoDecoder {
   /** Add an event listener for the specified event type */
   addEventListener(
     eventType: string,
-    callback: (event: Event) => unknown,
+    callback: ((event: Event) => unknown) | { handleEvent(event: Event): unknown } | null | undefined,
     options?: AddEventListenerOptions | boolean | undefined | null,
   ): void
   /** Remove an event listener for the specified event type */
   removeEventListener(
     eventType: string,
-    callback: (event: Event) => unknown,
+    callback: ((event: Event) => unknown) | { handleEvent(event: Event): unknown } | null | undefined,
     options?: EventListenerOptions | boolean | undefined | null,
   ): void
-  /** Dispatch an event to all registered listeners */
-  dispatchEvent(eventType: string): boolean
+  /**
+   * Dispatch an event to all registered listeners. A string stands for an event of that type.
+   *
+   * Returns false if a listener canceled the event.
+   */
+  dispatchEvent(event: Event | string): boolean
 }
 
 /**
@@ -1160,17 +1174,21 @@ export declare class VideoEncoder {
   /** Add an event listener for the specified event type */
   addEventListener(
     eventType: string,
-    callback: (event: Event) => unknown,
+    callback: ((event: Event) => unknown) | { handleEvent(event: Event): unknown } | null | undefined,
     options?: AddEventListenerOptions | boolean | undefined | null,
   ): void
   /** Remove an event listener for the specified event type */
   removeEventListener(
     eventType: string,
-    callback: (event: Event) => unknown,
+    callback: ((event: Event) => unknown) | { handleEvent(event: Event): unknown } | null | undefined,
     options?: EventListenerOptions | boolean | undefined | null,
   ): void
-  /** Dispatch an event to all registered listeners */
-  dispatchEvent(eventType: string): boolean
+  /**
+   * Dispatch an event to all registered listeners. A string stands for an event of that type.
+   *
+   * Returns false if a listener canceled the event.
+   */
+  dispatchEvent(event: Event | string): boolean
   /**
    * Check if a configuration is supported
    * Returns a Promise that resolves with support information
@@ -1274,8 +1292,8 @@ export declare class VideoFrame {
   /**
    * Clone this VideoFrame
    *
-   * This creates a new VideoFrame that shares the underlying pixel data with the original.
-   * Both frames will reference the same Arc<RwLock<Frame>>, so no pixel data is copied.
+   * The new VideoFrame shares the pixels with this one, so nothing is copied. Each of the two
+   * needs its own close().
    */
   clone(): VideoFrame
   /**
@@ -1334,9 +1352,9 @@ export declare class WebMDemuxer {
    * If count is specified, reads up to that many packets.
    * Otherwise, reads all packets until end of stream.
    *
-   * Each chunk is read after the output callback has returned for the one
+   * Each chunk is passed on after the output callback has returned for the one
    * before. A callback that needs longer can return a promise: when 64 of
-   * them are pending, no more chunks are read until one is settled. A
+   * them are pending, no more chunks come until one is settled. A
    * promise that is rejected ends demuxing with an error, like an exception.
    */
   demux(count?: number | undefined | null): void
@@ -1506,9 +1524,9 @@ export interface AudioDecoderConfigOutput {
   /** Codec string */
   codec: string
   /** Sample rate - W3C spec uses float */
-  sampleRate?: number
+  sampleRate: number
   /** Number of channels */
-  numberOfChannels?: number
+  numberOfChannels: number
   /** Codec description (e.g., AudioSpecificConfig for AAC) - Uint8Array per spec */
   description?: Uint8Array
 }
@@ -2044,7 +2062,7 @@ export interface VideoFrameCopyToOptions {
   colorSpace?: PredefinedColorSpace
   /** Target pixel format (for format conversion) */
   format?: VideoPixelFormat
-  /** Region to copy (not yet implemented) */
+  /** The part of the coded area to copy, instead of `visibleRect` */
   rect?: DOMRectInit
   /** Layout for output planes */
   layout?: Array<PlaneLayout>
