@@ -482,7 +482,7 @@ export declare class EncodedAudioChunk {
    * Copy the encoded data to a BufferSource
    * W3C spec: throws TypeError if destination is too small
    */
-  copyTo(destination: BufferSource): void
+  copyTo(destination: AllowSharedBufferSource): void
 }
 
 /**

@@ -177,7 +177,7 @@ impl EncodedAudioChunk {
 
   /// Copy the encoded data to a BufferSource
   /// W3C spec: throws TypeError if destination is too small
-  #[napi(ts_args_type = "destination: BufferSource")]
+  #[napi(ts_args_type = "destination: AllowSharedBufferSource")]
   pub fn copy_to(&self, env: Env, destination: Unknown) -> Result<()> {
     let destination = buffer_source::copy_to_destination(env.raw(), &destination)?;
     let shared_data = self.with_inner(|inner| {

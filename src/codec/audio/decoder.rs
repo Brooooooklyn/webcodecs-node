@@ -2,7 +2,7 @@
 
 use super::mp3;
 use super::options::{OptionValue, set_option};
-use super::{opus::OpusHead, samples_to_us};
+use super::{SAMPLE_RATES, opus::OpusHead, samples_to_us};
 use crate::codec::{CodecContext, CodecError, CodecResult, Frame, Packet, Sink};
 use crate::ffi::{
   self, AV_NOPTS_VALUE, AVCodecID,
@@ -27,8 +27,31 @@ impl AudioDecoderSettings {
     CodecContext::new_decoder(codec).is_ok()
   }
 
+  /// What users call the codec
+  pub fn codec_name(&self) -> &'static str {
+    match self.codec {
+      AVCodecID::Aac => "AAC",
+      AVCodecID::Ac3 => "AC-3",
+      AVCodecID::Alac => "ALAC",
+      AVCodecID::Flac => "FLAC",
+      AVCodecID::Mp3 => "MP3",
+      AVCodecID::Opus => "Opus",
+      AVCodecID::Vorbis => "Vorbis",
+      _ => "PCM",
+    }
+  }
+
+  /// Can the codec not do without a description?
+  pub fn needs_description(&self) -> bool {
+    match self.codec {
+      AVCodecID::Alac | AVCodecID::Flac | AVCodecID::Vorbis => true,
+      AVCodecID::Opus => self.channels > 2,
+      _ => false,
+    }
+  }
+
   /// Open the decoder. The only place that does.
-  fn open(&self) -> CodecResult<CodecContext> {
+  pub(super) fn open(&self) -> CodecResult<CodecContext> {
     let mut context = match self.codec {
       // Decodes to interleaved floats, as Chrome does
       AVCodecID::Opus => CodecContext::new_decoder_by_name("libopus"),
@@ -135,8 +158,16 @@ impl AudioDecoderSession {
     while let Some(frame) = self.context.receive_frame()? {
       let samples = frame.nb_samples();
       let sample_rate = frame.sample_rate();
-      if samples == 0 || sample_rate == 0 {
+      if samples == 0 {
         continue;
+      }
+      // Some streams repeat the rate in every frame, whatever the configuration says
+      if !SAMPLE_RATES.contains(&sample_rate) {
+        return Err(CodecError::InvalidState(format!(
+          "the stream has a sample rate of {sample_rate} Hz, not {} to {} Hz",
+          SAMPLE_RATES.start(),
+          SAMPLE_RATES.end()
+        )));
       }
       let timestamp = self.timeline.advance(frame.pts(), samples, sample_rate);
       let discarded = if std::mem::take(&mut self.skip_frame) {

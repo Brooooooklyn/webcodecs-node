@@ -68,7 +68,7 @@ export interface EncodedAudioChunkInit {
   /** Duration in microseconds (optional) */
   duration?: number
   /** Encoded audio data */
-  data: BufferSource
+  data: AllowSharedBufferSource
   /** ArrayBuffers to detach: the chunk copies its data, and these buffers become unusable */
   transfer?: ArrayBuffer[]
 }
@@ -134,8 +134,18 @@ export interface VideoEncoderConfig {
   scalabilityMode?: string
   /** Bitrate mode */
   bitrateMode?: VideoEncoderBitrateMode
-  /** Latency mode */
+  /**
+   * 'realtime' encodes fast and evenly, for links that show each frame at once. 'quality', the
+   * default, takes more time for better pictures at the same rate, as far as the encoder has a
+   * choice, and places key frames on its own.
+   */
   latencyMode?: LatencyMode
+  /**
+   * What the frames show, as the `contentHint` of a MediaStreamTrack: 'text' and 'detail' make
+   * the software encoders use the tools and settings for screen content. 'motion' and all other
+   * values stand for camera pictures.
+   */
+  contentHint?: string
   /** AVC-specific configuration */
   avc?: AvcEncoderConfig
   /** HEVC-specific configuration */
@@ -285,7 +295,7 @@ export interface AudioDecoderConfig {
   /** Number of audio channels */
   numberOfChannels: number
   /** Codec-specific description */
-  description?: BufferSource
+  description?: AllowSharedBufferSource
 }
 
 // ============================================================================
@@ -360,6 +370,10 @@ export interface VideoFrameBufferInit {
   layout?: PlaneLayout[]
   /** Visible rect within the coded frame */
   visibleRect?: DOMRectInit
+  /** Clockwise rotation in degrees that the picture is shown with: 0, 90, 180 or 270 */
+  rotation?: number
+  /** Whether the picture is shown mirrored, after the rotation */
+  flip?: boolean
   /** Display width */
   displayWidth?: number
   /** Display height */
@@ -448,7 +462,7 @@ export interface AudioDataInit {
  */
 export interface ImageDecoderInit {
   /** Image data */
-  data: BufferSource | ReadableStream<Uint8Array>
+  data: AllowSharedBufferSource | ReadableStream<Uint8Array>
   /** MIME type */
   type: string
   /** Color space conversion */

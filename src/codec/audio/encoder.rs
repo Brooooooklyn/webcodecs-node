@@ -1,8 +1,10 @@
 //! Audio encoding session
 
+use std::ops::Range;
+
 use super::aac::AdtsHeader;
 use super::options::{OptionValue, has_option, set_option};
-use super::{layout, opus, samples_to_us};
+use super::{SAMPLE_RATES, layout, opus, samples_to_us};
 use crate::codec::resampler::{AudioSpec, Resampler};
 use crate::codec::{AudioSampleBuffer, CodecContext, CodecError, CodecResult, Frame, Packet, Sink};
 use crate::ffi::{
@@ -89,24 +91,51 @@ pub enum OpusSignal {
   Music,
 }
 
+/// How many samples to convert from `source_rate` to `target_rate` in one go, so that neither they
+/// nor the result are many. The memory a frame needs then depends neither on its length nor on
+/// the ratio of the rates.
+fn slice_length(source_rate: u32, target_rate: u32) -> usize {
+  const MOST: u64 = 65_536;
+  let slice = MOST * u64::from(source_rate) / u64::from(target_rate);
+  slice.clamp(1, MOST) as usize
+}
+
 /// Highest bitrate per channel libopus takes
 const OPUS_MAX_CHANNEL_BITRATE: u64 = 256_000;
 
 impl OpusEncoderSettings {
-  /// Longest duration libopus encodes in one go that the packets can be made of
+  /// Microseconds libopus encodes in one go
+  const NATIVE_DURATIONS: [u32; 9] = [
+    2_500, 5_000, 10_000, 20_000, 40_000, 60_000, 80_000, 100_000, 120_000,
+  ];
+
+  /// Longest native duration that the packets can be made of
   fn native_duration(&self) -> u32 {
-    const NATIVE: [u32; 9] = [
-      120_000, 100_000, 80_000, 60_000, 40_000, 20_000, 10_000, 5_000, 2_500,
-    ];
-    NATIVE
+    Self::NATIVE_DURATIONS
       .into_iter()
-      .find(|native| self.frame_duration.is_multiple_of(*native))
+      .rfind(|native| self.frame_duration.is_multiple_of(*native))
       .unwrap_or(2_500)
   }
 
   /// Native packets in one chunk
   fn packets_per_chunk(&self) -> usize {
     (self.frame_duration / self.native_duration()) as usize
+  }
+}
+
+impl AudioEncoderCodec {
+  /// What users call it
+  pub fn name(&self) -> &'static str {
+    match self {
+      Self::Opus(_) => "Opus",
+      Self::Aac(_) => "AAC",
+      Self::Mp3 => "MP3",
+      Self::Flac { .. } => "FLAC",
+      Self::Vorbis => "Vorbis",
+      Self::Alac => "ALAC",
+      Self::Ac3 => "AC-3",
+      Self::Pcm(_) => "PCM",
+    }
   }
 }
 
@@ -130,8 +159,15 @@ impl AudioEncoderSettings {
     }
   }
 
+  /// The rates the encoder says it takes; empty when it does not say
+  pub(super) fn encoder_sample_rates(&self) -> Vec<u32> {
+    let encoder = CodecContext::new_encoder_by_name(self.encoder_name());
+    let rates = encoder.map_or(&[][..], |encoder| encoder.sample_rates());
+    rates.iter().map(|rate| *rate as u32).collect()
+  }
+
   /// The samples the encoder is fed with
-  fn encoder_input(&self) -> AudioSpec {
+  pub(super) fn encoder_input(&self) -> AudioSpec {
     let format = match &self.codec {
       AudioEncoderCodec::Opus(_) | AudioEncoderCodec::Pcm(PcmFormat::F32) => AVSampleFormat::Flt,
       AudioEncoderCodec::Aac(_) | AudioEncoderCodec::Vorbis | AudioEncoderCodec::Ac3 => {
@@ -179,7 +215,7 @@ impl AudioEncoderSettings {
 
   /// Open the encoder. The only place that does, so a configuration reported as
   /// supported is one that opened with every option in effect.
-  fn open(&self) -> CodecResult<OpenEncoder> {
+  pub(super) fn open(&self) -> CodecResult<OpenEncoder> {
     let mut context = CodecContext::new_encoder_by_name(self.encoder_name())?;
     let input = self.encoder_input();
     // SAFETY: the context is valid and not open yet
@@ -321,7 +357,7 @@ fn flac_stream_header(stream_info: &[u8]) -> Vec<u8> {
   header
 }
 
-struct OpenEncoder {
+pub(super) struct OpenEncoder {
   context: CodecContext,
   /// Samples per packet, 0 when any number goes
   frame_size: usize,
@@ -440,6 +476,14 @@ impl AudioEncoderSession {
     }
 
     let source = AudioSpec::of_frame(frame);
+    if !SAMPLE_RATES.contains(&source.sample_rate) {
+      return Err(CodecError::InvalidConfig(format!(
+        "the audio has a sampleRate of {} Hz, not {} to {} Hz",
+        source.sample_rate,
+        SAMPLE_RATES.start(),
+        SAMPLE_RATES.end()
+      )));
+    }
     if self
       .converter
       .as_ref()
@@ -447,19 +491,36 @@ impl AudioEncoderSession {
     {
       self.drain_converter(output)?;
     }
-    if source == self.settings.encoder_input() {
-      return self.encode_converted(frame, output);
+    let samples = frame.nb_samples() as usize;
+    let slice = match self.encoder()?.frame_size {
+      // Encoders without frames make one chunk of what they get, so it has to be all
+      0 => samples,
+      _ => slice_length(
+        source.sample_rate,
+        self.settings.encoder_input().sample_rate,
+      ),
+    };
+    for start in (0..samples).step_by(slice) {
+      let range = start..(start + slice).min(samples);
+      if source == self.settings.encoder_input() {
+        self.encode_converted(frame, range, output)?;
+      } else {
+        let converted = self.converter(source)?.convert(frame, range)?;
+        self.encode_converted(&converted, 0..converted.nb_samples() as usize, output)?;
+      }
     }
-    let converter = match &mut self.converter {
-      Some(converter) => converter,
-      none => none.insert(Resampler::new(
+    Ok(())
+  }
+
+  fn converter(&mut self, source: AudioSpec) -> CodecResult<&mut Resampler> {
+    match &mut self.converter {
+      Some(converter) => Ok(converter),
+      none => Ok(none.insert(Resampler::new(
         source,
         self.settings.encoder_input(),
         self.settings.channel_layout(),
-      )?),
-    };
-    let converted = converter.convert(frame)?;
-    self.encode_converted(&converted, output)
+      )?)),
+    }
   }
 
   /// Encode everything given so far. The session accepts more frames afterwards.
@@ -479,7 +540,10 @@ impl AudioEncoderSession {
   /// The converter holds samples back; encode them and drop it
   fn drain_converter(&mut self, output: &mut dyn Sink<EncodedAudio>) -> CodecResult<()> {
     match self.converter.take() {
-      Some(converter) => self.encode_converted(&converter.drain()?, output),
+      Some(converter) => {
+        let rest = converter.drain()?;
+        self.encode_converted(&rest, 0..rest.nb_samples() as usize, output)
+      }
       None => Ok(()),
     }
   }
@@ -514,15 +578,21 @@ impl AudioEncoderSession {
     Ok(())
   }
 
+  /// Encode the samples `range` of a frame that is what the encoder takes
   fn encode_converted(
     &mut self,
     frame: &Frame,
+    range: Range<usize>,
     output: &mut dyn Sink<EncodedAudio>,
   ) -> CodecResult<()> {
     let samples = frame.nb_samples() as usize;
     let frame_size = self.encoder()?.frame_size;
     // A frame of just the right size needs no copy
-    if self.buffer.is_empty() && samples > 0 && (frame_size == 0 || samples == frame_size) {
+    if self.buffer.is_empty()
+      && samples > 0
+      && range == (0..samples)
+      && (frame_size == 0 || samples == frame_size)
+    {
       let mut frame = frame.shallow_clone()?;
       match self.settings.channel_layout() {
         Some(mask) => frame.set_channel_layout(mask),
@@ -530,7 +600,7 @@ impl AudioEncoderSession {
       }
       return self.encode_frame(frame, output);
     }
-    self.buffer.push(frame)?;
+    self.buffer.push(frame, range)?;
     self.encode_full_frames(output)
   }
 
@@ -628,23 +698,33 @@ enum Packager {
 
 impl Packager {
   fn new(settings: &AudioEncoderSettings) -> CodecResult<Self> {
-    let unsupported = |message: &str| Err(CodecError::InvalidConfig(message.into()));
+    let unsupported = |message: String| Err(CodecError::InvalidConfig(message));
+    let channels = settings.channels;
     Ok(match &settings.codec {
       AudioEncoderCodec::Aac(AacFormat::Adts) => {
         match AdtsHeader::new(settings.sample_rate, settings.channels) {
           Some(header) => Self::Adts(header),
-          None => return unsupported("ADTS cannot describe this rate and channel count"),
+          None => {
+            return unsupported(format!(
+              "numberOfChannels must be 1 to 6 or 8 for aac.format 'adts', not {channels}"
+            ));
+          }
         }
       }
       AudioEncoderCodec::Opus(opus) => {
         let packets_per_chunk = opus.packets_per_chunk();
-        if packets_per_chunk > 1 && settings.channels > 2 {
-          return unsupported("multistream Opus packets cannot be merged to this duration");
+        if packets_per_chunk > 1 && channels > 2 {
+          let native = OpusEncoderSettings::NATIVE_DURATIONS.map(|duration| duration.to_string());
+          return unsupported(format!(
+            "opus.frameDuration must be one of {} for more than 2 channels, not {}",
+            native.join(", "),
+            opus.frame_duration
+          ));
         }
         Self::Opus {
           packets_per_chunk,
           // The rule for packets that need no transmission is for one stream
-          dtx: opus.dtx && settings.channels <= 2,
+          dtx: opus.dtx && channels <= 2,
           pending: Vec::new(),
           pending_start: 0,
         }
@@ -861,6 +941,41 @@ mod tests {
         // Nothing new, so nothing to encode
         session.flush(&mut Vec::new()).unwrap();
       }
+    }
+  }
+
+  #[test]
+  fn long_audio_needs_little_more_memory_than_itself() {
+    let mut settings = settings(AudioEncoderCodec::Flac {
+      block_size: None,
+      compression_level: 0,
+    });
+    settings.channels = 1;
+    // 20 s, as many samples as the encoder gets of them, and more than that from the start
+    for (sample_rate, samples) in [(3_000, 60_000), (48_000, 960_000), (96_000, 1_920_000)] {
+      let mut session = AudioEncoderSession::open(settings.clone()).unwrap();
+      let mut frame = Frame::new_audio(samples, 1, sample_rate, AVSampleFormat::U8).unwrap();
+      frame.audio_channel_data_mut(0).unwrap().fill(0x80);
+      let mut output = Vec::new();
+      session.encode(&frame, 0, &mut output).unwrap();
+      let allocated = session.buffer.allocated_samples();
+      assert!(allocated < 200_000, "{sample_rate} Hz: {allocated}");
+      session.flush(&mut output).unwrap();
+      let end = output.last().map(|chunk| chunk.timestamp + chunk.duration);
+      assert!(
+        end.is_some_and(|end| (19_999_900..=20_000_100).contains(&end)),
+        "{sample_rate} Hz: {end:?}"
+      );
+    }
+  }
+
+  #[test]
+  fn absurd_sample_rates_are_refused() {
+    let mut session = AudioEncoderSession::open(settings(AudioEncoderCodec::Mp3)).unwrap();
+    for (sample_rate, accepted) in [(1, false), (2_999, false), (3_000, true), (768_001, false)] {
+      let frame = tone(sample_rate, 2, 0, 100);
+      let result = session.encode(&frame, 0, &mut Vec::new());
+      assert_eq!(result.is_ok(), accepted, "{sample_rate} Hz: {result:?}");
     }
   }
 

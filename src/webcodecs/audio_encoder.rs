@@ -3,7 +3,9 @@
 //! Provides audio encoding functionality using FFmpeg.
 //! See: https://w3c.github.io/webcodecs/#audioencoder-interface
 
-use crate::codec::audio::{AudioEncoderSession, AudioEncoderSettings, EncodedAudio};
+use crate::codec::audio::{
+  AudioEncoderSession, AudioEncoderSettings, EncodedAudio, explain_encoder,
+};
 use crate::codec::{Frame, Sink};
 use crate::webcodecs::audio_config::{ConfigError, fill_encoder_defaults, resolve_encoder};
 use crate::webcodecs::codec_core::{Codec, CodecWork, unsupported};
@@ -99,7 +101,8 @@ impl CodecWork for EncoderWork {
     let Configuration { codec, settings } = configuration.map_err(unsupported)?;
     let sample_rate = settings.sample_rate;
     let channels = settings.channels;
-    let session = AudioEncoderSession::open(settings).map_err(unsupported)?;
+    let session = AudioEncoderSession::open(settings.clone())
+      .map_err(|error| unsupported(explain_encoder(&settings, error)))?;
     self.decoder_config = Some(AudioDecoderConfigOutput {
       codec,
       sample_rate: Some(sample_rate as f64),

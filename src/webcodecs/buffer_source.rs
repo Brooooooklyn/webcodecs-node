@@ -564,7 +564,8 @@ impl<'env> BufferSource<'env> {
     source.to_vec()
   }
 
-  fn locate(&self) -> Result<RawBufferSource> {
+  /// Where the bytes are, until JS runs again.
+  pub(crate) fn locate(&self) -> Result<RawBufferSource> {
     let source = unsafe { inspect(self.0.value().env, self.0.raw())? };
     source.ok_or_else(|| type_error(&format!("The provided value {NOT_A_BUFFER_SOURCE}")))
   }

@@ -1,5 +1,7 @@
 //! Audio samples waiting to fill an encoder frame
 
+use std::ops::Range;
+
 use crate::ffi::AVSampleFormat;
 
 use super::{CodecError, CodecResult, Frame};
@@ -55,8 +57,8 @@ impl AudioSampleBuffer {
     self.len() == 0
   }
 
-  /// Append the samples of a frame that has this buffer's format and channels
-  pub fn push(&mut self, frame: &Frame) -> CodecResult<()> {
+  /// Append the samples `range` of a frame that has this buffer's format and channels
+  pub fn push(&mut self, frame: &Frame, range: Range<usize>) -> CodecResult<()> {
     if frame.sample_format() != self.format || frame.channels() != self.channels {
       return Err(CodecError::InvalidConfig(format!(
         "expected {} channels of {:?}, got {} of {:?}",
@@ -66,13 +68,15 @@ impl AudioSampleBuffer {
         frame.sample_format()
       )));
     }
-    if frame.nb_samples() == 0 {
+    if range.is_empty() {
       return Ok(());
     }
     self.compact();
+    let bytes = range.start * self.stride..range.end * self.stride;
     for (channel, plane) in self.planes.iter_mut().enumerate() {
       let samples = frame
         .audio_channel_data(channel)
+        .and_then(|samples| samples.get(bytes.clone()))
         .ok_or_else(|| CodecError::InvalidState("audio frame without data".into()))?;
       plane.extend_from_slice(samples);
     }
@@ -113,6 +117,12 @@ impl AudioSampleBuffer {
     }
     self.consumed = range.end;
     Ok(frame)
+  }
+
+  /// Samples there is room for without another allocation
+  #[cfg(test)]
+  pub fn allocated_samples(&self) -> usize {
+    self.planes[0].capacity() / self.stride
   }
 
   /// Cut consumed samples off, seldom enough to keep small frames cheap
@@ -168,34 +178,44 @@ mod tests {
       && (0..2).all(|channel| a.audio_channel_data(channel) == b.audio_channel_data(channel))
   }
 
+  fn push(buffer: &mut AudioSampleBuffer, frame: &Frame) -> CodecResult<()> {
+    buffer.push(frame, 0..frame.nb_samples() as usize)
+  }
+
   #[test]
   fn refills_frames_across_inputs() {
     for format in [AVSampleFormat::S16, AVSampleFormat::S16p] {
       let mut buffer = AudioSampleBuffer::new(2, 48_000, format, None);
       assert!(buffer.is_empty());
-      buffer.push(&ramp(format, 0, 100)).unwrap();
-      buffer.push(&ramp(format, 100, 50)).unwrap();
+      push(&mut buffer, &ramp(format, 0, 100)).unwrap();
+      push(&mut buffer, &ramp(format, 100, 50)).unwrap();
       assert_eq!(buffer.len(), 150);
       assert!(same_samples(
         &buffer.take(120).unwrap(),
         &ramp(format, 0, 120)
       ));
       assert!(buffer.take(31).is_err());
-      buffer.push(&ramp(format, 150, 10)).unwrap();
+      push(&mut buffer, &ramp(format, 150, 10)).unwrap();
       assert!(same_samples(
         &buffer.take(40).unwrap(),
         &ramp(format, 120, 40)
       ));
       assert!(buffer.is_empty());
+      buffer.push(&ramp(format, 0, 100), 10..30).unwrap();
+      assert!(same_samples(
+        &buffer.take(20).unwrap(),
+        &ramp(format, 10, 20)
+      ));
+      assert!(buffer.push(&ramp(format, 0, 100), 90..101).is_err());
     }
   }
 
   #[test]
   fn long_runs_do_not_keep_consumed_samples() {
     let mut buffer = AudioSampleBuffer::new(2, 48_000, AVSampleFormat::S16, None);
-    buffer.push(&ramp(AVSampleFormat::S16, 0, 1)).unwrap();
+    push(&mut buffer, &ramp(AVSampleFormat::S16, 0, 1)).unwrap();
     for _ in 0..200 {
-      buffer.push(&ramp(AVSampleFormat::S16, 1, 1000)).unwrap();
+      push(&mut buffer, &ramp(AVSampleFormat::S16, 1, 1000)).unwrap();
       buffer.take(1000).unwrap();
     }
     assert_eq!(buffer.len(), 1);
@@ -213,8 +233,8 @@ mod tests {
   #[test]
   fn other_formats_and_channel_counts_are_refused() {
     let mut buffer = AudioSampleBuffer::new(1, 48_000, AVSampleFormat::S16, None);
-    assert!(buffer.push(&ramp(AVSampleFormat::S16, 0, 4)).is_err());
+    assert!(push(&mut buffer, &ramp(AVSampleFormat::S16, 0, 4)).is_err());
     let mut buffer = AudioSampleBuffer::new(2, 48_000, AVSampleFormat::S16p, None);
-    assert!(buffer.push(&ramp(AVSampleFormat::S16, 0, 4)).is_err());
+    assert!(push(&mut buffer, &ramp(AVSampleFormat::S16, 0, 4)).is_err());
   }
 }

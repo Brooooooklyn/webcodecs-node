@@ -4,7 +4,9 @@
 //! See: https://w3c.github.io/webcodecs/#audiodecoder-interface
 
 use crate::codec::Sink;
-use crate::codec::audio::{AudioDecoderSession, AudioDecoderSettings, DecodedAudio};
+use crate::codec::audio::{
+  AudioDecoderSession, AudioDecoderSettings, DecodedAudio, explain_decoder,
+};
 use crate::webcodecs::audio_config::{ConfigError, check_decoder, resolve_decoder};
 use crate::webcodecs::codec_core::{Codec, CodecWork, unsupported};
 use crate::webcodecs::codec_object::CodecInit;
@@ -59,7 +61,9 @@ impl CodecWork for DecoderWork {
     self.flush(outputs)?;
     self.session = None;
     let settings = settings.map_err(unsupported)?;
-    self.session = Some(AudioDecoderSession::open(&settings).map_err(unsupported)?);
+    let session = AudioDecoderSession::open(&settings)
+      .map_err(|error| unsupported(explain_decoder(&settings, error)))?;
+    self.session = Some(session);
     Ok(())
   }
 

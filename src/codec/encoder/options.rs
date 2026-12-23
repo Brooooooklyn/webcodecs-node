@@ -10,10 +10,13 @@ use crate::ffi::check_error;
 
 use super::backend::{EncoderBackend, EncoderCandidate, FrameQuantizer, TemporalLayers};
 use super::level;
-use super::settings::{
-  ColorTags, ContentHint, LevelVariant, RateControl, VideoCodec, VideoEncoderSettings,
-};
+use super::settings::{ColorTags, ContentHint, RateControl, VideoCodec, VideoEncoderSettings};
 use super::x264_rate;
+
+mod hardware;
+
+use hardware::hardware;
+pub use hardware::vaapi_low_power;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EncoderOption {
@@ -182,9 +185,16 @@ fn key_frame_interval(options: &mut Options, settings: &VideoEncoderSettings) {
 
 fn x264(options: &mut Options, encoder: &EncoderCandidate, settings: &VideoEncoderSettings) {
   options.set("preset", "superfast");
+  if !settings.realtime {
+    // A fifth more time for 0.1 to 0.4 dB, and about 1 dB on screens. The slower presets take 1.4
+    // to 4 times as long, and without a lookahead some pictures at 1080p get worse with them.
+    options
+      .set("trellis", 1)
+      .set("partitions", "i8x8,i4x4,p8x8");
+  }
   // In both latency modes: Chrome's H.264 streams never have B-frames, and applications hand
-  // the chunks to muxers that need ascending timestamps. Without B-frames, lookahead and frame
-  // threads would only add delay.
+  // the chunks to muxers that need ascending timestamps. Many also wait for the chunk of a frame
+  // before they send the next, which rules out a lookahead (0.2 to 0.6 dB) and frame threads.
   options.set("tune", "zerolatency");
   // x264 picks its own number of threads from the cores and the picture height.
   options.set("threads", 0);
@@ -243,9 +253,14 @@ fn h264_profile_name(profile_idc: u8) -> &'static str {
   }
 }
 
-/// The AVX code behind `cutree` always writes four numbers, into a buffer with one for every 16
-/// pixels of the width.
-const CUTREE_OVERFLOWS: u32 = 48;
+/// Whether the pictures have a size that x265 cannot use `cutree` with.
+///
+/// The AVX code behind it always writes four numbers, into a buffer with one for every 16 pixels
+/// of the width. And above 720p x265 expects 2.5 times the bits with it that the pictures then
+/// take, and corrects that only after 75 frames: short clips had two thirds of their rate.
+fn cutree_fails(settings: &VideoEncoderSettings) -> bool {
+  settings.width <= 48 || settings.width.div_ceil(16) * settings.height.div_ceil(16) > 3600
+}
 
 fn x265(options: &mut Options, encoder: &EncoderCandidate, settings: &VideoEncoderSettings) {
   // x265 writes to stderr on its own; errors are the only thing worth that.
@@ -282,25 +297,31 @@ fn x265(options: &mut Options, encoder: &EncoderCandidate, settings: &VideoEncod
       params.push(format!("level-idc={}", level / 3));
       params.push(format!("high-tier={}", i32::from(high_tier)));
     }
-    if settings.width <= CUTREE_OVERFLOWS {
-      params.push("cutree=0".into());
+    if !settings.is_low_delay() {
+      if cutree_fails(settings) {
+        // It implies this qcomp, which gives the first pictures the bits that later ones build on.
+        params.push("cutree=0:qcomp=1".into());
+      }
+      if settings.content == ContentHint::Screen && settings.holds_rate() {
+        // B-frames need the bits of a new page before it is sharp.
+        options.set("bf", 0);
+      }
     }
   }
   options.set("x265-params", params.join(":"));
 }
 
+/// Realtime links save bits on a shared screen. In quality mode, that would keep text from getting
+/// as sharp as the rate allows.
+fn shares_screen(settings: &VideoEncoderSettings) -> bool {
+  settings.realtime && settings.content == ContentHint::Screen
+}
+
 /// Quantizer limits and tolerances of Chromium's libvpx encoders.
 fn vpx_rate_limits(options: &mut Options, settings: &VideoEncoderSettings) {
-  let screen = settings.content == ContentHint::Screen;
+  let coarse = settings.codec == VideoCodec::Vp8 && shares_screen(settings);
   options
-    .set(
-      "qmin",
-      if screen && settings.codec == VideoCodec::Vp8 {
-        12
-      } else {
-        2
-      },
-    )
+    .set("qmin", if coarse { 12 } else { 2 })
     .set("qmax", 58)
     .set("undershoot-pct", 50)
     .set("overshoot-pct", 50);
@@ -344,10 +365,12 @@ fn ts_parameters(layers: u8, settings: &VideoEncoderSettings) -> String {
 }
 
 /// The threads of libvpx's VP8 encoder wait for each other in a spin loop: with four of them on
-/// four busy cores 1080p takes ten times as long as with one, which codes 60 pictures a second.
-/// So only larger pictures get more, and those a quarter of the cores.
+/// four busy cores 1080p takes five to ten times as long as with one, which codes 60 pictures a
+/// second in realtime mode. So only more work than that gets more, and only a quarter of the
+/// cores. Quality mode takes about four times as long.
 fn vp8_threads(settings: &VideoEncoderSettings, cores: usize) -> usize {
-  if u64::from(settings.width) * u64::from(settings.height) <= 1920 * 1088 {
+  let effort = if settings.realtime { 1 } else { 4 };
+  if u64::from(settings.width) * u64::from(settings.height) * effort <= 1920 * 1088 {
     return 1;
   }
   settings.thread_count(cores / 4)
@@ -359,17 +382,29 @@ fn vpx8(
   settings: &VideoEncoderSettings,
   cores: usize,
 ) {
-  let screen = settings.content == ContentHint::Screen;
+  if settings.realtime {
+    options
+      .set("deadline", "realtime")
+      .set("cpu-used", -6)
+      .set("max-intra-rate", 600);
+  } else {
+    // The fastest speed that codes a key frame again when its size is off. Without that, many
+    // get a fraction of the bits they may have, and the pictures of a second suffer.
+    options
+      .set("deadline", "good")
+      .set("cpu-used", 3)
+      .set("max-intra-rate", 1200);
+  }
   options
-    .set("deadline", "realtime")
-    .set("cpu-used", -6)
     .set("threads", vp8_threads(settings, cores))
+    // libvpx makes use of a lookahead and of alternate reference frames in two passes only.
     .set("lag-in-frames", 0)
-    // Of no use without lag, and refused together with an alpha plane.
     .set("auto-alt-ref", 0)
-    .set("static-thresh", if screen { 100 } else { 1 })
-    .set("max-intra-rate", 600);
-  if screen {
+    .set(
+      "static-thresh",
+      if shares_screen(settings) { 100 } else { 1 },
+    );
+  if settings.content == ContentHint::Screen {
     options.set("screen-content-mode", 1);
   }
   key_frame_interval(options, settings);
@@ -387,7 +422,9 @@ fn vpx9(
   let tile_columns = settings.width.div_ceil(256).max(1).ilog2().min(6);
   options
     .set("deadline", "realtime")
-    .set("cpu-used", 7)
+    // Three times the work for 0.1 to 1.3 dB at the same rate, and 3 to 6 dB on screens. The good
+    // deadline takes twice as long again for less than half of that, and misses the rate.
+    .set("cpu-used", if settings.realtime { 7 } else { 4 })
     .set("row-mt", 1)
     .set("threads", settings.thread_count(cores))
     .set("tile-columns", tile_columns)
@@ -401,6 +438,11 @@ fn vpx9(
     options.set("tune-content", "screen");
   }
   key_frame_interval(options, settings);
+  if !settings.has_open_ended_gop() {
+    // The distance of x264 and x265. The default is 128 frames, and a variable rate never saves
+    // the bits of a key frame elsewhere.
+    options.set("g", 250);
+  }
   rate(options, settings);
   if settings.rate_control == RateControl::Quantizer {
     options.set("qmin", 0).set("qmax", 63).set("aq-mode", 0);
@@ -552,162 +594,6 @@ fn rav1e(options: &mut Options, settings: &VideoEncoderSettings, cores: usize) {
   rate(options, settings);
 }
 
-/// The level is left to encoders that find the lowest one for the stream: some refuse to open when
-/// the bit rate does not fit the one they are given.
-fn hardware(options: &mut Options, backend: EncoderBackend, settings: &VideoEncoderSettings) {
-  let realtime = settings.realtime;
-  let constant = matches!(settings.rate_control, RateControl::Constant(_));
-  let baseline = settings.codec == VideoCodec::H264 && settings.profile == 66;
-  if settings.has_open_ended_gop() {
-    options.set("g", hardware_open_ended_gop(backend));
-  }
-  rate(options, settings);
-  hardware_profile(options, backend, settings);
-  // For the reasons x264 has none. Many chips cannot reorder HEVC and AV1 at all, and some
-  // wrappers have B-frames by default.
-  options.set("bf", 0);
-  match backend {
-    EncoderBackend::VideoToolbox => {
-      options.set("allow_sw", 0);
-      if realtime {
-        options.set("realtime", 1);
-      } else {
-        // FFmpeg's own default is a key frame every 12 frames.
-        options.set("g", 0);
-        if !baseline {
-          options.set("bf", 2);
-        }
-      }
-    }
-    EncoderBackend::Nvenc => {
-      options.set("forced-idr", 1);
-      options.set("rc", if constant { "cbr" } else { "vbr" });
-      if realtime {
-        options
-          .set("preset", "p1")
-          .set("tune", "ll")
-          .set("rc-lookahead", 0)
-          .set("delay", 0)
-          .set("zerolatency", 1);
-      } else {
-        options
-          .set("preset", "p4")
-          .set("tune", "hq")
-          .set("rc-lookahead", 20)
-          .set("spatial-aq", 1);
-      }
-    }
-    EncoderBackend::Vaapi => {
-      // The rate control mode follows from the rates. Naming one is an error on drivers without it.
-      options.set("compression_level", if realtime { 6 } else { 2 });
-      if realtime {
-        options.set("async_depth", 1);
-      }
-    }
-    EncoderBackend::Qsv => {
-      // Not `look_ahead`: it is a rate control of its own, which ignores a constant rate and the
-      // peak, and newer chips do not have it.
-      options
-        .set("preset", if realtime { "veryfast" } else { "medium" })
-        .set("forced_idr", 1);
-      if realtime {
-        options.set("async_depth", 1);
-      }
-    }
-    EncoderBackend::Amf => {
-      options
-        .set("quality", if realtime { "speed" } else { "balanced" })
-        .set("forced_idr", 1);
-      // Without a level AMF writes a fixed one: 4.2 for H.264, 6.2 for HEVC.
-      if let Some(level) = settings.level {
-        // It has no name for 1b, which is 9 in some codec strings.
-        options.set("level", level.max(10));
-      }
-      if settings.codec == VideoCodec::Hevc {
-        let high = settings.level_variant == LevelVariant::HevcHighTier;
-        options.set("profile_tier", if high { "high" } else { "main" });
-      }
-      if realtime {
-        // The flag has the wrapper ask for the packet of the last frame, and the depth wait for it.
-        options
-          .set("usage", "lowlatency")
-          .set("flags", "+low_delay")
-          .set("async_depth", 1);
-      }
-    }
-    EncoderBackend::MediaFoundation => {
-      // Only ever the encoders of the device. Windows has a software one too.
-      options.set("hw_encoding", 1);
-      options.set("rate_control", if constant { "cbr" } else { "pc_vbr" });
-      if realtime {
-        options.set("flags", "+low_delay");
-      }
-    }
-    EncoderBackend::V4l2m2m => {
-      if !realtime {
-        options.set("g", 250);
-      }
-    }
-    EncoderBackend::X264
-    | EncoderBackend::X265
-    | EncoderBackend::Vpx8
-    | EncoderBackend::Vpx9
-    | EncoderBackend::Aom
-    | EncoderBackend::Rav1e => {}
-  }
-}
-
-/// The key-frame distance that asks a hardware encoder for no periodic key frames.
-fn hardware_open_ended_gop(backend: EncoderBackend) -> i32 {
-  match backend {
-    // The runtime of Intel, which also is behind Media Foundation, has 16 bits for it. A longer
-    // distance would lose its upper bits, and 0 lets the runtime choose.
-    EncoderBackend::Qsv | EncoderBackend::MediaFoundation => i32::from(u16::MAX),
-    // The longest distance is 1000, and 0 means none.
-    EncoderBackend::Amf => 0,
-    _ => NO_PERIODIC_KEY_FRAMES,
-  }
-}
-
-/// Newer Intel chips have nothing but the low power entry point of VAAPI, where the FFmpeg encoder
-/// only looks when it is told to.
-pub fn vaapi_low_power() -> EncoderOption {
-  EncoderOption {
-    name: "low_power",
-    value: "1".into(),
-  }
-}
-
-/// VP9 and AV1 encoders derive the profile from the pixel format.
-fn hardware_profile(
-  options: &mut Options,
-  backend: EncoderBackend,
-  settings: &VideoEncoderSettings,
-) {
-  match backend {
-    EncoderBackend::V4l2m2m => return,
-    // It has no names for them, and H.264 is baseline unless the number says otherwise.
-    EncoderBackend::MediaFoundation => {
-      if settings.codec == VideoCodec::H264 {
-        options.set("profile", settings.profile);
-      }
-      return;
-    }
-    _ => {}
-  }
-  let name = match (settings.codec, settings.profile) {
-    (VideoCodec::H264, 66) if matches!(backend, EncoderBackend::Nvenc | EncoderBackend::Qsv) => {
-      "baseline"
-    }
-    (VideoCodec::H264, 66) => "constrained_baseline",
-    (VideoCodec::H264, 77) => "main",
-    (VideoCodec::H264, _) => "high",
-    (VideoCodec::Hevc, _) => "main",
-    (VideoCodec::Vp8 | VideoCodec::Vp9 | VideoCodec::Av1, _) => return,
-  };
-  options.set("profile", name);
-}
-
 /// Hand options to a codec context. A software encoder must take all of them. Device APIs
 /// differ by driver and version, so there a refused option is only reported.
 pub fn apply(
@@ -750,7 +636,7 @@ fn set_option(context: &mut CodecContext, option: &EncoderOption) -> CodecResult
 mod tests {
   use super::*;
   use crate::codec::encoder::backend::EncoderCapabilities;
-  use crate::codec::encoder::settings::test_settings;
+  use crate::codec::encoder::settings::{LevelVariant, test_settings};
   use crate::ffi::{
     AVColorPrimaries, AVColorRange, AVColorSpace, AVColorTransferCharacteristic, AVRational,
   };
@@ -766,7 +652,7 @@ mod tests {
     drains_frame_threads: true,
   };
 
-  const STOCK: EncoderCapabilities = EncoderCapabilities {
+  pub const STOCK: EncoderCapabilities = EncoderCapabilities {
     live_rate: false,
     live_frame_rate: false,
     live_rate_option: false,
@@ -777,7 +663,7 @@ mod tests {
     drains_frame_threads: false,
   };
 
-  fn encoder(backend: EncoderBackend, capabilities: EncoderCapabilities) -> EncoderCandidate {
+  pub fn encoder(backend: EncoderBackend, capabilities: EncoderCapabilities) -> EncoderCandidate {
     EncoderCandidate {
       name: "test",
       backend,
@@ -786,15 +672,15 @@ mod tests {
     }
   }
 
-  struct Given(Vec<EncoderOption>);
+  pub struct Given(Vec<EncoderOption>);
 
   impl Given {
-    fn new(encoder: EncoderCandidate, settings: &VideoEncoderSettings) -> Self {
+    pub fn new(encoder: EncoderCandidate, settings: &VideoEncoderSettings) -> Self {
       Self(options(&encoder, settings, ColorTags::default(), 8))
     }
 
     /// The value that counts: the last one.
-    fn get(&self, name: &str) -> Option<&str> {
+    pub fn get(&self, name: &str) -> Option<&str> {
       let option = self.0.iter().rev().find(|option| option.name == name)?;
       Some(&option.value)
     }
@@ -861,22 +747,22 @@ mod tests {
   }
 
   #[test]
-  fn realtime_has_no_periodic_key_frames_and_quality_keeps_the_defaults() {
-    for (codec, backend) in [
-      (VideoCodec::H264, EncoderBackend::X264),
-      (VideoCodec::Hevc, EncoderBackend::X265),
-      (VideoCodec::Vp8, EncoderBackend::Vpx8),
-      (VideoCodec::Vp9, EncoderBackend::Vpx9),
-      (VideoCodec::Av1, EncoderBackend::Aom),
-      (VideoCodec::Av1, EncoderBackend::Rav1e),
-      (VideoCodec::H264, EncoderBackend::Vaapi),
+  fn periodic_key_frames_are_for_quality_only() {
+    for (codec, backend, distance) in [
+      (VideoCodec::H264, EncoderBackend::X264, None),
+      (VideoCodec::Hevc, EncoderBackend::X265, None),
+      (VideoCodec::Vp8, EncoderBackend::Vpx8, None),
+      (VideoCodec::Vp9, EncoderBackend::Vpx9, Some("250")),
+      (VideoCodec::Av1, EncoderBackend::Aom, None),
+      (VideoCodec::Av1, EncoderBackend::Rav1e, None),
+      (VideoCodec::H264, EncoderBackend::Vaapi, None),
     ] {
       let mut settings = test_settings(codec);
       let given = Given::new(encoder(backend, STOCK), &settings);
       assert_eq!(given.get("g"), Some("536870912"), "{backend:?}");
       settings.realtime = false;
       let given = Given::new(encoder(backend, STOCK), &settings);
-      assert_eq!(given.get("g"), None, "{backend:?}");
+      assert_eq!(given.get("g"), distance, "{backend:?}");
     }
   }
 
@@ -974,6 +860,39 @@ mod tests {
   }
 
   #[test]
+  fn x265_does_without_cutree_above_720p() {
+    let mut settings = test_settings(VideoCodec::Hevc);
+    for (realtime, width, height, without) in [
+      (false, 1280, 720, false),
+      (false, 1296, 720, true),
+      (false, 1080, 1920, true),
+      // The low delay turns it off anyway
+      (true, 1920, 1080, false),
+    ] {
+      settings.realtime = realtime;
+      (settings.width, settings.height) = (width, height);
+      let given = Given::new(encoder(EncoderBackend::X265, STOCK), &settings);
+      let params = given.get("x265-params").unwrap();
+      assert_eq!(params.contains("cutree=0:qcomp=1"), without, "{params}");
+    }
+  }
+
+  #[test]
+  fn x265_shows_a_screen_without_b_frames_at_a_constant_rate() {
+    let mut settings = test_settings(VideoCodec::Hevc);
+    settings.realtime = false;
+    settings.content = ContentHint::Screen;
+    for (rate_control, b_frames) in [
+      (RateControl::Constant(1_000_000), Some("0")),
+      (RateControl::Variable(1_000_000), None),
+    ] {
+      settings.rate_control = rate_control;
+      let given = Given::new(encoder(EncoderBackend::X265, STOCK), &settings);
+      assert_eq!(given.get("bf"), b_frames);
+    }
+  }
+
+  #[test]
   fn vpx_layers_split_the_rate() {
     let mut settings = test_settings(VideoCodec::Vp8);
     settings.rate_control = RateControl::Constant(1_000_000);
@@ -1011,6 +930,53 @@ mod tests {
     assert_eq!(vp8_threads(&settings, 4), 1);
     assert_eq!(vp8_threads(&settings, 16), 4);
     assert_eq!(vp8_threads(&settings, 1), 1);
+
+    settings.realtime = false;
+    (settings.width, settings.height) = (640, 360);
+    assert_eq!(vp8_threads(&settings, 64), 1);
+    (settings.width, settings.height) = (1920, 1080);
+    assert_eq!(vp8_threads(&settings, 4), 1);
+    assert_eq!(vp8_threads(&settings, 8), 2);
+  }
+
+  #[test]
+  fn vp8_takes_its_time_in_quality_mode_only() {
+    let mut settings = test_settings(VideoCodec::Vp8);
+    settings.content = ContentHint::Screen;
+    for (realtime, expected) in [
+      (true, ["realtime", "-6", "12", "100"]),
+      (false, ["good", "3", "2", "1"]),
+    ] {
+      settings.realtime = realtime;
+      let given = Given::new(encoder(EncoderBackend::Vpx8, STOCK), &settings);
+      let names = ["deadline", "cpu-used", "qmin", "static-thresh"];
+      assert_eq!(names.map(|name| given.get(name).unwrap()), expected);
+    }
+  }
+
+  #[test]
+  fn x264_and_vp9_take_more_time_in_quality_mode() {
+    for (codec, backend, name, [realtime, quality]) in [
+      (
+        VideoCodec::H264,
+        EncoderBackend::X264,
+        "trellis",
+        [None, Some("1")],
+      ),
+      (
+        VideoCodec::Vp9,
+        EncoderBackend::Vpx9,
+        "cpu-used",
+        [Some("7"), Some("4")],
+      ),
+    ] {
+      let mut settings = test_settings(codec);
+      for (is_realtime, expected) in [(true, realtime), (false, quality)] {
+        settings.realtime = is_realtime;
+        let given = Given::new(encoder(backend, STOCK), &settings);
+        assert_eq!(given.get(name), expected, "{backend:?}");
+      }
+    }
   }
 
   #[test]
@@ -1135,7 +1101,7 @@ mod tests {
     }
   }
 
-  const HARDWARE: [EncoderBackend; 7] = [
+  pub const HARDWARE: [EncoderBackend; 7] = [
     EncoderBackend::VideoToolbox,
     EncoderBackend::Nvenc,
     EncoderBackend::Vaapi,
@@ -1144,129 +1110,6 @@ mod tests {
     EncoderBackend::MediaFoundation,
     EncoderBackend::V4l2m2m,
   ];
-
-  #[test]
-  fn hardware_in_realtime_never_waits_for_later_frames() {
-    for codec in [VideoCodec::H264, VideoCodec::Hevc, VideoCodec::Av1] {
-      let settings = test_settings(codec);
-      let given = |backend| Given::new(encoder(backend, STOCK), &settings);
-      for backend in HARDWARE {
-        assert_eq!(given(backend).get("bf"), Some("0"), "{backend:?}");
-      }
-      assert_eq!(given(EncoderBackend::Nvenc).get("delay"), Some("0"));
-      for backend in [
-        EncoderBackend::Vaapi,
-        EncoderBackend::Qsv,
-        EncoderBackend::Amf,
-      ] {
-        let given = given(backend);
-        assert_eq!(given.get("async_depth"), Some("1"), "{backend:?}");
-      }
-      for backend in [EncoderBackend::Amf, EncoderBackend::MediaFoundation] {
-        assert_eq!(given(backend).get("flags"), Some("+low_delay"));
-      }
-    }
-  }
-
-  #[test]
-  fn hardware_reorders_nothing_except_on_macos() {
-    for codec in [VideoCodec::H264, VideoCodec::Hevc, VideoCodec::Av1] {
-      let mut settings = test_settings(codec);
-      settings.realtime = false;
-      for backend in HARDWARE {
-        let given = Given::new(encoder(backend, STOCK), &settings);
-        let frames = if backend == EncoderBackend::VideoToolbox {
-          "2"
-        } else {
-          "0"
-        };
-        assert_eq!(given.get("bf"), Some(frames), "{backend:?}");
-      }
-    }
-  }
-
-  #[test]
-  fn hardware_key_frame_distances_fit_their_fields() {
-    for codec in [VideoCodec::H264, VideoCodec::Hevc, VideoCodec::Av1] {
-      let settings = test_settings(codec);
-      let distance = |backend| {
-        let given = Given::new(encoder(backend, STOCK), &settings);
-        given.get("g").unwrap().parse::<i32>().unwrap()
-      };
-      // mfxU16 GopPicSize
-      assert_eq!(distance(EncoderBackend::Qsv), 65535);
-      assert_eq!(distance(EncoderBackend::MediaFoundation), 65535);
-      assert_eq!(distance(EncoderBackend::Amf), 0);
-      assert_eq!(distance(EncoderBackend::Nvenc), 1 << 29);
-      assert_eq!(distance(EncoderBackend::Vaapi), 1 << 29);
-    }
-  }
-
-  #[test]
-  fn hardware_follows_the_bitrate_mode() {
-    let mut settings = test_settings(VideoCodec::H264);
-    for (rate_control, nvenc, media_foundation, maxrate) in [
-      (RateControl::Constant(1_000_000), "cbr", "cbr", "1000000"),
-      (RateControl::Variable(1_000_000), "vbr", "pc_vbr", "2000000"),
-    ] {
-      settings.rate_control = rate_control;
-      let given = Given::new(encoder(EncoderBackend::Nvenc, STOCK), &settings);
-      assert_eq!(given.get("rc"), Some(nvenc));
-      let given = Given::new(encoder(EncoderBackend::MediaFoundation, STOCK), &settings);
-      assert_eq!(given.get("rate_control"), Some(media_foundation));
-      assert_eq!(given.get("hw_encoding"), Some("1"));
-      // The mode of the others follows from the rates.
-      for backend in HARDWARE {
-        let given = Given::new(encoder(backend, STOCK), &settings);
-        assert_eq!(given.get("maxrate"), Some(maxrate), "{backend:?}");
-        assert_eq!(given.get("look_ahead"), None, "{backend:?}");
-      }
-    }
-  }
-
-  #[test]
-  fn hardware_writes_the_profile_of_the_codec_string() {
-    let mut settings = test_settings(VideoCodec::H264);
-    for (profile, short, long, number) in [
-      (66, "baseline", "constrained_baseline", "66"),
-      (77, "main", "main", "77"),
-      (100, "high", "high", "100"),
-    ] {
-      settings.profile = profile;
-      let profile = |backend| {
-        let given = Given::new(encoder(backend, STOCK), &settings);
-        given.get("profile").map(str::to_owned)
-      };
-      for backend in [EncoderBackend::Nvenc, EncoderBackend::Qsv] {
-        assert_eq!(profile(backend).as_deref(), Some(short));
-      }
-      for backend in [EncoderBackend::Vaapi, EncoderBackend::Amf] {
-        assert_eq!(profile(backend).as_deref(), Some(long));
-      }
-      let media_foundation = profile(EncoderBackend::MediaFoundation);
-      assert_eq!(media_foundation.as_deref(), Some(number));
-    }
-  }
-
-  #[test]
-  fn amf_gets_the_level_it_would_not_find_itself() {
-    let mut settings = test_settings(VideoCodec::Hevc);
-    settings.level = Some(120);
-    let given = Given::new(encoder(EncoderBackend::Amf, STOCK), &settings);
-    assert_eq!(given.get("level"), Some("120"));
-    assert_eq!(given.get("profile_tier"), Some("main"));
-    settings.level_variant = LevelVariant::HevcHighTier;
-    let given = Given::new(encoder(EncoderBackend::Amf, STOCK), &settings);
-    assert_eq!(given.get("profile_tier"), Some("high"));
-
-    settings = test_settings(VideoCodec::H264);
-    settings.level = Some(9);
-    settings.level_variant = LevelVariant::H264Level1b;
-    let given = Given::new(encoder(EncoderBackend::Amf, STOCK), &settings);
-    assert_eq!(given.get("level"), Some("10"));
-    let given = Given::new(encoder(EncoderBackend::Nvenc, STOCK), &settings);
-    assert_eq!(given.get("level"), None);
-  }
 
   #[test]
   fn patched_switches_are_only_set_when_present() {

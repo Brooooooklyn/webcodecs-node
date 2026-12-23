@@ -6,6 +6,7 @@
 
 mod backend;
 mod level;
+mod open_encoder;
 mod options;
 mod picture;
 mod session;
