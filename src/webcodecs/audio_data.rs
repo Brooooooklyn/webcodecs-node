@@ -5,10 +5,11 @@
 
 use crate::codec::Frame;
 use crate::ffi::AVSampleFormat;
-use crate::webcodecs::buffer_source::{self, TransferList};
-use crate::webcodecs::error::{
-  enforce_range_long_long, invalid_state_error, native_range_error, throw_as_native_error,
-  throw_invalid_state_error,
+use crate::webcodecs::buffer_source::{self, BufferSource, TransferList};
+use crate::webcodecs::error::{invalid_state_error, native_range_error, throw_invalid_state_error};
+use crate::webcodecs::webidl::{
+  Dictionary, FromDictionary, dictionary_arguments, enforced_long_long, enforced_unsigned_long,
+  enumeration, float,
 };
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
@@ -257,86 +258,50 @@ pub struct AudioDataInit {
   transfer: Option<TransferList>,
 }
 
-/// Helper to throw TypeError and return an error
-fn throw_type_error(env: napi::sys::napi_env, message: &str) -> Error {
-  let env_wrapper = Env::from_raw(env);
-  let _ = env_wrapper.throw_type_error(message, None);
-  Error::new(Status::InvalidArg, message)
-}
+impl FromDictionary<'_> for AudioDataInit {
+  const NAME: &'static str = "AudioDataInit";
 
-impl FromNapiValue for AudioDataInit {
-  unsafe fn from_napi_value(
-    env: napi::sys::napi_env,
-    value: napi::sys::napi_value,
-  ) -> Result<Self> {
-    let obj = unsafe { Object::from_napi_value(env, value)? };
-
-    // Get format (required) - first check if it's a valid string
-    let format_str: Option<String> = obj.get("format")?;
-    let format = match format_str {
-      Some(s) => match s.as_str() {
-        "u8" => AudioSampleFormat::U8,
-        "s16" => AudioSampleFormat::S16,
-        "s32" => AudioSampleFormat::S32,
-        "f32" => AudioSampleFormat::F32,
-        "u8-planar" => AudioSampleFormat::U8Planar,
-        "s16-planar" => AudioSampleFormat::S16Planar,
-        "s32-planar" => AudioSampleFormat::S32Planar,
-        "f32-planar" => AudioSampleFormat::F32Planar,
-        _ => return Err(throw_type_error(env, &format!("Invalid format: {}", s))),
-      },
-      None => return Err(throw_type_error(env, "format is required")),
-    };
-
-    // Get sample_rate (required) - W3C spec uses float
-    let sample_rate: f64 = match obj.get("sampleRate")? {
-      Some(v) => v,
-      None => return Err(throw_type_error(env, "sampleRate is required")),
-    };
-
-    // Get numberOfFrames (required)
-    let number_of_frames: u32 = match obj.get("numberOfFrames")? {
-      Some(v) => v,
-      None => return Err(throw_type_error(env, "numberOfFrames is required")),
-    };
-
-    // Get numberOfChannels (required)
-    let number_of_channels: u32 = match obj.get("numberOfChannels")? {
-      Some(v) => v,
-      None => return Err(throw_type_error(env, "numberOfChannels is required")),
-    };
-
-    // Get timestamp (required) per WebIDL [EnforceRange] long long
-    // Accept f64 and manually convert per WebIDL spec to handle floating-point values
-    let env_wrapper = Env::from_raw(env);
-    let timestamp_f64: Option<f64> = obj.get("timestamp")?;
-    let timestamp = match timestamp_f64 {
-      Some(ts) => enforce_range_long_long(&env_wrapper, ts, "timestamp")?,
-      None => return Err(throw_type_error(env, "timestamp is required")),
-    };
-
-    let transfer =
-      TransferList::read(&obj).map_err(|error| throw_as_native_error(&env_wrapper, error))?;
-
-    // Validate data - required field, any BufferSource. The view is located
-    // with engine calls, not its (overridable) buffer/byteOffset/byteLength
-    // properties, and its bytes are copied before any other JS runs.
-    let data = buffer_source::copy_required_data(env, &obj)?;
-
-    Ok(AudioDataInit {
+  fn read(init: &Dictionary) -> Result<Self> {
+    let data = init.require("data", BufferSource::convert)?;
+    let format = init.require("format", enumeration)?;
+    let number_of_channels = init.require("numberOfChannels", enforced_unsigned_long)?;
+    let number_of_frames = init.require("numberOfFrames", enforced_unsigned_long)?;
+    let sample_rate = init.require("sampleRate", float)?;
+    let timestamp = init.require("timestamp", enforced_long_long)?;
+    let transfer = init.get("transfer", TransferList::convert)?;
+    Ok(Self {
       format,
       sample_rate,
       number_of_frames,
       number_of_channels,
       timestamp,
-      data,
+      data: data.copy()?,
       transfer,
     })
   }
 }
 
+impl FromDictionary<'_> for AudioDataCopyToOptions {
+  const NAME: &'static str = "AudioDataCopyToOptions";
+
+  fn read(options: &Dictionary) -> Result<Self> {
+    let format = options.get("format", enumeration)?;
+    let frame_count = options.get("frameCount", enforced_unsigned_long)?;
+    let frame_offset = options.get("frameOffset", enforced_unsigned_long)?;
+    let plane_index = options.require("planeIndex", enforced_unsigned_long)?;
+    Ok(Self {
+      plane_index,
+      frame_offset,
+      frame_count,
+      format,
+    })
+  }
+}
+
+dictionary_arguments!(AudioDataCopyToOptions, AudioDataInit);
+
 /// Options for copyTo operation
-#[napi(object)]
+#[napi(object, object_from_js = false)]
 #[derive(Debug, Clone)]
 pub struct AudioDataCopyToOptions {
   /// The index of the audio plane to copy

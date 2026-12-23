@@ -1352,7 +1352,7 @@ test('ImageDecoder desiredWidth/desiredHeight are [EnforceRange] unsigned long, 
   for (const [init, member, problem] of cases) {
     t.throws(() => new ImageDecoder({ data, type: 'image/png', ...init }), {
       instanceOf: TypeError,
-      message: `Failed to construct 'ImageDecoder': Failed to read the '${member}' property from 'ImageDecoderInit': ${problem}`,
+      message: `Failed to read the '${member}' property from 'ImageDecoderInit': ${problem}`,
     })
   }
 })
@@ -1707,6 +1707,6 @@ test('ImageDecoder invalid colorSpaceConversion throws TypeError', (t) => {
         type: 'image/png',
         colorSpaceConversion: 'invalid' as unknown as 'none' | 'default',
       }),
-    { message: /Invalid colorSpaceConversion value/ },
+    { instanceOf: TypeError, message: /'invalid' is not a valid enum value of type ColorSpaceConversion/ },
   )
 })

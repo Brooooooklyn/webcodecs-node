@@ -234,9 +234,11 @@ test('copyTo rejects a detached, resizable or small buffer of any kind with a Ty
 
 test('codedWidth and codedHeight are checked, not wrapped to 32 bits', (t) => {
   const data = new Uint8Array(64)
+  const outside = (member: string) =>
+    `Failed to read the '${member}' property from 'VideoFrameBufferInit': Value is outside the 'unsigned long' value range.`
   for (const [codedWidth, codedHeight, message] of [
-    [2 ** 32 + 2, 2, 'codedWidth is out of range for unsigned long'],
-    [2, -1, 'codedHeight is out of range for unsigned long'],
+    [2 ** 32 + 2, 2, outside('codedWidth')],
+    [2, -1, outside('codedHeight')],
     [NaN, 2, /codedWidth/],
     // 65536 x 65536 x 4 is 2^34: 0 in 32 bits.
     [65536, 65536, 'Coded size 65536 x 65536 exceeds implementation limit.'],
@@ -291,7 +293,8 @@ test('VideoDecoder takes a description of any kind, and rejects anything else', 
   const decoder = new VideoDecoder({ output: (frame) => frame.close(), error: () => {} })
   for (const bad of [null, 'avcC', 5, {}, [1, 2, 3]]) {
     const invalid = { ...config, description: bad as never }
-    const message = 'description must be an ArrayBuffer, SharedArrayBuffer, TypedArray or DataView'
+    const message =
+      "Failed to read the 'description' property from 'VideoDecoderConfig': The provided value must be an ArrayBuffer, SharedArrayBuffer, TypedArray or DataView"
     t.throws(() => decoder.configure(invalid), { instanceOf: TypeError, message })
     await t.throwsAsync(VideoDecoder.isConfigSupported(invalid), { instanceOf: TypeError, message })
   }

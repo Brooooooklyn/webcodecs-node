@@ -5,10 +5,9 @@
  * Uses callback-based constructor per W3C WebCodecs spec.
  */
 
-import { execFileSync } from 'node:child_process'
 import test from 'ava'
 
-import { AudioEncoder } from '../index.js'
+import { AudioData, AudioEncoder } from '../index.js'
 import {
   generateSineTone,
   generateSilence,
@@ -536,76 +535,26 @@ test('AudioEncoder: one AAC input with a partial frame keeps exact output timing
   }
 })
 
-test('AudioEncoder: AAC timestamp overflow preserves valid output and rejects flush', (t) => {
-  // Isolate the native worker so an unfixed panic cannot stall the test process.
-  const script = `
-    const { AudioEncoder, AudioData } = require('./index.js');
-    const nearMax = 2 ** 63 - 4096;
-    const events = [];
-    const encoder = new AudioEncoder({
-      output(chunk) {
-        events.push('output:' + (chunk.timestamp === nearMax) + ':' + chunk.duration);
-      },
-      error(error) {
-        events.push('error:' + error.name);
-      },
-    });
-    const timer = setTimeout(() => {
-      console.error('TIMEOUT');
-      process.exit(2);
-    }, 4000);
-    (async () => {
-      encoder.configure({
-        codec: 'mp4a.40.2',
-        sampleRate: 48000,
-        numberOfChannels: 2,
-        bitrate: 128000,
-      });
-      const audio = new AudioData({
-        data: new Float32Array(1024 * 2),
-        format: 'f32',
-        sampleRate: 48000,
-        numberOfFrames: 1024,
-        numberOfChannels: 2,
-        timestamp: nearMax,
-      });
-      encoder.encode(audio);
-      audio.close();
-      try {
-        await encoder.flush();
-        events.push('flush:resolved');
-      } catch (error) {
-        events.push('flush:' + error.name);
-      }
-      try {
-        encoder.close();
-        events.push('close:ok');
-      } catch (error) {
-        events.push('close:' + error.name);
-      }
-      clearTimeout(timer);
-      process.stdout.write(JSON.stringify(events));
-    })().catch((error) => {
-      clearTimeout(timer);
-      console.error(error && error.stack || error);
-      process.exit(1);
-    });
-  `
+test('AudioEncoder: the largest timestamp works, and a larger one is no timestamp', async (t) => {
+  const { encoder, chunks, errors } = createTestEncoder()
+  encoder.configure({ codec: 'mp4a.40.2', sampleRate: 48000, numberOfChannels: 2, bitrate: 128000 })
+  const init = { data: new Float32Array(2048), format: 'f32', sampleRate: 48000 } as const
+  const audioAt = (timestamp: number) =>
+    new AudioData({ ...init, numberOfFrames: 1024, numberOfChannels: 2, timestamp })
 
-  const env = { ...process.env }
-  delete env.WEBCODECS_LOG
-  const output = execFileSync(process.execPath, ['-e', script], {
-    cwd: process.cwd(),
-    env,
-    encoding: 'utf8',
-    timeout: 60_000,
-  })
-  t.deepEqual(JSON.parse(output), [
-    'output:true:21333',
-    'error:EncodingError',
-    'flush:EncodingError',
-    'close:InvalidStateError',
-  ])
+  const audio = audioAt(Number.MAX_SAFE_INTEGER)
+  encoder.encode(audio)
+  audio.close()
+  await encoder.flush()
+  t.deepEqual(errors, [])
+  t.is(chunks[0].timestamp, Number.MAX_SAFE_INTEGER)
+  t.is(chunks[0].duration, 21333)
+  encoder.close()
+
+  // [EnforceRange] long long: such a number may stand for another one.
+  for (const timestamp of [2 ** 53, 2 ** 63 - 4096]) {
+    t.throws(() => audioAt(timestamp), { instanceOf: TypeError })
+  }
 })
 
 test('AudioEncoder: MP3 packets drained after queued timestamps have microsecond durations', async (t) => {

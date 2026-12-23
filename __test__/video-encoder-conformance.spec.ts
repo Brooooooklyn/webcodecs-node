@@ -794,8 +794,12 @@ test('alpha that the codec cannot keep is refused', async (t) => {
 // ---------------------------------------------------------------------------------------------
 
 test('frame rates and bit rates beyond reason are refused, all others work', async (t) => {
-  for (const framerate of [0, -1, 1e10, Number.NaN, Number.POSITIVE_INFINITY]) {
+  for (const framerate of [0, -1, 1e10]) {
     t.false(await supportOf(t, configOf('VP8', { framerate })), `${framerate}`)
+  }
+  // A double in WebIDL, which has neither.
+  for (const framerate of [Number.NaN, Number.POSITIVE_INFINITY]) {
+    await t.throwsAsync(VideoEncoder.isConfigSupported(configOf('VP8', { framerate })), { instanceOf: TypeError })
   }
   for (const name of CODEC_NAMES) {
     // HEVC levels limit the frame rate, so this one goes without a level.

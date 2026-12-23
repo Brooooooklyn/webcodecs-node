@@ -45,6 +45,7 @@ mod promise_reject;
 mod video_decoder;
 mod video_encoder;
 mod video_frame;
+mod webidl;
 mod webm_demuxer;
 mod webm_muxer;
 mod webp;

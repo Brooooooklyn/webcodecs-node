@@ -32,19 +32,12 @@ pub(crate) const DEVICES: &[AVHWDeviceType] = if cfg!(target_os = "macos") {
 /// Why the config is not a valid VideoDecoderConfig, for the TypeError configure() throws and
 /// isConfigSupported() rejects with. The checks, their order and the messages are Chrome's.
 pub(super) fn invalid_config(config: &VideoDecoderConfig) -> Option<String> {
-  // The WebIDL conversion of the config (e.g. [EnforceRange]) comes before its validation.
-  if let Some(message) = &config.conversion_error {
-    return Some(message.clone());
-  }
   if config
     .codec
     .as_deref()
     .is_none_or(|codec| codec.trim().is_empty())
   {
     return Some("Invalid codec; codec is required.".into());
-  }
-  if config.description_detached {
-    return Some("Invalid config, description is detached.".into());
   }
   match (config.coded_width, config.coded_height) {
     (Some(_), None) => {

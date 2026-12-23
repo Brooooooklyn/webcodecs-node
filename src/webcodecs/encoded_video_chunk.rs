@@ -4,10 +4,11 @@
 //! See: https://developer.mozilla.org/en-US/docs/Web/API/EncodedVideoChunk
 
 use crate::codec::Packet;
-use crate::webcodecs::buffer_source::{self, BufferSourceMember, TransferList};
-use crate::webcodecs::error::{
-  enforce_range_long_long, enforce_range_unsigned_long_long_optional,
-  enforce_range_unsigned_long_value, get_number_member, throw_as_native_error, to_unsigned_long,
+use crate::webcodecs::buffer_source::{self, BufferSource, TransferList};
+use crate::webcodecs::video_frame::VideoColorSpaceInit;
+use crate::webcodecs::webidl::{
+  Dictionary, FromDictionary, boolean, dictionary_arguments, double, enforced_long_long,
+  enforced_unsigned_long, enforced_unsigned_long_long, enumeration, string, unsigned_long,
 };
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
@@ -97,62 +98,24 @@ pub struct EncodedVideoChunkInit {
   pub data: Either<Vec<u8>, Packet>,
 }
 
-impl FromNapiValue for EncodedVideoChunkInit {
-  unsafe fn from_napi_value(
-    env: napi::sys::napi_env,
-    value: napi::sys::napi_value,
-  ) -> Result<Self> {
-    let env_wrapper = Env::from_raw(env);
-    let obj = unsafe { Object::from_napi_value(env, value)? };
+impl FromDictionary<'_> for EncodedVideoChunkInit {
+  const NAME: &'static str = "EncodedVideoChunkInit";
 
-    // Validate type - required field, must throw TypeError if missing
-    let chunk_type_value: Option<String> = obj.get("type")?;
-    let chunk_type = match chunk_type_value {
-      Some(ref s) if s == "key" => EncodedVideoChunkType::Key,
-      Some(ref s) if s == "delta" => EncodedVideoChunkType::Delta,
-      Some(s) => {
-        env_wrapper.throw_type_error(&format!("Invalid chunk type: {}", s), None)?;
-        return Err(Error::new(Status::InvalidArg, "Invalid chunk type"));
-      }
-      None => {
-        env_wrapper.throw_type_error("type is required", None)?;
-        return Err(Error::new(Status::InvalidArg, "type is required"));
-      }
-    };
-
-    // Validate timestamp - required field per WebIDL [EnforceRange] long long
-    // Accept f64 and manually convert per WebIDL spec to handle floating-point values
-    let timestamp_f64: Option<f64> = obj.get("timestamp")?;
-    let timestamp = match timestamp_f64 {
-      Some(ts) => enforce_range_long_long(&env_wrapper, ts, "timestamp")?,
-      None => {
-        env_wrapper.throw_type_error("timestamp is required", None)?;
-        return Err(Error::new(Status::InvalidArg, "timestamp is required"));
-      }
-    };
-
-    // Duration is optional per WebIDL [EnforceRange] unsigned long long
-    let duration_f64: Option<f64> = obj.get("duration")?;
-    let duration =
-      enforce_range_unsigned_long_long_optional(&env_wrapper, duration_f64, "duration")?
-        .map(|v| v.min(i64::MAX as u64) as i64);
-
-    let transfer =
-      TransferList::read(&obj).map_err(|error| throw_as_native_error(&env_wrapper, error))?;
-    // Validate data - required field, any BufferSource. Per W3C spec the chunk
-    // owns a copy of the bytes. The view is located with engine calls, not its
-    // (overridable) buffer/byteOffset/byteLength properties. Read last, so that
-    // no getter can change the bytes after they are copied.
-    let data = buffer_source::copy_required_data(env, &obj)?;
+  fn read(init: &Dictionary) -> Result<Self> {
+    let data = init.require("data", BufferSource::convert)?;
+    let duration = init.get("duration", enforced_unsigned_long_long)?;
+    let timestamp = init.require("timestamp", enforced_long_long)?;
+    let transfer = init.get("transfer", TransferList::convert)?;
+    let chunk_type = init.require("type", enumeration)?;
+    let data = Either::A(data.copy()?);
     if let Some(transfer) = transfer {
-      transfer.detach(&env_wrapper)?;
+      transfer.detach(&init.env())?;
     }
-
-    Ok(EncodedVideoChunkInit {
+    Ok(Self {
       chunk_type,
       timestamp,
       duration,
-      data: Either::A(data),
+      data,
     })
   }
 }
@@ -426,7 +389,7 @@ pub enum AvcBitstreamFormat {
 }
 
 /// AVC (H.264) encoder configuration (W3C WebCodecs AVC Registration)
-#[napi(object)]
+#[napi(object, object_from_js = false)]
 #[derive(Debug, Clone, Default)]
 pub struct AvcEncoderConfig {
   /// Bitstream format (default: "avc")
@@ -447,7 +410,7 @@ pub enum HevcBitstreamFormat {
 }
 
 /// HEVC (H.265) encoder configuration (W3C WebCodecs HEVC Registration)
-#[napi(object)]
+#[napi(object, object_from_js = false)]
 #[derive(Debug, Clone, Default)]
 pub struct HevcEncoderConfig {
   /// Bitstream format (default: "hevc")
@@ -498,43 +461,59 @@ pub struct VideoEncoderConfig {
   pub hevc: Option<HevcEncoderConfig>,
 }
 
-impl FromNapiValue for VideoEncoderConfig {
-  unsafe fn from_napi_value(
-    env: napi::sys::napi_env,
-    value: napi::sys::napi_value,
-  ) -> Result<Self> {
-    let obj = unsafe { Object::from_napi_value(env, value)? };
+impl FromDictionary<'_> for AvcEncoderConfig {
+  const NAME: &'static str = "AvcEncoderConfig";
 
-    // All fields stored as Option - validation happens in configure() or isConfigSupported()
-    let codec: Option<String> = obj.get("codec")?;
-    let width: Option<u32> = obj.get("width")?;
-    let height: Option<u32> = obj.get("height")?;
-    // null is 0, so a null display size fails the checks like Chrome
-    let display_width: Option<u32> = get_number_member(&obj, "displayWidth")?;
-    let display_height: Option<u32> = get_number_member(&obj, "displayHeight")?;
-    let bitrate: Option<f64> = obj.get("bitrate")?;
-    let framerate: Option<f64> = obj.get("framerate")?;
-    let hardware_acceleration: Option<HardwareAcceleration> = obj.get("hardwareAcceleration")?;
-    let latency_mode: Option<LatencyMode> = obj.get("latencyMode")?;
-    let bitrate_mode: Option<VideoEncoderBitrateMode> = obj.get("bitrateMode")?;
-    let alpha: Option<AlphaOption> = obj.get("alpha")?;
-    let scalability_mode: Option<String> = obj.get("scalabilityMode")?;
-    let content_hint: Option<String> = obj.get("contentHint")?;
-    let avc: Option<AvcEncoderConfig> = obj.get("avc")?;
-    let hevc: Option<HevcEncoderConfig> = obj.get("hevc")?;
+  fn read(config: &Dictionary) -> Result<Self> {
+    let format = config.get("format", enumeration)?;
+    Ok(Self {
+      format: Some(format.unwrap_or_default()),
+    })
+  }
+}
 
-    Ok(VideoEncoderConfig {
-      codec,
-      width,
-      height,
+impl FromDictionary<'_> for HevcEncoderConfig {
+  const NAME: &'static str = "HevcEncoderConfig";
+
+  fn read(config: &Dictionary) -> Result<Self> {
+    let format = config.get("format", enumeration)?;
+    Ok(Self {
+      format: Some(format.unwrap_or_default()),
+    })
+  }
+}
+
+impl FromDictionary<'_> for VideoEncoderConfig {
+  const NAME: &'static str = "VideoEncoderConfig";
+
+  fn read(config: &Dictionary) -> Result<Self> {
+    let alpha = config.get("alpha", enumeration)?;
+    let avc = config.get("avc", AvcEncoderConfig::convert)?;
+    let bitrate = config.get("bitrate", enforced_unsigned_long_long)?;
+    let bitrate_mode = config.get("bitrateMode", enumeration)?;
+    let codec = config.require("codec", string)?;
+    let content_hint = config.get("contentHint", string)?;
+    let display_height = config.get("displayHeight", enforced_unsigned_long)?;
+    let display_width = config.get("displayWidth", enforced_unsigned_long)?;
+    let framerate = config.get("framerate", double)?;
+    let hardware_acceleration = config.get("hardwareAcceleration", enumeration)?;
+    let height = config.require("height", enforced_unsigned_long)?;
+    let hevc = config.get("hevc", HevcEncoderConfig::convert)?;
+    let latency_mode = config.get("latencyMode", enumeration)?;
+    let scalability_mode = config.get("scalabilityMode", string)?;
+    let width = config.require("width", enforced_unsigned_long)?;
+    Ok(Self {
+      codec: Some(codec),
+      width: Some(width),
+      height: Some(height),
       display_width,
       display_height,
-      bitrate,
+      bitrate: bitrate.map(|bitrate| bitrate as f64),
       framerate,
-      hardware_acceleration,
-      latency_mode,
-      bitrate_mode,
-      alpha,
+      hardware_acceleration: Some(hardware_acceleration.unwrap_or_default()),
+      latency_mode: Some(latency_mode.unwrap_or_default()),
+      bitrate_mode: Some(bitrate_mode.unwrap_or_default()),
+      alpha: Some(alpha.unwrap_or_default()),
       scalability_mode,
       content_hint,
       avc,
@@ -561,12 +540,8 @@ pub struct VideoDecoderConfig {
   pub display_aspect_width: Option<u32>,
   /// Display aspect height ([EnforceRange] unsigned long)
   pub display_aspect_height: Option<u32>,
-  /// TypeError message from converting a member, e.g. a displayAspectWidth out of range. The
-  /// read stopped there, so the other members are not set. configure() throws it and
-  /// isConfigSupported() rejects with it, like Chrome.
-  pub conversion_error: Option<String>,
   /// Color space parameters (uses init object for compatibility)
-  pub color_space: Option<crate::webcodecs::video_frame::VideoColorSpaceInit>,
+  pub color_space: Option<VideoColorSpaceInit>,
   /// Hardware acceleration preference (W3C spec enum)
   pub hardware_acceleration: Option<HardwareAcceleration>,
   /// Optimize for latency (W3C spec)
@@ -574,10 +549,6 @@ pub struct VideoDecoderConfig {
   /// Codec-specific description data (e.g., avcC for H.264) - BufferSource per spec.
   /// A copy taken when the config was read.
   pub description: Option<Vec<u8>>,
-  /// The description's buffer was detached while the config was read
-  /// (W3C: such a config is invalid, so configure() and isConfigSupported()
-  /// throw a TypeError).
-  pub description_detached: bool,
   /// Rotation in degrees clockwise, converted like Chrome 155: its VideoDecoderConfig takes
   /// rotation as `unsigned long` (ToUint32), not the spec's `double`. So -90 is 4294967206,
   /// which the output frame rounds to 180, and NaN is 0.
@@ -586,90 +557,44 @@ pub struct VideoDecoderConfig {
   pub flip: Option<bool>,
 }
 
-impl FromNapiValue for VideoDecoderConfig {
-  unsafe fn from_napi_value(
-    env: napi::sys::napi_env,
-    value: napi::sys::napi_value,
-  ) -> Result<Self> {
-    let _env_wrapper = Env::from_raw(env);
-    let obj = unsafe { Object::from_napi_value(env, value)? };
+impl FromDictionary<'_> for VideoDecoderConfig {
+  const NAME: &'static str = "VideoDecoderConfig";
 
-    // All fields stored as Option - validation happens in configure() or isConfigSupported()
-    let codec: Option<String> = obj.get("codec")?;
-    let coded_width: Option<u32> = obj.get("codedWidth")?;
-    let coded_height: Option<u32> = obj.get("codedHeight")?;
-    let color_space: Option<crate::webcodecs::video_frame::VideoColorSpaceInit> =
-      obj.get("colorSpace")?;
-    // [EnforceRange] unsigned long, like Chrome. A plain u32 read would wrap -1 to 2^32 - 1,
-    // and null is 0. Chrome reads members in IDL (name) order: colorSpace before the aspect
-    // (description too, but this reader reads it later), and height before width. Like WebIDL,
-    // the read stops at the first failure: no later member is read, so no later getter can
-    // replace the TypeError. configure() throws it and isConfigSupported() rejects with it.
-    let enforce_range = |name: &str| -> Result<std::result::Result<Option<u32>, String>> {
-      let value: Option<f64> = get_number_member(&obj, name)?;
-      Ok(
-        value
-          .map(|value| enforce_range_unsigned_long_value(value, name))
-          .transpose(),
-      )
-    };
-    let display_aspect = match enforce_range("displayAspectHeight")? {
-      Ok(height) => enforce_range("displayAspectWidth")?.map(|width| (width, height)),
-      Err(message) => Err(message),
-    };
-    let (display_aspect_width, display_aspect_height) = match display_aspect {
-      Ok(aspect) => aspect,
-      Err(message) => {
-        return Ok(VideoDecoderConfig {
-          conversion_error: Some(message),
-          ..Default::default()
-        });
-      }
-    };
-    let hardware_acceleration: Option<HardwareAcceleration> = obj.get("hardwareAcceleration")?;
-    let optimize_for_latency: Option<bool> = obj.get("optimizeForLatency")?;
-
-    // Description: any BufferSource. Read here, in the same getter order as
-    // before, but copied only after the getters below ran, like Chrome.
-    let description: Unknown = obj.get_named_property("description")?;
-
-    // Rotation and flip for VideoFrame orientation (W3C WebCodecs spec)
-    let rotation: Option<f64> = get_number_member(&obj, "rotation")?;
-    let rotation = rotation.map(to_unsigned_long);
-    let flip: Option<bool> = obj.get("flip")?;
-
-    let (description, description_detached) = match buffer_source::copy_member(env, &description)? {
-      BufferSourceMember::Copied(bytes) => (Some(bytes), false),
-      BufferSourceMember::Detached => (None, true),
-      BufferSourceMember::Absent => (None, false),
-      BufferSourceMember::NotBufferSource => {
-        return Ok(VideoDecoderConfig {
-          conversion_error: Some(format!(
-            "description {}",
-            buffer_source::NOT_A_BUFFER_SOURCE
-          )),
-          ..Default::default()
-        });
-      }
-    };
-
-    Ok(VideoDecoderConfig {
-      codec,
+  fn read(config: &Dictionary) -> Result<Self> {
+    let codec = config.require("codec", string)?;
+    let coded_height = config.get("codedHeight", enforced_unsigned_long)?;
+    let coded_width = config.get("codedWidth", enforced_unsigned_long)?;
+    let color_space = config.get("colorSpace", VideoColorSpaceInit::convert)?;
+    let description = config.get("description", BufferSource::convert)?;
+    let display_aspect_height = config.get("displayAspectHeight", enforced_unsigned_long)?;
+    let display_aspect_width = config.get("displayAspectWidth", enforced_unsigned_long)?;
+    let flip = config.get("flip", boolean)?;
+    let hardware_acceleration = config.get("hardwareAcceleration", enumeration)?;
+    let optimize_for_latency = config.get("optimizeForLatency", boolean)?;
+    let rotation = config.get("rotation", unsigned_long)?;
+    Ok(Self {
+      codec: Some(codec),
       coded_width,
       coded_height,
       display_aspect_width,
       display_aspect_height,
-      conversion_error: None,
       color_space,
-      hardware_acceleration,
+      hardware_acceleration: Some(hardware_acceleration.unwrap_or_default()),
       optimize_for_latency,
-      description,
-      description_detached,
-      rotation,
-      flip,
+      description: description
+        .map(|bytes| bytes.copy_description())
+        .transpose()?,
+      rotation: Some(rotation.unwrap_or_default()),
+      flip: Some(flip.unwrap_or_default()),
     })
   }
 }
+
+dictionary_arguments!(
+  EncodedVideoChunkInit,
+  VideoDecoderConfig,
+  VideoEncoderConfig
+);
 
 impl ToNapiValue for VideoEncoderConfig {
   unsafe fn to_napi_value(env: napi::sys::napi_env, val: Self) -> Result<napi::sys::napi_value> {

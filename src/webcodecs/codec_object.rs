@@ -11,7 +11,9 @@ use napi::threadsafe_function::UnknownReturnValue;
 use napi::{check_status, sys};
 
 use super::CodecState;
+use super::error::type_error;
 use super::event_target::{HolderRef, anchor_callback, link_holder, release_callback, upgrade_ref};
+use super::webidl::{Dictionary, FromDictionary, dictionary_arguments};
 
 type Callback = FunctionRef<Unknown<'static>, UnknownReturnValue>;
 
@@ -21,25 +23,23 @@ pub struct CodecInit {
   error: Callback,
 }
 
-impl FromNapiValue for CodecInit {
-  unsafe fn from_napi_value(env: sys::napi_env, value: sys::napi_value) -> Result<Self> {
-    let env = Env::from_raw(env);
-    let init = unsafe { Object::from_napi_value(env.raw(), value)? };
-    let callback = |name: &str| -> Result<Callback> {
-      let Ok(function) = init.get_named_property::<Function<Unknown, UnknownReturnValue>>(name)
-      else {
-        let message = format!("{name} callback is required");
-        env.throw_type_error(&message, None)?;
-        return Err(Error::new(Status::InvalidArg, message));
-      };
-      function.create_ref()
+impl FromDictionary<'_> for CodecInit {
+  const NAME: &'static str = "CodecInit";
+
+  fn read(init: &Dictionary) -> Result<Self> {
+    let callback = |value: Unknown| match value.get_type()? {
+      ValueType::Function => {
+        unsafe { value.cast::<Function<Unknown, UnknownReturnValue>>() }?.create_ref()
+      }
+      _ => Err(type_error("The provided value is not a function.")),
     };
-    Ok(Self {
-      output: callback("output")?,
-      error: callback("error")?,
-    })
+    let error = init.require("error", callback)?;
+    let output = init.require("output", callback)?;
+    Ok(Self { output, error })
   }
 }
+
+dictionary_arguments!(CodecInit);
 
 /// A codec's callbacks: weak refs, kept alive by the anchor store for as long as the codec lives
 /// (see `event_target::AnchorStore`). So a callback that refers to its codec is collected with it.

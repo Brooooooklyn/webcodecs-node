@@ -9,9 +9,9 @@ use crate::webcodecs::codec_core::{Codec, CodecWork, unsupported};
 use crate::webcodecs::codec_epoch::{BufferedOutput, buffered_output};
 use crate::webcodecs::codec_object::CodecInit;
 use crate::webcodecs::encoded_audio_chunk::EncodedAudioChunkInner;
-use crate::webcodecs::error::{throw_data_error, throw_type_error_unit};
+use crate::webcodecs::error::{throw_data_error, throw_type_error_unit, type_error};
 use crate::webcodecs::event_target::{self, CodecEventState};
-use crate::webcodecs::promise_reject::reject_with_type_error;
+use crate::webcodecs::webidl::{FromDictionary, Instance, promise};
 use crate::webcodecs::{
   AudioData, AudioDecoderConfig, AudioDecoderSupport, CodecState, EncodedAudioChunk,
 };
@@ -212,7 +212,11 @@ impl AudioDecoder {
 
   /// Decode an encoded audio chunk
   #[napi]
-  pub fn decode(&self, env: Env, chunk: &EncodedAudioChunk) -> Result<()> {
+  pub fn decode(
+    &self,
+    env: Env,
+    #[napi(ts_arg_type = "EncodedAudioChunk")] chunk: Instance<EncodedAudioChunk>,
+  ) -> Result<()> {
     self.codec.check_configured(&env, "decode")?;
     let timestamp = chunk.get_timestamp()?;
     // W3C spec: throw DataError if first chunk is not a keyframe
@@ -250,21 +254,24 @@ impl AudioDecoder {
   ///
   /// W3C WebCodecs spec: Rejects with TypeError for invalid configs,
   /// returns { supported: false } for valid but unsupported configs.
-  #[napi]
+  #[napi(ts_args_type = "config: AudioDecoderConfig")]
   pub fn is_config_supported<'env>(
     env: &'env Env,
-    config: AudioDecoderConfig,
+    config: Unknown,
   ) -> Result<PromiseRaw<'env, AudioDecoderSupport>> {
-    // W3C WebCodecs spec: Validate config, reject with TypeError for invalid
-    // https://w3c.github.io/webcodecs/#dom-audiodecoder-isconfigsupported
+    promise(env, || {
+      let config = AudioDecoderConfig::convert(config)?;
+      // W3C WebCodecs spec: Validate config, reject with TypeError for invalid
+      // https://w3c.github.io/webcodecs/#dom-audiodecoder-isconfigsupported
 
-    let supported = match check_decoder(&config) {
-      Ok(()) => true,
-      Err(ConfigError::Invalid(message)) => return reject_with_type_error(env, &message),
-      Err(ConfigError::Unsupported(_)) => false,
-    };
+      let supported = match check_decoder(&config) {
+        Ok(()) => true,
+        Err(ConfigError::Invalid(message)) => return Err(type_error(&message)),
+        Err(ConfigError::Unsupported(_)) => false,
+      };
 
-    env.spawn_future(async move { Ok(AudioDecoderSupport { supported, config }) })
+      env.spawn_future(async move { Ok(AudioDecoderSupport { supported, config }) })
+    })
   }
 
   // ============================================================================

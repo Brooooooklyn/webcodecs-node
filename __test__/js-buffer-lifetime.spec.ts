@@ -557,7 +557,7 @@ test('VideoDecoder and AudioDecoder reject a description detached by a later get
         numberOfChannels: 2,
         description: audioDescription,
       }),
-    { instanceOf: TypeError, message: 'Invalid config; description is detached.' },
+    { instanceOf: TypeError, message: 'Invalid config, description is detached.' },
   )
   audioDecoder.close()
 })
