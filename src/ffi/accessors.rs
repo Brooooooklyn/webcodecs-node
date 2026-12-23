@@ -6,7 +6,7 @@ use super::avformat::{
   AVCodecParameters, AVFormatContext, AVIOContext, AVInputFormat, AVOutputFormat, AVStream,
 };
 use super::types::*;
-use std::os::raw::{c_int, c_uint};
+use std::os::raw::{c_char, c_int, c_uint};
 
 unsafe extern "C" {
   /// Convert a rect of `src` to RGBA (dst_bgr = 0) or BGRA. Tags are AVCOL_* values; -1 = use src's.
@@ -379,6 +379,34 @@ unsafe extern "C" {
   );
   pub fn ffcodecpar_set_sample_aspect_ratio(par: *mut AVCodecParameters, num: c_int, den: c_int);
 }
+
+// ============================================================================
+// Encoder Properties
+// ============================================================================
+
+unsafe extern "C" {
+  /// Name of the codec, a static string
+  pub fn ffcodec_get_name(codec: *const AVCodec) -> *const c_char;
+  /// AV_CODEC_CAP_* flags
+  pub fn ffcodec_get_capabilities(codec: *const AVCodec) -> c_int;
+  /// 1 when the codec's private options include `name`
+  pub fn ffcodec_has_option(codec: *const AVCodec, name: *const c_char) -> c_int;
+  /// 1 when the encoder takes frames in `pix_fmt`, or does not say which formats it takes
+  pub fn ffcodec_supports_pix_fmt(codec: *const AVCodec, pix_fmt: c_int) -> c_int;
+  /// Add a region of interest that covers the whole frame, with the given quantizer offset
+  pub fn ffframe_add_full_roi(frame: *mut AVFrame, offset_num: c_int, offset_den: c_int) -> c_int;
+  /// Narrow the frame to a rect of itself without touching the samples
+  pub fn ffframe_crop(
+    frame: *mut AVFrame,
+    x: c_int,
+    y: c_int,
+    width: c_int,
+    height: c_int,
+  ) -> c_int;
+}
+
+/// Encoder flag AV_CODEC_CAP_ENCODER_FLUSH: avcodec_flush_buffers() works on the encoder
+pub const AV_CODEC_CAP_ENCODER_FLUSH: c_int = 1 << 21;
 
 // ============================================================================
 // Thread Type Flags

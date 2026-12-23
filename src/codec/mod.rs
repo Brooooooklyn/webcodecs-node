@@ -7,6 +7,7 @@ pub mod audio_buffer;
 pub mod avio_context;
 pub mod context;
 pub mod demuxer;
+pub mod encoder;
 pub mod frame;
 pub mod hwdevice;
 pub mod hwframes;

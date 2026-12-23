@@ -910,6 +910,9 @@ pub mod pkt_side_data_type {
   /// AV_PKT_DATA_QUALITY_STATS - quality statistics from encoder
   pub const AV_PKT_DATA_QUALITY_STATS: c_int = 8;
 
+  /// Key/value strings, each NUL-terminated ("key\0value\0")
+  pub const AV_PKT_DATA_STRINGS_METADATA: c_int = 13;
+
   /// This side data contains Matroska BlockAdditional data. It is used to
   /// store additional data needed for proper playback of VP9 alpha encoded
   /// videos. The data is a raw byte buffer.

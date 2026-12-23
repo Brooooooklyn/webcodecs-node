@@ -1,0 +1,21 @@
+//! Video encoding on top of FFmpeg, without knowledge of WebCodecs or Node.
+//!
+//! An `EncoderPlan` (resolved settings plus the encoders that fit them) goes into an
+//! `EncoderSession`, which takes frames and returns packets. The codec context behind it may
+//! be opened, closed and replaced at any time without the caller noticing.
+
+mod backend;
+mod options;
+mod session;
+mod settings;
+mod timeline;
+
+pub use backend::{EncoderBackend, EncoderCandidate};
+pub use session::{
+  EncodedPacket, EncoderPlan, EncoderSession, HardwareGate, HardwarePermit, HardwarePlan,
+  SessionError, StreamInfo,
+};
+pub use settings::{
+  Chroma, ColorTags, ContentHint, FrameParams, LevelVariant, RateControl, VideoCodec,
+  VideoEncoderSettings,
+};
