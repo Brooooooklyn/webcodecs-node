@@ -3,7 +3,7 @@
 //! The worker thread owns it. Chunks go in, finished VideoFrames come out, and everything about
 //! how FFmpeg is driven stays in here: opening (`open_context` is the only place that does it),
 //! how many frames it may hold back, matching frames to chunks, alpha, and replacing a hardware
-//! decoder that turns out not to work.
+//! decoder that turns out not to work with the next one and in the end with software.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
@@ -11,8 +11,9 @@ use std::sync::{Arc, RwLock};
 use crate::codec::{
   CodecContext, CodecError, CodecResult, DecoderConfig, Frame, Packet, download_hw_frame,
 };
+use crate::ffi::log::QuietLog;
 use crate::ffi::{AV_NOPTS_VALUE, AVCodecID, AVHWDeviceType};
-use crate::webcodecs::decoded_frame::{DecodedSource, decoded_frame_format};
+use crate::webcodecs::decoded_frame::{DecodedSource, decoded_frame_format, separate_chroma};
 use crate::webcodecs::encoded_video_chunk::InternalSlice;
 use crate::webcodecs::{EncodedVideoChunkInner, EncodedVideoChunkType, VideoFrame};
 use napi::bindgen_prelude::Either;
@@ -28,21 +29,12 @@ pub(super) type SharedChunk = Arc<RwLock<Option<EncodedVideoChunkInner>>>;
 /// hold back 4 to 8 frames in normal use.
 const SILENT_HARDWARE_CHUNKS: usize = 10;
 
+const NO_OUTPUT: &str = "no output";
+
 /// H.264 frames to hold back when nothing says how far the stream reorders. FFmpeg's own guess
 /// starts at none and loses a frame when a B-pyramid proves it wrong; two covers the pyramids
 /// encoders make.
 const UNKNOWN_REORDER_DEPTH: u8 = 2;
-
-/// The hardware device type of the platform.
-const PLATFORM_DEVICE: AVHWDeviceType = if cfg!(target_os = "macos") {
-  AVHWDeviceType::Videotoolbox
-} else if cfg!(target_os = "linux") {
-  AVHWDeviceType::Vaapi
-} else if cfg!(target_os = "windows") {
-  AVHWDeviceType::D3d11va
-} else {
-  AVHWDeviceType::Cuda
-};
 
 /// Threads for a picture size: one per eighth of a 1080p picture, from 2 to 16, but at most one more
 /// than there are cores, as FFmpeg does itself. Each frame thread holds back one more frame, so a
@@ -62,18 +54,22 @@ fn initial_reorder_depth(sps: Option<H264Sps>, low_delay: bool) -> u8 {
   }
 }
 
-/// Opens a decoder for the plan. `sps`: what is known about an H.264 stream by now.
+/// `open_context`, or what a test puts in its place.
+type Opener =
+  fn(&DecoderPlan, Option<H264Sps>, Option<AVHWDeviceType>) -> CodecResult<CodecContext>;
+
+/// Opens a decoder for the plan, on a device or in software. `sps`: what is known about an H.264
+/// stream by now.
 fn open_context(
   plan: &DecoderPlan,
   sps: Option<H264Sps>,
-  hardware: bool,
+  device: Option<AVHWDeviceType>,
 ) -> CodecResult<CodecContext> {
-  let (mut context, threads) = if hardware {
+  // Software steps in for a device that does not open.
+  let _quiet = device.map(|_| QuietLog::start());
+  let (mut context, threads) = if let Some(device) = device {
     // Frame threads race with the flush of a hardware decoder, and gain nothing.
-    (
-      CodecContext::new_hw_decoder(plan.codec, PLATFORM_DEVICE)?,
-      1,
-    )
+    (CodecContext::new_hw_decoder(plan.codec, device)?, 1)
   } else {
     let (width, height) = plan
       .coded_size
@@ -225,7 +221,7 @@ impl AlphaDecoder {
       ..plan.clone()
     };
     Ok(Self {
-      context: open_context(&plan, None, false)?,
+      context: open_context(&plan, None, None)?,
       frames: BTreeMap::new(),
     })
   }
@@ -258,8 +254,10 @@ type DecodeResult = Result<(), String>;
 pub(super) struct DecoderSession {
   plan: DecoderPlan,
   context: CodecContext,
-  /// The context runs on a hardware device.
-  hardware: bool,
+  opener: Opener,
+  /// How many of the plan's devices are out: they did not open or gave nothing. The context runs on
+  /// the one after them, or in software when there is none.
+  devices_out: usize,
   /// What the open context knows about an H.264 stream.
   sps: Option<H264Sps>,
   /// The context got no packet since it was opened or flushed.
@@ -270,38 +268,50 @@ pub(super) struct DecoderSession {
   /// Whether a frame came out without the alpha its chunk had, because no pixel format holds it.
   alpha_dropped: bool,
   /// The context runs on hardware that has not given a frame yet: every chunk it got, to decode
-  /// again in software if it never does.
+  /// again elsewhere if it never does.
   hardware_trial: Option<Vec<SharedChunk>>,
 }
 
 impl DecoderSession {
   pub(super) fn open(plan: DecoderPlan) -> CodecResult<Self> {
-    let on_hardware = if plan.prefer_hardware {
-      open_context(&plan, plan.sps, true)
-        .inspect_err(|error| {
-          tracing::debug!(target: "webcodecs", codec = ?plan.codec, %error, "No hardware decoder, using software");
-        })
-        .ok()
-    } else {
-      None
-    };
-    let hardware = on_hardware.is_some();
-    let context = match on_hardware {
-      Some(context) => context,
-      None => open_context(&plan, plan.sps, false)?,
-    };
+    Self::open_with(plan, open_context)
+  }
+
+  fn open_with(plan: DecoderPlan, opener: Opener) -> CodecResult<Self> {
+    let mut devices_out = 0;
+    let context = Self::open_best(&plan, plan.sps, opener, &mut devices_out)?;
     Ok(Self {
       sps: plan.sps,
+      hardware_trial: (devices_out < plan.hardware.len()).then(Vec::new),
       plan,
       context,
-      hardware,
+      opener,
+      devices_out,
       idle: true,
       pending: PendingChunks::default(),
       next_seq: 1,
       alpha: None,
       alpha_dropped: false,
-      hardware_trial: hardware.then(Vec::new),
     })
+  }
+
+  /// Opens a decoder on the first device that takes it and is not out yet, or in software.
+  fn open_best(
+    plan: &DecoderPlan,
+    sps: Option<H264Sps>,
+    opener: Opener,
+    devices_out: &mut usize,
+  ) -> CodecResult<CodecContext> {
+    while let Some(device) = plan.hardware.get(*devices_out).copied() {
+      match opener(plan, sps, Some(device)) {
+        Ok(context) => return Ok(context),
+        Err(error) => {
+          tracing::debug!(target: "webcodecs", codec = ?plan.codec, ?device, %error, "No hardware decoder");
+          *devices_out += 1;
+        }
+      }
+    }
+    opener(plan, sps, None)
   }
 
   /// Decodes a chunk and appends the frames that come out, which may belong to earlier chunks.
@@ -320,7 +330,7 @@ impl DecoderSession {
     }
     match result {
       Err(error) => self.replace_hardware(&error, out),
-      Ok(()) if silent => self.replace_hardware("no output", out),
+      Ok(()) if silent => self.replace_hardware(NO_OUTPUT, out),
       Ok(()) => Ok(()),
     }
   }
@@ -332,29 +342,36 @@ impl DecoderSession {
     }
     let before = out.len();
     let result = self.drain_context(out);
-    if self.hardware_trial.is_none() || out.len() > before {
+    if out.len() > before {
+      self.hardware_trial = None;
+    }
+    if self.hardware_trial.is_none() {
       return result;
     }
     // A stream too short for the silence to show in decode().
-    self.replace_hardware(result.err().as_deref().unwrap_or("no output"), out)?;
-    self.drain_context(out)
+    self.replace_hardware(result.err().as_deref().unwrap_or(NO_OUTPUT), out)?;
+    self.drain(out)
   }
 
-  /// The hardware decoder never gave a frame: starts over in software.
+  /// The hardware decoder never gave a frame: starts over with the next one, or in software.
   fn replace_hardware(&mut self, reason: &str, out: &mut Vec<VideoFrame>) -> DecodeResult {
     let chunks = self.hardware_trial.take().unwrap_or_default();
-    tracing::warn!(target: "webcodecs", codec = ?self.plan.codec, reason, "Hardware decoder failed, decoding in software");
-    self.hardware = false;
+    let device = self.plan.hardware.get(self.devices_out);
+    tracing::warn!(target: "webcodecs", codec = ?self.plan.codec, ?device, reason, "Hardware decoder failed, decoding again without it");
+    self.devices_out += 1;
     self.reopen(self.sps)?;
+    self.hardware_trial = (self.devices_out < self.plan.hardware.len()).then(Vec::new);
+    // The next one may fail as well. It then hands on what it got, and the rest goes to its
+    // successor.
     for chunk in &chunks {
-      self.decode_chunk(chunk, out)?;
+      self.decode(chunk, out)?;
     }
     Ok(())
   }
 
   /// Replaces the context, whose pending chunks are given up.
   fn reopen(&mut self, sps: Option<H264Sps>) -> DecodeResult {
-    self.context = open_context(&self.plan, sps, self.hardware)
+    self.context = Self::open_best(&self.plan, sps, self.opener, &mut self.devices_out)
       .map_err(|error| format!("Failed to open decoder: {error}"))?;
     self.sps = sps;
     self.idle = true;
@@ -405,7 +422,10 @@ impl DecoderSession {
     let packet = make_packet(chunk, &data, seq).map_err(|error| error.to_string())?;
     let mut frames = Vec::new();
     self.idle = false;
-    let result = self.context.decode_into(Some(&packet), &mut frames);
+    let result = {
+      let _quiet = self.hardware_trial.as_ref().map(|_| QuietLog::start());
+      self.context.decode_into(Some(&packet), &mut frames)
+    };
     self.expect_pyramid();
     self.finish_frames(frames, out)?;
     result.map_err(|error| format!("Decode failed: {error}"))
@@ -459,7 +479,10 @@ impl DecoderSession {
 
   fn drain_context(&mut self, out: &mut Vec<VideoFrame>) -> DecodeResult {
     let mut frames = Vec::new();
-    let result = self.context.drain_into(&mut frames);
+    let result = {
+      let _quiet = self.hardware_trial.as_ref().map(|_| QuietLog::start());
+      self.context.drain_into(&mut frames)
+    };
     self.finish_frames(frames, out)?;
     result.map_err(|error| format!("Flush failed: {error}"))?;
     let without_frame = std::mem::take(&mut self.pending).0.len();
@@ -485,6 +508,11 @@ impl DecoderSession {
 
   /// Turns decoded frames into VideoFrames.
   fn finish_frames(&mut self, frames: Vec<Frame>, out: &mut Vec<VideoFrame>) -> DecodeResult {
+    // FFmpeg goes on in software when the device does not take the stream, on the one thread a
+    // hardware decoder has.
+    if self.hardware_trial.is_some() && frames.iter().any(|frame| !frame.format().is_hardware()) {
+      return Err("the device does not take this stream".into());
+    }
     for frame in frames {
       let origin = self.pending.origin_of(&frame);
       let mut frame = if frame.format().is_hardware() {
@@ -495,8 +523,8 @@ impl DecoderSession {
       };
       complete_color(self.plan.codec, &mut frame);
       if let Some(seq) = origin.seq {
-        self
-          .attach_alpha(seq, &mut frame)
+        frame = self
+          .attach_alpha(seq, frame)
           .map_err(|error| format!("Failed to add the alpha channel: {error}"))?;
       }
       let (frame, format) = decoded_frame_format(frame, DecodedSource::Video)
@@ -511,19 +539,20 @@ impl DecoderSession {
     Ok(())
   }
 
-  fn attach_alpha(&mut self, seq: u64, frame: &mut Frame) -> CodecResult<()> {
+  fn attach_alpha(&mut self, seq: u64, frame: Frame) -> CodecResult<Frame> {
     let Some(alpha) = self.alpha.as_mut().and_then(|alpha| alpha.frame(seq)) else {
-      return Ok(());
+      return Ok(frame);
     };
+    let mut frame = separate_chroma(frame)?;
     match frame.attach_alpha(alpha) {
       Err(CodecError::UnsupportedPixelFormat(format)) => {
         if !self.alpha_dropped {
           self.alpha_dropped = true;
           tracing::warn!(target: "webcodecs", ?format, "No VideoPixelFormat has this format with alpha, the alpha channel is dropped");
         }
-        Ok(())
+        Ok(frame)
       }
-      result => result,
+      result => result.map(|()| frame),
     }
   }
 }
@@ -543,8 +572,11 @@ fn make_packet(chunk: &EncodedVideoChunkInner, data: &[u8], seq: u64) -> CodecRe
 
 #[cfg(test)]
 mod tests {
+  use std::cell::RefCell;
+
   use super::*;
-  use crate::webcodecs::VideoDecoderConfig;
+  use crate::ffi::AVPixelFormat;
+  use crate::webcodecs::{HardwareAcceleration, VideoDecoderConfig, VideoPixelFormat};
 
   const H264: &[u8] = include_bytes!("../../../__test__/fixtures/wpt/h264.annexb");
 
@@ -678,7 +710,7 @@ mod tests {
       codec: AVCodecID::Vp8,
       ..plan(false)
     };
-    let mut session = on_broken_hardware(open_context(&vp8, None, false).unwrap());
+    let mut session = on_broken_hardware(open_context(&vp8, None, None).unwrap());
     let mut frames = Vec::new();
     for chunk in &chunks() {
       session.decode(chunk, &mut frames).unwrap();
@@ -687,22 +719,179 @@ mod tests {
     assert_eq!(timestamps(&frames), expected(10));
   }
 
+  /// Holds back 16 frames, more than there are.
+  fn silent() -> CodecContext {
+    let mut context = CodecContext::new_decoder(AVCodecID::H264).unwrap();
+    context
+      .configure_decoder(&DecoderConfig {
+        codec_id: AVCodecID::H264,
+        thread_count: 1,
+        ..Default::default()
+      })
+      .unwrap();
+    context.set_reorder_depth(16);
+    context.open().unwrap();
+    context
+  }
+
+  thread_local! {
+    /// The devices `faulty` was asked for, without repetitions.
+    static ASKED: RefCell<Vec<Option<AVHWDeviceType>>> = const { RefCell::new(Vec::new()) };
+  }
+
+  const FAULTY: &[AVHWDeviceType] = &[
+    AVHWDeviceType::Qsv,
+    AVHWDeviceType::Cuda,
+    AVHWDeviceType::Vaapi,
+    AVHWDeviceType::D3d11va,
+  ];
+
+  /// A machine where nothing works, each device in a way of its own.
+  fn faulty(
+    plan: &DecoderPlan,
+    sps: Option<H264Sps>,
+    device: Option<AVHWDeviceType>,
+  ) -> CodecResult<CodecContext> {
+    ASKED.with_borrow_mut(|asked| {
+      asked.push(device);
+      asked.dedup();
+    });
+    match device {
+      Some(AVHWDeviceType::Qsv) => Err(CodecError::HardwareError("missing".into())),
+      // An error for every chunk
+      Some(AVHWDeviceType::Cuda) => {
+        let vp8 = DecoderPlan {
+          codec: AVCodecID::Vp8,
+          ..plan.clone()
+        };
+        open_context(&vp8, None, None)
+      }
+      Some(AVHWDeviceType::Vaapi) => Ok(silent()),
+      // Pictures, but not from the device
+      _ => open_context(plan, sps, None),
+    }
+  }
+
+  #[test]
+  fn every_device_gets_its_turn_before_software() {
+    let everything: Vec<_> = FAULTY.iter().copied().map(Some).chain([None]).collect();
+    // The second stream ends before the silence of a device shows.
+    for count in [10, 3] {
+      ASKED.take();
+      let mut plan = plan(false);
+      plan.hardware = FAULTY;
+      let mut session = DecoderSession::open_with(plan, faulty).unwrap();
+      let mut frames = Vec::new();
+      for chunk in &chunks()[..count] {
+        session.decode(chunk, &mut frames).unwrap();
+      }
+      session.drain(&mut frames).unwrap();
+      assert_eq!(timestamps(&frames), expected(count as i64));
+      assert_eq!(ASKED.take(), everything);
+      assert!(session.hardware_trial.is_none());
+
+      // It stays with software.
+      for chunk in &chunks()[..count] {
+        session.decode(chunk, &mut frames).unwrap();
+      }
+      session.drain(&mut frames).unwrap();
+      assert_eq!(frames.len(), 2 * count);
+      assert!(ASKED.take().iter().all(Option::is_none));
+    }
+  }
+
+  #[test]
+  fn hardware_that_is_gone_when_the_next_stream_starts_is_replaced() {
+    let mut plan = plan(false);
+    plan.hardware = FAULTY;
+    let mut session = DecoderSession::open(DecoderPlan {
+      hardware: &[],
+      ..plan.clone()
+    })
+    .unwrap();
+    // As if it had worked for a stream with another SPS.
+    session.plan = plan;
+    session.opener = |plan, sps, device| match device {
+      Some(device) => Err(CodecError::HardwareError(format!("{device:?} is gone"))),
+      None => open_context(plan, sps, None),
+    };
+    session.sps = Some(H264Sps {
+      width: 64,
+      height: 64,
+      reorder_depth: None,
+    });
+    let mut frames = Vec::new();
+    for chunk in &chunks() {
+      session.decode(chunk, &mut frames).unwrap();
+    }
+    session.drain(&mut frames).unwrap();
+    assert_eq!(timestamps(&frames), expected(10));
+    assert_eq!(session.devices_out, FAULTY.len());
+  }
+
+  /// Linux and Windows have NVDEC or Direct3D in the archives of this package.
+  #[test]
+  #[cfg(any(
+    target_os = "macos",
+    windows,
+    all(
+      target_env = "gnu",
+      any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+  ))]
+  fn prefer_hardware_reaches_a_decoder_of_the_published_archives() {
+    for (codec, expected) in [
+      ("avc1.64000b", true),
+      ("hvc1.1.6.L93.B0", true),
+      ("av01.0.04M.08", true),
+      ("vp09.00.10.08", true),
+      ("vp8", cfg!(target_os = "linux")),
+    ] {
+      let plan = DecoderPlan::resolve(&VideoDecoderConfig {
+        codec: Some(codec.into()),
+        hardware_acceleration: Some(HardwareAcceleration::PreferHardware),
+        ..Default::default()
+      })
+      .unwrap();
+      let built = |device| CodecContext::hw_decoder_format(plan.codec, device).is_some();
+      let any = plan.hardware.iter().copied().any(built);
+      assert!(any || !expected, "{codec}");
+    }
+    assert_eq!(plan(false).hardware, []);
+  }
+
+  /// Hardware gives NV12, which has no variant with alpha.
+  #[test]
+  fn a_picture_from_hardware_keeps_its_alpha() {
+    let plan = DecoderPlan::resolve(&VideoDecoderConfig {
+      codec: Some("vp09.00.10.08".into()),
+      ..Default::default()
+    })
+    .unwrap();
+    let mut session = DecoderSession::open(plan).unwrap();
+    let mut alpha = AlphaDecoder::open(&session.plan).unwrap();
+    let luma = Frame::new_video(64, 48, AVPixelFormat::Yuv420p).unwrap();
+    alpha.frames.insert(1, luma);
+    session.alpha = Some(alpha);
+    session.pending.0.insert(
+      1,
+      ChunkMeta {
+        timestamp: 70,
+        duration: None,
+        remaining: 1,
+      },
+    );
+    let mut picture = Frame::new_video(64, 48, AVPixelFormat::Nv12).unwrap();
+    picture.set_opaque(1);
+    picture.set_pts(70);
+    let mut frames = Vec::new();
+    session.finish_frames(vec![picture], &mut frames).unwrap();
+    assert_eq!(frames[0].format().unwrap(), Some(VideoPixelFormat::I420A));
+    assert_eq!(timestamps(&frames), [70]);
+  }
+
   #[test]
   fn software_decodes_again_what_hardware_gave_nothing_for() {
-    // Holds back 16 frames, more than there are.
-    let silent = || {
-      let mut context = CodecContext::new_decoder(AVCodecID::H264).unwrap();
-      context
-        .configure_decoder(&DecoderConfig {
-          codec_id: AVCodecID::H264,
-          thread_count: 1,
-          ..Default::default()
-        })
-        .unwrap();
-      context.set_reorder_depth(16);
-      context.open().unwrap();
-      context
-    };
     let sps = h264_in_band_sps(H264, super::super::bitstream::NalFraming::AnnexB);
     let mut session = on_broken_hardware(silent());
     session.sps = sps;

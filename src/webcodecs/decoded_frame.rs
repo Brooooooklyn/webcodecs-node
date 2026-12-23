@@ -437,6 +437,17 @@ fn video_target(desc: &PixDesc) -> VideoPixelFormat {
   }
 }
 
+/// A picture of a video with a plane each for U and V, as every format with alpha has them. What
+/// comes from hardware has both in one plane.
+pub(crate) fn separate_chroma(frame: Frame) -> Result<Frame, CodecError> {
+  let (frame, format) = decoded_frame_format(frame, DecodedSource::Video)?;
+  if format != VideoPixelFormat::NV12 {
+    return Ok(frame);
+  }
+  let desc = describe(frame.format_raw())?;
+  convert(&frame, VideoPixelFormat::I420, &desc, false)
+}
+
 /// Convert `src` to `format`.
 fn convert(
   src: &Frame,
