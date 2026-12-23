@@ -992,7 +992,7 @@ export declare class VideoDecoder {
  * });
  *
  * encoder.configure({
- *   codec: 'avc1.42001E',
+ *   codec: 'avc1.640028',
  *   width: 1920,
  *   height: 1080,
  *   bitrate: 5_000_000
@@ -1025,7 +1025,13 @@ export declare class VideoEncoder {
   set ondequeue(callback: ((event: Event) => unknown) | undefined | null)
   /** Get the dequeue event handler (per WebCodecs spec) */
   get ondequeue(): ((event: Event) => unknown) | null
-  /** Configure the encoder */
+  /**
+   * Configure the encoder
+   *
+   * On a configured encoder, the chunks of every frame encoded before come out before the new
+   * config takes effect. If only `bitrate` or `framerate` change, encoders that can do so take
+   * them without a key frame.
+   */
   configure(config: VideoEncoderConfig): void
   /** Encode a frame */
   encode(frame: VideoFrame, options?: VideoEncoderEncodeOptions | undefined | null): void
@@ -1065,9 +1071,6 @@ export declare class VideoEncoder {
    *
    * W3C WebCodecs spec: Throws TypeError for invalid configs,
    * returns { supported: false } for valid but unsupported configs.
-   *
-   * Note: The config parameter is validated via FromNapiValue which throws
-   * native TypeError for missing required fields.
    */
   static isConfigSupported(config: VideoEncoderConfig): Promise<VideoEncoderSupport>
 }
