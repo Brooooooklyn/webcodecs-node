@@ -22,7 +22,7 @@ pub use color_space::{
   VideoColorPrimaries, VideoColorSpace, VideoColorSpaceInit, VideoMatrixCoefficients,
   VideoTransferCharacteristics,
 };
-pub(crate) use dom_rect::try_install_dom_rect_read_only_shape;
+pub(crate) use dom_rect::install_dom_rect_read_only_shape;
 pub use dom_rect::{DOMRectInit, DOMRectReadOnly};
 pub use layout::PlaneLayout;
 pub use pixel_format::VideoPixelFormat;

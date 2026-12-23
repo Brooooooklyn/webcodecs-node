@@ -1,10 +1,12 @@
 /**
- * Every exported class is constructed with `new` only, as in a browser. Node-API itself calls the
- * constructor of a native class like any function.
+ * What the exported classes have in common with those of a browser: they are constructed with `new`
+ * only (Node-API itself calls the constructor of a native class like any function), their members
+ * can be replaced and refuse objects of other classes.
  */
 
 import { execFile } from 'node:child_process'
 import { join } from 'node:path'
+import { mock } from 'node:test'
 import { promisify } from 'node:util'
 
 import test from 'ava'
@@ -79,6 +81,48 @@ for (const name of illegal) {
     const Class = exported[name] as new () => object
     t.throws(() => new Class(), { instanceOf: TypeError, message: 'Illegal constructor' })
     t.throws(() => (exported[name] as Callable)(), { instanceOf: TypeError, message: 'Illegal constructor' })
+  })
+}
+
+const classNames = [...Object.keys(constructors), ...illegal]
+const objects = () => Object.entries(constructors).map(([name, args]) => new (exported[name] as any)(...args) as object)
+
+for (const name of classNames) {
+  const Class = exported[name] as { new (...args: unknown[]): object; prototype: object }
+
+  test(`${name}: members of an object of another class are a TypeError`, (t) => {
+    const foreign = [{}, 5, null, undefined, Class.prototype, Object.create(Class.prototype)]
+    foreign.push(...objects().filter((object) => !(object instanceof Class)))
+    const illegalInvocation = { instanceOf: TypeError, message: 'Illegal invocation' }
+    const members = Object.entries(Object.getOwnPropertyDescriptors(Class.prototype))
+    let accessors = 0
+    for (const [key, property] of members) {
+      if (key === 'constructor') continue
+      const [get, set] = ['get', 'set'].map((name) => Reflect.get(property, name))
+      for (const object of foreign) {
+        const calls = get ? [() => get.call(object)] : [() => Reflect.apply(property.value, object, [])]
+        if (set) calls.push(() => set.call(object, true))
+        for (const call of calls) t.throws(call, illegalInvocation, `${key} of ${String(object)}`)
+      }
+      if (get) {
+        accessors++
+        t.is(get.name, `get ${key}`)
+      }
+    }
+    t.true(accessors > 0)
+  })
+
+  test(`${name}: objects say what they are, and static methods can be replaced`, (t) => {
+    t.is(Object.prototype.toString.call(Class.prototype), `[object ${name}]`)
+    for (const [key, property] of Object.entries(Object.getOwnPropertyDescriptors(Class))) {
+      if (typeof property.value !== 'function') continue
+      const { value, ...flags } = property
+      t.deepEqual(flags, { writable: true, enumerable: true, configurable: true }, key)
+      const mocked = mock.method(Class as any, key, () => 'mocked')
+      t.is((Class as any)[key](), 'mocked')
+      mocked.mock.restore()
+      t.is((Class as any)[key], value)
+    }
   })
 }
 

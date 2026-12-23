@@ -519,7 +519,13 @@ impl ImageDecoder {
   }
 
   /// Check if a MIME type is supported
-  #[napi(catch_unwind, ts_args_type = "mimeType: string")]
+  #[napi(
+    catch_unwind,
+    writable,
+    enumerable,
+    configurable,
+    ts_args_type = "mimeType: string"
+  )]
   pub fn is_type_supported<'env>(
     env: &'env Env,
     mime_type: Unknown,

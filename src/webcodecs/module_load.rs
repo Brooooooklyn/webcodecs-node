@@ -3,7 +3,8 @@
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
 
-use super::video_frame::{capture_buffer_flag_getters, try_install_dom_rect_read_only_shape};
+use super::error::take_pending_exception;
+use super::video_frame::{capture_buffer_flag_getters, install_dom_rect_read_only_shape};
 
 /// Runs each time the module loads into an env (the main thread or a worker), after napi-rs has
 /// defined the exported classes and before page code can use the module. napi-rs keeps one
@@ -18,6 +19,21 @@ pub fn on_module_load(exports: Object, env: Env) -> Result<()> {
   super::buffer_source::capture_typed_array_set(&env)?;
   capture_buffer_flag_getters(&env)?;
   super::webidl::capture_iterator_symbol(&env)?;
-  try_install_dom_rect_read_only_shape(&env, &exports);
+  // Nothing depends on these two.
+  for shaped in [
+    install_dom_rect_read_only_shape(&env, &exports),
+    shape_classes(&env, exports),
+  ] {
+    if let Err(error) = shaped {
+      tracing::warn!(target: "webcodecs", %error, "The classes are not all as in browsers");
+      take_pending_exception(&env)?;
+    }
+  }
   Ok(())
+}
+
+/// In JS, because there an accessor that calls the one of napi-rs takes only 10 % longer.
+fn shape_classes(env: &Env, exports: Object) -> Result<()> {
+  let shape: Function<Object, ()> = env.run_script(include_str!("class_shape.js"))?;
+  shape.call(exports)
 }

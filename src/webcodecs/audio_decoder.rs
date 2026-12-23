@@ -229,7 +229,13 @@ impl AudioDecoder {
   ///
   /// W3C WebCodecs spec: Rejects with TypeError for invalid configs,
   /// returns { supported: false } for valid but unsupported configs.
-  #[napi(catch_unwind, ts_args_type = "config: AudioDecoderConfig")]
+  #[napi(
+    catch_unwind,
+    writable,
+    enumerable,
+    configurable,
+    ts_args_type = "config: AudioDecoderConfig"
+  )]
   pub fn is_config_supported<'env>(
     env: &'env Env,
     config: Unknown,
