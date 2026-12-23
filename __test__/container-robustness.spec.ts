@@ -364,7 +364,7 @@ function inChild(script: string): { result: unknown; uncaught: string[]; peakMiB
       const peakMiB = process.resourceUsage().maxRSS / 1024
       process.stdout.write(JSON.stringify({ result, uncaught, peakMiB }))
     })()`
-  return JSON.parse(execFileSync(process.execPath, ['-e', source], { env, timeout: 60_000, encoding: 'utf8' }))
+  return JSON.parse(execFileSync(process.execPath, ['--expose-gc', '-e', source], { env, timeout: 60_000, encoding: 'utf8' }))
 }
 
 test('an output callback that throws stops demuxing with an error', (t) => {
@@ -445,14 +445,25 @@ test('callbacks may call any method of their demuxer', (t) => {
 
 test('a closed demuxer leaves no memory behind', (t) => {
   const { result } = inChild(`
-    const rss = () => process.memoryUsage().rss / 1024 / 1024
-    const load = async (count) => { for (let i = 0; i < count; i++) (await demuxer()).close() }
+    const rss = async () => {
+      // Finalizers run between tasks
+      for (let i = 0; i < 4; i++) { gc(); await new Promise((resolve) => setTimeout(resolve, 10)) }
+      return process.memoryUsage().rss / 1024 / 1024
+    }
+    // A callback that holds its demuxer, and 100 KiB more
+    const one = async () => {
+      const held = [new Uint8Array(100 * 1024).fill(1)]
+      const init = { error: () => held }
+      held.push(init, await demuxer(init))
+      held[2].close()
+    }
+    const load = async (count) => { for (let i = 0; i < count; i++) await one() }
     await load(500)
-    const before = rss()
+    const before = await rss()
     await load(3000)
-    return rss() - before
+    return await rss() - before
   `)
-  // The read buffers alone are 94 MiB
+  // The read buffers alone are 94 MiB, and what the callbacks hold 290 MiB
   t.true((result as number) < 47, `${String(result)} MiB`)
 })
 

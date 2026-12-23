@@ -218,6 +218,7 @@ impl ToNapiValue for DemuxerChunk {
 // ============================================================================
 
 /// The dictionary that every demuxer constructor takes.
+#[derive(Clone)]
 pub struct DemuxerInit {
   video_output: Option<VideoOutputCallback>,
   audio_output: Option<AudioOutputCallback>,
@@ -288,9 +289,9 @@ pub struct DemuxerInner {
   selected_video_track: Option<i32>,
   /// Selected audio track index
   selected_audio_track: Option<i32>,
-  video_callback: Option<VideoOutputCallback>,
-  audio_callback: Option<AudioOutputCallback>,
-  error_callback: ErrorCallback,
+  /// None once closed. A callback often refers to its demuxer, and neither is
+  /// collected for as long as the callback is held here.
+  callbacks: Option<DemuxerInit>,
   /// Whether a callback-based demux()/demuxAsync() session currently owns the
   /// packet stream. FFmpeg packet reads are serialized by the mutex, but the
   /// JavaScript callbacks happen after that mutex is released. Without an
@@ -311,9 +312,7 @@ impl DemuxerInner {
       tracks: Vec::new(),
       selected_video_track: None,
       selected_audio_track: None,
-      video_callback: init.video_output,
-      audio_callback: init.audio_output,
-      error_callback: init.error,
+      callbacks: Some(init),
       callback_demux_active: false,
       load_claim: LoadClaim::default(),
     }
@@ -560,6 +559,7 @@ impl DemuxerInner {
   /// Close the demuxer and release resources
   pub fn close(&mut self) {
     self.demuxer = None;
+    self.callbacks = None;
     self.tracks.clear();
     self.selected_video_track = None;
     self.selected_audio_track = None;
@@ -862,11 +862,9 @@ pub fn demux_with_callbacks(inner: &Arc<Mutex<DemuxerInner>>, max_packets: u32) 
         "Demux worker panicked: {}",
         panic_payload_message(payload.as_ref())
       );
-      let error_callback = inner.lock().ok().and_then(|guard| {
-        (guard.state != DemuxerState::Closed).then(|| guard.error_callback.clone())
-      });
-      if let Some(callback) = error_callback {
-        let _ = callback.call(
+      let callbacks = inner.lock().ok().and_then(|guard| guard.callbacks.clone());
+      if let Some(callbacks) = callbacks {
+        let _ = callbacks.error.call(
           Error::new(Status::GenericFailure, message.clone()),
           ThreadsafeFunctionCallMode::Blocking,
         );
@@ -888,15 +886,13 @@ fn panic_payload_message(payload: &(dyn Any + Send)) -> String {
 
 fn demux_with_callbacks_inner(inner: &Arc<Mutex<DemuxerInner>>, max_packets: u32) -> Result<()> {
   for _ in 0..max_packets {
-    let (next, video_callback, audio_callback, error_callback) = {
+    let (next, callbacks) = {
       let mut guard = lock_inner(inner)?;
-      let next = guard.read_next_chunk();
-      (
-        next,
-        guard.video_callback.clone(),
-        guard.audio_callback.clone(),
-        guard.error_callback.clone(),
-      )
+      let Some(callbacks) = guard.callbacks.clone() else {
+        // close() cancels the session, which is not a failure to report
+        break;
+      };
+      (guard.read_next_chunk(), callbacks)
     };
 
     match next {
@@ -904,11 +900,11 @@ fn demux_with_callbacks_inner(inner: &Arc<Mutex<DemuxerInner>>, max_packets: u32
         let (kind, result) = match chunk {
           DemuxerChunk::Video(chunk) => (
             "Video",
-            video_callback.map(|callback| block_on(callback.call_async(chunk))),
+            (callbacks.video_output).map(|callback| block_on(callback.call_async(chunk))),
           ),
           DemuxerChunk::Audio(chunk) => (
             "Audio",
-            audio_callback.map(|callback| block_on(callback.call_async(chunk))),
+            (callbacks.audio_output).map(|callback| block_on(callback.call_async(chunk))),
           ),
         };
         if let Some(Err(error)) = result {
@@ -921,24 +917,14 @@ fn demux_with_callbacks_inner(inner: &Arc<Mutex<DemuxerInner>>, max_packets: u32
             _ => format!("{kind} output callback failed: {error}"),
           };
           let error = Error::new(Status::GenericFailure, message.clone());
-          let _ = block_on(error_callback.call_async(error));
+          let _ = block_on(callbacks.error.call_async(error));
           return Err(Error::new(Status::GenericFailure, message));
         }
       }
       Ok(None) => break,
       Err(error) => {
-        // close() is an intentional cancellation, not a demux failure. Avoid
-        // surfacing the next read's state check through the error callback.
-        let closed = inner
-          .lock()
-          .map(|guard| guard.state == DemuxerState::Closed)
-          .unwrap_or(false);
-        if closed {
-          break;
-        }
-
         let message = error.reason.clone();
-        let _ = block_on(error_callback.call_async(error));
+        let _ = block_on(callbacks.error.call_async(error));
         return Err(Error::new(Status::GenericFailure, message));
       }
     }
