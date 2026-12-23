@@ -480,11 +480,14 @@ impl DemuxerContext {
 
     let ret = unsafe { av_seek_frame(self.ptr.as_ptr(), stream_index, timestamp, flags) };
 
-    if ret < 0 {
-      return Err(FFmpegError::from_code(ret).into());
+    match ret {
+      0.. => Ok(()),
+      // FFmpeg's "no" here, not the errno of the same value
+      -1 => Err(CodecError::Container(
+        "the stream has no key frame to seek to".into(),
+      )),
+      _ => Err(FFmpegError::from_code(ret).into()),
     }
-
-    Ok(())
   }
 
   /// Get the container duration in AV_TIME_BASE units (microseconds)

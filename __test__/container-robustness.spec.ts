@@ -325,6 +325,14 @@ test('seek() past the end goes to the last key frame, and back again', async (t)
   }
 })
 
+test('a stream without packets has nothing to seek to', async (t) => {
+  const demuxer = new MkvDemuxer({ error: () => {} })
+  await demuxer.loadBuffer(matroska([VP8], [{ time: 0, blocks: [{ track: 9, data: VP8_KEY }] }]))
+  t.throws(() => demuxer.seek(0), { message: 'Seek failed: the stream has no key frame to seek to' })
+  for await (const _ of demuxer) t.fail()
+  demuxer.close()
+})
+
 test('close() ends reading, and says so', async (t) => {
   const demuxer = new Mp4Demuxer({ error: () => {} })
   await demuxer.loadBuffer(fixture('wpt/h264.mp4'))
