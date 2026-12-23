@@ -458,6 +458,39 @@ fn aom(
   }
 }
 
+/// A level index with the largest picture, width, height, samples per second and bits per second
+/// that it allows in the Main tier: Annex A of the AV1 specification.
+type Av1Level = (u8, [f64; 5]);
+
+const AV1_LEVELS: [Av1Level; 12] = [
+  (0, [147_456.0, 2048.0, 1152.0, 4_423_680.0, 1.5e6]),
+  (1, [278_784.0, 2816.0, 1584.0, 8_363_520.0, 3e6]),
+  (4, [665_856.0, 4352.0, 2448.0, 19_975_680.0, 6e6]),
+  (5, [1_065_024.0, 5504.0, 3096.0, 31_950_720.0, 10e6]),
+  (8, [2_359_296.0, 6144.0, 3456.0, 70_778_880.0, 12e6]),
+  (9, [2_359_296.0, 6144.0, 3456.0, 141_557_760.0, 20e6]),
+  (12, [8_912_896.0, 8192.0, 4352.0, 267_386_880.0, 30e6]),
+  (13, [8_912_896.0, 8192.0, 4352.0, 534_773_760.0, 40e6]),
+  (14, [8_912_896.0, 8192.0, 4352.0, 1_069_547_520.0, 60e6]),
+  (16, [35_651_584.0, 16384.0, 8704.0, 1_069_547_520.0, 60e6]),
+  (17, [35_651_584.0, 16384.0, 8704.0, 2_139_095_040.0, 100e6]),
+  (18, [35_651_584.0, 16384.0, 8704.0, 4_278_190_080.0, 160e6]),
+];
+
+/// The lowest level the stream fits, or none.
+fn av1_level(settings: &VideoEncoderSettings) -> Option<u8> {
+  let [width, height] = [settings.width, settings.height].map(f64::from);
+  let bit_rate = match settings.rate_control {
+    RateControl::Constant(rate) | RateControl::Variable(rate) => f64::from(rate),
+    RateControl::Quantizer => 0.0,
+  };
+  let samples = width * height;
+  let rate = samples * settings.encoder_frame_rate().as_f64();
+  let needs = [samples, width, height, rate, bit_rate];
+  let fits = |(_, limits): &&Av1Level| needs.iter().zip(limits).all(|(need, limit)| need <= limit);
+  AV1_LEVELS.iter().find(fits).map(|(index, _)| *index)
+}
+
 fn rav1e(options: &mut Options, settings: &VideoEncoderSettings, cores: usize) {
   let threads = settings.thread_count(cores);
   options
@@ -465,6 +498,10 @@ fn rav1e(options: &mut Options, settings: &VideoEncoderSettings, cores: usize) {
     .set("threads", threads)
     .set("tiles", threads);
   let mut params = Vec::new();
+  // rav1e writes the level without limits unless it is told one, which players may refuse.
+  if let Some(level) = av1_level(settings) {
+    params.push(format!("level={}.{}", level / 4 + 2, level % 4));
+  }
   if settings.is_low_delay() {
     params.push("low_latency=true:rdo_lookahead_frames=1".to_string());
   }
@@ -884,7 +921,29 @@ mod tests {
     settings.realtime = false;
     let given = Given::new(encoder(EncoderBackend::Rav1e, STOCK), &settings);
     assert_eq!(given.get("speed"), Some("8"));
-    assert_eq!(given.get("rav1e-params"), None);
+    assert_eq!(given.get("rav1e-params"), Some("level=3.1"));
+  }
+
+  #[test]
+  fn rav1e_is_told_the_lowest_level_that_fits() {
+    let mut settings = test_settings(VideoCodec::Av1);
+    for (width, height, frame_rate, bit_rate, level) in [
+      (320, 192, 30, 1_500_000, Some(0)),
+      (320, 192, 30, 1_500_001, Some(1)),
+      (320, 192, 1000, 500_000, Some(8)),
+      (1920, 1080, 30, 5_000_000, Some(8)),
+      (1920, 1080, 60, 5_000_000, Some(9)),
+      (3840, 2160, 60, 25_000_000, Some(13)),
+      (64, 4104, 30, 500_000, Some(12)),
+      (7680, 4320, 120, 25_000_000, Some(18)),
+      (64, 16_384, 30, 500_000, None),
+      (320, 192, 30, 160_000_001, None),
+    ] {
+      (settings.width, settings.height) = (width, height);
+      settings.frame_rate = Some(AVRational::new(frame_rate, 1));
+      settings.rate_control = RateControl::Variable(bit_rate);
+      assert_eq!(av1_level(&settings), level, "{width}x{height}");
+    }
   }
 
   #[test]
@@ -895,8 +954,8 @@ mod tests {
     for (num, den, frames) in [(30, 1, 30), (30_000, 1001, 30), (1, 2, 12), (1000, 1, 240)] {
       settings.frame_rate = Some(AVRational::new(num, den));
       let given = Given::new(encoder(EncoderBackend::Rav1e, STOCK), &settings);
-      let expected = format!("reservoir_frame_delay={frames}");
-      assert_eq!(given.get("rav1e-params"), Some(expected.as_str()));
+      let expected = format!(":reservoir_frame_delay={frames}");
+      assert!(given.get("rav1e-params").unwrap().ends_with(&expected));
     }
   }
 
