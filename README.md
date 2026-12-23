@@ -102,7 +102,9 @@ decoder.close()
 - Each chunk is one picture with everything that belongs to it. `decode()` throws `DataError` for a first key chunk of H.264 or H.265 whose parameter sets are neither in the chunk nor in the `description`, and two pictures in one chunk are an `EncodingError`.
 - A damaged chunk ends the decoder with an `EncodingError` when FFmpeg notices the damage. H.264 pictures that are lost to damage are only logged, see [Logging](#logging).
 
-Close every `VideoFrame` and `AudioData` when you are done with it. The garbage collector does it too, but much later, and does not know how large they are.
+- H.264 and H.265 chunks may have start codes or lengths, with or without a `description`. The first key chunk decides for all chunks up to the next `configure()`.
+
+Close every `VideoFrame` and `AudioData` when you are done with it. The garbage collector frees the ones that nobody closed, but later. Chunks have no `close()` and need none.
 
 ### Audio Encoding
 
@@ -230,6 +232,8 @@ demuxer.close()
 ```
 
 - `load()` takes file names only, no URLs.
+- `seek()` normally takes less than a millisecond. When the input stalls, for example a file on a network drive, it throws after a second.
+- `Mp4Demuxer` does not read AVIF and HEIF pictures; AVIF files are for `ImageDecoder`.
 - A damaged file ends in the state `'failed'`: every method then reports the same error, and only `close()` is left to call.
 - Audio may start at a negative timestamp: that is the delay of the encoder, which a player does not play.
 
@@ -303,6 +307,18 @@ muxer.close()
 - A fragment comes about every second and at each key frame. `flush()` ends the present one early, so that everything added so far can be read.
 - Call `read()` often: output that you do not read stays in memory, however much it is.
 - Every track needs a chunk, or a `description`, within the first 10 seconds of media.
+
+#### Timestamps in MP4
+
+MP4 files count time in units that each video track chooses, and the time between two frames is limited to 2³¹ of them:
+
+| `framerate` of the track | Timestamps in the file                             | Longest pause between two frames |
+| ------------------------ | -------------------------------------------------- | -------------------------------- |
+| left out                 | at most 6 µs off                                   | 6.6 hours                        |
+| set, e.g. `30`           | frames at that rate start exactly, others 5 µs off | at least 3 hours                 |
+| `0`                      | exact to the microsecond                           | 35 minutes                       |
+
+In files with B-frames, FFmpeg up to version 6 loses the order of the pictures after pauses of more than about 20 to 50 minutes. Newer versions, Chrome and this package read them correctly.
 
 #### Errors of a Muxer
 
@@ -413,11 +429,11 @@ JPEG, PNG and APNG, WebP, GIF, BMP, AVIF and JPEG XL (`image/jpeg`, `image/png`,
 
 ### Containers
 
-| Container | Video codecs                | Audio codecs                      | Demuxer       | Muxer       |
-| --------- | --------------------------- | --------------------------------- | ------------- | ----------- |
-| MP4       | H.264, H.265, AV1           | AAC, Opus, MP3, FLAC, ALAC        | `Mp4Demuxer`  | `Mp4Muxer`  |
-| WebM      | VP8, VP9, AV1               | Opus, Vorbis                      | `WebMDemuxer` | `WebMMuxer` |
-| MKV       | H.264, H.265, VP8, VP9, AV1 | AAC, Opus, Vorbis, FLAC, MP3, PCM | `MkvDemuxer`  | `MkvMuxer`  |
+| Container | Video codecs                | Audio codecs                                   | Demuxer       | Muxer       |
+| --------- | --------------------------- | ---------------------------------------------- | ------------- | ----------- |
+| MP4       | H.264, H.265, AV1           | AAC, Opus, MP3, FLAC; reading only: ALAC, AC-3 | `Mp4Demuxer`  | `Mp4Muxer`  |
+| WebM      | VP8, VP9, AV1               | Opus, Vorbis                                   | `WebMDemuxer` | `WebMMuxer` |
+| MKV       | H.264, H.265, VP8, VP9, AV1 | AAC, Opus, Vorbis, FLAC, MP3, ALAC, AC-3, PCM  | `MkvDemuxer`  | `MkvMuxer`  |
 
 ## Platform Support
 
@@ -466,7 +482,7 @@ The hardware encoders and decoders of Linux and Windows are written against FFmp
 
 ### Latency Mode
 
-- `latencyMode: 'quality'` (the default) takes more time for better pictures at the same rate: about 3 times the CPU time of `'realtime'` for VP9, several times for VP8, 1.2 times for H.264. H.265 also looks ahead and uses B-frames, so its chunks come some frames later. The chunks of the other codecs come right after their frames.
+- `latencyMode: 'quality'` (the default) takes more time for better pictures at the same rate: about 3 times the CPU time of `'realtime'` for VP9, several times for VP8, 1.4 times for H.264 in Main and High profile, and hardly more in Baseline. H.265 also looks ahead and uses B-frames, so its chunks come some frames later. The chunks of the other codecs come right after their frames.
 - `latencyMode: 'realtime'` is for live video: every chunk comes right after its frame, for every codec but [AV1 on Windows x64](#platform-support), and there are no key frames but the first one and those that you ask for.
 
 A player can only seek to key frames. In quality mode there is one at least every 250 frames, every 128 for VP8, but none for AV1. Ask for more with `encode(frame, { keyFrame: true })`.
@@ -603,17 +619,23 @@ Custom layouts with overflow-inducing values (e.g., `offset: 2³²-2`) throw `Ty
 
 ImageDecoder supports all W3C spec options:
 
-| Option                 | Status | Notes                                                                             |
-| ---------------------- | ------ | --------------------------------------------------------------------------------- |
-| `desiredWidth/Height`  | ✅     | Like Chrome: scales JPEG only, to M/8 of its size; other formats stay full size   |
-| `preferAnimation`      | ✅     | `false`: GIF first frame only, AVIF still image; APNG/WebP ignore it, like Chrome |
-| `colorSpaceConversion` | ✅     | `"default"` extracts color space metadata, `"none"` ignores it (Chromium-aligned) |
+| Option                 | Status | Notes                                                                                                                                                                        |
+| ---------------------- | ------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `desiredWidth/Height`  | ✅     | Like Chrome: scales JPEG only, to M/8 of its size; other formats stay full size                                                                                              |
+| `preferAnimation`      | ✅     | For AVIF only: whether its animation or its still picture is selected at first                                                                                               |
+| `colorSpaceConversion` | ✅     | `"default"`: frames have the colour space that the file names, or sRGB. `"none"`: YUV frames have only their matrix and range, RGB frames nothing. ICC profiles are not read |
 
-**Note:** `desiredWidth` and `desiredHeight` follow Chrome, not the spec. A missing one, or a 0, is no error: the desired size is then ignored. Chrome decodes a JPEG at M/8 of its size (rounded up), where M = ⌊8 × √(desired area / image area)⌋, or 8 when the desired area is at least the image's. A JPEG scaled this way is BGRX. When even 1/8 is too large (M = 0), `tracks.ready` rejects with `InvalidStateError` and the decoder closes. Like Chrome, libjpeg-turbo scales the JPEG while it decodes it.
+**Note:** `desiredWidth` and `desiredHeight` follow Chrome, not the spec. A missing one, or a 0, is no error: the desired size is then ignored. Chrome decodes a JPEG at M/8 of its size (rounded up), where M = ⌊8 × √(desired area / image area)⌋, at least 1 and at most 8. A JPEG scaled this way is BGRX. Like Chrome, libjpeg-turbo scales the JPEG while it decodes it.
 
 **Note:** GIF and BMP are not decoded by FFmpeg, but by decoders that follow Chrome: Wuffs' rules for GIF, the `image` crate's for BMP. A GIF frame lasts its delay (0 too) and starts when the frames before it end. A frame that fails to decode rejects with `RangeError`; once every frame failed, `decode()` rejects with `EncodingError` and the decoder closes.
 
 **Note:** AVIF and JPEG XL files are read by code of this package as well, FFmpeg only decodes the pictures in them. AVIF grids give the whole picture. As in Chrome, an AVIF may have up to 32768 pixels a side and 16384x16384 pixels in all.
+
+**Note:** Frames have the `rotation` and `flip` that the file asks for: EXIF in JPEG and PNG, `irot` and `imir` in AVIF. The pixels are as they are in the file, and `displayWidth` and `displayHeight` are those of the turned picture.
+
+**Note:** `tracks` is empty until `tracks.ready` resolves, and again after `close()`. It has indices and an iterator. An animated AVIF has two tracks, a still picture and the animation; set `selected` on one of them to switch.
+
+**Note:** `completed` rejects with `NotReadableError` when the `ReadableStream` fails. For a type that is not supported, `tracks.ready` and `decode()` reject with `NotSupportedError`. A stream that gives no data does not keep the process alive.
 
 ## Web Platform Tests
 
@@ -663,11 +685,11 @@ Without `WEBCODECS_LOG` set, all logs are silently discarded. A value that does 
 
 ## API Reference
 
-The classes are those of the [W3C WebCodecs specification](https://w3c.github.io/webcodecs/): `VideoEncoder`, `VideoDecoder`, `AudioEncoder`, `AudioDecoder`, `VideoFrame`, `AudioData`, `EncodedVideoChunk`, `EncodedAudioChunk`, `ImageDecoder` and `VideoColorSpace`. The codecs are `EventTarget`s.
+The classes are those of the [W3C WebCodecs specification](https://w3c.github.io/webcodecs/): `VideoEncoder`, `VideoDecoder`, `AudioEncoder`, `AudioDecoder`, `VideoFrame`, `AudioData`, `EncodedVideoChunk`, `EncodedAudioChunk`, `ImageDecoder` and `VideoColorSpace`. The codecs have `addEventListener()`, `removeEventListener()`, `dispatchEvent()` and `ondequeue`, but they do not inherit from Node.js' `EventTarget`.
 
 `Mp4Demuxer`, `WebMDemuxer`, `MkvDemuxer`, `Mp4Muxer`, `WebMMuxer`, `MkvMuxer` and the hardware functions belong to this package. [index.d.ts](index.d.ts) and [standard.d.ts](standard.d.ts) document them.
 
-`import '@napi-rs/webcodecs/polyfill'` defines the W3C classes as globals where they are missing.
+`import '@napi-rs/webcodecs/polyfill'` defines the W3C classes as globals where they are missing, and declares their types, with and without TypeScript's `dom` library. Type aliases such as `VideoPixelFormat` have to be imported from the package.
 
 ## Development
 

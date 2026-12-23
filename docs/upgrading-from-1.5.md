@@ -33,7 +33,7 @@ This version does what the WebCodecs specification and Chrome do in many places 
 ## Video encoding
 
 - **`flush()`** no longer makes the next frame a key frame. If you cut segments at a `flush()`, encode the first frame of each with `{ keyFrame: true }`.
-- **H.264 profile**: `avc1.42...` gives a Baseline stream, as it says. 1.5 wrote High profile for every string. `avc1.64...` compresses better.
+- **H.264 profile**: `avc1.42...` gives a Baseline stream, as it says. 1.5 wrote High profile for every string. `avc1.64...` compresses better, by about 0.3 to 0.7 dB at the same rate.
 - **Default bitrate**: 2 Mbit/s for 1280x720 at 30 fps, scaled by size and frame rate, at least 10 kbit/s. It was 5 Mbit/s for every size.
 - **Default mode**: `bitrateMode` is `'variable'`. `'constant'` is a real constant bitrate now.
 - **Key frames**: `latencyMode: 'realtime'` no longer makes every tenth frame a key frame. Ask for the ones you need with `encode(frame, { keyFrame: true })`. In quality mode VP9 has one after 250 frames at the latest, not 128. H.265 adds one when the frames come at another rate than `framerate` says.
@@ -43,7 +43,7 @@ This version does what the WebCodecs specification and Chrome do in many places 
 - **Delay**: with `latencyMode: 'realtime'` each chunk comes right after its frame. AV1 no longer keeps 35 frames, and VP9 no longer looks ahead in either mode.
 - **Rate**: the software encoders follow the timestamps of the frames, not the configured `framerate`. Low bitrates for H.265 are met, with a lower quality; 1.5 stopped at a certain quality and went over the rate.
 - **`visibleRect`** of a frame is respected: only that part is encoded.
-- **Colours**: the colour space of the input is written into the stream. RGBA input is converted with BT.709 and tagged so.
+- **Colours**: the colour space of the input is written into the stream. RGBA input is converted with BT.709 and tagged so, and its chroma is the mean of 2x2 pixels, as in Chrome.
 - **`alphaSideData`** is the plain encoded alpha picture, as in Chrome, without the 8 bytes that Matroska puts before it. The muxers take both.
 - The per-frame `quantizer` has an effect for H.264 and H.265 now.
 - `isConfigSupported()` returns the config with the defaults of the members that you left out.
@@ -59,6 +59,7 @@ This version does what the WebCodecs specification and Chrome do in many places 
 - **One picture per chunk**: two H.264 or H.265 pictures in a chunk are an `EncodingError`. 1.5 lost the second one. An AV1 chunk may have several temporal units and gives the frames of all.
 - **Damage**: H.265 pictures that cannot be decoded, and streams that give no frame at all, end in an `EncodingError`. 1.5 left the frames out without a word.
 - **VP9 superframes**: a chunk gives one frame, the last visible one.
+- **Start codes or lengths**: the first key chunk of an H.264 or H.265 stream decides for all chunks up to the next `configure()`. 1.5 looked at each chunk and misread some.
 
 ## VideoFrame
 
@@ -87,6 +88,13 @@ This version does what the WebCodecs specification and Chrome do in many places 
 - `ImageDecodeResult` is a plain object, and no longer an export of the package.
 - AVIF grids give the whole picture, not only the first tile, and the frames of AVIFs have the `colorSpace` that Chrome gives them.
 - JPEG XL animations have timestamps, durations and a repetition count.
+- Frames have the `rotation` and `flip` that JPEG, PNG and AVIF files ask for, so `displayWidth` and `displayHeight` can be swapped. A `VideoEncoder` takes only frames that are all turned the same way.
+- AVIF files whose properties for turning and cropping are malformed are refused, as in Chrome.
+- `tracks` is empty until `tracks.ready` resolves, and again after `close()`. An animated AVIF has two tracks, and `selectedIndex` is 1 for its animation.
+- `preferAnimation: false` keeps all frames of a GIF or a JPEG XL. It only chooses between the tracks of an AVIF.
+- Images without colour information are labelled sRGB. `colorSpaceConversion: 'none'` keeps the matrix and range of YUV frames.
+- A JPEG never gets smaller than 1/8 of its size, however small `desiredWidth` and `desiredHeight` are.
+- `completed` rejects when the stream fails. For a type that is not supported, `tracks.ready` and `decode()` reject with `NotSupportedError` without waiting for the data.
 - Small files that declare gigantic pictures fail at once, with the limits of Chrome.
 - `close()` cancels a `ReadableStream` that has not ended. `decode()`, `completed` and `tracks.ready` that are pending then reject with `AbortError`.
 - A decoder that fails on its data cancels the stream too.
@@ -101,7 +109,10 @@ This version does what the WebCodecs specification and Chrome do in many places 
 - An error in the middle of a file is reported as an error, not as the end.
 - After an error `state` is `'failed'`, and every method reports the same error until you call `close()`. `loadBuffer()`, `seek()`, `demux()` and the track selection throw `TypeError` for arguments of a wrong type or range, for example `demux(-1)`.
 - `demux()` keeps the process alive until it ends, and an output callback may return a promise to slow it down. When that promise rejects, demuxing ends with the error; 1.5 went on.
-- `Mp4Demuxer` refuses AVIF and HEIF pictures. Use `ImageDecoder`.
+- `Mp4Demuxer` refuses AVIF and HEIF pictures. Use `ImageDecoder` for AVIF.
+- `seek()` throws after a second when the input stalls.
+- The errors of `load()` name the file and say what is wrong with it: `Failed to open './video.mp4': ...`, `The input is not an MP4 file`.
+- A demuxer that is not referenced any more is collected, also without `close()`.
 
 ## Muxers
 
@@ -117,6 +128,7 @@ This version does what the WebCodecs specification and Chrome do in many places 
 - `flush()` of a streaming muxer ends the current fragment, so `read()` then has everything.
 - H.265 in MP4 has the sample entry `hvc1`, which Apple's players need, instead of `hev1`. Fragmented files have no index (`mfra`) at the end.
 - A chunk without `duration` lasts as long in MP4 as the one before it.
+- MP4 video tracks without a `framerate` count in 1/90000 s, not 1/15360 s, so timestamps are at most 6 µs off. `framerate: 0` keeps every microsecond.
 
 ## Hardware acceleration
 
@@ -140,6 +152,10 @@ This version does what the WebCodecs specification and Chrome do in many places 
 - `close()` waits for the FFmpeg call in progress for at most a second.
 - Classes that are called without `new` throw `TypeError`.
 - Objects of another version of the package in the same process are refused. In 1.5 that was undefined behaviour.
-- `addEventListener()` takes a boolean as its third argument.
+- `addEventListener()` takes a boolean as its third argument, honours `signal` and takes objects with `handleEvent()`. Other values than functions, objects, `null` and `undefined` are `TypeError`s.
+- `dispatchEvent()` takes `Event` objects, and returns `false` when a listener called `preventDefault()`.
+- Getters and methods that are called on an object of another class throw `TypeError`.
+- `Object.prototype.toString.call(frame)` gives `[object VideoFrame]`, and so on for all classes.
+- The garbage collector knows how much memory frames, `AudioData`, chunks, demuxers and image decoders keep. It frees the ones that nobody closed sooner, and `process.memoryUsage().external` is larger.
 - A `WEBCODECS_LOG` that does not parse is reported and ignored. It ended the process.
 - `isConfigSupported()`, `ImageDecoder.decode()` and `ImageDecoder.isTypeSupported()` reject for every wrong argument; some made them throw.
