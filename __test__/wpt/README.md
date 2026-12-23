@@ -6,10 +6,10 @@ This directory contains tests ported from the [W3C Web Platform Tests](https://g
 
 | Status      | Count |
 | ----------- | ----- |
-| **Passing** | 1277  |
+| **Passing** | 1381  |
 | **Skipped** | 6     |
-| **Failing** | 4     |
-| **Total**   | 1287  |
+| **Failing** | 18    |
+| **Total**   | 1405  |
 
 ## Test Files Overview
 
@@ -17,7 +17,7 @@ This directory contains tests ported from the [W3C Web Platform Tests](https://g
 
 | File                                 | Tests                              | Notes                                                |
 | ------------------------------------ | ---------------------------------- | ---------------------------------------------------- |
-| `upstream.spec.ts`                   | 256 passing, 18 failing, 6 skipped | WPT's own files, unmodified (see below)              |
+| `upstream.spec.ts`                   | 294 passing, 18 failing, 6 skipped | WPT's own files, unmodified (see below)              |
 | `video-frame-wpt.spec.ts`            | 128 passing                        | All pixel formats, format conversion, security (WPT) |
 | `../video-frame-orientation.spec.ts` | 30 passing                         | Rotation, flip properties and combinations           |
 
@@ -78,7 +78,7 @@ spec.
 | File                        | Tests      | Status       | Notes                                                                                        |
 | --------------------------- | ---------- | ------------ | -------------------------------------------------------------------------------------------- |
 | `image-decoder-wpt.spec.ts` | 33 passing | **Complete** | PNG, JPEG, GIF, WebP, AVIF                                                                   |
-| `image-decoder.spec.ts`     | 31 passing | **Complete** | Options: desiredWidth/Height (JPEG only, like Chrome), preferAnimation, colorSpaceConversion |
+| `../image-decoder.spec.ts`  | 57 passing | **Complete** | Options: desiredWidth/Height (JPEG only, like Chrome), preferAnimation, colorSpaceConversion |
 
 ### VideoEncoder Tests
 
@@ -114,24 +114,19 @@ Every assertion of the first two is ported, for AV1, VP8, VP9, H.264 and H.265 (
 
 ### AudioEncoder Tests
 
-| File                             | Tests      | Status       | Notes                        |
-| -------------------------------- | ---------- | ------------ | ---------------------------- |
-| `audio-encoder-behavior.spec.ts` | 35 passing | **Complete** | Encode, flush, callbacks     |
-| `audio-encoder-config.spec.ts`   | 71 passing | **Complete** | isConfigSupported, configure |
-
-**Supported Audio Codecs (Encoding):**
-
-- AAC (`mp4a.40.2`)
-- Opus (`opus`)
-- MP3 (`mp3`)
-- FLAC (`flac`)
+| File                                   | Tests      | Status       | Notes                          |
+| -------------------------------------- | ---------- | ------------ | ------------------------------ |
+| `audio-encoder-behavior.spec.ts`       | 35 passing | **Complete** | Encode, flush, callbacks       |
+| `audio-encoder-config.spec.ts`         | 71 passing | **Complete** | isConfigSupported, configure   |
+| `audio-encoder-codec-specific.spec.ts` | 6 passing  | **Complete** | `audio-encoder-codec-specific` |
 
 ### AudioDecoder Tests
 
-| File                             | Tests      | Status       | Notes                        |
-| -------------------------------- | ---------- | ------------ | ---------------------------- |
-| `audio-decoder-behavior.spec.ts` | 20 passing | **Complete** | Decode, flush, callbacks     |
-| `audio-decoder-config.spec.ts`   | 42 passing | **Complete** | isConfigSupported, configure |
+| File                                   | Tests       | Status       | Notes                         |
+| -------------------------------------- | ----------- | ------------ | ----------------------------- |
+| `audio-decoder-behavior.spec.ts`       | 20 passing  | **Complete** | Decode, flush, callbacks      |
+| `audio-decoder-config.spec.ts`         | 42 passing  | **Complete** | isConfigSupported, configure  |
+| `audio-decoder-codec-specific.spec.ts` | 119 passing | **Complete** | `audioDecoder-codec-specific` |
 
 ### VideoColorSpace Tests
 
@@ -235,7 +230,7 @@ VideoFrame `rotation` and `flip` properties are fully implemented:
 
 ```bash
 # Run all WPT tests
-pnpm test --match='*wpt*'
+npx ava '__test__/wpt/**'
 
 # Run specific test file
 npx ava __test__/wpt/video-frame-wpt.spec.ts --verbose
