@@ -639,7 +639,7 @@ pub fn enforce_range_long_long(env: &Env, value: f64, field_name: &str) -> Resul
   const I64_MIN_F64: f64 = i64::MIN as f64;
   const I64_MAX_F64: f64 = i64::MAX as f64; // evaluates to 2^63
 
-  if truncated < I64_MIN_F64 || truncated >= I64_MAX_F64 {
+  if !(I64_MIN_F64..I64_MAX_F64).contains(&truncated) {
     env.throw_type_error(
       &format!("{} is out of range for long long", field_name),
       None,
