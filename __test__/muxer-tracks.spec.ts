@@ -181,11 +181,13 @@ for (const { Muxer, Demuxer } of [mp4, mkv]) {
   test(`${Muxer.name}: AV1 needs no description, and a wrong one is put right`, async (t) => {
     const video = await encodeVideo({ codec: AV1 })
     const wrong = new Uint8Array([0x81, 0x1f, 0x7c, 0])
+    const plain = video.map(({ chunk }) => plainVideo(chunk))
+    const own = video.map(({ chunk }) => chunk)
     const records = []
-    for (const description of [undefined, wrong]) {
+    for (const [chunks, description] of [[plain], [plain, wrong], [own]] as const) {
       const muxer = new Muxer()
       muxer.addVideoTrack({ codec: AV1, ...size, description })
-      for (const { chunk } of video) muxer.addVideoChunk(plainVideo(chunk))
+      for (const chunk of chunks) muxer.addVideoChunk(chunk)
       const result = await demuxAll(Demuxer, muxer.finalize())
       muxer.close()
       t.is((await decodeVideo(result.videoConfig!, result.video)).length, video.length)
@@ -196,7 +198,7 @@ for (const { Muxer, Demuxer } of [mp4, mkv]) {
       t.is(record[2] & 0b1111_1100, 0b0000_1100)
       records.push(Buffer.from(record).toString('hex'))
     }
-    t.is(records[0], records[1])
+    t.is(new Set(records).size, 1)
   })
 
   test(`${Muxer.name}: AAC from ADTS frames and from raw frames without a description`, async (t) => {

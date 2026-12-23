@@ -19,8 +19,8 @@ use crate::webcodecs::encoded_audio_chunk::EncodedAudioChunk;
 use crate::webcodecs::encoded_video_chunk::{EncodedVideoChunk, EncodedVideoChunkType};
 use crate::webcodecs::hevc_sample_entry::{HevcSampleEntry, Hvc1Context};
 use crate::webcodecs::muxer_extradata::{
-  AudioTrackParameters, adts_header_len, audio_extradata, needs_description, same_configuration,
-  video_extradata,
+  AudioTrackParameters, adts_header_len, audio_extradata, is_av1c, needs_description,
+  same_configuration, video_extradata,
 };
 use crate::webcodecs::video_frame::VideoColorSpaceInit;
 use napi::bindgen_prelude::*;
@@ -362,6 +362,24 @@ impl Track {
     self.has_chunks || self.description.is_some() || !needs_description(self.codec_id)
   }
 
+  /// The description that comes with a chunk. A demuxer or an encoder marks a
+  /// change of it on the packet.
+  fn given_description(
+    &self,
+    config: Option<&BufferSourceCopy>,
+    packet: &Packet,
+  ) -> Option<Vec<u8>> {
+    let on_packet = || {
+      // An AV1 encoder leaves the bare sequence header there, which the picture
+      // starts with anyway
+      let is_record = |data: &&[u8]| self.codec_id != AVCodecID::Av1 || is_av1c(data);
+      packet.new_extradata().filter(is_record)
+    };
+    description_bytes(config)
+      .or_else(on_packet)
+      .map(<[u8]>::to_vec)
+  }
+
   /// The description to start with, when `given` comes with the first chunk.
   fn first_description<'a>(&'a self, given: Option<&'a [u8]>) -> Option<&'a [u8]> {
     if let (Some(description), Some(given)) = (self.description.as_deref(), given)
@@ -449,10 +467,9 @@ impl VideoTrack {
     packet: &mut Packet,
     config: Option<&VideoDecoderConfigJs>,
   ) -> Result<()> {
-    // A demuxer marks a change of the description on the packet
-    let given = description_bytes(config.and_then(|c| c.description.as_ref()))
-      .or_else(|| packet.new_extradata())
-      .map(<[u8]>::to_vec);
+    let given = self
+      .track
+      .given_description(config.and_then(|c| c.description.as_ref()), packet);
 
     let hvc1 = self.hvc1_for(target, given.as_deref())?;
     if let Some(hvc1) = hvc1.as_ref().or(self.hvc1.as_ref())
@@ -599,9 +616,9 @@ impl AudioTrack {
     packet: &mut Packet,
     config: Option<&AudioDecoderConfigJs>,
   ) -> Result<()> {
-    let given = description_bytes(config.and_then(|c| c.description.as_ref()))
-      .or_else(|| packet.new_extradata())
-      .map(<[u8]>::to_vec);
+    let given = self
+      .track
+      .given_description(config.and_then(|c| c.description.as_ref()), packet);
     if !self.track.has_chunks {
       let description = self.track.first_description(given.as_deref());
       let extradata = self

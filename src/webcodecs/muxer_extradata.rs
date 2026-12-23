@@ -65,8 +65,7 @@ fn avc_extradata(
 /// record from outside, whose first four bytes only repeat what the sequence
 /// header says, and may be wrong.
 fn av1_extradata(description: Option<&[u8]>, first_chunk: &[u8]) -> Result<Vec<u8>, String> {
-  // marker and version, then three bytes before the configuration OBUs
-  let record = description.filter(|data| data.len() >= 4 && data[0] == 0x81);
+  let record = description.filter(|data| is_av1c(data));
   if description.is_some() && record.is_none() {
     return Err("The AV1 description is not an av1C record".to_string());
   }
@@ -79,6 +78,11 @@ fn av1_extradata(description: Option<&[u8]>, first_chunk: &[u8]) -> Result<Vec<u
     .ok_or_else(|| {
       "The AV1 track has no description, and its first chunk has no sequence header".to_string()
     })
+}
+
+/// Marker and version, then three bytes before the configuration OBUs
+pub fn is_av1c(data: &[u8]) -> bool {
+  data.len() >= 4 && data[0] == 0x81
 }
 
 fn is_annexb(data: &[u8]) -> bool {
