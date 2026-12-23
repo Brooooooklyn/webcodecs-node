@@ -23,6 +23,7 @@ use crate::ffi::{
 use std::ffi::CString;
 use std::ptr::NonNull;
 
+use super::packet::data_size;
 use super::{
   CodecError, CodecResult, DecoderConfig, Frame, HwDeviceContext, HwFrameContext, Packet,
 };
@@ -227,8 +228,8 @@ impl CodecContext {
       if let Some(ref extradata) = config.extradata
         && !extradata.is_empty()
       {
-        let ret =
-          ffi::accessors::ffctx_set_extradata(ctx, extradata.as_ptr(), extradata.len() as i32);
+        let size = data_size(extradata.len())?;
+        let ret = ffi::accessors::ffctx_set_extradata(ctx, extradata.as_ptr(), size);
         if ret < 0 {
           return Err(CodecError::HardwareError(format!(
             "Failed to set extradata: {}",

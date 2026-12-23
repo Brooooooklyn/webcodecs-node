@@ -317,30 +317,9 @@ impl Packet {
     Ok(packet)
   }
 
-  /// Allocate packet buffer and copy data from a slice
-  ///
-  /// This is a safe wrapper around av_new_packet + memcpy that handles
-  /// allocation and copying in one operation.
+  /// Replaces the data by a copy of `data`, and all other fields by their defaults.
   pub fn copy_data_from(&mut self, data: &[u8]) -> Result<(), CodecError> {
-    // First, unref any existing data
-    self.unref();
-
-    // Allocate new buffer
-    let ret = unsafe { av_new_packet(self.as_mut_ptr(), data.len() as i32) };
-    ffi::check_error(ret)?;
-
-    // Get mutable access to the packet's data buffer and copy
-    let pkt_data = unsafe { ffpkt_data(self.as_ptr()) as *mut u8 };
-    if !pkt_data.is_null() {
-      // SAFETY: av_new_packet allocated exactly data.len() bytes,
-      // and we're copying exactly that many bytes from a valid slice.
-      // The packet's data pointer is valid after successful av_new_packet.
-      unsafe {
-        std::ptr::copy_nonoverlapping(data.as_ptr(), pkt_data, data.len());
-      }
-    }
-
-    Ok(())
+    self.copy_parts_from(&[data])
   }
 
   /// Like `copy_data_from`, for data in several parts (the extents of an AVIF item): one
@@ -348,9 +327,8 @@ impl Packet {
   pub fn copy_parts_from(&mut self, parts: &[&[u8]]) -> Result<(), CodecError> {
     let size = parts
       .iter()
-      .try_fold(0usize, |size, part| size.checked_add(part.len()))
-      .and_then(|size| i32::try_from(size).ok())
-      .ok_or(CodecError::AllocationFailed("packet data"))?;
+      .fold(0usize, |size, part| size.saturating_add(part.len()));
+    let size = data_size(size)?;
 
     self.unref();
     let ret = unsafe { av_new_packet(self.as_mut_ptr(), size) };
@@ -370,6 +348,21 @@ impl Packet {
 
     Ok(())
   }
+}
+
+/// The most bytes that a packet or extradata can have: FFmpeg counts them in an `int`, together
+/// with the AV_INPUT_BUFFER_PADDING_SIZE it puts behind them.
+pub const MAX_DATA_SIZE: usize = i32::MAX as usize - 64 - 1;
+
+/// `size` as FFmpeg takes it.
+pub(super) fn data_size(size: usize) -> Result<i32, CodecError> {
+  let size = Some(size).filter(|&size| size <= MAX_DATA_SIZE);
+  let size = size.and_then(|size| i32::try_from(size).ok());
+  size.ok_or_else(|| {
+    CodecError::InvalidConfig(format!(
+      "Encoded data can have {MAX_DATA_SIZE} bytes at most"
+    ))
+  })
 }
 
 impl Drop for Packet {
@@ -426,5 +419,18 @@ mod tests {
     assert_eq!(pkt.as_slice(), b"abcdeab");
     pkt.copy_parts_from(&[]).unwrap();
     assert_eq!(pkt.size(), 0);
+  }
+
+  #[test]
+  fn sizes_that_do_not_fit_are_errors() {
+    assert_eq!(data_size(MAX_DATA_SIZE).unwrap(), 0x7fff_ffbe);
+    for size in [MAX_DATA_SIZE + 1, 1 << 31, usize::MAX - 16, usize::MAX] {
+      assert!(data_size(size).is_err(), "{size}");
+    }
+    // What av_new_packet takes, whatever it finds in memory
+    let mut packet = Packet::new().unwrap();
+    let too_large = MAX_DATA_SIZE as c_int + 1;
+    let result = unsafe { av_new_packet(packet.as_mut_ptr(), too_large) };
+    assert!(ffi::check_error(result).is_err());
   }
 }
