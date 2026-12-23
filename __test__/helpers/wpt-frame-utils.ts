@@ -9,6 +9,7 @@ import type { ExecutionContext } from 'ava'
 
 import { VideoDecoder, VideoEncoder, VideoFrame, type VideoPixelFormat } from '../../index.js'
 import type { VideoDecoderConfig, VideoEncoderConfig, VideoFrameBufferInit } from '../../standard.js'
+import { encodesInSoftware } from './ffmpeg-archive.js'
 
 const DOT_SIZE = 20
 const DOT_STEP = DOT_SIZE * 2
@@ -210,7 +211,7 @@ export async function validateBlackDots(frame: VideoFrame, expectedDots: number)
 export async function checkEncoderSupport(
   t: ExecutionContext,
   config: VideoEncoderConfig,
-  expected = true,
+  expected = encodesInSoftware(config.codec),
 ): Promise<boolean> {
   const { supported } = await VideoEncoder.isConfigSupported(config)
   t.is(supported, expected, `support for ${JSON.stringify(config)}`)

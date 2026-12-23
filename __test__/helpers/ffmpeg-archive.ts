@@ -1,8 +1,9 @@
 /**
  * Tells which FFmpeg archive the addon was built with.
  *
- * Some features need encoder options that only the patched archive has. Tests ask here what to
+ * What an encoder can do depends on the archive, and that on the platform. Tests ask here what to
  * expect instead of asking the library, so a feature that silently goes missing still fails.
+ * ffmpeg-archive.spec.ts states what the archive of each platform must have.
  */
 
 import { readFileSync } from 'node:fs'
@@ -10,17 +11,43 @@ import { createRequire } from 'node:module'
 
 import '../../index.js'
 
-/** Help text of the `frame_qp` option, one of the patches. */
-const PATCHED_OPTION_HELP = 'Encode each frame with the q index requested by AVFrame.quality'
+let binary: Buffer | undefined
 
-let patched: boolean | undefined
-
-/** Whether libaom and libx264 here have temporal layers, and libaom a quantizer per frame. */
-export function hasPatchedEncoders(): boolean {
-  if (patched === undefined) {
+/** Texts of FFmpeg and the codec libraries that are in the addon only if the part they belong to is. */
+function addonHas(text: string): boolean {
+  if (!binary) {
     const addon = Object.keys(createRequire(import.meta.url).cache).find((path) => /webcodecs[^/\\]*\.node$/.test(path))
     if (!addon) throw new Error('the addon is not loaded')
-    patched = readFileSync(addon).includes(PATCHED_OPTION_HELP)
+    binary = readFileSync(addon)
   }
-  return patched
+  return binary.includes(text)
 }
+
+/** Whether libx264 here has temporal layers. Other patched options depend on the encoder as well. */
+export const hasPatchedEncoders = (): boolean =>
+  addonHas('Encode each frame with the q index requested by AVFrame.quality')
+
+/**
+ * The AV1 encoder. rav1e needs 13 later frames before it returns one, in realtime too. It cannot go
+ * on after a flush, and has neither temporal layers nor a quantizer per frame.
+ */
+export function av1Encoder(): 'libaom' | 'rav1e' {
+  const found = { libaom: addonHas('libaom AV1'), rav1e: addonHas('librav1e AV1') }
+  if (found.libaom === found.rav1e) throw new Error(`AV1 encoders: ${JSON.stringify(found)}`)
+  return found.libaom ? 'libaom' : 'rav1e'
+}
+
+/** Frames that rav1e holds back in realtime. */
+export const RAV1E_DELAY = 13
+
+/** Whether AV1 has temporal layers and a quantizer per frame. Only our patches give them to libaom. */
+export const hasAv1LayersAndQuantizer = (): boolean => av1Encoder() === 'libaom' && hasPatchedEncoders()
+
+export const hasDav1d = (): boolean => addonHas('dav1d AV1 decoder')
+
+/** Whether libvpx encodes 10 and 12 bits per sample. FFmpeg's own VP9 decoder always takes them. */
+export const encodesVp9HighBitDepth = (): boolean => addonHas('enable-vp9-highbitdepth')
+
+/** Whether there is a software encoder for the profile and bit depth of a valid codec string. */
+export const encodesInSoftware = (codec: string): boolean =>
+  !/^vp09\.0[23]\./.test(codec) || encodesVp9HighBitDepth()

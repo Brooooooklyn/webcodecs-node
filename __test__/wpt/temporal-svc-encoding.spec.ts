@@ -12,7 +12,7 @@ import test, { type ExecutionContext } from 'ava'
 
 import { type EncodedVideoChunk, resetHardwareFallbackState, VideoDecoder, VideoEncoder } from '../../index.js'
 import type { VideoEncoderConfig } from '../../standard.js'
-import { hasPatchedEncoders } from '../helpers/ffmpeg-archive.js'
+import { hasAv1LayersAndQuantizer, hasPatchedEncoders } from '../helpers/ffmpeg-archive.js'
 import { checkEncoderSupport, createDottedFrame, validateBlackDots } from '../helpers/wpt-frame-utils.js'
 
 // Reset hardware fallback state before each test
@@ -43,7 +43,7 @@ async function svcTest(t: ExecutionContext, name: string, layers: number, baseLa
     scalabilityMode: `L1T${layers}`,
   }
   // libvpx has layers in any FFmpeg, the wrappers of libaom and libx264 only with our patches.
-  const expected = name.startsWith('VP') || hasPatchedEncoders()
+  const expected = name.startsWith('VP') || (name === 'AV1' ? hasAv1LayersAndQuantizer() : hasPatchedEncoders())
   if (!(await checkEncoderSupport(t, config, expected))) return
 
   const framesToEncode = 24

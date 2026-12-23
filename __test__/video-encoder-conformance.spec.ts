@@ -32,7 +32,13 @@ import {
   type EncoderHandle,
   type Output,
 } from './helpers/encode.js'
-import { hasPatchedEncoders } from './helpers/ffmpeg-archive.js'
+import {
+  av1Encoder,
+  encodesInSoftware,
+  hasAv1LayersAndQuantizer,
+  hasPatchedEncoders,
+  RAV1E_DELAY,
+} from './helpers/ffmpeg-archive.js'
 
 test.beforeEach(() => {
   resetHardwareFallbackState()
@@ -50,6 +56,8 @@ const CODECS = {
 } as const
 type CodecName = keyof typeof CODECS
 const CODEC_NAMES = Object.keys(CODECS) as CodecName[]
+
+const isRav1e = (name: CodecName) => name === 'AV1' && av1Encoder() === 'rav1e'
 
 function configOf(name: CodecName, overrides: Partial<VideoEncoderConfig> = {}): VideoEncoderConfig {
   return {
@@ -116,11 +124,13 @@ async function supportOf(t: ExecutionContext, config: VideoEncoderConfig): Promi
 for (const name of CODEC_NAMES) {
   test(`${name}: realtime returns every chunk without a flush and adds no periodic key frames`, async (t) => {
     const handle = openEncoder(configOf(name, { latencyMode: 'realtime' }))
+    const held = isRav1e(name) ? RAV1E_DELAY : 0
     for (let i = 0; i < 40; i++) {
       handle.encode(movingFrame('I420', WIDTH, HEIGHT, i))
-      if (i < 3) await handle.received(i + 1)
+      if (i < held + 3) await handle.received(i + 1 - held)
     }
-    await handle.received(40)
+    await handle.received(40 - held)
+    if (held > 0) await handle.encoder.flush()
     assertNoErrors(t, handle)
     t.is(typesOf(handle.outputs), `K${'.'.repeat(39)}`)
     t.deepEqual(
@@ -220,7 +230,7 @@ for (const name of ['H.264', 'HEVC', 'VP9', 'AV1'] as const) {
     const config = configOf(name, { bitrateMode: 'quantizer', bitrate: undefined })
     const { member, low, high } = QUANTIZER[name]!
     const supported = await supportOf(t, config)
-    t.is(supported, name === 'AV1' ? hasPatchedEncoders() : true)
+    t.is(supported, name === 'AV1' ? hasAv1LayersAndQuantizer() : true)
     if (!supported) return
 
     const quantizer = (value: number): VideoEncoderEncodeOptions => ({ [member]: { quantizer: value } })
@@ -294,8 +304,14 @@ for (const name of CODEC_NAMES) {
     test(`${name}: ${mode} layers can be dropped without touching the others`, async (t) => {
       const config = configOf(name, { scalabilityMode: mode, latencyMode: 'realtime' })
       const supported = await supportOf(t, config)
-      const expected = name === 'HEVC' ? false : name === 'VP8' || name === 'VP9' ? true : hasPatchedEncoders()
-      t.is(supported, expected)
+      const expected = {
+        'H.264': hasPatchedEncoders(),
+        HEVC: false,
+        VP8: true,
+        VP9: true,
+        AV1: hasAv1LayersAndQuantizer(),
+      }
+      t.is(supported, expected[name])
       if (!supported) return
 
       // A forced key frame in the middle of a period restarts the pattern.
@@ -381,7 +397,7 @@ for (const name of CODEC_NAMES) {
     }
   })
 
-  test(`${name}: flush() causes no key frame when nothing is buffered`, async (t) => {
+  test(`${name}: flush() causes a key frame only if the encoder has to start again`, async (t) => {
     const handle = openEncoder(configOf(name, { latencyMode: 'realtime' }))
     for (let i = 0; i < 20; i++) {
       handle.encode(movingFrame('I420', WIDTH, HEIGHT, i))
@@ -392,7 +408,8 @@ for (const name of CODEC_NAMES) {
     }
     await handle.encoder.flush()
     assertNoErrors(t, handle)
-    t.is(typesOf(handle.outputs), `K${'.'.repeat(19)}`)
+    // rav1e always holds frames, and takes none after it gave them all out.
+    t.is(typesOf(handle.outputs), isRav1e(name) ? 'K....'.repeat(4) : `K${'.'.repeat(19)}`)
     t.is(configsOf(handle.outputs).length, 1, 'the decoder config did not change')
     t.is((await decodeOutputs(handle.outputs)).length, 20)
     handle.encoder.close()
@@ -463,7 +480,9 @@ for (const { codec, input, expected } of STREAM_CASES) {
       latencyMode: 'realtime',
       hardwareAcceleration: 'prefer-software',
     }
-    t.true((await VideoEncoder.isConfigSupported(config)).supported)
+    const supported = encodesInSoftware(codec)
+    t.is(await supportOf(t, config), supported)
+    if (!supported) return
     const handle = await encodeMovingFrames(config, 3, undefined, input)
     assertNoErrors(t, handle)
     t.like(streamParameters(handle.outputs), expected)
@@ -687,7 +706,8 @@ test('only the visible part of a frame is encoded', async (t) => {
 })
 
 test('samples above their bit depth count as the largest value', async (t) => {
-  for (const { codec, input } of STREAM_CASES.filter(({ expected }) => expected.bitDepth > 8)) {
+  for (const { codec, input, expected } of STREAM_CASES) {
+    if (expected.bitDepth === 8 || !encodesInSoftware(codec)) continue
     const samples = new Uint16Array(planarSamples(input, WIDTH, HEIGHT, 0).buffer)
     let random = 1
     for (const i of samples.keys()) {
