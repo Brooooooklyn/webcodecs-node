@@ -81,6 +81,10 @@ pub(super) fn decode_frame(
   if guard.closed {
     return Err(closed_error(&guard, frame_index));
   }
+  if epoch < guard.track_epoch {
+    // JS selected another track meanwhile, which has no part in what came of this one
+    return Ok(None);
+  }
   match outcome {
     Outcome::Frame(frame) => Ok(Some(decode_result(&guard, frame))),
     Outcome::Pending | Outcome::Stopped => Ok(None),
@@ -254,9 +258,11 @@ impl DecodeWork {
 
 #[cfg(test)]
 mod tests {
+  use super::super::frames::{Image, ImageFrames, Outcome, Work};
   use super::super::state::{ImageDecoderInner, signal_tracks_ready, wait_for_change};
   use super::super::testing::{JPEG_420, close, decoder, jpeg_decoder, reason, reset};
-  use super::{DecodeTurn, DecodeWork};
+  use super::super::tracks::ImageTrackData;
+  use super::{DecodeTurn, DecodeWork, decode_frame};
   use crate::ffi::AVCodecID;
   use napi::tokio::runtime::Builder;
   use parking_lot::Mutex;
@@ -346,6 +352,33 @@ mod tests {
         assert!(poll(&mut later).is_pending());
       }
     }
+  }
+
+  #[test]
+  fn a_track_change_during_a_decode_drops_what_came_of_it() {
+    struct SelectsAndFails(Arc<Mutex<ImageDecoderInner>>);
+    impl ImageFrames for SelectsAndFails {
+      fn decode(&self, _: &Work, _: usize) -> Outcome {
+        self.0.lock().change_track();
+        Outcome::FrameFailed
+      }
+    }
+    let inner = decoder(b"", AVCodecID::Av1, "image/avif");
+    let image = Image {
+      data_len: 0,
+      frame_count: 1,
+      frames: Some(Box::new(SelectsAndFails(inner.clone()))),
+    };
+    {
+      let mut guard = inner.lock();
+      guard.images = vec![Arc::new(image)];
+      let track = ImageTrackData::new(1, None);
+      guard.tracks.lock().update(vec![track], 0);
+    }
+    assert!(matches!(decode_frame(&inner, 0, 0), Ok(None)));
+    // The decoder of the new track did not fail
+    assert!(inner.lock().frame_failed.is_none());
+    inner.lock().images.clear();
   }
 
   #[test]

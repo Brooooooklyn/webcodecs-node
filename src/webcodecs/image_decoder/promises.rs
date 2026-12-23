@@ -93,10 +93,9 @@ pub(super) fn settle_promise(
 /// Safety rule for `deferred`: decode() makes it with `create_call_promise`, on the JS thread,
 /// and keeps it only in that thread's `DECODE_CALLS`. Whoever takes it out of the map settles it
 /// at once with `settle_call`, on the same thread and with the decoder's env: decode()'s work
-/// callback or its catch reaction (`take_call`), reset() or close() (`take_calls`). So it is
-/// settled once, and never used after. The decode work and its callback capture only the
-/// decoder's id and the ticket: the callback may be dropped on another thread (when the work
-/// panics, or at env teardown) and owns nothing of JS. A raw pointer is neither Send nor Sync,
+/// callback (`take_call`), reset() or close() (`take_calls`). So it is settled once, and never used
+/// after. The decode work and its callback capture only the decoder's id and the ticket: the
+/// callback may be dropped on another thread (at env teardown) and owns nothing of JS. A raw pointer is neither Send nor Sync,
 /// so the compiler keeps a DecodeCall on its thread. A call left in the map at env teardown is
 /// never settled; dropping it makes no napi call.
 pub(super) struct DecodeCall {

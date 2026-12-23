@@ -148,6 +148,8 @@ pub(super) struct ImageDecoderInner {
   pub(super) decode_turn: u64,
   /// Incremented when reset/close invalidates in-flight decode work.
   pub(super) cache_epoch: u64,
+  /// `cache_epoch` when JS last selected a track
+  pub(super) track_epoch: u64,
   /// See `ImageDecoderInit`, also for the next three
   pub(super) color_space_conversion: ColorSpaceConversion,
   pub(super) desired_width: Option<u32>,
@@ -210,6 +212,7 @@ impl ImageDecoderInner {
   /// and failures of the one before are forgotten.
   pub(super) fn change_track(&mut self) {
     self.reset();
+    self.track_epoch = self.cache_epoch;
     self.rgb_decode = false;
     self.frame_failed = None;
     self.failed_frames.clear();
