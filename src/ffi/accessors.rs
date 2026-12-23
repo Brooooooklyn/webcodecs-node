@@ -59,6 +59,7 @@ unsafe extern "C" {
   pub fn ffctx_set_gop_size(ctx: *mut AVCodecContext, gop_size: c_int);
   pub fn ffctx_set_max_b_frames(ctx: *mut AVCodecContext, max_b_frames: c_int);
   pub fn ffctx_set_has_b_frames(ctx: *mut AVCodecContext, has_b_frames: c_int);
+  pub fn ffctx_get_has_b_frames(ctx: *const AVCodecContext) -> c_int;
   pub fn ffctx_set_time_base(ctx: *mut AVCodecContext, num: c_int, den: c_int);
   pub fn ffctx_set_framerate(ctx: *mut AVCodecContext, num: c_int, den: c_int);
   pub fn ffctx_set_sample_aspect_ratio(ctx: *mut AVCodecContext, num: c_int, den: c_int);
@@ -211,6 +212,9 @@ unsafe extern "C" {
   /// Get the hardware frames context from an AVFrame.
   /// Returns NULL if the frame has no hardware frames context.
   pub fn ffframe_get_hw_frames_ctx(frame: *const AVFrame) -> *mut AVBufferRef;
+
+  /// Make the luma plane of `alpha` the alpha plane of `frame` (shared buffer) and set `format`
+  pub fn ffframe_attach_alpha(frame: *mut AVFrame, alpha: *const AVFrame, format: c_int) -> c_int;
 
   // ========================================================================
   // AVFrame Audio Data Access (extended_data for planar audio)

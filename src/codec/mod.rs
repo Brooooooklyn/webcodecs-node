@@ -19,7 +19,7 @@ pub mod resampler;
 pub mod scaler;
 
 pub use audio_buffer::AudioSampleBuffer;
-pub use context::{CodecContext, CodecType, DecoderCreationResult, EncoderCreationResult};
+pub use context::{CodecContext, CodecType, EncoderCreationResult};
 pub use frame::Frame;
 pub use hwdevice::HwDeviceContext;
 pub use hwframes::{HwFrameConfig, HwFrameContext, download_hw_frame};

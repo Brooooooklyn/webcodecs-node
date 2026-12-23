@@ -82,6 +82,10 @@ void ffctx_set_has_b_frames(AVCodecContext* ctx, int has_b_frames) {
     ctx->has_b_frames = has_b_frames;
 }
 
+int ffctx_get_has_b_frames(const AVCodecContext* ctx) {
+    return ctx->has_b_frames;
+}
+
 void ffctx_set_time_base(AVCodecContext* ctx, int num, int den) {
     ctx->time_base.num = num;
     ctx->time_base.den = den;
@@ -1131,6 +1135,30 @@ static enum AVPixelFormat ff_get_format_hw(AVCodecContext *ctx, const enum AVPix
 void ffctx_set_hw_get_format(AVCodecContext* ctx, int hw_pix_fmt) {
     ctx->opaque = (void*)(intptr_t)hw_pix_fmt;
     ctx->get_format = ff_get_format_hw;
+}
+
+/**
+ * Make the luma plane of `alpha` the alpha plane of `frame`, sharing its buffer, and label the
+ * frame with `format`, the YUVA variant of its own format. The caller checks that size and bit
+ * depth match.
+ */
+int ffframe_attach_alpha(AVFrame* frame, const AVFrame* alpha, int format) {
+    int slot = 0;
+    while (slot < AV_NUM_DATA_POINTERS && frame->buf[slot]) {
+        slot++;
+    }
+    const AVBufferRef* plane = av_frame_get_plane_buffer(alpha, 0);
+    if (slot == AV_NUM_DATA_POINTERS || !plane) {
+        return AVERROR(EINVAL);
+    }
+    frame->buf[slot] = av_buffer_ref(plane);
+    if (!frame->buf[slot]) {
+        return AVERROR(ENOMEM);
+    }
+    frame->data[3] = alpha->data[0];
+    frame->linesize[3] = alpha->linesize[0];
+    frame->format = format;
+    return 0;
 }
 
 /* ============================================================================

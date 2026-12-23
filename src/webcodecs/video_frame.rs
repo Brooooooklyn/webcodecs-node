@@ -717,6 +717,7 @@ pub fn color_space_from_frame(frame: &Frame) -> VideoColorSpace {
     AVColorTransferCharacteristic::Bt709 => Some(VideoTransferCharacteristics::Bt709),
     AVColorTransferCharacteristic::Smpte170m => Some(VideoTransferCharacteristics::Smpte170m),
     AVColorTransferCharacteristic::Iec61966_2_1 => Some(VideoTransferCharacteristics::Iec6196621),
+    AVColorTransferCharacteristic::Linear => Some(VideoTransferCharacteristics::Linear),
     AVColorTransferCharacteristic::Smpte2084 => Some(VideoTransferCharacteristics::Pq),
     AVColorTransferCharacteristic::AribStdB67 => Some(VideoTransferCharacteristics::Hlg),
     _ => None, // Unspecified or unsupported

@@ -929,10 +929,11 @@ export declare class VideoDecoder {
   /**
    * Configure the decoder
    *
-   * Implements Chromium-aligned hardware acceleration behavior:
-   * - `prefer-hardware`: Try hardware only, report error if fails
-   * - `no-preference`: Try hardware first, silently fall back to software
-   * - `prefer-software`: Use software only
+   * On a configured decoder, the frames of every chunk decoded before come out before the new
+   * config takes effect.
+   *
+   * `hardwareAcceleration: 'prefer-hardware'` uses the platform's decoder where there is one, and
+   * software otherwise. `'no-preference'` uses software.
    */
   configure(config: VideoDecoderConfig): void
   /** Decode an encoded video chunk */

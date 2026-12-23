@@ -7,6 +7,7 @@ use crate::ffi::{
   AVPictureType, AVPixelFormat, AVSampleFormat,
   accessors::{
     ff_get_audio_buffer_size,
+    ffframe_attach_alpha,
     ffframe_data,
     ffframe_extended_data_plane,
     ffframe_get_channel_layout,
@@ -839,6 +840,40 @@ impl Frame {
     Ok(())
   }
 
+  /// Make the luma plane of `alpha` (shared, not copied) this frame's alpha plane. Fails when the
+  /// frame's format has no variant with alpha, or when size or bit depth differ.
+  pub fn attach_alpha(&mut self, alpha: &Frame) -> Result<(), CodecError> {
+    use AVPixelFormat as F;
+    let format = self.format();
+    let with_alpha = match format {
+      F::Yuv420p => F::Yuva420p,
+      F::Yuv422p => F::Yuva422p,
+      F::Yuv444p => F::Yuva444p,
+      F::Yuv420p10le => F::Yuva420p10le,
+      F::Yuv422p10le => F::Yuva422p10le,
+      F::Yuv444p10le => F::Yuva444p10le,
+      _ => return Err(CodecError::UnsupportedPixelFormat(format)),
+    };
+    let ten_bit = |format| matches!(format, F::Yuv420p10le | F::Yuv422p10le | F::Yuv444p10le);
+    let eight_bit = |format| matches!(format, F::Yuv420p | F::Yuv422p | F::Yuv444p);
+    let luma = alpha.format();
+    let same_depth = (ten_bit(format) && ten_bit(luma)) || (eight_bit(format) && eight_bit(luma));
+    let same_size = self.width() == alpha.width() && self.height() == alpha.height();
+    if !same_size || !same_depth {
+      return Err(CodecError::InvalidState(format!(
+        "alpha is {}x{} {luma:?}, the picture is {}x{} {format:?}",
+        alpha.width(),
+        alpha.height(),
+        self.width(),
+        self.height(),
+      )));
+    }
+    let ret =
+      unsafe { ffframe_attach_alpha(self.as_mut_ptr(), alpha.as_ptr(), with_alpha.as_raw()) };
+    ffi::check_error(ret)?;
+    Ok(())
+  }
+
   /// Create a shallow clone that shares pixel buffers via FFmpeg's AVBufferRef.
   ///
   /// This uses `av_frame_ref()` to create a new AVFrame struct that references
@@ -942,6 +977,51 @@ mod tests {
     for value in [0, 1, 4, 5, 6, 7, 8, 9, 10] {
       unsafe { ffframe_set_colorspace(frame.as_mut_ptr(), value) };
       assert_eq!(frame.colorspace() as i32, value);
+    }
+  }
+
+  #[test]
+  fn alpha_becomes_the_fourth_plane() {
+    use AVPixelFormat as F;
+    for (color, alpha_format, with_alpha) in [
+      (F::Yuv420p, F::Yuv420p, F::Yuva420p),
+      (F::Yuv422p, F::Yuv420p, F::Yuva422p),
+      (F::Yuv444p, F::Yuv420p, F::Yuva444p),
+      (F::Yuv420p10le, F::Yuv420p10le, F::Yuva420p10le),
+      (F::Yuv422p10le, F::Yuv420p10le, F::Yuva422p10le),
+      (F::Yuv444p10le, F::Yuv420p10le, F::Yuva444p10le),
+    ] {
+      let mut alpha = Frame::new_video(64, 48, alpha_format).unwrap();
+      alpha.plane_data_mut(0).unwrap().fill(77);
+      let mut frame = Frame::new_video(64, 48, color).unwrap();
+      frame.attach_alpha(&alpha).unwrap();
+      drop(alpha);
+      assert_eq!(frame.format(), with_alpha);
+      assert_eq!(frame.linesize(3), frame.linesize(0));
+      assert!(frame.plane_data(3).unwrap().iter().all(|byte| *byte == 77));
+      // The frame holds a reference of its own, also through a clone.
+      let clone = frame.shallow_clone().unwrap();
+      drop(frame);
+      assert!(clone.plane_data(3).unwrap().iter().all(|byte| *byte == 77));
+    }
+  }
+
+  #[test]
+  fn alpha_that_does_not_fit_is_refused() {
+    use AVPixelFormat as F;
+    let alpha = Frame::new_video(64, 48, F::Yuv420p).unwrap();
+    let mut twelve_bit = Frame::new_video(64, 48, F::Yuv420p12le).unwrap();
+    assert!(matches!(
+      twelve_bit.attach_alpha(&alpha),
+      Err(CodecError::UnsupportedPixelFormat(F::Yuv420p12le))
+    ));
+    for (width, height, format) in [(32, 48, F::Yuv420p), (64, 48, F::Yuv420p10le)] {
+      let mut frame = Frame::new_video(width, height, format).unwrap();
+      assert!(matches!(
+        frame.attach_alpha(&alpha),
+        Err(CodecError::InvalidState(_))
+      ));
+      assert_eq!(frame.format(), format);
     }
   }
 }

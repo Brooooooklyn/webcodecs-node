@@ -13,9 +13,8 @@
 //! - a lossy WebP that is not simple lossy: BGRA or BGRX, with libwebp's bytes (see `webp_rgb`)
 //! - AVIF: YUV planes, or BGRA or BGRX with CrabbyAvif's bytes, by Chrome's rule (see `avif_frame`)
 //!
-//! Hardware frames keep the label they had before (I420 for p010 and its siblings):
-//! how to expose them is a separate product decision. `copyTo()` refuses to read
-//! them as I420 because their memory does not match.
+//! A frame downloaded from a hardware surface follows the same rules: nv12 is NV12, and p010 and
+//! its siblings, which have no WebCodecs format, become I420P10 and its siblings.
 
 use crate::codec::{CodecError, Frame};
 use crate::ffi::accessors::{
@@ -56,10 +55,8 @@ pub(crate) enum DecodedSource {
     yuv: Option<bool>,
     pixels: PixelHint,
   },
-  /// VideoDecoder, software decoder
+  /// VideoDecoder
   Video,
-  /// VideoDecoder, frame downloaded from a hardware surface
-  HardwareVideo,
 }
 
 struct PixDesc {
@@ -163,8 +160,6 @@ fn choose(frame: &mut Frame, source: DecodedSource) -> Result<Choice, CodecError
   }
 
   match source {
-    // Unchanged from before this mapping existed (see the module comment).
-    DecodedSource::HardwareVideo => Ok(Choice::Keep(VideoPixelFormat::I420)),
     DecodedSource::Video => {
       // Chrome reports RGB video as I444 with the G, B, R planes.
       if let Some(format) = planar_rgb_format(av) {
@@ -466,10 +461,28 @@ fn convert(
 mod tests {
   use super::*;
 
-  fn desc(name: &str) -> PixDesc {
+  fn raw_format(name: &str) -> i32 {
     let c = std::ffi::CString::new(name).unwrap();
-    let raw = unsafe { crate::ffi::avutil::av_get_pix_fmt(c.as_ptr()) };
-    describe(raw).unwrap()
+    unsafe { crate::ffi::avutil::av_get_pix_fmt(c.as_ptr()) }
+  }
+
+  fn desc(name: &str) -> PixDesc {
+    describe(raw_format(name)).unwrap()
+  }
+
+  /// A 64x48 frame of a format that `AVPixelFormat` may not list.
+  fn video(name: &str) -> Frame {
+    let mut frame = Frame::new().unwrap();
+    frame.set_dimensions(64, 48);
+    unsafe {
+      crate::ffi::accessors::ffframe_set_format(frame.as_mut_ptr(), raw_format(name));
+      check_error(crate::ffi::avutil::av_frame_get_buffer(
+        frame.as_mut_ptr(),
+        32,
+      ))
+      .unwrap();
+    }
+    frame
   }
 
   #[test]
@@ -565,6 +578,75 @@ mod tests {
     assert_eq!(video_target(&desc("yuv420p9le")), F::I420P10);
     assert_eq!(video_target(&desc("yuv422p14le")), F::I422P12);
     assert_eq!(video_target(&desc("yuva444p12le")), F::I444AP10);
+    assert_eq!(video_target(&desc("rgb24")), F::BGRX);
+    assert_eq!(video_target(&desc("gbrap")), F::BGRA);
+  }
+
+  /// What the hardware decoders of the platforms download (av_hwframe_transfer_get_formats): VAAPI
+  /// and D3D11 nv12, p010, p012, yuyv422, y210, y212, vuyx, xv30, xv36; VideoToolbox nv12, p010,
+  /// nv16, p210, nv24, p410 and their 16-bit forms; CUDA nv12, p010, p016, yuv444p.
+  #[test]
+  fn hardware_frames_keep_chroma_and_depth() {
+    use VideoPixelFormat as F;
+    for (downloaded, expected) in [
+      ("nv12", F::NV12),
+      ("p010le", F::I420P10),
+      ("p012le", F::I420P12),
+      ("p016le", F::I420P12),
+      ("nv16", F::I422),
+      ("yuyv422", F::I422),
+      ("y210le", F::I422P10),
+      ("p210le", F::I422P10),
+      ("y212le", F::I422P12),
+      ("p216le", F::I422P12),
+      ("nv24", F::I444),
+      ("vuyx", F::I444),
+      ("yuv444p", F::I444),
+      ("xv30le", F::I444P10),
+      ("p410le", F::I444P10),
+      ("xv36le", F::I444P12),
+      ("p416le", F::I444P12),
+    ] {
+      let frame = video(downloaded);
+      let (converted, actual) = decoded_frame_format(frame, DecodedSource::Video).unwrap();
+      assert_eq!(actual, expected, "{downloaded}");
+      assert_eq!(
+        converted.format(),
+        expected.to_av_format(),
+        "{downloaded}: the memory matches the label"
+      );
+    }
+  }
+
+  #[test]
+  fn p010_samples_become_i420p10() {
+    let frame = video("p010le");
+    let fill = |plane: usize, samples: [u16; 2]| {
+      let size = frame.linesize(plane) as usize * if plane == 0 { 48 } else { 24 };
+      // SAFETY: the plane has that many bytes, and nothing else uses them now.
+      let bytes = unsafe { std::slice::from_raw_parts_mut(frame.data(plane).cast_mut(), size) };
+      for (i, sample) in bytes.chunks_exact_mut(2).enumerate() {
+        // P010 keeps its ten bits at the top.
+        sample.copy_from_slice(&(samples[i % 2] << 6).to_le_bytes());
+      }
+    };
+    fill(0, [721, 721]);
+    fill(1, [300, 900]);
+    let (converted, _) = decoded_frame_format(frame, DecodedSource::Video).unwrap();
+    for (plane, expected) in [(0, 721u16), (1, 300), (2, 900)] {
+      let row = &converted.plane_data(plane).unwrap()[..64];
+      assert!(
+        row
+          .chunks_exact(2)
+          .all(|sample| u16::from_le_bytes([sample[0], sample[1]]) == expected),
+        "plane {plane}"
+      );
+    }
+  }
+
+  #[test]
+  fn video_targets_of_formats_without_a_webcodecs_name() {
+    use VideoPixelFormat as F;
     assert_eq!(video_target(&desc("p010le")), F::I420P10);
     assert_eq!(video_target(&desc("nv16")), F::I422);
     assert_eq!(video_target(&desc("rgb24")), F::BGRX);

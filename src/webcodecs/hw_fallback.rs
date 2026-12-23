@@ -8,9 +8,9 @@
 //! - After FORGIVENESS_INTERVAL (60s), hardware encoding is re-enabled
 //! - Success resets the failure count
 //!
-//! Note: Decoder always uses software by default for `no-preference` mode
-//! due to FFmpeg hardware decoding reliability issues. Hardware decoding
-//! is only used when explicitly requested via `prefer-hardware`.
+//! Decoders are not tracked: `no-preference` decodes in software, and a hardware decoder asked for
+//! with `prefer-hardware` is replaced by software when it does not work (see
+//! `video_decoder/session.rs`).
 //!
 //! The state can be reset via `reset_hardware_fallback_state()` for testing
 //! or error recovery scenarios.
