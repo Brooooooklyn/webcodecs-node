@@ -2,7 +2,6 @@
 
 use crate::codec::Frame;
 use crate::webcodecs::VideoPixelFormat;
-use parking_lot::RwLock;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -17,7 +16,7 @@ const LEAST_BYTES: usize = 4096;
 /// describes it and its duration
 #[derive(Clone)]
 pub(super) struct DecodedFrame {
-  pub(super) frame: Arc<RwLock<Frame>>,
+  pub(super) frame: Arc<Frame>,
   pub(super) format: VideoPixelFormat,
   pub(super) duration: Option<i64>,
 }
@@ -25,7 +24,7 @@ pub(super) struct DecodedFrame {
 impl DecodedFrame {
   pub(super) fn new(frame: Frame, format: VideoPixelFormat, duration: Option<i64>) -> Self {
     Self {
-      frame: frame.into_shared(),
+      frame: Arc::new(frame),
       format,
       duration,
     }
@@ -72,7 +71,7 @@ impl FrameCache {
 
   /// Store a frame. `keep`: a frame that stays, however large it is.
   pub(super) fn insert(&mut self, index: usize, frame: DecodedFrame, keep: Option<usize>) {
-    let bytes = frame.frame.read().byte_size().max(LEAST_BYTES);
+    let bytes = frame.frame.byte_size().max(LEAST_BYTES);
     self.remove(index);
     self.uses += 1;
     self.by_use.insert(self.uses, index);
@@ -121,7 +120,7 @@ mod tests {
 
   /// A cache with room for `frames` frames of 16 rows, and not for one more
   fn cache(frames: usize) -> FrameCache {
-    let bytes = frame(16).frame.read().byte_size();
+    let bytes = frame(16).frame.byte_size();
     FrameCache {
       budget: frames * bytes + bytes / 2,
       ..FrameCache::default()

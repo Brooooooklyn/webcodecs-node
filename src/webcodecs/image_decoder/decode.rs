@@ -161,7 +161,7 @@ fn decode_jpeg(
 
 /// The result shares the frame with the cache: no pixels are copied.
 fn decode_result(guard: &ImageDecoderInner, frame: DecodedFrame) -> ImageDecodeResult {
-  let timestamp = frame.frame.read().pts();
+  let timestamp = frame.frame.pts();
   // Per Chromium behavior: "default" extracts color space, "none" ignores it.
   let extract_color_space = guard.color_space_conversion == ColorSpaceConversion::Default;
   ImageDecodeResult {

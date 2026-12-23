@@ -220,7 +220,7 @@ impl VideoDecoder {
         let supported = match DecoderPlan::resolve(&config) {
           Ok(plan) => spawn_blocking(move || DecoderSession::open(plan).is_ok())
             .await
-            .map_err(|error| Error::new(Status::GenericFailure, error.to_string()))?,
+            .map_err(|error| Error::from_reason(error.to_string()))?,
           Err(_) => false,
         };
         Ok(VideoDecoderSupport { supported, config })

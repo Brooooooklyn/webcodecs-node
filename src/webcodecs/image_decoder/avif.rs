@@ -152,7 +152,6 @@ impl FrameReader for AvifReader {
       return Some(Outcome::FrameFailed);
     };
     frame.set_pts(sequence.timestamps[i]);
-    frame.set_duration(sequence.durations[i]);
     // Chrome gives every frame of an animation its duration, also 0
     let duration = (sequence.durations.len() > 1).then(|| sequence.durations[i]);
     Some(Outcome::Frame(DecodedFrame::new(frame, format, duration)))

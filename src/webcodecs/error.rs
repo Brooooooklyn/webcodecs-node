@@ -41,10 +41,7 @@ impl DOMExceptionName {
 
 /// An error that names a DOMException
 pub fn dom_exception(name: DOMExceptionName, message: &str) -> Error {
-  Error::new(
-    Status::GenericFailure,
-    format!("{}: {message}", name.as_str()),
-  )
+  Error::from_reason(format!("{}: {message}", name.as_str()))
 }
 
 pub fn not_supported_error(message: &str) -> Error {
@@ -61,7 +58,7 @@ pub fn abort_error(message: &str) -> Error {
 
 /// An error that names a TypeError
 pub fn type_error(message: &str) -> Error {
-  Error::new(Status::GenericFailure, format!("TypeError: {message}"))
+  Error::from_reason(format!("TypeError: {message}"))
 }
 
 /// A DOMException from the global constructor, which page code can have replaced: that code runs here.
@@ -91,8 +88,7 @@ pub fn native_dom_exception_error(
 
 /// Create a native JavaScript RangeError as a napi Error without throwing it.
 pub fn native_range_error(env: &Env, message: &str) -> Result<Error> {
-  let error =
-    napi::JsRangeError::from(Error::new(Status::GenericFailure, message)).into_unknown(*env);
+  let error = napi::JsRangeError::from(Error::from_reason(message)).into_unknown(*env);
   Ok(Error::from(error))
 }
 
@@ -107,8 +103,10 @@ pub fn native_type_error<'env>(env: &'env Env, message: &str) -> Result<Unknown<
   Ok(unsafe { Unknown::from_raw_unchecked(env.raw(), error) })
 }
 
-pub fn throw_type_error(env: &Env, message: &str) -> Result<()> {
-  env.throw(native_type_error(env, message)?)
+/// Throws a TypeError. The Err it returns stands for the pending exception.
+pub fn throw_type_error<T>(env: &Env, message: &str) -> Result<T> {
+  env.throw(native_type_error(env, message)?)?;
+  Err(type_error(message))
 }
 
 /// Throws a DOMException. The Err it returns stands for the pending exception.
@@ -156,7 +154,7 @@ pub fn throw_as_native_error(env: &Env, error: Error) -> Error {
   };
   let (name, message) = (name.trim(), message.trim_start());
   let thrown = if name == "TypeError" {
-    throw_type_error(env, message)
+    native_type_error(env, message).and_then(|error| env.throw(error))
   } else if DOM_EXCEPTION_NAMES.contains(&name) {
     native_dom_exception(env, name, message).and_then(|exception| env.throw(exception))
   } else {

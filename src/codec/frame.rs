@@ -22,9 +22,7 @@ use crate::ffi::{
     av_frame_get_buffer, av_frame_make_writable, av_frame_ref, av_image_get_linesize,
   },
 };
-use parking_lot::RwLock;
 use std::ptr::NonNull;
-use std::sync::Arc;
 
 use super::CodecError;
 
@@ -428,74 +426,37 @@ impl Frame {
     unsafe { ffframe_extended_data_plane(self.as_mut_ptr(), channel as i32) }
   }
 
-  /// Get audio channel data as a slice (for planar formats)
-  ///
-  /// Returns None if the channel doesn't exist or has no data
+  /// The samples of one channel, or for an interleaved format of all of them in channel 0. `None`
+  /// when there is no such channel.
   pub fn audio_channel_data(&self, channel: usize) -> Option<&[u8]> {
-    if !self.is_audio() {
-      return None;
-    }
-
-    let format = self.sample_format();
-    let channels = self.channels() as usize;
-    let nb_samples = self.nb_samples() as usize;
-
-    // For planar formats, each channel has separate data
-    // For interleaved formats, all data is in channel 0
-    if format.is_planar() {
-      if channel >= channels {
-        return None;
-      }
-    } else if channel != 0 {
-      return None;
-    }
-
-    let ptr = self.audio_data(channel);
-    if ptr.is_null() {
-      return None;
-    }
-
-    let bytes_per_sample = format.bytes_per_sample();
-    let size = if format.is_planar() {
-      nb_samples * bytes_per_sample
-    } else {
-      nb_samples * bytes_per_sample * channels
-    };
-
-    Some(unsafe { std::slice::from_raw_parts(ptr, size) })
+    let size = self.audio_channel_size(channel)?;
+    let data = self.audio_data(channel);
+    // SAFETY: the buffers of a frame hold all of its samples.
+    (!data.is_null()).then(|| unsafe { std::slice::from_raw_parts(data, size) })
   }
 
-  /// Get mutable audio channel data as a slice
+  /// Like `audio_channel_data`, to write
   pub fn audio_channel_data_mut(&mut self, channel: usize) -> Option<&mut [u8]> {
+    let size = self.audio_channel_size(channel)?;
+    let data = self.audio_data_mut(channel);
+    // SAFETY: the buffers of a frame hold all of its samples.
+    (!data.is_null()).then(|| unsafe { std::slice::from_raw_parts_mut(data, size) })
+  }
+
+  /// How many bytes `audio_channel_data` gives
+  fn audio_channel_size(&self, channel: usize) -> Option<usize> {
     if !self.is_audio() {
       return None;
     }
-
     let format = self.sample_format();
     let channels = self.channels() as usize;
-    let nb_samples = self.nb_samples() as usize;
-
-    if format.is_planar() {
-      if channel >= channels {
-        return None;
-      }
-    } else if channel != 0 {
-      return None;
-    }
-
-    let ptr = self.audio_data_mut(channel);
-    if ptr.is_null() {
-      return None;
-    }
-
-    let bytes_per_sample = format.bytes_per_sample();
-    let size = if format.is_planar() {
-      nb_samples * bytes_per_sample
+    let (planes, channels_per_plane) = if format.is_planar() {
+      (channels, 1)
     } else {
-      nb_samples * bytes_per_sample * channels
+      (1, channels)
     };
-
-    Some(unsafe { std::slice::from_raw_parts_mut(ptr, size) })
+    let size = self.nb_samples() as usize * format.bytes_per_sample() * channels_per_plane;
+    (channel < planes).then_some(size)
   }
 
   // ========================================================================
@@ -616,15 +577,6 @@ impl Frame {
   pub fn add_quantizer_offset(&mut self, num: i32, den: i32) -> Result<(), CodecError> {
     ffi::check_error(unsafe { ffframe_add_full_roi(self.as_mut_ptr(), num, den) })?;
     Ok(())
-  }
-
-  /// Wrap this frame in Arc<RwLock<>> for shared access.
-  ///
-  /// This is the preferred way to share a frame between multiple owners.
-  /// Use RwLock::read() for concurrent read access, RwLock::write() for
-  /// exclusive mutable access.
-  pub fn into_shared(self) -> Arc<RwLock<Self>> {
-    Arc::new(RwLock::new(self))
   }
 }
 

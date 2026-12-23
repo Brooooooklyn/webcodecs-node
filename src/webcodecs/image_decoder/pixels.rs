@@ -23,7 +23,7 @@ pub(super) fn canvas(width: u32, height: u32, base: Option<Base>) -> Option<Fram
     frame.plane_data_mut(0)?.fill(0);
     return Some(frame);
   };
-  let mut canvas = frame.frame.read().shallow_clone().ok()?;
+  let mut canvas = frame.frame.shallow_clone().ok()?;
   // Its pixels are copied only while someone else has them
   drop(frame);
   canvas.make_writable().ok()?;

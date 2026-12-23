@@ -51,6 +51,6 @@ impl CodecWork for DecoderWork {
 }
 
 fn output(frame: VideoFrame) -> Output {
-  let bytes = frame.frame_arc().map(|frame| frame.read().byte_size());
+  let bytes = frame.frame_arc().map(|frame| frame.byte_size());
   Output::new(bytes.unwrap_or(0), frame)
 }

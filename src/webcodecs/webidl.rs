@@ -505,12 +505,11 @@ fn iterator_symbol<'env>(env: napi::sys::napi_env) -> Result<Unknown<'env>> {
       capture_iterator_symbol(&Env::from_raw(env))?;
       ITERATOR_SYMBOLS
         .with(|symbols| symbols.borrow().get(&key).copied())
-        .ok_or_else(|| Error::new(Status::GenericFailure, "Symbol.iterator missing"))?
+        .ok_or_else(|| Error::from_reason("Symbol.iterator missing"))?
     }
   };
   if reference.is_null() {
-    return Err(Error::new(
-      Status::GenericFailure,
+    return Err(Error::from_reason(
       "Symbol.iterator was not a symbol when the module loaded",
     ));
   }

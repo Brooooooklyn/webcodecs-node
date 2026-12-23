@@ -178,10 +178,7 @@ impl ToNapiValue for DemuxerChunk {
     let mut raw_obj: sys::napi_value = std::ptr::null_mut();
     let status = unsafe { sys::napi_create_object(env, &mut raw_obj) };
     if status != sys::Status::napi_ok {
-      return Err(Error::new(
-        Status::GenericFailure,
-        "Failed to create object",
-      ));
+      return Err(Error::from_reason("Failed to create object"));
     }
 
     let mut obj = unsafe { Object::from_napi_value(env, raw_obj)? };
@@ -833,7 +830,7 @@ impl DemuxerInner {
 type PendingOutputs = FuturesUnordered<BoxFuture<'static, Result<()>>>;
 
 fn failed(message: impl Into<String>) -> Error {
-  Error::new(Status::GenericFailure, message.into())
+  Error::from_reason(message.into())
 }
 
 /// Call an output callback and wait until it returns. Returns what it still works on, if anything.
@@ -884,7 +881,7 @@ pub async fn run_blocking<T: Send + 'static>(
 ) -> Result<T> {
   tokio::task::spawn_blocking(task)
     .await
-    .map_err(|e| Error::new(Status::GenericFailure, format!("Task error: {}", e)))?
+    .map_err(|e| Error::from_reason(format!("Task error: {}", e)))?
 }
 
 /// The members of a demuxer class. The classes differ in their name, their

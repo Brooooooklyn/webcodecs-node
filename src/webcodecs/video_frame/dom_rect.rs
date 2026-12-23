@@ -82,10 +82,10 @@ fn install_dom_rect_read_only_shape(env: &Env, exports: &Object) -> Result<()> {
   for name in DOM_RECT_READ_ONLY_MEMBERS {
     let descriptor = get_descriptor.call((prototype, name).into())?;
     if descriptor.get_type()? == ValueType::Undefined {
-      return Err(Error::new(
-        Status::GenericFailure,
-        format!("DOMRectReadOnly.prototype.{} is missing", name),
-      ));
+      return Err(Error::from_reason(format!(
+        "DOMRectReadOnly.prototype.{} is missing",
+        name
+      )));
     }
     delete_property.call((prototype, name).into())?;
     let key = env.create_string(name)?.to_unknown();

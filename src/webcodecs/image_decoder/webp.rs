@@ -237,7 +237,6 @@ impl WebpAnimation {
     }
     let mut frame = self.compose(i, base, &picture)?;
     frame.set_pts(self.timestamps[i]);
-    frame.set_duration(0);
     tag_rgb(&mut frame);
     let duration = i64::from(info.duration) * 1000;
     let format = bgra_format(self.links[i].has_alpha);

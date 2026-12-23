@@ -32,7 +32,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
-use parking_lot::{Mutex, RwLock};
+use parking_lot::Mutex;
 
 use crate::codec::Frame;
 use crate::webcodecs::error::{invalid_state_error, throw_as_native_error};
@@ -299,11 +299,8 @@ impl VideoFrame {
   // Internal helpers (crate-visible only)
   // ========================================================================
 
-  /// Get a clone of the Arc<RwLock<Frame>> for sharing with other components.
-  ///
-  /// This is the preferred way to pass frame data to encoders/other consumers
-  /// that need to share the frame without deep copying.
-  pub(crate) fn frame_arc(&self) -> Result<Arc<RwLock<Frame>>> {
+  /// The samples, shared and not copied
+  pub(crate) fn frame_arc(&self) -> Result<Arc<Frame>> {
     self.with_inner(|inner| Ok(inner.resource.software()?.clone()))
   }
 
@@ -326,12 +323,9 @@ impl VideoFrame {
       return Ok(());
     };
     if !is_display_size_within_limits(width, height) {
-      return Err(Error::new(
-        Status::GenericFailure,
-        format!(
-          "Display size {width}x{height} for display aspect {aspect_width}:{aspect_height} exceeds implementation limit"
-        ),
-      ));
+      return Err(Error::from_reason(format!(
+        "Display size {width}x{height} for display aspect {aspect_width}:{aspect_height} exceeds implementation limit"
+      )));
     }
     inner.display_width = width as u32;
     inner.display_height = height as u32;

@@ -20,6 +20,7 @@ use crate::webcodecs::{
 use napi::bindgen_prelude::*;
 use napi::threadsafe_function::UnknownReturnValue;
 use napi_derive::napi;
+use std::sync::Arc;
 
 /// Output callback metadata for audio
 #[napi(object)]
@@ -74,7 +75,7 @@ impl CodecWork for EncoderWork {
   const NAME: &'static str = "AudioEncoder";
   type Config = Configuration;
   /// The samples and their timestamp
-  type Input = (Frame, i64);
+  type Input = (Arc<Frame>, i64);
 
   fn configure(
     &mut self,
@@ -102,7 +103,7 @@ impl CodecWork for EncoderWork {
 
   fn process(
     &mut self,
-    (frame, timestamp): (Frame, i64),
+    (frame, timestamp): (Arc<Frame>, i64),
     outputs: &mut dyn Sink<Output>,
   ) -> std::result::Result<(), String> {
     let session = self.session.as_mut().ok_or("No encoder")?;
@@ -242,20 +243,11 @@ impl AudioEncoder {
     #[napi(ts_arg_type = "AudioData")] data: Instance<AudioData>,
   ) -> Result<()> {
     // W3C spec: throw TypeError if AudioData is closed
-    if data.closed()? {
+    let Some(frame) = data.frame() else {
       return throw_type_error(&env, "Cannot encode a closed AudioData");
-    }
+    };
     self.codec.check_configured(&env, "encode")?;
-    // Shares the samples with the AudioData; the worker only reads them
-    let frame = data
-      .with_frame(|frame| frame.shallow_clone())?
-      .map_err(|error| {
-        Error::new(
-          Status::GenericFailure,
-          format!("Failed to reference frame: {error}"),
-        )
-      })?;
-    self.codec.process(&env, (frame, data.timestamp()?))
+    self.codec.process(&env, (frame, data.timestamp()))
   }
 
   /// Flush the encoder

@@ -13,7 +13,7 @@ use napi::bindgen_prelude::*;
 use napi_derive::napi;
 
 pub fn failed(message: impl Into<String>) -> Error {
-  Error::new(Status::GenericFailure, message.into())
+  Error::from_reason(message.into())
 }
 
 // ============================================================================

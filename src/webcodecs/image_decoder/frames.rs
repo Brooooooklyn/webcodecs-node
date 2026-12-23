@@ -402,7 +402,7 @@ mod tests {
         _ => panic!("no frame {i}"),
       }
     });
-    let pixels = frame.frame.read();
+    let pixels = &frame.frame;
     (
       pixels.plane_data(0).unwrap()[..pixels.width() as usize].to_vec(),
       pixels.pts(),
@@ -528,7 +528,7 @@ mod tests {
   }
 
   fn pixels_of(frame: &DecodedFrame) -> Vec<u32> {
-    let frame = frame.frame.read();
+    let frame = &frame.frame;
     let row = frame.width() as usize * 4;
     let rows = frame
       .plane_data(0)
@@ -595,7 +595,7 @@ mod tests {
         parts.push(paint);
       }
       let links = skia.into_links();
-      let bytes = frame_with(side, &canvas).frame.read().byte_size().max(4096);
+      let bytes = frame_with(side, &canvas).frame.byte_size().max(4096);
       for room in [0, 1, 3, count] {
         let inner = any_decoder(room * bytes);
         let drawn = AtomicUsize::new(0);
@@ -657,7 +657,7 @@ mod tests {
       let Outcome::Frame(frame) = decode_drawn(&work(&inner), 9, &links, bytes, draw) else {
         panic!("no frame");
       };
-      assert_eq!(frame.frame.read().plane_data(0).unwrap()[0], 10);
+      assert_eq!(frame.frame.plane_data(0).unwrap()[0], 10);
       let mut buffers = buffers.into_inner();
       buffers.dedup();
       assert_eq!(buffers.len(), room);

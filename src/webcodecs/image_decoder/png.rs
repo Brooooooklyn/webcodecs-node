@@ -99,7 +99,6 @@ impl PngFrames {
       self.compose(i, base, &picture)?
     };
     frame.set_pts(self.timestamps[i]);
-    frame.set_duration(0);
     tag_rgb(&mut frame);
     let duration =
       (layout.repetition != Repetition::None).then(|| i64::from(info.duration_ms) * 1000);
