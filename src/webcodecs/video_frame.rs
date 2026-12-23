@@ -484,19 +484,11 @@ impl ToNapiValue for VideoColorSpaceInit {
 
     let mut obj = unsafe { Object::from_napi_value(env, raw_obj)? };
 
-    // Set fields - Option<T> will serialize correctly
-    if let Some(p) = val.primaries {
-      obj.set("primaries", p)?;
-    }
-    if let Some(t) = val.transfer {
-      obj.set("transfer", t)?;
-    }
-    if let Some(m) = val.matrix {
-      obj.set("matrix", m)?;
-    }
-    if let Some(fr) = val.full_range {
-      obj.set("fullRange", fr)?;
-    }
+    // The members of the WebIDL dictionary default to null, so an unknown one is null, not absent.
+    obj.set("primaries", val.primaries)?;
+    obj.set("transfer", val.transfer)?;
+    obj.set("matrix", val.matrix)?;
+    obj.set("fullRange", val.full_range)?;
 
     Ok(raw_obj)
   }
