@@ -212,7 +212,10 @@ impl Timeline {
     let entry = *entry;
     self.pending -= 1;
 
-    let in_order = dts == AV_NOPTS_VALUE || pts == AV_NOPTS_VALUE || dts >= pts;
+    // x265 starts its decode times below zero by the time of the frames it reorders. With fewer
+    // frames than that, which cannot be out of order, it returns uninitialized memory instead.
+    let in_order =
+      dts == AV_NOPTS_VALUE || pts == AV_NOPTS_VALUE || dts >= pts || dts < -self.next_position;
     let mut decode_timestamp = if in_order {
       entry.timestamp
     } else {
@@ -442,5 +445,20 @@ mod tests {
       timeline.take(slot.position, slot.position);
     }
     assert!(timeline.entries.len() <= 2);
+  }
+
+  #[test]
+  fn decode_times_that_no_encoder_can_mean_are_ignored() {
+    let mut timeline = Timeline::default();
+    for (index, garbage) in [0, i64::MIN + 1, -6_755_502_521_843_736, i64::MAX]
+      .into_iter()
+      .enumerate()
+    {
+      let timestamp = index as i64 * 40_000;
+      timeline.restart();
+      timeline.push(timestamp, None, None);
+      let times = timeline.take(0, garbage).unwrap();
+      assert_eq!(times.decode_timestamp, timestamp);
+    }
   }
 }

@@ -959,6 +959,20 @@ mod tests {
   }
 
   #[test]
+  fn decode_times_are_right_when_x265_gets_one_frame_at_a_time() {
+    let mut settings = test_settings(VideoCodec::Hevc);
+    settings.realtime = false;
+    let mut session = EncoderSession::new(plan(settings));
+    let mut out = Vec::new();
+    for index in 0..12 {
+      out.extend(encode_all(&mut session, index..index + 1));
+      session.flush(&mut out).unwrap();
+    }
+    assert_eq!(out.len(), 12);
+    assert!(out.iter().all(|p| p.packet.dts() == p.packet.pts()));
+  }
+
+  #[test]
   fn a_new_colour_starts_a_new_stream() {
     let hdr = ColorTags {
       primaries: AVColorPrimaries::Bt2020,
