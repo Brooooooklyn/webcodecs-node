@@ -115,3 +115,12 @@ test('quality mode gives better pictures than realtime at the same rate', async 
     }
   }
 })
+
+test('HEVC has its rate from the start in pictures above 720p', async (t) => {
+  // libx265 planned these with 2.5 times the bits they then took
+  const [width, height] = [1296, 720]
+  const config = { codec: 'hvc1.1.6.L120.B0', width, height, bitrate: 2_000_000, latencyMode: 'quality' } as const
+  const { rate } = await encode(config, landscape(width, height, 15))
+  t.log(`${rate.toFixed(2)}x`)
+  t.true(rate > 0.7 && rate < 1.2, `${rate}`)
+})

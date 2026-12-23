@@ -246,9 +246,14 @@ fn h264_profile_name(profile_idc: u8) -> &'static str {
   }
 }
 
-/// The AVX code behind `cutree` always writes four numbers, into a buffer with one for every 16
-/// pixels of the width.
-const CUTREE_OVERFLOWS: u32 = 48;
+/// Whether the pictures have a size that x265 cannot use `cutree` with.
+///
+/// The AVX code behind it always writes four numbers, into a buffer with one for every 16 pixels
+/// of the width. And above 720p x265 expects 2.5 times the bits with it that the pictures then
+/// take, and corrects that only after 75 frames: short clips had two thirds of their rate.
+fn cutree_fails(settings: &VideoEncoderSettings) -> bool {
+  settings.width <= 48 || settings.width.div_ceil(16) * settings.height.div_ceil(16) > 3600
+}
 
 fn x265(options: &mut Options, encoder: &EncoderCandidate, settings: &VideoEncoderSettings) {
   // x265 writes to stderr on its own; errors are the only thing worth that.
@@ -284,8 +289,15 @@ fn x265(options: &mut Options, encoder: &EncoderCandidate, settings: &VideoEncod
       params.push(format!("level-idc={}", level / 3));
       params.push(format!("high-tier={}", i32::from(high_tier)));
     }
-    if settings.width <= CUTREE_OVERFLOWS {
-      params.push("cutree=0".into());
+    if !settings.is_low_delay() {
+      if cutree_fails(settings) {
+        // It implies this qcomp, which gives the first pictures the bits that later ones build on.
+        params.push("cutree=0:qcomp=1".into());
+      }
+      if settings.content == ContentHint::Screen && settings.holds_rate() {
+        // B-frames need the bits of a new page before it is sharp.
+        options.set("bf", 0);
+      }
     }
   }
   options.set("x265-params", params.join(":"));
@@ -823,6 +835,39 @@ mod tests {
     assert!(params(320, 32).contains("level-idc=50:"));
     assert!(params(48, 64).contains("cutree=0"));
     assert!(!params(50, 64).contains("cutree=0"));
+  }
+
+  #[test]
+  fn x265_does_without_cutree_above_720p() {
+    let mut settings = test_settings(VideoCodec::Hevc);
+    for (realtime, width, height, without) in [
+      (false, 1280, 720, false),
+      (false, 1296, 720, true),
+      (false, 1080, 1920, true),
+      // The low delay turns it off anyway
+      (true, 1920, 1080, false),
+    ] {
+      settings.realtime = realtime;
+      (settings.width, settings.height) = (width, height);
+      let given = Given::new(encoder(EncoderBackend::X265, STOCK), &settings);
+      let params = given.get("x265-params").unwrap();
+      assert_eq!(params.contains("cutree=0:qcomp=1"), without, "{params}");
+    }
+  }
+
+  #[test]
+  fn x265_shows_a_screen_without_b_frames_at_a_constant_rate() {
+    let mut settings = test_settings(VideoCodec::Hevc);
+    settings.realtime = false;
+    settings.content = ContentHint::Screen;
+    for (rate_control, b_frames) in [
+      (RateControl::Constant(1_000_000), Some("0")),
+      (RateControl::Variable(1_000_000), None),
+    ] {
+      settings.rate_control = rate_control;
+      let given = Given::new(encoder(EncoderBackend::X265, STOCK), &settings);
+      assert_eq!(given.get("bf"), b_frames);
+    }
   }
 
   #[test]
