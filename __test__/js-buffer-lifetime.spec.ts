@@ -13,7 +13,8 @@
  */
 
 import { execFileSync } from 'node:child_process'
-import { readFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -696,7 +697,8 @@ test('muxers take a description from isConfigSupported (an ArrayBuffer) or any o
   rejects.close()
 })
 
-test('loadBuffer keeps its argument check and its rejection for every demuxer', async (t) => {
+// A Matroska file with one H.264 track.
+async function smallMkv(): Promise<Uint8Array> {
   const mkvMuxer = new MkvMuxer()
   const { codec, description } = await avcConfig()
   mkvMuxer.addVideoTrack({ codec, width: 320, height: 240, description })
@@ -704,6 +706,11 @@ test('loadBuffer keeps its argument check and its rejection for every demuxer', 
   mkvMuxer.flush()
   const mkv = mkvMuxer.finalize()
   mkvMuxer.close()
+  return mkv
+}
+
+test('loadBuffer keeps its argument check and its rejection for every demuxer', async (t) => {
+  const mkv = await smallMkv()
   for (const [Demuxer, bytes] of [
     [Mp4Demuxer, own(H264_MP4)],
     [MkvDemuxer, mkv],
@@ -724,9 +731,17 @@ test('loadBuffer keeps its argument check and its rejection for every demuxer', 
 })
 
 test('load and loadBuffer take one load at a time, and a failed load lets a later one try again', async (t) => {
-  const path = join(__dirname, 'fixtures/wpt/h264.mp4')
+  const directory = mkdtempSync(join(tmpdir(), 'webcodecs-'))
+  t.teardown(() => rmSync(directory, { recursive: true }))
+  const mkvPath = join(directory, 'h264.mkv')
+  writeFileSync(mkvPath, await smallMkv())
   const rejected = { message: 'Demuxer already loaded. Call close() first.' }
-  for (const Demuxer of [Mp4Demuxer, MkvDemuxer, WebMDemuxer]) {
+  // Each demuxer opens only its own container.
+  for (const [Demuxer, path] of [
+    [Mp4Demuxer, join(__dirname, 'fixtures/wpt/h264.mp4')],
+    [MkvDemuxer, mkvPath],
+    [WebMDemuxer, mkvPath],
+  ] as const) {
     const demuxer = new Demuxer({ videoOutput: () => {}, error: () => {} })
     await t.throwsAsync(demuxer.load('/nonexistent/file.mp4'), { message: /^Failed to open file/ })
     await t.throwsAsync(demuxer.loadBuffer(new Uint8Array(16)), { message: /^Failed to open buffer/ })
@@ -735,7 +750,7 @@ test('load and loadBuffer take one load at a time, and a failed load lets a late
     const loading = demuxer.load(path)
     const second = [
       t.throwsAsync(demuxer.load(path), rejected),
-      t.throwsAsync(demuxer.loadBuffer(own(H264_MP4)), rejected),
+      t.throwsAsync(demuxer.loadBuffer(readFileSync(path)), rejected),
     ]
     await loading
     await Promise.all(second)
