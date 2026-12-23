@@ -687,14 +687,24 @@ impl DemuxerInner {
     let (done, read) = oneshot::channel::<()>();
     let last_read = self.last_read.lock().replace(read);
     let inner = self.clone();
-    async move {
+    let (send, chunk) = oneshot::channel();
+    // Start before napi-rs makes the promise: JS can run there, and its seek() waits for this read.
+    spawn(async move {
       if let Some(last_read) = last_read {
         // Nothing is ever sent: it is over when the other end is dropped
         let _ = last_read.await;
       }
       let chunk = inner.run_until_closed(|inner| inner.read_chunk()).await;
       drop(done);
-      chunk.unwrap_or_else(|| Err(closed_error()))
+      let _ = send.send(chunk);
+    });
+    // No chunk after close(), nor when the runtime ends with the env
+    async move {
+      chunk
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| Err(closed_error()))
     }
   }
 
