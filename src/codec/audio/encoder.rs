@@ -328,9 +328,9 @@ struct OpenEncoder {
 
 impl OpenEncoder {
   /// Samples the encoder puts before the audio
-  fn delay(&self) -> i64 {
+  fn delay(&self) -> usize {
     // SAFETY: the context is valid and open
-    unsafe { ffctx_get_initial_padding(self.context.as_ptr()) as i64 }
+    unsafe { ffctx_get_initial_padding(self.context.as_ptr()) }.max(0) as usize
   }
 }
 
@@ -366,8 +366,8 @@ pub struct AudioEncoderSession {
   base_timestamp: Option<i64>,
   /// Samples given to the encoder since it was opened
   encoded_samples: i64,
-  /// `encoded_samples` when the frame of `base_timestamp` came
-  base_samples: i64,
+  /// Samples in the packets since the frame of `base_timestamp` came
+  position: i64,
 }
 
 impl AudioEncoderSession {
@@ -389,7 +389,7 @@ impl AudioEncoderSession {
       converter: None,
       base_timestamp: None,
       encoded_samples: 0,
-      base_samples: 0,
+      position: 0,
     })
   }
 
@@ -410,7 +410,7 @@ impl AudioEncoderSession {
     }
     if self.base_timestamp.is_none() {
       self.base_timestamp = Some(timestamp);
-      self.base_samples = self.encoded_samples;
+      self.position = 0;
     }
 
     let source = AudioSpec::of_frame(frame);
@@ -419,7 +419,7 @@ impl AudioEncoderSession {
       .as_ref()
       .is_some_and(|converter| converter.source() != source)
     {
-      self.drain_converter()?;
+      self.drain_converter(output)?;
     }
     if source == self.settings.encoder_input() {
       return self.encode_converted(frame, output);
@@ -441,35 +441,34 @@ impl AudioEncoderSession {
     if self.base_timestamp.is_none() {
       return Ok(());
     }
-    self.drain_converter()?;
-    if matches!(self.settings.codec, AudioEncoderCodec::Opus(_)) {
-      self.push_out_opus()?;
-      self.encode_full_frames(output)?;
-    } else {
-      self.end_stream(output)?;
+    self.drain_converter(output)?;
+    match self.settings.codec {
+      AudioEncoderCodec::Opus(_) | AudioEncoderCodec::Ac3 => self.push_out(output)?,
+      _ => self.end_stream(output)?,
     }
     self.base_timestamp = None;
     Ok(())
   }
 
-  /// The converter holds samples back; add them to the buffer and drop it
-  fn drain_converter(&mut self) -> CodecResult<()> {
-    if let Some(converter) = self.converter.take() {
-      self.buffer.push(&converter.drain()?)?;
+  /// The converter holds samples back; encode them and drop it
+  fn drain_converter(&mut self, output: &mut Vec<EncodedAudio>) -> CodecResult<()> {
+    match self.converter.take() {
+      Some(converter) => self.encode_converted(&converter.drain()?, output),
+      None => Ok(()),
     }
-    Ok(())
   }
 
-  /// libopus has no end of stream. Silence as long as its delay pushes the last
-  /// samples out, and more of it fills the last chunk.
-  fn push_out_opus(&mut self) -> CodecResult<()> {
+  /// libopus and the AC-3 encoder never give out the samples they hold back at the
+  /// end. Silence as long as their delay pushes these out, and more of it fills the
+  /// last chunk.
+  fn push_out(&mut self, output: &mut Vec<EncodedAudio>) -> CodecResult<()> {
     let encoder = self.encoder()?;
-    let (frame_size, delay) = (encoder.frame_size, encoder.delay().max(0) as usize);
+    let (frame_size, delay) = (encoder.frame_size, encoder.delay());
     let chunk_size = frame_size * self.packager.packets_per_chunk();
     let pending = self.packager.pending_packets() * frame_size + self.buffer.len() + delay;
     let missing = pending.next_multiple_of(chunk_size) - pending;
     self.buffer.push_silence(delay + missing);
-    Ok(())
+    self.encode_full_frames(output)
   }
 
   /// Encode the rest of the buffer and close the encoder: the others only give
@@ -482,7 +481,7 @@ impl AudioEncoderSession {
     }
     if let Some(mut encoder) = self.encoder.take() {
       let packets = encoder.context.flush_encoder()?;
-      self.emit(packets, encoder.delay(), encoder.frame_size, output)?;
+      self.emit(packets, encoder.frame_size, output)?;
     }
     self.encoded_samples = 0;
     Ok(())
@@ -521,8 +520,8 @@ impl AudioEncoderSession {
     self.encoded_samples += frame.nb_samples() as i64;
     let encoder = self.encoder()?;
     let packets = encoder.context.encode(Some(&frame))?;
-    let (delay, frame_size) = (encoder.delay(), encoder.frame_size);
-    self.emit(packets, delay, frame_size, output)
+    let frame_size = encoder.frame_size;
+    self.emit(packets, frame_size, output)
   }
 
   fn encoder(&mut self) -> CodecResult<&mut OpenEncoder> {
@@ -532,13 +531,12 @@ impl AudioEncoderSession {
     }
   }
 
-  /// Turn packets into chunks. `delay` is added back to their timestamps: the
-  /// first chunk has the timestamp of the first frame although it starts with
-  /// the samples the encoder put before it.
+  /// Turn packets into chunks. They follow each other from the timestamp of the
+  /// first frame, although the first one starts with the samples the encoder put
+  /// before it.
   fn emit(
     &mut self,
     packets: Vec<Packet>,
-    delay: i64,
     frame_size: usize,
     output: &mut Vec<EncodedAudio>,
   ) -> CodecResult<()> {
@@ -561,10 +559,13 @@ impl AudioEncoderSession {
         continue;
       }
       let samples = match packet.duration() {
-        duration if duration > 0 => duration,
+        // LAME can end with more frames than FFmpeg, which counts the samples it
+        // was given, has a duration for. All of them are full.
+        duration if duration > 0 && self.settings.codec != AudioEncoderCodec::Mp3 => duration,
         _ => frame_size as i64,
       };
-      let start = packet.pts() + delay - self.base_samples;
+      let start = self.position;
+      self.position += samples;
       self.packager.add(packet, start, samples, &mut add)?;
     }
     Ok(())
