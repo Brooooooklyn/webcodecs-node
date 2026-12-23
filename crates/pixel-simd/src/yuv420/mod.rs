@@ -99,13 +99,15 @@ impl RgbToYuv {
     assert!(rgb.len() / 4 >= y.len(), "luma: short source");
     // SAFETY (every SIMD arm here and below): an `Isa` is only made for a level this CPU runs.
     let done = match isa.level() {
+      Level::Scalar => 0,
       #[cfg(target_arch = "x86_64")]
       Level::Sse2 | Level::Ssse3 => unsafe { x86::luma_sse2(&self.y, rgb, y) },
       #[cfg(target_arch = "x86_64")]
       Level::Avx2 => unsafe { x86::luma_avx2(&self.y, rgb, y) },
       #[cfg(target_arch = "aarch64")]
       Level::Neon => unsafe { neon::luma(&self.y, rgb, y) },
-      _ => 0,
+      #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+      Level::Simd128 => 0,
     };
     let pixels = rgb.as_chunks::<4>().0;
     for (px, y) in pixels[done..].iter().zip(&mut y[done..]) {
@@ -127,19 +129,19 @@ impl RgbToYuv {
       ChromaRow::Interleaved(uv) => uv.len() / 2,
     };
     assert!(room >= samples, "chroma: short destination");
-    let rows = rows.map(|row| &row.as_chunks::<4>().0[..width]);
-    // Whole pairs of pixels
-    let bytes = rows.map(|row| row[..width / 2 * 2].as_flattened());
+    let rows = rows.map(|row| &row[..4 * width]);
     let done = match isa.level() {
+      Level::Scalar => 0,
       #[cfg(target_arch = "x86_64")]
-      Level::Sse2 | Level::Ssse3 => unsafe { x86::chroma_sse2(self, bytes, &mut out) },
+      Level::Sse2 | Level::Ssse3 => unsafe { x86::chroma_sse2(self, rows, &mut out) },
       #[cfg(target_arch = "x86_64")]
-      Level::Avx2 => unsafe { x86::chroma_avx2(self, bytes, &mut out) },
+      Level::Avx2 => unsafe { x86::chroma_avx2(self, rows, &mut out) },
       #[cfg(target_arch = "aarch64")]
-      Level::Neon => unsafe { neon::chroma(self, bytes, &mut out) },
-      _ => 0,
+      Level::Neon => unsafe { neon::chroma(self, rows, &mut out) },
+      #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+      Level::Simd128 => 0,
     };
-    let [top, bottom] = rows;
+    let [top, bottom] = rows.map(|row| row.as_chunks::<4>().0);
     for i in done..samples {
       let (left, right) = (2 * i, (2 * i + 1).min(width - 1));
       let square = [top[left], top[right], bottom[left], bottom[right]];
