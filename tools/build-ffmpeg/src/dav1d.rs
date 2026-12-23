@@ -9,6 +9,24 @@ use crate::BuildContext;
 const DAV1D_REPO: &str = "https://code.videolan.org/videolan/dav1d.git";
 const DAV1D_BRANCH: &str = "1.5.1";
 
+/// Older versions do not recognize the linker of `zig cc`.
+const MESON_FOR_ZIG: (u32, u32) = (1, 6);
+
+/// `version` is what `meson --version` prints.
+pub fn check_meson_version(version: &str) -> io::Result<()> {
+  let version = version.trim();
+  let mut numbers = version.split('.').map_while(|part| part.parse().ok());
+  let found = (numbers.next().unwrap_or(0), numbers.next().unwrap_or(0));
+  if found >= MESON_FOR_ZIG {
+    return Ok(());
+  }
+  let (major, minor) = MESON_FOR_ZIG;
+  Err(io::Error::other(format!(
+    "Meson {version} cannot build with Zig, which needs Meson {major}.{minor} or later. \
+     Install it with `pipx install meson`, or build with --use-system-cc"
+  )))
+}
+
 impl BuildContext {
   pub fn build_dav1d(&self) -> io::Result<()> {
     self.info("Building dav1d...");
@@ -144,6 +162,17 @@ mod tests {
   #[test]
   fn native_build_has_no_target() {
     assert!(!context(None).meson_machine_file().contains("host_machine"));
+  }
+
+  #[test]
+  fn a_meson_that_does_not_know_zig_is_refused() {
+    for version in ["1.6.0\n", "1.10.1\n", "1.7.0rc1\n", "2.0.0\n"] {
+      assert!(check_meson_version(version).is_ok(), "{version}");
+    }
+    for version in ["1.3.2\n", "1.5.2\n", "0.64.1\n", ""] {
+      let error = check_meson_version(version).unwrap_err().to_string();
+      assert!(error.contains("1.6"), "{error}");
+    }
   }
 
   #[test]

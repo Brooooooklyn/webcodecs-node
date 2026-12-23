@@ -7,7 +7,8 @@ cargo run --release -p build-ffmpeg -- --target x86_64-unknown-linux-gnu --outpu
 ```
 
 The addon uses the result if `FFMPEG_DIR` points to it. The tool needs git, make, CMake, autotools, NASM, Meson, Ninja and
-pkg-config, and Zig unless `--use-system-cc` is given. `--help` lists all options.
+pkg-config, and Zig unless `--use-system-cc` is given. With Zig, Meson has to be 1.6 or later, which Ubuntu 24.04 does not
+have: `pipx install meson`. `--help` lists all options.
 
 The workflow [`ffmpeg-build.yml`](../../.github/workflows/ffmpeg-build.yml) runs the tool for Linux and macOS. For Windows
 it builds FFmpeg with MSVC and takes the codecs from vcpkg.

@@ -1733,7 +1733,7 @@ static av_always_inline int rc_front_row(const AVFrame *f, const AVPixFmtDescrip
   }
   int hs = d->log2_chroma_w, vs = d->log2_chroma_h, depth = d->comp[0].depth;
   int cstep = d->comp[1].step / (depth > 8 ? 2 : 1), cy = y >> vs, cx = x >> hs;
-  const uint8_t *p[4];
+  const uint8_t *p[4] = {0};
   for (int c = 0; c < 4 && c < d->nb_components; c++) {
     int py = c == 1 || c == 2 ? cy : y, px = c == 1 || c == 2 ? cx * d->comp[c].step : x * d->comp[c].step;
     p[c] = f->data[d->comp[c].plane] + (ptrdiff_t)py * f->linesize[d->comp[c].plane] + px + d->comp[c].offset;
