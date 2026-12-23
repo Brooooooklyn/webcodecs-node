@@ -20,33 +20,22 @@ pub const AVERROR_INVALIDDATA: c_int = fferrtag(b'I', b'N', b'D', b'A');
 /// Option not found
 pub const AVERROR_OPTION_NOT_FOUND: c_int = fferrtag(0xF8, b'O', b'P', b'T');
 
-// POSIX error codes (negated) - platform specific
-// Note: FFmpeg negates errno values, so we need platform-specific values
+// Negated errno values, some of which differ between the platforms
 
 /// Resource temporarily unavailable (try again)
-/// Linux: EAGAIN = 11, macOS: EAGAIN = 35
 #[cfg(target_os = "macos")]
 pub const AVERROR_EAGAIN: c_int = -35;
 
-#[cfg(target_os = "linux")]
-pub const AVERROR_EAGAIN: c_int = -11;
-
-#[cfg(target_os = "windows")]
-pub const AVERROR_EAGAIN: c_int = -11; // WSAEWOULDBLOCK maps to 11
-
-#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+#[cfg(not(target_os = "macos"))]
 pub const AVERROR_EAGAIN: c_int = -11;
 
 /// Out of memory
-/// Same across platforms (12)
 pub const AVERROR_ENOMEM: c_int = -12;
 
 /// Invalid argument
-/// Same across platforms (22)
 pub const AVERROR_EINVAL: c_int = -22;
 
 /// Function not implemented
-/// Linux: ENOSYS = 38, macOS: 78, Windows: 40
 #[cfg(target_os = "macos")]
 pub const AVERROR_ENOSYS: c_int = -78;
 
@@ -70,7 +59,7 @@ const fn fferrtag(a: u8, b: u8, c: u8, d: u8) -> c_int {
 // ============================================================================
 
 /// FFmpeg error with code and message
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct FFmpegError {
   /// Error code (negative)
   pub code: c_int,
@@ -87,15 +76,6 @@ impl FFmpegError {
       let message = CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned();
       Self { code, message }
     }
-  }
-}
-
-impl fmt::Debug for FFmpegError {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.debug_struct("FFmpegError")
-      .field("code", &self.code)
-      .field("message", &self.message)
-      .finish()
   }
 }
 
@@ -143,10 +123,6 @@ pub fn check_error_except_eagain(ret: c_int) -> FFmpegResult<Option<c_int>> {
     Err(FFmpegError::from_code(ret))
   }
 }
-
-// ============================================================================
-// Error Message Helper
-// ============================================================================
 
 #[cfg(test)]
 mod tests {

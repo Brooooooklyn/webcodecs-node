@@ -361,7 +361,7 @@ pub mod avio_flag {
   pub const WRITE: c_int = 2;
 }
 
-/// Media types (for av_find_best_stream)
+/// Media types
 pub mod media_type {
   use std::os::raw::c_int;
 

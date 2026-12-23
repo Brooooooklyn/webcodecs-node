@@ -88,9 +88,6 @@ unsafe extern "C" {
   // AVCodecContext Getters
   // ========================================================================
 
-  pub fn ffctx_get_width(ctx: *const AVCodecContext) -> c_int;
-  pub fn ffctx_get_height(ctx: *const AVCodecContext) -> c_int;
-  pub fn ffctx_get_pix_fmt(ctx: *const AVCodecContext) -> c_int;
   pub fn ffctx_get_extradata(ctx: *const AVCodecContext) -> *const u8;
   pub fn ffctx_get_extradata_size(ctx: *const AVCodecContext) -> c_int;
   pub fn ffctx_set_extradata(ctx: *mut AVCodecContext, data: *const u8, size: c_int) -> c_int;
@@ -140,7 +137,6 @@ unsafe extern "C" {
   pub fn ffframe_get_format(frame: *const AVFrame) -> c_int;
   pub fn ffframe_get_pts(frame: *const AVFrame) -> i64;
   pub fn ffframe_get_duration(frame: *const AVFrame) -> i64;
-  pub fn ffframe_get_key_frame(frame: *const AVFrame) -> c_int;
   #[cfg(test)]
   pub fn ffframe_get_pict_type(frame: *const AVFrame) -> c_int;
   pub fn ffframe_get_color_primaries(frame: *const AVFrame) -> c_int;

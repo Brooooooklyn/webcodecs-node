@@ -850,22 +850,3 @@ impl AudioData {
     }
   }
 }
-
-impl std::fmt::Debug for AudioData {
-  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    if let Ok(inner) = self.inner.lock()
-      && let Some(ref i) = *inner
-    {
-      let frame_guard = i.frame.read();
-      return f
-        .debug_struct("AudioData")
-        .field("format", &i.format)
-        .field("sample_rate", &frame_guard.sample_rate())
-        .field("number_of_frames", &frame_guard.nb_samples())
-        .field("number_of_channels", &frame_guard.channels())
-        .field("timestamp", &i.timestamp_us)
-        .finish();
-    }
-    f.debug_struct("AudioData").field("closed", &true).finish()
-  }
-}

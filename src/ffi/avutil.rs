@@ -240,10 +240,6 @@ pub mod log_level {
   pub const VERBOSE: c_int = 40;
 }
 
-// ============================================================================
-// Rounding Modes
-// ============================================================================
-
 /// The value of the pixel format that FFmpeg calls `name`, also of one that `AVPixelFormat` does not
 /// list
 #[cfg(test)]

@@ -85,7 +85,6 @@ impl AudioDecoderSettings {
 }
 
 /// Decoded samples and the time of the first one, in microseconds
-#[derive(Debug)]
 pub struct DecodedAudio {
   pub frame: Frame,
   pub timestamp: i64,

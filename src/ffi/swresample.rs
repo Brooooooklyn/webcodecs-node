@@ -20,7 +20,7 @@ unsafe extern "C" {
   /// 0 on success, negative AVERROR code on failure
   pub fn swr_init(s: *mut SwrContext) -> c_int;
 
-  /// Allocate and set options in one call (FFmpeg 5.1+)
+  /// Allocate and set options in one call
   ///
   /// # Arguments
   /// * `ps` - Pointer to SwrContext pointer (will be allocated if NULL)

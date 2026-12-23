@@ -157,22 +157,6 @@ pub(crate) struct EncodedVideoChunkInner {
   pub(crate) original_pts: Option<i64>,
 }
 
-// SAFETY: EncodedVideoChunkInner can be safely sent and shared between threads.
-//
-// The `data` field is Either<Vec<u8>, Packet>:
-// - Vec<u8>: Owned bytes, trivially Send + Sync
-// - Packet: Wraps AVPacket with exclusive ownership. The underlying data buffer
-//   uses FFmpeg's AVBufferRef with atomic reference counting (see Packet's Send impl).
-//
-// When Packet is accessed concurrently via shallow_clone():
-// - Each clone gets its own AVPacket struct pointing to shared buffer
-// - Buffer refcount is atomically managed by FFmpeg
-// - Only as_slice() reads are performed (no mutation of buffer contents)
-//
-// The other fields (chunk_type, timestamp_us, duration_us) are plain data types.
-unsafe impl Send for EncodedVideoChunkInner {}
-unsafe impl Sync for EncodedVideoChunkInner {}
-
 /// EncodedVideoChunk - represents encoded video data
 ///
 /// This is a WebCodecs-compliant EncodedVideoChunk implementation.

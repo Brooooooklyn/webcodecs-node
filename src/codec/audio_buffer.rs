@@ -141,17 +141,6 @@ impl AudioSampleBuffer {
   }
 }
 
-impl std::fmt::Debug for AudioSampleBuffer {
-  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    f.debug_struct("AudioSampleBuffer")
-      .field("channels", &self.channels)
-      .field("sample_rate", &self.sample_rate)
-      .field("format", &self.format)
-      .field("samples", &self.len())
-      .finish()
-  }
-}
-
 #[cfg(test)]
 mod tests {
   use super::*;

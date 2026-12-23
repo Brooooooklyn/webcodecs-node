@@ -85,22 +85,6 @@ pub(crate) struct EncodedAudioChunkInner {
   delay_us: Option<i64>,
 }
 
-// SAFETY: EncodedAudioChunkInner can be safely sent and shared between threads.
-//
-// The `data` field is Either<Vec<u8>, Packet>:
-// - Vec<u8>: Owned bytes, trivially Send + Sync
-// - Packet: Wraps AVPacket with exclusive ownership. The underlying data buffer
-//   uses FFmpeg's AVBufferRef with atomic reference counting (see Packet's Send impl).
-//
-// When Packet is accessed concurrently via shallow_clone():
-// - Each clone gets its own AVPacket struct pointing to shared buffer
-// - Buffer refcount is atomically managed by FFmpeg
-// - Only as_slice() reads are performed (no mutation of buffer contents)
-//
-// The other fields (chunk_type, timestamp_us, duration_us) are plain data types.
-unsafe impl Send for EncodedAudioChunkInner {}
-unsafe impl Sync for EncodedAudioChunkInner {}
-
 /// EncodedAudioChunk - represents encoded audio data
 ///
 /// This is a WebCodecs-compliant EncodedAudioChunk implementation.
@@ -108,12 +92,6 @@ unsafe impl Sync for EncodedAudioChunkInner {}
 pub struct EncodedAudioChunk {
   pub(crate) inner: Arc<RwLock<Option<EncodedAudioChunkInner>>>,
 }
-
-// SAFETY: EncodedAudioChunk wraps EncodedAudioChunkInner in Arc<RwLock<>>.
-// Arc provides atomic reference counting, RwLock provides interior mutability
-// with proper synchronization. The inner type is Send + Sync (see above).
-unsafe impl Send for EncodedAudioChunk {}
-unsafe impl Sync for EncodedAudioChunk {}
 
 #[napi]
 impl EncodedAudioChunk {
@@ -612,23 +590,4 @@ pub struct AudioDecoderSupport {
   pub supported: bool,
   /// The configuration that was tested
   pub config: AudioDecoderConfig,
-}
-
-impl std::fmt::Debug for EncodedAudioChunk {
-  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    if let Ok(guard) = self.inner.read()
-      && let Some(ref inner) = *guard
-    {
-      return f
-        .debug_struct("EncodedAudioChunk")
-        .field("type", &inner.chunk_type)
-        .field("timestamp", &inner.timestamp_us)
-        .field("duration", &inner.duration_us)
-        .field("byte_length", &inner.data.len())
-        .finish();
-    }
-    f.debug_struct("EncodedAudioChunk")
-      .field("closed", &true)
-      .finish()
-  }
 }

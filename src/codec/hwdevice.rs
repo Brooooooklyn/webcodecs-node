@@ -3,12 +3,9 @@
 //! Provides hardware acceleration device management for VideoToolbox, CUDA, VAAPI, etc.
 
 use crate::ffi::{
-  self, AVBufferRef, AVHWDeviceType,
-  avutil::av_buffer_unref,
-  hwaccel::{av_hwdevice_ctx_create, av_hwdevice_get_type_name},
+  self, AVBufferRef, AVHWDeviceType, avutil::av_buffer_unref, hwaccel::av_hwdevice_ctx_create,
   log::QuietLog,
 };
-use std::ffi::CStr;
 use std::ptr::NonNull;
 use std::sync::{Mutex, PoisonError};
 
@@ -17,7 +14,6 @@ use super::{CodecError, CodecResult};
 /// Safe wrapper around FFmpeg hardware device context
 pub struct HwDeviceContext {
   ptr: NonNull<AVBufferRef>,
-  device_type: AVHWDeviceType,
 }
 
 impl HwDeviceContext {
@@ -38,7 +34,7 @@ impl HwDeviceContext {
     ffi::check_error(ret)?;
 
     NonNull::new(device_ctx)
-      .map(|ptr| Self { ptr, device_type })
+      .map(|ptr| Self { ptr })
       .ok_or(CodecError::HardwareError(
         "Failed to create hardware device context".into(),
       ))
@@ -48,18 +44,6 @@ impl HwDeviceContext {
   #[inline]
   pub fn as_ptr(&self) -> *mut AVBufferRef {
     self.ptr.as_ptr()
-  }
-
-  /// Get device type name
-  pub fn device_name(&self) -> &'static str {
-    let name_ptr = unsafe { av_hwdevice_get_type_name(self.device_type.as_raw()) };
-    if name_ptr.is_null() {
-      "unknown"
-    } else {
-      unsafe { CStr::from_ptr(name_ptr) }
-        .to_str()
-        .unwrap_or("unknown")
-    }
   }
 
   /// Whether a device of this type opens now. One that did not open before counts as missing until
@@ -125,19 +109,6 @@ impl Drop for HwDeviceContext {
   }
 }
 
-// Hardware device contexts can be shared across threads
-unsafe impl Send for HwDeviceContext {}
-unsafe impl Sync for HwDeviceContext {}
-
-impl std::fmt::Debug for HwDeviceContext {
-  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    f.debug_struct("HwDeviceContext")
-      .field("type", &self.device_type)
-      .field("name", &self.device_name())
-      .finish()
-  }
-}
-
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -171,11 +142,7 @@ mod tests {
   #[test]
   #[cfg(target_os = "macos")]
   fn test_videotoolbox() {
-    let result = HwDeviceContext::new(AVHWDeviceType::Videotoolbox);
-    // VideoToolbox should be available on macOS
-    assert!(result.is_ok(), "VideoToolbox should be available on macOS");
-    if let Ok(ctx) = result {
-      assert_eq!(ctx.device_name(), "videotoolbox");
-    }
+    // Every Mac has it.
+    HwDeviceContext::new(AVHWDeviceType::Videotoolbox).unwrap();
   }
 }

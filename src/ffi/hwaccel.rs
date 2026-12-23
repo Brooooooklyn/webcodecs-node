@@ -39,9 +39,6 @@ unsafe extern "C" {
   #[cfg(test)]
   pub fn av_hwdevice_iterate_types(prev: c_int) -> c_int;
 
-  /// Get the string name of a hardware device type
-  pub fn av_hwdevice_get_type_name(type_: c_int) -> *const c_char;
-
   // ========================================================================
   // Hardware Frames Context
   // ========================================================================

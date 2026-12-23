@@ -126,10 +126,6 @@ fn complete_download(sw_frame: &mut Frame, hw_frame: &Frame) -> CodecResult<()> 
   sw_frame.apply_crop()
 }
 
-// Hardware frames contexts can be shared across threads
-unsafe impl Send for HwFrameContext {}
-unsafe impl Sync for HwFrameContext {}
-
 #[cfg(test)]
 mod tests {
   use super::*;

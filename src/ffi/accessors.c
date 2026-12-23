@@ -113,18 +113,6 @@ void ffctx_set_hw_frames_ctx(AVCodecContext* ctx, AVBufferRef* hw_frames_ctx) {
  * AVCodecContext Getters
  * ============================================================================ */
 
-int ffctx_get_width(const AVCodecContext* ctx) {
-    return ctx->width;
-}
-
-int ffctx_get_height(const AVCodecContext* ctx) {
-    return ctx->height;
-}
-
-int ffctx_get_pix_fmt(const AVCodecContext* ctx) {
-    return ctx->pix_fmt;
-}
-
 const uint8_t* ffctx_get_extradata(const AVCodecContext* ctx) {
     return ctx->extradata;
 }
@@ -231,10 +219,6 @@ int64_t ffframe_get_pts(const AVFrame* frame) {
 
 int64_t ffframe_get_duration(const AVFrame* frame) {
     return frame->duration;
-}
-
-int ffframe_get_key_frame(const AVFrame* frame) {
-    return (frame->flags & AV_FRAME_FLAG_KEY) != 0;
 }
 
 int ffframe_get_pict_type(const AVFrame* frame) {

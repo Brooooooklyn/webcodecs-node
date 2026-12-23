@@ -571,7 +571,7 @@ impl AudioEncoderSession {
       self.encode_frame(frame, output)?;
     }
     if let Some(mut encoder) = self.encoder.take() {
-      let packets = encoder.context.flush_encoder()?;
+      let packets = encoder.context.encode(None)?;
       self.emit(packets, encoder.delay(), encoder.frame_size, output)?;
     }
     self.encoded_samples = 0;

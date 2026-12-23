@@ -215,18 +215,6 @@ impl Drop for Resampler {
   }
 }
 
-// SAFETY: the context has a single owner and no thread affinity
-unsafe impl Send for Resampler {}
-
-impl std::fmt::Debug for Resampler {
-  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    f.debug_struct("Resampler")
-      .field("source", &self.source)
-      .field("target", &self.target)
-      .finish()
-  }
-}
-
 #[cfg(test)]
 mod tests {
   use super::*;

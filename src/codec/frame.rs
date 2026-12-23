@@ -9,13 +9,13 @@ use crate::ffi::{
     ff_get_audio_buffer_size, ffframe_add_full_roi, ffframe_attach_alpha, ffframe_data,
     ffframe_extended_data_plane, ffframe_get_channels, ffframe_get_color_primaries,
     ffframe_get_color_range, ffframe_get_color_trc, ffframe_get_colorspace, ffframe_get_duration,
-    ffframe_get_format, ffframe_get_height, ffframe_get_key_frame, ffframe_get_nb_samples,
-    ffframe_get_opaque, ffframe_get_pts, ffframe_get_sample_rate, ffframe_get_width,
-    ffframe_linesize, ffframe_set_channel_layout, ffframe_set_channels,
-    ffframe_set_color_primaries, ffframe_set_color_range, ffframe_set_color_trc,
-    ffframe_set_colorspace, ffframe_set_crop, ffframe_set_duration, ffframe_set_format,
-    ffframe_set_height, ffframe_set_nb_samples, ffframe_set_pict_type, ffframe_set_pts,
-    ffframe_set_quality, ffframe_set_sample_rate, ffframe_set_width, ffpixfmt_describe,
+    ffframe_get_format, ffframe_get_height, ffframe_get_nb_samples, ffframe_get_opaque,
+    ffframe_get_pts, ffframe_get_sample_rate, ffframe_get_width, ffframe_linesize,
+    ffframe_set_channel_layout, ffframe_set_channels, ffframe_set_color_primaries,
+    ffframe_set_color_range, ffframe_set_color_trc, ffframe_set_colorspace, ffframe_set_crop,
+    ffframe_set_duration, ffframe_set_format, ffframe_set_height, ffframe_set_nb_samples,
+    ffframe_set_pict_type, ffframe_set_pts, ffframe_set_quality, ffframe_set_sample_rate,
+    ffframe_set_width, ffpixfmt_describe,
   },
   avutil::{
     av_frame_alloc, av_frame_apply_cropping, av_frame_copy, av_frame_copy_props, av_frame_free,
@@ -122,9 +122,7 @@ impl Frame {
 
   /// Get pixel format
   pub fn format(&self) -> AVPixelFormat {
-    let fmt = unsafe { ffframe_get_format(self.as_ptr()) };
-    // Use centralized conversion that includes hardware formats
-    AVPixelFormat::from_raw(fmt)
+    AVPixelFormat::from_raw(self.format_raw())
   }
 
   /// Get the raw FFmpeg pixel format value, including formats `AVPixelFormat` does not list
@@ -187,12 +185,6 @@ impl Frame {
   // Frame Type
   // ========================================================================
 
-  /// Check if this is a key frame
-  #[inline]
-  pub fn is_key_frame(&self) -> bool {
-    unsafe { ffframe_get_key_frame(self.as_ptr()) != 0 }
-  }
-
   /// Ask an encoder to code this as a key frame, or let it choose.
   pub fn force_key_frame(&mut self, force: bool) {
     // AV_PICTURE_TYPE_I or AV_PICTURE_TYPE_NONE
@@ -227,7 +219,7 @@ impl Frame {
 
   /// Set color primaries
   pub fn set_color_primaries(&mut self, primaries: AVColorPrimaries) {
-    unsafe { ffframe_set_color_primaries(self.as_mut_ptr(), primaries as i32) }
+    unsafe { ffframe_set_color_primaries(self.as_mut_ptr(), primaries.as_raw()) }
   }
 
   /// Get color transfer characteristic
@@ -237,7 +229,7 @@ impl Frame {
 
   /// Set color transfer characteristic
   pub fn set_color_trc(&mut self, trc: AVColorTransferCharacteristic) {
-    unsafe { ffframe_set_color_trc(self.as_mut_ptr(), trc as i32) }
+    unsafe { ffframe_set_color_trc(self.as_mut_ptr(), trc.as_raw()) }
   }
 
   /// Get color space (matrix coefficients)
@@ -247,22 +239,17 @@ impl Frame {
 
   /// Set color space
   pub fn set_colorspace(&mut self, colorspace: AVColorSpace) {
-    unsafe { ffframe_set_colorspace(self.as_mut_ptr(), colorspace as i32) }
+    unsafe { ffframe_set_colorspace(self.as_mut_ptr(), colorspace.as_raw()) }
   }
 
   /// Get color range
   pub fn color_range(&self) -> AVColorRange {
-    let r = unsafe { ffframe_get_color_range(self.as_ptr()) };
-    match r {
-      1 => AVColorRange::Mpeg,
-      2 => AVColorRange::Jpeg,
-      _ => AVColorRange::Unspecified,
-    }
+    AVColorRange::from_raw(unsafe { ffframe_get_color_range(self.as_ptr()) })
   }
 
   /// Set color range
   pub fn set_color_range(&mut self, range: AVColorRange) {
-    unsafe { ffframe_set_color_range(self.as_mut_ptr(), range as i32) }
+    unsafe { ffframe_set_color_range(self.as_mut_ptr(), range.as_raw()) }
   }
 
   // ========================================================================
@@ -307,22 +294,7 @@ impl Frame {
 
   /// Get audio sample format
   pub fn sample_format(&self) -> AVSampleFormat {
-    let fmt = unsafe { ffframe_get_format(self.as_ptr()) };
-    match fmt {
-      0 => AVSampleFormat::U8,
-      1 => AVSampleFormat::S16,
-      2 => AVSampleFormat::S32,
-      3 => AVSampleFormat::Flt,
-      4 => AVSampleFormat::Dbl,
-      5 => AVSampleFormat::U8p,
-      6 => AVSampleFormat::S16p,
-      7 => AVSampleFormat::S32p,
-      8 => AVSampleFormat::Fltp,
-      9 => AVSampleFormat::Dblp,
-      10 => AVSampleFormat::S64,
-      11 => AVSampleFormat::S64p,
-      _ => AVSampleFormat::None,
-    }
+    AVSampleFormat::from_raw(self.format_raw())
   }
 
   /// Check if this is an audio frame (has samples but no dimensions)
@@ -671,18 +643,6 @@ unsafe impl Send for Frame {}
 // Multiple threads can read frame data concurrently (but not write)
 // Note: FFmpeg contexts are NOT Sync, but frame data is
 unsafe impl Sync for Frame {}
-
-impl std::fmt::Debug for Frame {
-  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    f.debug_struct("Frame")
-      .field("width", &self.width())
-      .field("height", &self.height())
-      .field("format", &self.format())
-      .field("pts", &self.pts())
-      .field("key_frame", &self.is_key_frame())
-      .finish()
-  }
-}
 
 #[cfg(test)]
 mod tests {

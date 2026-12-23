@@ -164,20 +164,13 @@ impl Packet {
   // Side Data
   // ========================================================================
 
-  /// Get Matroska BlockAdditional side data (used for VP9 alpha)
-  ///
-  /// Returns the alpha channel data if present, or None otherwise.
-  /// This is used for VP9 alpha encoded videos where the alpha channel
-  /// is stored separately in WebM BlockAdditions.
+  /// Matroska BlockAdditional side data: the alpha channel of a VP9 packet, which WebM stores apart
   pub fn get_matroska_blockadditional(&self) -> Option<&[u8]> {
     self.side_data(pkt_side_data_type::AV_PKT_DATA_MATROSKA_BLOCKADDITIONAL)
   }
 
-  /// Get NEW_EXTRADATA side data (mid-stream description change)
-  ///
-  /// Demuxed packets carry the new codec description here when the
-  /// bitstream parameter sets change between samples; muxers act on it to
-  /// update the track description.
+  /// The new codec description, when it changes in the middle of the stream. Demuxers put it here
+  /// and muxers write it.
   pub fn new_extradata(&self) -> Option<&[u8]> {
     self.side_data(pkt_side_data_type::AV_PKT_DATA_NEW_EXTRADATA)
   }
@@ -219,9 +212,7 @@ impl Packet {
     None
   }
 
-  /// Add Matroska BlockAdditional side data (used for VP9 alpha)
-  ///
-  /// This is used to attach alpha channel data to a packet for VP9 alpha.
+  /// See `get_matroska_blockadditional`
   pub fn add_matroska_blockadditional(&mut self, data: &[u8]) -> Result<(), CodecError> {
     self.set_side_data(
       pkt_side_data_type::AV_PKT_DATA_MATROSKA_BLOCKADDITIONAL,
@@ -255,25 +246,7 @@ impl Packet {
     unsafe { av_packet_unref(self.as_mut_ptr()) }
   }
 
-  /// Create a shallow clone that shares the data buffer via FFmpeg's AVBufferRef.
-  ///
-  /// This uses `av_packet_ref()` to create a new AVPacket struct that references
-  /// the same underlying data buffer with atomic reference counting.
-  ///
-  /// The new Packet can have its metadata freely modified (pts, dts, duration,
-  /// stream_index, flags) without affecting the original, while sharing the
-  /// actual encoded data (zero copy).
-  ///
-  /// # Thread Safety
-  /// FFmpeg's AVBufferRef uses atomic reference counting:
-  /// - Increment: `memory_order_relaxed` (safe for concurrent creation)
-  /// - Decrement: `memory_order_acq_rel` (ensures visibility before free)
-  ///
-  /// The buffer is freed only when all references are dropped.
-  ///
-  /// # Performance
-  /// This copies only ~100 bytes (AVPacket struct) vs potentially megabytes
-  /// for a deep copy of the packet data.
+  /// A packet with the same data, which is not copied. The other fields are its own.
   pub fn shallow_clone(&self) -> Result<Self, CodecError> {
     let new_packet = Self::new()?;
     let ret = unsafe { av_packet_ref(new_packet.ptr.as_ptr(), self.as_ptr()) };
@@ -346,21 +319,10 @@ impl Drop for Packet {
   }
 }
 
-// SAFETY: Packet can be safely sent between threads.
-//
-// Packet wraps *mut AVPacket with exclusive ownership (NonNull).
-// The underlying data buffer uses FFmpeg's AVBufferRef with atomic reference counting:
-// - Buffer refcount increment uses memory_order_relaxed
-// - Buffer refcount decrement uses memory_order_acq_rel
-// - Buffer is only freed when refcount reaches zero
-//
-// When a Packet is moved between threads:
-// 1. Ownership transfer is atomic (Rust's move semantics)
-// 2. If data is ref-counted (from encoder/demuxer), the buffer stays valid
-// 3. The AVPacket struct itself (~100 bytes) is copied, not the data
-//
-// This enables zero-copy packet sharing via shallow_clone() across threads.
+// SAFETY: a packet owns its AVPacket, which changes only through `&mut self`. Clones share the data,
+// whose references FFmpeg counts atomically.
 unsafe impl Send for Packet {}
+unsafe impl Sync for Packet {}
 
 impl std::fmt::Debug for Packet {
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

@@ -289,30 +289,6 @@ impl Drop for Scaler {
   }
 }
 
-// SwsContext is thread-safe for reading, but we don't share mutable access
-unsafe impl Send for Scaler {}
-
-impl std::fmt::Debug for Scaler {
-  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    f.debug_struct("Scaler")
-      .field(
-        "src",
-        &format!(
-          "{}x{} {:?}",
-          self.src_width, self.src_height, self.src_format
-        ),
-      )
-      .field(
-        "dst",
-        &format!(
-          "{}x{} {:?}",
-          self.dst_width, self.dst_height, self.dst_format
-        ),
-      )
-      .finish()
-  }
-}
-
 #[cfg(test)]
 mod tests {
   use super::*;
