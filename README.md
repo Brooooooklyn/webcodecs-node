@@ -2,38 +2,34 @@
 
 [![CI](https://github.com/Brooooooklyn/webcodecs-node/actions/workflows/CI.yml/badge.svg)](https://github.com/Brooooooklyn/webcodecs-node/actions/workflows/CI.yml)
 
-WebCodecs API implementation for Node.js using FFmpeg, built with [NAPI-RS](https://napi.rs).
+The [W3C WebCodecs API](https://w3c.github.io/webcodecs/) for Node.js, with FFmpeg as the backend, built with [NAPI-RS](https://napi.rs).
 
 ## Features
 
-- **W3C WebCodecs API compliant** - Full implementation of the WebCodecs specification with native `DOMException` errors
-- **Video encoding/decoding** - H.264, H.265 (with Alpha), VP8, VP9 (with Alpha), AV1
-- **Encoding Alpha channel** - VP9 and HEVC alpha encoding/decoding with transparency support (See [canvas-to-video.js](example/canvas-to-video.js) example and [video.html](example/video.html))
-- **Audio encoding/decoding** - AAC, Opus, MP3, FLAC, Vorbis, PCM variants
-- **Container muxing/demuxing** - MP4, WebM, MKV containers with seeking support
+- **WebCodecs as in the browser** - the classes, configs, errors and event order of the specification, checked against the Web Platform Tests and Chrome
+- **Video encoding and decoding** - H.264, H.265, VP8, VP9 and AV1, with 8, 10 and 12 bits, and alpha for H.265, VP8 and VP9
+- **Audio encoding and decoding** - AAC, Opus, MP3, FLAC, Vorbis, ALAC, AC-3 and PCM
+- **Containers** - read and write MP4, WebM and MKV, as files, from memory or as a live stream
 - **Image decoding** - JPEG, PNG, WebP, GIF, BMP, AVIF, JPEG XL
-- **Canvas integration** - Create VideoFrames from `@napi-rs/canvas` for graphics and text rendering
-- **Hardware acceleration** - Encoding and decoding with VideoToolbox (macOS), NVENC/NVDEC (NVIDIA), AMF (AMD), Media Foundation and Direct3D 11 (Windows), with automatic fallback to software. See [Hardware Acceleration](#hardware-acceleration)
-- **Cross-platform** - macOS, Windows, Linux (glibc/musl, x64/arm64/armv7)
-- **Structured logging** - FFmpeg logs redirected to Rust `tracing` crate for easy integration
+- **Canvas integration** - `VideoFrame`s from `@napi-rs/canvas`
+- **Hardware acceleration** - with automatic fallback to software, see [Hardware Acceleration](#hardware-acceleration)
+- **Nothing to install** - prebuilt for macOS, Windows and Linux (glibc and musl; x64, arm64 and armv7)
+
+Coming from version 1.5? See [Upgrading from 1.5](docs/upgrading-from-1.5.md).
 
 ## Installation
 
 ```bash
-bun add @napi-rs/webcodecs
+npm install @napi-rs/webcodecs
 # or
 pnpm add @napi-rs/webcodecs
 # or
 yarn add @napi-rs/webcodecs
+# or
+bun add @napi-rs/webcodecs
 ```
 
-### Optional: Canvas Integration
-
-For creating VideoFrames from canvas content, install `@napi-rs/canvas`:
-
-```bash
-npm install @napi-rs/canvas
-```
+To make `VideoFrame`s from a canvas, install `@napi-rs/canvas` as well.
 
 ## Quick Start
 
@@ -44,7 +40,7 @@ import { VideoEncoder, VideoFrame } from '@napi-rs/webcodecs'
 
 const encoder = new VideoEncoder({
   output: (chunk, metadata) => {
-    console.log(`Encoded ${chunk.type} chunk: ${chunk.byteLength} bytes`)
+    console.log(`${chunk.type} chunk at ${chunk.timestamp} us: ${chunk.byteLength} bytes`)
   },
   error: (e) => console.error(e),
 })
@@ -54,31 +50,26 @@ encoder.configure({
   width: 1920,
   height: 1080,
   bitrate: 5_000_000,
-  hardwareAcceleration: 'prefer-hardware', // Use GPU when available
-  latencyMode: 'realtime', // Optimize for low latency
+  framerate: 30,
+  latencyMode: 'realtime',
 })
 
-// Create and encode frames
-const frameData = new Uint8Array(1920 * 1080 * 4) // RGBA
-const frame = new VideoFrame(frameData, {
-  format: 'RGBA',
-  codedWidth: 1920,
-  codedHeight: 1080,
-  timestamp: 0,
-})
+const pixels = new Uint8Array(1920 * 1080 * 4)
+for (let i = 0; i < 30; i++) {
+  const frame = new VideoFrame(pixels, {
+    format: 'RGBA',
+    codedWidth: 1920,
+    codedHeight: 1080,
+    timestamp: Math.round((i * 1_000_000) / 30), // microseconds
+  })
+  encoder.encode(frame, { keyFrame: i === 0 })
+  frame.close()
 
-encoder.encode(frame)
-frame.close()
-
-// Force a keyframe for seeking/streaming
-const frame2 = new VideoFrame(frameData, {
-  format: 'RGBA',
-  codedWidth: 1920,
-  codedHeight: 1080,
-  timestamp: 33333, // 30fps
-})
-encoder.encode(frame2, { keyFrame: true }) // Force I-frame
-frame2.close()
+  // Do not queue more than the encoder can take
+  while (encoder.encodeQueueSize > 4) {
+    await new Promise((resolve) => encoder.addEventListener('dequeue', resolve, { once: true }))
+  }
+}
 
 await encoder.flush()
 encoder.close()
@@ -86,43 +77,38 @@ encoder.close()
 
 ### Video Decoding
 
+`decoderConfig` comes from an encoder (`metadata.decoderConfig` of the first chunk) or from a [demuxer](#container-demuxing). For H.264 and H.265 it has a `description`, without which the chunks cannot be decoded.
+
 ```typescript
-import { VideoDecoder, EncodedVideoChunk } from '@napi-rs/webcodecs'
+import { VideoDecoder } from '@napi-rs/webcodecs'
 
 const decoder = new VideoDecoder({
   output: (frame) => {
-    console.log(`Decoded frame: ${frame.codedWidth}x${frame.codedHeight}`)
+    console.log(`Frame at ${frame.timestamp} us: ${frame.codedWidth}x${frame.codedHeight} ${frame.format}`)
     frame.close()
   },
   error: (e) => console.error(e),
 })
 
-decoder.configure({
-  codec: 'avc1.42001E',
-  codedWidth: 1920,
-  codedHeight: 1080,
-})
+decoder.configure(decoderConfig)
+for (const chunk of chunks) {
+  decoder.decode(chunk) // an EncodedVideoChunk
+}
 
-// Decode chunks
-const chunk = new EncodedVideoChunk({
-  type: 'key',
-  timestamp: 0,
-  data: encodedData,
-})
-
-decoder.decode(chunk)
 await decoder.flush()
 decoder.close()
 ```
 
+Close every `VideoFrame` and `AudioData` when you are done with it. The garbage collector does it too, but much later, and does not know how large they are.
+
 ### Audio Encoding
 
 ```typescript
-import { AudioEncoder, AudioData } from '@napi-rs/webcodecs'
+import { AudioData, AudioEncoder } from '@napi-rs/webcodecs'
 
 const encoder = new AudioEncoder({
   output: (chunk, metadata) => {
-    console.log(`Encoded audio: ${chunk.byteLength} bytes`)
+    console.log(`Chunk at ${chunk.timestamp} us: ${chunk.byteLength} bytes`)
   },
   error: (e) => console.error(e),
 })
@@ -131,7 +117,7 @@ encoder.configure({
   codec: 'opus',
   sampleRate: 48000,
   numberOfChannels: 2,
-  bitrate: 128000,
+  bitrate: 128_000,
 })
 
 const audioData = new AudioData({
@@ -142,7 +128,6 @@ const audioData = new AudioData({
   timestamp: 0,
   data: new Float32Array(1024 * 2),
 })
-
 encoder.encode(audioData)
 audioData.close()
 
@@ -150,170 +135,152 @@ await encoder.flush()
 encoder.close()
 ```
 
+`AudioData` with another sample rate, channel count or sample format than the config is converted. (Browsers refuse it.)
+
 ### Image Decoding
 
 ```typescript
+import { readFileSync } from 'node:fs'
 import { ImageDecoder } from '@napi-rs/webcodecs'
-import { readFileSync } from 'fs'
 
-const imageData = readFileSync('image.png')
 const decoder = new ImageDecoder({
-  data: imageData,
+  data: readFileSync('image.png'),
   type: 'image/png',
 })
 
-const result = await decoder.decode()
-console.log(`Image: ${result.image.codedWidth}x${result.image.codedHeight}`)
-result.image.close()
+const { image } = await decoder.decode()
+console.log(`${image.codedWidth}x${image.codedHeight}`)
+image.close()
 decoder.close()
 ```
 
-When `data` is a `ReadableStream`, `ImageDecoder` accumulates every chunk so it
-can re-probe the growing input. This buffer currently has no fixed limit, so
-applications should bound or reject unexpectedly large streams before passing
-them to the decoder.
+For animated images, `decoder.tracks.selectedTrack.frameCount` has the number of frames, and `decode({ frameIndex })` gives each of them.
+
+When `data` is a `ReadableStream`, `ImageDecoder` keeps all of it in memory. Limit streams that you do not trust before you pass them on.
 
 ### Container Demuxing
 
-Read encoded video/audio from MP4, WebM, or MKV containers:
-
 ```typescript
-import { Mp4Demuxer, VideoDecoder, AudioDecoder } from '@napi-rs/webcodecs'
+import { AudioDecoder, Mp4Demuxer, VideoDecoder } from '@napi-rs/webcodecs'
 
-// Create decoder instances
 const videoDecoder = new VideoDecoder({
-  output: (frame) => {
-    console.log(`Decoded frame: ${frame.timestamp}`)
-    frame.close()
-  },
+  output: (frame) => frame.close(),
   error: (e) => console.error(e),
 })
-
 const audioDecoder = new AudioDecoder({
-  output: (data) => {
-    console.log(`Decoded audio: ${data.timestamp}`)
-    data.close()
-  },
+  output: (data) => data.close(),
   error: (e) => console.error(e),
 })
 
-// Create demuxer with callbacks
 const demuxer = new Mp4Demuxer({
   videoOutput: (chunk) => videoDecoder.decode(chunk),
   audioOutput: (chunk) => audioDecoder.decode(chunk),
   error: (e) => console.error(e),
 })
 
-// Load from file or buffer
-await demuxer.load('./video.mp4')
-// or: await demuxer.loadBuffer(uint8Array)
+await demuxer.load('./video.mp4') // or loadBuffer(uint8Array)
+console.log(demuxer.tracks, demuxer.duration) // duration in microseconds
 
-// Configure decoders with extracted configs
-videoDecoder.configure(demuxer.videoDecoderConfig)
-audioDecoder.configure(demuxer.audioDecoderConfig)
+if (demuxer.videoDecoderConfig) videoDecoder.configure(demuxer.videoDecoderConfig)
+if (demuxer.audioDecoderConfig) audioDecoder.configure(demuxer.audioDecoderConfig)
 
-// Get track info
-console.log(demuxer.tracks) // Array of track info
-console.log(demuxer.duration) // Duration in microseconds
+await demuxer.demuxAsync() // everything; demuxAsync(100) stops after 100 chunks
+await Promise.all([videoDecoder.flush(), audioDecoder.flush()])
 
-// Demux all packets (calls callbacks)
-demuxer.demux()
+demuxer.close()
+videoDecoder.close()
+audioDecoder.close()
+```
 
-// Or demux in batches
-demuxer.demux(100) // Demux up to 100 packets
+- An output callback may return a promise. No more than 64 of them are pending at a time: then the demuxer waits, so a slow consumer is not flooded.
+- A demuxer is also an async iterator, which reads only as fast as you take the chunks:
 
-// Seek to timestamp (microseconds)
-demuxer.seek(5_000_000) // Seek to 5 seconds
+```typescript
+import { WebMDemuxer } from '@napi-rs/webcodecs'
 
+const demuxer = new WebMDemuxer({ error: (e) => console.error(e) })
+await demuxer.load('./video.webm')
+demuxer.seek(1_000_000) // to the key frame at or before 1 second
+
+for await (const { chunkType, videoChunk, audioChunk } of demuxer) {
+  console.log(chunkType, (videoChunk ?? audioChunk)?.timestamp)
+}
 demuxer.close()
 ```
 
+- `load()` takes file names only, no URLs.
+- Audio may start at a negative timestamp: that is the delay of the encoder, which a player does not play.
+
 ### Container Muxing
 
-Write encoded video/audio to MP4, WebM, or MKV containers:
+Add the tracks first, then the chunks in the order in which the encoder gives them out. The muxer takes the `description` from the `metadata` of the first chunk.
 
 ```typescript
-import { Mp4Muxer, VideoEncoder, AudioEncoder } from '@napi-rs/webcodecs'
-import { writeFileSync } from 'fs'
+import { writeFileSync } from 'node:fs'
+import { Mp4Muxer, VideoEncoder, VideoFrame } from '@napi-rs/webcodecs'
 
-// Create muxer
+const config = { codec: 'avc1.420028', width: 1920, height: 1080, framerate: 30, bitrate: 5_000_000 }
+
 const muxer = new Mp4Muxer({ fastStart: true })
+muxer.addVideoTrack(config)
 
-// Track description will be set from encoder metadata
-let videoDescription: Uint8Array | undefined
-
-// Create encoder that feeds into muxer
-const videoEncoder = new VideoEncoder({
-  output: (chunk, metadata) => {
-    // Capture codec description from first keyframe
-    if (metadata?.decoderConfig?.description) {
-      videoDescription = metadata.decoderConfig.description
-    }
-    muxer.addVideoChunk(chunk, metadata)
-  },
+const encoder = new VideoEncoder({
+  output: (chunk, metadata) => muxer.addVideoChunk(chunk, metadata),
   error: (e) => console.error(e),
 })
+encoder.configure(config)
 
-videoEncoder.configure({
-  codec: 'avc1.42001E',
-  width: 1920,
-  height: 1080,
-  bitrate: 5_000_000,
-})
+for (let i = 0; i < 30; i++) {
+  const frame = new VideoFrame(new Uint8Array(1920 * 1080 * 1.5).fill(i * 8), {
+    format: 'I420',
+    codedWidth: 1920,
+    codedHeight: 1080,
+    timestamp: Math.round((i * 1_000_000) / 30),
+  })
+  encoder.encode(frame)
+  frame.close()
+}
+await encoder.flush()
+encoder.close()
 
-// Add tracks before adding chunks
-muxer.addVideoTrack({
-  codec: 'avc1.42001E',
-  width: 1920,
-  height: 1080,
-})
-
-// Encode frames...
-// videoEncoder.encode(frame)
-
-await videoEncoder.flush()
-
-// Finalize and write output
-const mp4Data = muxer.finalize()
-writeFileSync('output.mp4', mp4Data)
+writeFileSync('output.mp4', muxer.finalize())
 muxer.close()
 ```
 
-#### Streaming Muxer Mode
+#### Live Output
 
-For live streaming or large files, use streaming mode:
+With `streaming`, the file comes out in pieces while you add chunks. MP4 needs `fragmented: true` for that. `live: true` makes WebM and MKV files without duration and index, for output that cannot be changed later.
 
 ```typescript
 import { Mp4Muxer } from '@napi-rs/webcodecs'
 
 const muxer = new Mp4Muxer({
-  fragmented: true, // Required for MP4 streaming
-  // Maximum bytes returned by each read(); this is not a memory limit.
-  streaming: { bufferCapacity: 256 * 1024 },
+  fragmented: true,
+  streaming: { bufferCapacity: 256 * 1024 }, // the most that one read() returns
 })
+muxer.addVideoTrack({ codec: 'avc1.420028', width: 1920, height: 1080 })
 
-muxer.addVideoTrack({ codec: 'avc1.42001E', width: 1920, height: 1080 })
-
-// Add chunks as they arrive
-muxer.addVideoChunk(chunk, metadata)
-
-// Read available data incrementally
-const data = muxer.read()
-if (data) {
-  stream.write(data)
+const writeAvailable = () => {
+  // null: nothing yet. An empty array: nothing more to come.
+  for (let data = muxer.read(); data?.length; data = muxer.read()) {
+    stream.write(data)
+  }
 }
 
-// Check when finished
-if (muxer.isFinished) {
-  stream.end()
+for (const { chunk, metadata } of encodedChunks) {
+  muxer.addVideoChunk(chunk, metadata)
+  writeAvailable()
 }
+
+muxer.finalize()
+writeAvailable()
+stream.end()
+muxer.close()
 ```
 
-Streaming writes are queued in a growable native buffer so `addVideoChunk()`
-and `addAudioChunk()` never wait for JavaScript to call `read()`. Applications
-must drain `read()` regularly; an indefinitely stalled consumer can retain the
-entire muxed output in memory. `bufferCapacity` controls only the maximum size
-of each returned read chunk.
+- A fragment comes about every second and at each key frame. `flush()` ends the present one early, so that everything added so far can be read.
+- Call `read()` often: output that you do not read stays in memory, however much it is.
+- Every track needs a chunk, or a `description`, within the first 10 seconds of media.
 
 ### VideoFrame from Canvas
 
@@ -377,64 +344,56 @@ frame transport.
 
 ## Supported Codecs
 
+`isConfigSupported()` is the authority: it opens nothing, but knows what the encoders and decoders of this build can do.
+
 ### Video
 
-| Codec | Codec String            | Encoding | Encoding Alpha | Decoding | Decoding Alpha |
-| ----- | ----------------------- | -------- | -------------- | -------- | -------------- |
-| H.264 | `avc1.*`                | ✅       | 🙅🏻‍♀️             | ✅       | 🙅🏻‍♀️             |
-| H.265 | `hev1.*`, `hvc1.*`      | ✅       | ✅¹            | ✅       | ✅             |
-| VP8   | `vp8`                   | ✅       | 🙅🏻‍♀️             | ✅       | 🙅🏻‍♀️             |
-| VP9   | `vp09.*`, `vp9`         | ✅       | ✅             | ✅       | ✅             |
-| AV1   | `av01.*`, `av01`, `av1` | ✅       | 🙅🏻‍♀️             | ✅       | 🙅🏻‍♀️             |
+| Codec | Codec string            | Encoding                              | Bits per sample | Alpha | Temporal layers¹ | Quantizer per frame |
+| ----- | ----------------------- | ------------------------------------- | --------------- | ----- | ---------------- | ------------------- |
+| H.264 | `avc1.*`                | x264, hardware                        | 8, 10           | -     | ✅²              | ✅ 0-51             |
+| H.265 | `hev1.*`, `hvc1.*`      | x265, hardware                        | 8, 10, 12       | ✅³   | -                | ✅ 0-51             |
+| VP8   | `vp8`                   | libvpx                                | 8               | ✅    | ✅               | -                   |
+| VP9   | `vp09.*`, `vp9`         | libvpx                                | 8, 10, 12       | ✅⁴   | ✅               | ✅ 0-255²           |
+| AV1   | `av01.*`, `av01`, `av1` | libaom (Windows x64: rav1e), hardware | 8, 10, 12       | -     | ✅²              | ✅ 0-255²           |
 
-**Note:** Short form codec strings (`vp9`, `av01`, `av1`) are accepted for compatibility with browser implementations.
+All of them can be decoded, with alpha where it exists.
 
-¹ **HEVC Alpha Encoding Limitations:**
+¹ `scalabilityMode` `L1T2` and `L1T3`. `metadata.svc.temporalLayerId` names the layer of each chunk, and the chunks of the higher layers can be left out. Modes with spatial layers are not supported.
 
-- Requires software encoder (libx265) - `hardwareAcceleration: 'prefer-hardware'` is not supported together with it
-- Hardware encoders are not used for alpha
-- Only YUVA420P (8-bit) and YUVA420P10 (10-bit Main 10 profile) pixel formats supported
+² Needs the patches of [tools/build-ffmpeg](tools/build-ffmpeg/README.md) in the FFmpeg archive. Without them AV1 and H.264 have no temporal layers, AV1 has no quantizer mode, and VP9 quantizers above 220 count as 220. On Windows x64, AV1 has neither layers nor quantizers in any case.
 
-**Legend:**
+³ In software only, Main and Main 10. `hardwareAcceleration: 'prefer-hardware'` is not supported together with it.
 
-- ✅ Feature supported
-- 🙅🏻‍♀️ Feature not supported by codec format
-- ❓ Feature supported by codec format but not yet implemented
+⁴ Profile 0 only.
 
 ### Audio
 
-| Codec  | Codec String | Encoding | Decoding |
-| ------ | ------------ | -------- | -------- |
-| AAC    | `mp4a.40.2`  | ✅       | ✅       |
-| Opus   | `opus`       | ✅       | ✅       |
-| MP3    | `mp3`        | ✅       | ✅       |
-| FLAC   | `flac`       | ✅       | ✅       |
-| Vorbis | `vorbis`     | ❌       | ✅       |
-| PCM    | `pcm-*`      | ❌       | ✅       |
+| Codec  | Codec string                                                         | Encoding | Decoding |
+| ------ | -------------------------------------------------------------------- | -------- | -------- |
+| AAC    | `mp4a.40.2`, `mp4a.67`                                               | ✅ LC    | ✅¹      |
+| Opus   | `opus`                                                               | ✅       | ✅       |
+| MP3    | `mp3`                                                                | ✅       | ✅       |
+| FLAC   | `flac`                                                               | ✅       | ✅       |
+| Vorbis | `vorbis`                                                             | ✅       | ✅       |
+| ALAC   | `alac`                                                               | ✅       | ✅       |
+| AC-3   | `ac-3`                                                               | ✅       | ✅       |
+| PCM    | `pcm-u8`, `pcm-s16`, `pcm-s24`, `pcm-s32`, `pcm-f32`, `ulaw`, `alaw` | ✅       | ✅       |
+
+¹ Also HE-AAC (`mp4a.40.5`, `mp4a.40.29`).
 
 ### Image
 
-| Format  | MIME Type    | Decoding |
-| ------- | ------------ | -------- |
-| JPEG    | `image/jpeg` | ✅       |
-| PNG     | `image/png`  | ✅       |
-| WebP    | `image/webp` | ✅       |
-| GIF     | `image/gif`  | ✅       |
-| BMP     | `image/bmp`  | ✅       |
-| AVIF    | `image/avif` | ✅       |
-| JPEG XL | `image/jxl`  | ✅       |
+JPEG, PNG and APNG, WebP, GIF, BMP, AVIF and JPEG XL (`image/jpeg`, `image/png`, `image/webp`, `image/gif`, `image/bmp`, `image/avif`, `image/jxl`).
 
 ### Containers
 
-| Container | Video Codecs                | Audio Codecs                 | Demuxer       | Muxer       |
-| --------- | --------------------------- | ---------------------------- | ------------- | ----------- |
-| MP4       | H.264, H.265, AV1           | AAC, Opus, MP3, FLAC         | `Mp4Demuxer`  | `Mp4Muxer`  |
-| WebM      | VP8, VP9, AV1               | Opus, Vorbis                 | `WebMDemuxer` | `WebMMuxer` |
-| MKV       | H.264, H.265, VP8, VP9, AV1 | AAC, Opus, Vorbis, FLAC, MP3 | `MkvDemuxer`  | `MkvMuxer`  |
+| Container | Video codecs                | Audio codecs                      | Demuxer       | Muxer       |
+| --------- | --------------------------- | --------------------------------- | ------------- | ----------- |
+| MP4       | H.264, H.265, AV1           | AAC, Opus, MP3, FLAC, ALAC        | `Mp4Demuxer`  | `Mp4Muxer`  |
+| WebM      | VP8, VP9, AV1               | Opus, Vorbis                      | `WebMDemuxer` | `WebMMuxer` |
+| MKV       | H.264, H.265, VP8, VP9, AV1 | AAC, Opus, Vorbis, FLAC, MP3, PCM | `MkvDemuxer`  | `MkvMuxer`  |
 
 ## Platform Support
-
-Pre-built binaries are available for:
 
 | Platform                 | Architecture |
 | ------------------------ | ------------ |
@@ -449,33 +408,6 @@ On Windows x64, AV1 is encoded by rav1e, on all other platforms by libaom. With 
 - Each chunk comes 13 frames late, even with `latencyMode: 'realtime'`.
 - The first frame after a `flush()` is a key frame.
 - `scalabilityMode` with temporal layers and `bitrateMode: 'quantizer'` are not supported, and neither are pictures smaller than 16x16.
-
-## W3C Web Platform Tests Compliance
-
-This implementation is validated against the [W3C Web Platform Tests](https://github.com/web-platform-tests/wpt) for WebCodecs.
-
-### Ported Tests Status
-
-| Status      | Count | Percentage |
-| ----------- | ----- | ---------- |
-| **Passing** | 573   | 99.1%      |
-| **Skipped** | 5     | 0.9%       |
-| **Failing** | 0     | 0%         |
-
-**Skipped tests** are due to platform-specific features or edge cases.
-
-### Tests Not Ported (Browser-Only)
-
-19 WPT test files require browser APIs unavailable in Node.js:
-
-| Category               | Tests | APIs Required                          |
-| ---------------------- | ----- | -------------------------------------- |
-| Serialization/Transfer | 5     | MessageChannel, structured clone       |
-| WebGL/Canvas           | 5     | WebGL textures, ImageBitmap, Canvas 2D |
-| Cross-Origin Isolation | 8     | COOP/COEP headers                      |
-| WebIDL                 | 1     | IDL interface validation               |
-
-See [`__test__/wpt/README.md`](./__test__/wpt/README.md) for detailed test status.
 
 ## Hardware Acceleration
 
@@ -504,111 +436,107 @@ The hardware encoders and decoders of Linux and Windows are written against FFmp
 
 `getHardwareAccelerators()` and `getAvailableHardwareAccelerators()` report the devices that open on this machine, and `getPreferredHardwareAccelerator()` the first of them that `prefer-hardware` would use. Whether a device takes a certain codec or size only shows when an encoder or decoder is opened on it.
 
-### Configuration
+## Encoder Settings
+
+### Latency Mode
+
+- `latencyMode: 'realtime'`: every chunk comes right after its frame. No lookahead, no B-frames.
+- `latencyMode: 'quality'` (the default): H.264 and H.265 look ahead and use B-frames where the profile has them, so their chunks come some frames later.
+
+### Bitrate
+
+- Without a `bitrate`, it is 2 Mbit/s for 1280x720 at 30 fps, scaled by the number of pixels and the `framerate`, and at least 10 kbit/s.
+- The software encoders keep the bitrate by the **timestamps** of the frames. `framerate` only says what to expect (30 by default).
+- `bitrateMode` is `'variable'` by default. `'constant'` keeps closer to the rate from moment to moment, `'quantizer'` leaves the choice to you, frame by frame:
 
 ```typescript
-encoder.configure({
-  codec: 'avc1.420028',
-  width: 1920,
-  height: 1080,
-  // Hardware acceleration preference
-  hardwareAcceleration: 'prefer-hardware', // 'no-preference' | 'prefer-hardware' | 'prefer-software'
-  // Latency mode affects encoder tuning
-  latencyMode: 'realtime', // 'quality' | 'realtime'
-  // Alpha channel preservation (VP9 and HEVC only)
-  alpha: 'discard', // 'keep' | 'discard' (default: 'discard')
-})
+import { VideoEncoder } from '@napi-rs/webcodecs'
+
+const encoder = new VideoEncoder({ output: (chunk) => {}, error: (e) => console.error(e) })
+encoder.configure({ codec: 'vp09.00.40.08', width: 1920, height: 1080, bitrateMode: 'quantizer' })
+
+encoder.encode(frame, { vp9: { quantizer: 128 } }) // 0-255 for vp9 and av1, 0-51 for avc and hevc
+await encoder.flush()
+encoder.close()
 ```
 
-- `latencyMode: 'realtime'` - Enables low-latency encoder options (fast presets, no lookahead, every packet right after its frame)
-- `latencyMode: 'quality'` - Enables quality-focused options (slower presets, lookahead)
-- `alpha: 'keep'` - Preserves alpha channel (VP9 and HEVC only), always in software. For HEVC, `hardwareAcceleration` must not be `'prefer-hardware'`
+### Changes While Encoding
 
-### Alpha Channel Encoding
+`configure()` can be called again at any time; the frames before it are encoded with the old config first. When only `bitrate` or `framerate` change, H.264 goes on without a key frame. VP9, AV1 and VP8 with `bitrateMode: 'constant'` do so with a [patched FFmpeg](tools/build-ffmpeg/README.md). Every other change starts with a key frame.
 
-Encode video with transparency using VP9 or HEVC:
+### Codec Strings and Levels
+
+The size has to fit the level of an H.264 or H.265 codec string, as in Chrome: `avc1.42001E` (level 3.0) is not supported at 1920x1080, `avc1.420028` (level 4.0) is. A bitrate or framerate above the level is accepted; the stream then declares the level that it needs.
+
+### Alpha
+
+VP8, VP9 and H.265 keep the transparency of a frame with `alpha: 'keep'` (the default is `'discard'`):
 
 ```typescript
 import { VideoEncoder, VideoFrame } from '@napi-rs/webcodecs'
 
 const encoder = new VideoEncoder({
   output: (chunk, metadata) => {
-    console.log(`Alpha chunk: ${chunk.byteLength} bytes`)
+    // VP8 and VP9 have the alpha picture in metadata.alphaSideData, H.265 has it in the chunk
+    console.log(chunk.byteLength, metadata?.alphaSideData?.byteLength)
   },
   error: (e) => console.error(e),
 })
 
-// VP9 alpha - always encoded in software
-encoder.configure({
-  codec: 'vp09.00.10.08',
-  width: 1920,
-  height: 1080,
-  alpha: 'keep',
-})
+encoder.configure({ codec: 'vp09.00.40.08', width: 1920, height: 1080, alpha: 'keep' })
 
-// HEVC alpha - requires software encoder
-encoder.configure({
-  codec: 'hev1.1.6.L120.B0',
-  width: 1920,
-  height: 1080,
-  alpha: 'keep',
-  hardwareAcceleration: 'prefer-software', // 'prefer-hardware' is not supported with HEVC alpha
-})
-
-// Create frame with alpha channel (I420A format)
-const width = 1920
-const height = 1080
-const frameData = new Uint8Array(width * height * 1.5 + width * height) // Y + U + V + A
-const frame = new VideoFrame(frameData, {
-  format: 'I420A',
-  codedWidth: width,
-  codedHeight: height,
+const frame = new VideoFrame(new Uint8Array(1920 * 1080 * 2.5), {
+  format: 'I420A', // or RGBA, BGRA
+  codedWidth: 1920,
+  codedHeight: 1080,
   timestamp: 0,
 })
-
 encoder.encode(frame)
 frame.close()
+await encoder.flush()
+encoder.close()
 ```
 
-## Limitations
+WebM and MKV store the alpha picture: create the muxer's track with `alpha: true` and pass on the `metadata`. [canvas-to-video.js](example/canvas-to-video.js) and [video.html](example/video.html) show the whole way to a transparent video in a browser.
 
-### Scalable Video Coding (SVC)
+## Queues, Backpressure and Lifetime
 
-All scalability modes (L1Tx, L2Tx, L3Tx, S2Tx, S3Tx, and variants) are accepted and populate `metadata.svc.temporalLayerId` when temporal layers >= 2.
+- `encode()` and `decode()` only queue work; each codec has a thread of its own. Watch `encodeQueueSize` or `decodeQueueSize` and the `dequeue` event so that the queue does not grow without limit.
+- Outputs arrive while a `flush()` is pending. `flush()` resolves after the last of them.
+- When 32 MB or more in at least 4 outputs wait for their callback, the codec pauses until your code lets the event loop run. So never wait for a queue in a blocking loop.
+- `close()` and `reset()` drop all work that is queued. Call `flush()` first if you want its results.
 
-The W3C WebCodecs spec only defines `temporalLayerId` in `SvcOutputMetadata` - there is no `spatialLayerId` field in the spec. See [W3C WebCodecs §6.7](https://w3c.github.io/webcodecs/#encoded-video-chunk-metadata).
+## Errors
 
-Note: This implementation computes temporal layer IDs algorithmically from frame index per W3C spec. FFmpeg is not configured for actual SVC encoding, so base layer frames are not independently decodable.
-
-### Error Handling
-
-Synchronous errors (e.g., calling `encode()` on a closed encoder) throw native `DOMException` instances that pass `instanceof DOMException` checks per W3C spec:
+Errors are `DOMException`s with the names of the specification, or `TypeError`s for wrong arguments:
 
 ```typescript
+import { VideoEncoder } from '@napi-rs/webcodecs'
+
+const encoder = new VideoEncoder({
+  output: (chunk) => {},
+  error: (e) => console.error(e.name, e.message), // e.g. 'NotSupportedError', 'OperationError'
+})
+encoder.close()
+
 try {
-  encoder.encode(frame) // on closed encoder
+  encoder.configure({ codec: 'vp8', width: 640, height: 480 })
 } catch (e) {
-  console.log(e instanceof DOMException) // true
-  console.log(e.name) // "InvalidStateError"
+  console.log(e instanceof DOMException, e.name) // true 'InvalidStateError'
 }
 ```
 
-Asynchronous error callbacks receive standard `Error` objects with the DOMException name in the message:
+After an error the codec is closed, the error callback runs once, and pending `flush()` calls reject. An exception that your own output callback throws is an uncaught exception, as everywhere in Node.js.
 
-```typescript
-const encoder = new VideoEncoder({
-  output: (chunk) => {},
-  error: (e) => {
-    console.log(e.message) // "EncodingError: ..."
-  },
-})
-```
+## Images and Frames
 
 ### VideoFrame Format Conversion
 
 `VideoFrame.copyTo()` and `VideoFrame.allocationSize()` support format conversion per W3C WebCodecs spec:
 
 ```typescript
+import { VideoFrame } from '@napi-rs/webcodecs'
+
 const frame = new VideoFrame(i420Data, {
   format: 'I420',
   codedWidth: 1920,
@@ -621,7 +549,7 @@ const rgbaSize = frame.allocationSize({ format: 'RGBA' })
 
 // Copy with format conversion (I420 → RGBA)
 const rgbaBuffer = new Uint8Array(rgbaSize)
-const layout = await frame.copyTo(rgbaBuffer, { format: 'RGBA' })
+const layout = await frame.copyTo(rgbaBuffer, { format: 'RGBA' }) // [{ offset, stride }]
 
 frame.close()
 ```
@@ -654,30 +582,14 @@ ImageDecoder supports all W3C spec options:
 
 **Note:** GIF and BMP are not decoded by FFmpeg, but by decoders that follow Chrome: Wuffs' rules for GIF, the `image` crate's for BMP. Every GIF frame is decoded; it lasts its delay (0 too) and starts when the frames before it end. A frame that fails to decode rejects with `RangeError`; once every frame failed, `decode()` rejects with `EncodingError` and the decoder closes.
 
-### Per-Frame Quantizer Control
+## Web Platform Tests
 
-Per-frame quantizer control is available for VP9 and AV1 when using `bitrateMode: 'quantizer'`:
+The package runs the unmodified [Web Platform Tests](https://github.com/web-platform-tests/wpt) for WebCodecs that do not need a browser, and ports of others. [`__test__/wpt/README.md`](./__test__/wpt/README.md) lists the results and the known differences:
 
-```typescript
-encoder.configure({
-  codec: 'vp09.00.10.08',
-  width: 1920,
-  height: 1080,
-  bitrateMode: 'quantizer',
-})
-
-// Per-frame QP control (0-255 range per W3C WebCodecs spec)
-encoder.encode(frame, { vp9: { quantizer: 128 } })
-```
-
-| Codec | Per-Frame QP | Notes                                                        |
-| ----- | ------------ | ------------------------------------------------------------ |
-| VP9   | ✅ Works     | Uses FFmpeg's dynamic qmax update mechanism                  |
-| AV1   | ❌ No effect | FFmpeg's libaom wrapper doesn't support dynamic qmax updates |
-| H.264 | ✅ Works     | Uses FFmpeg's frame quality mechanism (0-51 range)           |
-| H.265 | ✅ Works     | Uses FFmpeg's frame quality mechanism (0-51 range)           |
-
-**Note:** The 0-255 quantizer range for VP9/AV1 aligns with [Chromium's WebCodecs implementation](https://chromium-review.googlesource.com/c/chromium/src/+/7204065). Internally, values are converted to the 0-63 encoder range using `q_index / 4`.
+- The ambiguous codec strings `vp9`, `av01` and `av1` are accepted.
+- `AudioEncoder` converts input that differs from its config instead of failing.
+- The pixel formats `I420AP12`, `I422AP12` and `I444AP12` are missing.
+- Transfer and serialization of frames and chunks between threads, and everything that needs a DOM, are not available.
 
 ## Logging
 
@@ -718,57 +630,32 @@ Without `WEBCODECS_LOG` set, all logs are silently discarded.
 
 ## API Reference
 
-This package implements the [W3C WebCodecs API](https://w3c.github.io/webcodecs/). Key classes:
+The classes are those of the [W3C WebCodecs specification](https://w3c.github.io/webcodecs/): `VideoEncoder`, `VideoDecoder`, `AudioEncoder`, `AudioDecoder`, `VideoFrame`, `AudioData`, `EncodedVideoChunk`, `EncodedAudioChunk`, `ImageDecoder` and `VideoColorSpace`. The codecs are `EventTarget`s.
 
-- `VideoEncoder` / `VideoDecoder` - Video encoding and decoding with EventTarget support
-- `AudioEncoder` / `AudioDecoder` - Audio encoding and decoding with EventTarget support
-- `VideoFrame` - Raw video frame data (supports buffer data, existing VideoFrame, or `@napi-rs/canvas` Canvas)
-- `AudioData` - Raw audio sample data
-- `EncodedVideoChunk` / `EncodedAudioChunk` - Encoded media data
-- `ImageDecoder` - Static image decoding
-- `VideoColorSpace` - Color space information
-- `Mp4Demuxer` / `WebMDemuxer` / `MkvDemuxer` - Container demuxing with seeking
-- `Mp4Muxer` / `WebMMuxer` / `MkvMuxer` - Container muxing with streaming support
+`Mp4Demuxer`, `WebMDemuxer`, `MkvDemuxer`, `Mp4Muxer`, `WebMMuxer`, `MkvMuxer` and the hardware functions belong to this package. [index.d.ts](index.d.ts) and [standard.d.ts](standard.d.ts) document them.
 
-All encoders and decoders implement the `EventTarget` interface with `addEventListener()`, `removeEventListener()`, and `dispatchEvent()`.
-
-For full API documentation, see the [W3C WebCodecs specification](https://w3c.github.io/webcodecs/).
+`import '@napi-rs/webcodecs/polyfill'` defines the W3C classes as globals where they are missing.
 
 ## Development
 
-### Requirements
+You need:
 
 - Rust (latest stable)
-- Node.js 18+
-- pnpm
+- Node.js 22.20 or newer, and pnpm
 - NASM 2.15.05 or newer, for x86_64 builds (libjpeg-turbo's SIMD code): `brew install nasm`,
   `apt-get install nasm` (Ubuntu 22.04 or Debian 11 and newer) or `choco install nasm` (then
   add `C:\Program Files\NASM` to `PATH`), or set `NASM` to its path
 
-The build downloads the pinned FFmpeg 9.0 release by default. If you opt out
-of that download or set `FFMPEG_DIR`, the supplied FFmpeg headers and libraries
-must be from FFmpeg 9.x; FFmpeg 8.x system/Homebrew installations are rejected
-by the ABI guard.
-
-### Build
-
 ```bash
 pnpm install
 pnpm build
-```
-
-### Test
-
-```bash
 pnpm test
-```
-
-### Lint
-
-```bash
 pnpm lint
 cargo clippy
+cargo test --lib
 ```
+
+The build downloads a pinned FFmpeg 9.0 release. If you opt out of that download or set `FFMPEG_DIR`, the FFmpeg headers and libraries must be from FFmpeg 9.x; FFmpeg 8.x installations are rejected. [tools/build-ffmpeg](tools/build-ffmpeg/README.md) builds the archives of the release, with our patches.
 
 ## License
 
