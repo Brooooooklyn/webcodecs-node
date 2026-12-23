@@ -261,19 +261,8 @@ impl<W: CodecWork> Codec<W> {
     options: AddEventListenerOptions,
   ) -> Result<()> {
     if let Some(codec) = self.js.object.codec(env) {
-      // The signal may outlive the codec, and does not keep it alive.
-      let queue = self.js.queue.clone();
-      let object = Rc::downgrade(&self.js.object);
-      let aborted_type = event_type.clone();
-      let on_abort = move |env: &Env, id| {
-        if let Some(object) = object.upgrade() {
-          object.listeners.remove_id(env, &aborted_type, id);
-          let queue = queue.clone();
-          JsSide::<W> { queue, object }.keep_alive(env);
-        }
-      };
       let listeners = &self.js.object.listeners;
-      listeners.add_until_aborted(env, codec, event_type, callback, options, on_abort)?;
+      listeners.add(env, codec, event_type, callback, options)?;
     }
     self.js.keep_alive(env);
     Ok(())
