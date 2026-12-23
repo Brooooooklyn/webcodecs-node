@@ -16,14 +16,15 @@ mod worker;
 use std::cell::Cell;
 
 use napi::bindgen_prelude::*;
-use napi::threadsafe_function::UnknownReturnValue;
 use napi_derive::napi;
 
 use crate::webcodecs::codec_core::Codec;
 use crate::webcodecs::codec_object::CodecInit;
 use crate::webcodecs::error::{throw_data_error, throw_type_error, type_error};
-use crate::webcodecs::event_target::{AddEventListenerOptions, EventListenerOptions};
-use crate::webcodecs::webidl::{FromDictionary, Instance, check_new, promise};
+use crate::webcodecs::event_target::{
+  AddEventListenerOptions, DispatchedEvent, EventHandler, EventListener, EventListenerOptions,
+};
+use crate::webcodecs::webidl::{DomString, FromDictionary, Instance, check_new, promise};
 use crate::webcodecs::{VideoEncoderConfig, VideoFrame, VideoPixelFormat};
 
 pub(crate) use hardware::devices as hardware_devices;
@@ -104,11 +105,7 @@ impl VideoEncoder {
     setter,
     ts_args_type = "callback: ((event: Event) => unknown) | undefined | null"
   )]
-  pub fn set_ondequeue(
-    &self,
-    env: &Env,
-    callback: Option<FunctionRef<Unknown<'static>, UnknownReturnValue>>,
-  ) -> Result<()> {
+  pub fn set_ondequeue(&self, env: &Env, callback: EventHandler) -> Result<()> {
     self.codec.set_ondequeue(env, callback)
   }
 
@@ -118,10 +115,7 @@ impl VideoEncoder {
     getter,
     ts_return_type = "((event: Event) => unknown) | null"
   )]
-  pub fn get_ondequeue<'env>(
-    &self,
-    env: &'env Env,
-  ) -> Result<Option<Function<'env, Unknown<'static>, UnknownReturnValue>>> {
+  pub fn get_ondequeue(&self, env: &Env) -> Result<Option<Unknown<'static>>> {
     self.codec.ondequeue(env)
   }
 
@@ -213,42 +207,43 @@ impl VideoEncoder {
   /// Add an event listener for the specified event type
   #[napi(
     catch_unwind,
-    ts_args_type = "eventType: string, callback: (event: Event) => unknown, options?: AddEventListenerOptions | boolean | undefined | null"
+    ts_args_type = "eventType: string, callback: ((event: Event) => unknown) | { handleEvent(event: Event): unknown } | null | undefined, options?: AddEventListenerOptions | boolean | undefined | null"
   )]
   pub fn add_event_listener(
     &self,
     env: Env,
-    event_type: String,
-    callback: FunctionRef<Unknown<'static>, UnknownReturnValue>,
+    event_type: DomString,
+    callback: EventListener,
     options: AddEventListenerOptions,
   ) -> Result<()> {
     self
       .codec
-      .add_event_listener(&env, event_type, &callback, options)
+      .add_event_listener(&env, event_type.0, callback, options)
   }
 
   /// Remove an event listener for the specified event type
   #[napi(
     catch_unwind,
-    ts_args_type = "eventType: string, callback: (event: Event) => unknown, options?: EventListenerOptions | boolean | undefined | null"
+    ts_args_type = "eventType: string, callback: ((event: Event) => unknown) | { handleEvent(event: Event): unknown } | null | undefined, options?: EventListenerOptions | boolean | undefined | null"
   )]
   pub fn remove_event_listener(
     &self,
     env: Env,
-    event_type: String,
-    callback: FunctionRef<Unknown<'static>, UnknownReturnValue>,
+    event_type: DomString,
+    callback: EventListener,
     options: EventListenerOptions,
   ) {
     self
       .codec
-      .remove_event_listener(&env, &event_type, &callback, options);
+      .remove_event_listener(&env, &event_type.0, callback, options);
   }
 
-  /// Dispatch an event to all registered listeners
-  #[napi(catch_unwind)]
-  pub fn dispatch_event(&self, env: Env, event_type: String) -> bool {
-    self.codec.dispatch_event(&env, &event_type);
-    true // Event was not cancelled
+  /// Dispatch an event to all registered listeners. A string stands for an event of that type.
+  ///
+  /// Returns false if a listener canceled the event.
+  #[napi(catch_unwind, ts_args_type = "event: Event | string")]
+  pub fn dispatch_event(&self, env: Env, event: DispatchedEvent) -> Result<bool> {
+    self.codec.dispatch_event(&env, event)
   }
 
   /// Check if a configuration is supported

@@ -9,7 +9,6 @@ use napi::Env;
 use napi::bindgen_prelude::*;
 use napi::check_status;
 use napi::sys;
-use napi::threadsafe_function::UnknownReturnValue;
 use std::cell::{RefCell, RefMut};
 use std::collections::HashMap;
 use std::ptr;
@@ -17,18 +16,119 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::after_task::after_task_with_napi;
-use super::error::{new_event, take_pending_exception};
-use super::webidl::{Dictionary, FromDictionary, boolean, dictionary_arguments, is_dictionary};
+use super::codec_object::thrown_value;
+use super::error::{
+  invalid_state_error, new_event, take_pending_exception, throw_as_native_error, type_error,
+};
+use super::webidl::{
+  Dictionary, FromDictionary, boolean, dictionary_arguments, is_dictionary, string,
+};
+
+impl DispatchedEvent<'_> {
+  pub(crate) fn dequeue() -> Self {
+    Self {
+      event_type: DEQUEUE.to_string(),
+      event: None,
+    }
+  }
+}
 
 /// The one event that a codec fires itself
-pub(crate) const DEQUEUE: &str = "dequeue";
+const DEQUEUE: &str = "dequeue";
 
-type Listener = FunctionRef<Unknown<'static>, UnknownReturnValue>;
+/// The callback of addEventListener() and removeEventListener(): a function or an object with
+/// handleEvent(), and None for null, with which both do nothing
+pub struct EventListener<'env>(Option<Unknown<'env>>);
+
+impl FromNapiValue for EventListener<'_> {
+  unsafe fn from_napi_value(env: sys::napi_env, value: sys::napi_value) -> Result<Self> {
+    let value = unsafe { Unknown::from_raw_unchecked(env, value) };
+    match value.get_type()? {
+      ValueType::Undefined | ValueType::Null => Ok(Self(None)),
+      ValueType::Object | ValueType::Function => Ok(Self(Some(value))),
+      _ => {
+        let error = type_error("The provided value is not of type 'EventListener'.");
+        Err(throw_as_native_error(&Env::from_raw(env), error))
+      }
+    }
+  }
+}
+
+/// The value of `ondequeue`. Anything but an object is null.
+pub struct EventHandler<'env>(Option<Unknown<'env>>);
+
+impl FromNapiValue for EventHandler<'_> {
+  unsafe fn from_napi_value(env: sys::napi_env, value: sys::napi_value) -> Result<Self> {
+    let value = unsafe { Unknown::from_raw_unchecked(env, value) };
+    let is_object = matches!(value.get_type()?, ValueType::Object | ValueType::Function);
+    Ok(Self(is_object.then_some(value)))
+  }
+}
+
+/// What dispatchEvent() takes: an Event or, unlike in browsers, only the type of one
+pub struct DispatchedEvent<'env> {
+  event_type: String,
+  event: Option<Object<'env>>,
+}
+
+impl<'env> DispatchedEvent<'env> {
+  fn convert(value: Unknown<'env>) -> Result<Self> {
+    if value.get_type()? == ValueType::String {
+      return Ok(Self {
+        event_type: string(value)?,
+        event: None,
+      });
+    }
+    let event = instance_of_global(value, "Event")?;
+    if event.get_named_property::<u32>("eventPhase")? != 0 {
+      return Err(invalid_state_error(
+        "The event is already being dispatched.",
+      ));
+    }
+    Ok(Self {
+      event_type: string(event.get_named_property("type")?)?,
+      event: Some(event),
+    })
+  }
+
+  /// What dispatchEvent() returns
+  pub(crate) fn is_not_canceled(&self) -> Result<bool> {
+    let Some(event) = &self.event else {
+      return Ok(true);
+    };
+    Ok(!boolean(event.get_named_property("defaultPrevented")?)?)
+  }
+}
+
+impl FromNapiValue for DispatchedEvent<'_> {
+  unsafe fn from_napi_value(env: sys::napi_env, value: sys::napi_value) -> Result<Self> {
+    let value = unsafe { Unknown::from_raw_unchecked(env, value) };
+    Self::convert(value).map_err(|error| throw_as_native_error(&Env::from_raw(env), error))
+  }
+}
+
+/// An object of a class of the platform
+fn instance_of_global<'env>(value: Unknown<'env>, class: &str) -> Result<Object<'env>> {
+  let env = value.value().env;
+  if matches!(value.get_type()?, ValueType::Object | ValueType::Function) {
+    let global = Env::from_raw(env).get_global()?;
+    let constructor: Unknown = global.get_named_property(class)?;
+    let object = Object::from_raw(env, value.raw());
+    if constructor.get_type()? == ValueType::Function && object.instanceof(constructor)? {
+      return Ok(object);
+    }
+  }
+  Err(type_error(&format!(
+    "The provided value is not of type '{class}'."
+  )))
+}
 
 /// What addEventListener() takes: a dictionary, or a boolean for `capture`
 pub struct AddEventListenerOptions {
   capture: bool,
   once: bool,
+  /// An AbortSignal, valid during the call
+  signal: Option<sys::napi_value>,
 }
 
 /// What removeEventListener() takes: a dictionary, or a boolean for `capture`
@@ -40,9 +140,11 @@ impl FromDictionary<'_> for AddEventListenerOptions {
   const NAME: &'static str = "AddEventListenerOptions";
 
   fn read(options: &Dictionary) -> Result<Self> {
+    let signal = |value| Ok(instance_of_global(value, "AbortSignal")?.raw());
     Ok(Self {
       capture: options.get("capture", boolean)?.unwrap_or(false),
       once: options.get("once", boolean)?.unwrap_or(false),
+      signal: options.get("signal", signal)?,
     })
   }
 
@@ -54,6 +156,7 @@ impl FromDictionary<'_> for AddEventListenerOptions {
     Ok(Self {
       capture,
       once: false,
+      signal: None,
     })
   }
 }
@@ -139,25 +242,25 @@ impl EventListeners {
   }
 
   /// DOM addEventListener. Re-registering the identical callback with the same capture flag for
-  /// the same type is a no-op per DOM spec.
-  pub(crate) fn add(
+  /// the same type is a no-op per DOM spec. Returns the id of a new listener.
+  fn add(
     &self,
     env: &Env,
     codec: Object,
     event_type: String,
-    callback: &Listener,
-    options: AddEventListenerOptions,
-  ) -> Result<()> {
-    let AddEventListenerOptions { capture, once } = options;
+    callback: Unknown,
+    options: &AddEventListenerOptions,
+  ) -> Result<Option<u64>> {
+    let &AddEventListenerOptions { capture, once, .. } = options;
     let (mut registry, holder) = self.with_holder(env, codec)?;
     if registry
       .position(env, &event_type, callback, capture)
       .is_some()
     {
-      return Ok(());
+      return Ok(None);
     }
     let id = registry.new_id();
-    let callback = anchor_callback(env, holder, id, callback.borrow_back(env)?.raw())?;
+    let callback = anchor_callback(env, holder, id, callback.raw())?;
     registry
       .listeners
       .entry(event_type)
@@ -168,7 +271,59 @@ impl EventListeners {
         capture,
         callback,
       });
-    Ok(())
+    Ok(Some(id))
+  }
+
+  /// addEventListener() with its `signal`: `on_abort` has to call `remove_id`.
+  pub(crate) fn add_until_aborted(
+    &self,
+    env: &Env,
+    codec: Object,
+    event_type: String,
+    EventListener(callback): EventListener,
+    options: AddEventListenerOptions,
+    on_abort: impl Fn(&Env, u64) + 'static,
+  ) -> Result<()> {
+    let signal = options
+      .signal
+      .map(|signal| Object::from_raw(env.raw(), signal));
+    if let Some(signal) = &signal
+      && boolean(signal.get_named_property("aborted")?)?
+    {
+      return Ok(());
+    }
+    let Some(callback) = callback else {
+      return Ok(());
+    };
+    let id = self.add(env, codec, event_type.clone(), callback, &options)?;
+    let (Some(signal), Some(id)) = (signal, id) else {
+      return Ok(());
+    };
+    let listened = env
+      .create_function_from_closure::<(), (), _>("abort", move |context| {
+        on_abort(context.env, id);
+        Ok(())
+      })
+      .and_then(|listener| {
+        let mut once = Object::new(env)?;
+        once.set("once", true)?;
+        let add: Function<FnArgs<(&str, Function<(), ()>, Object)>, Unknown> =
+          signal.get_named_property("addEventListener")?;
+        add.apply(signal, ("abort", listener, once).into())
+      });
+    if listened.is_err() {
+      self.remove_id(env, &event_type, id);
+    }
+    listened.map(drop)
+  }
+
+  pub(crate) fn remove_id(&self, env: &Env, event_type: &str, id: u64) {
+    let item = DispatchItem {
+      id,
+      once: false,
+      is_ondequeue: false,
+    };
+    self.0.borrow_mut().forget(env, event_type, &item);
   }
 
   /// DOM removeEventListener: remove the listener whose callback strict-equals the one passed with
@@ -177,9 +332,10 @@ impl EventListeners {
     &self,
     env: &Env,
     event_type: &str,
-    callback: &Listener,
+    EventListener(callback): EventListener,
     options: EventListenerOptions,
   ) {
+    let Some(callback) = callback else { return };
     let mut registry = self.0.borrow_mut();
     if let Some(index) = registry.position(env, event_type, callback, options.capture) {
       registry.remove(env, event_type, index);
@@ -192,7 +348,7 @@ impl EventListeners {
     &self,
     env: &Env,
     codec: Object,
-    handler: Option<Listener>,
+    EventHandler(handler): EventHandler,
   ) -> Result<()> {
     let Some(handler) = handler else {
       let mut registry = self.0.borrow_mut();
@@ -207,27 +363,19 @@ impl EventListeners {
       Some(old) => release_callback(env, holder, registry.ondequeue_id, old),
       None => registry.ondequeue_id = registry.new_id(),
     }
-    let handler = handler.borrow_back(env)?.raw();
     registry.ondequeue = Some(anchor_callback(
       env,
       holder,
       registry.ondequeue_id,
-      handler,
+      handler.raw(),
     )?);
     Ok(())
   }
 
   /// The codec's `ondequeue` getter
-  pub(crate) fn ondequeue<'env>(
-    &self,
-    env: &'env Env,
-  ) -> Result<Option<Function<'env, Unknown<'static>, UnknownReturnValue>>> {
-    let Some(handler) = self.0.borrow().ondequeue else {
-      return Ok(None);
-    };
-    upgrade_ref(env, handler)?
-      .map(|handler| unsafe { handler.cast() })
-      .transpose()
+  pub(crate) fn ondequeue(&self, env: &Env) -> Result<Option<Unknown<'static>>> {
+    let handler = self.0.borrow().ondequeue;
+    handler.map_or(Ok(None), |handler| upgrade_ref(env, handler))
   }
 
   /// The codec goes away. Runs in a finalizer, so it touches no JS object.
@@ -253,10 +401,9 @@ impl Registry {
     &self,
     env: &Env,
     event_type: &str,
-    callback: &Listener,
+    callback: Unknown,
     capture: bool,
   ) -> Option<usize> {
-    let callback = callback.borrow_back(env).ok()?.to_unknown();
     let listeners = self.listeners.get(event_type)?;
     listeners.iter().position(|listener| {
       listener.capture == capture
@@ -314,8 +461,8 @@ struct DispatchItem {
   is_ondequeue: bool,
 }
 
-/// Dispatch one Event to ondequeue (for "dequeue" events) and all registered
-/// listeners for `event_type`. Runs on the JS thread.
+/// Dispatch one Event, `dispatched` or a new one, to ondequeue (for "dequeue" events) and all
+/// registered listeners for its type. Runs on the JS thread.
 ///
 /// A single Event is created per dispatch so every listener observes the same
 /// identity; `target`/`currentTarget` are set to the codec object and `this`
@@ -327,8 +474,9 @@ pub(crate) fn dispatch(
   env: &Env,
   listeners: &EventListeners,
   codec_obj: Option<Object>,
-  event_type: &str,
+  dispatched: &DispatchedEvent,
 ) {
+  let event_type = dispatched.event_type.as_str();
   let snapshot = {
     let registry = listeners.0.borrow();
     let entries = registry.listeners.get(event_type).into_iter().flatten();
@@ -361,10 +509,11 @@ pub(crate) fn dispatch(
   // getters that report codec state while dispatching and forward to the
   // native prototype getters otherwise — transparent if a listener retains
   // the event and re-dispatches it through a real EventTarget.
-  let Ok(event) = new_event(env, event_type) else {
-    return;
+  let event = match dispatched.event {
+    Some(event) => Ok(event),
+    None => new_event(env, event_type).and_then(|event| unsafe { event.cast::<Object>() }),
   };
-  let Ok(mut event_obj) = (unsafe { event.cast::<Object>() }) else {
+  let Ok(mut event_obj) = event else {
     return;
   };
   let in_dispatch = Arc::new(AtomicBool::new(true));
@@ -515,34 +664,12 @@ pub(crate) fn dispatch(
       listeners.0.borrow_mut().forget(env, event_type, item);
     }
     if let Some(func) = func {
-      // this = the codec object (or undefined if it is gone).
-      let this_raw = match codec_obj.as_ref() {
-        Some(codec) => codec.raw(),
-        None => {
-          let mut u = ptr::null_mut();
-          unsafe { sys::napi_get_undefined(env.raw(), &mut u) };
-          u
-        }
-      };
-      let mut out = ptr::null_mut();
-      let status = unsafe {
-        sys::napi_call_function(
-          env.raw(),
-          this_raw,
-          func.raw(),
-          1,
-          [event_obj.raw()].as_ptr(),
-          &mut out,
-        )
-      };
-      if status != sys::Status::napi_ok {
-        // A throwing listener leaves a pending exception on the env that
-        // would poison every subsequent napi call. DOM reports listener
-        // exceptions and continues dispatch, so clear it now and report each
-        // one after dispatch completes.
-        if let Ok(Some(exception)) = take_pending_exception(env) {
-          thrown.push(exception.raw());
-        }
+      // A throwing listener leaves a pending exception on the env that
+      // would poison every subsequent napi call. DOM reports listener
+      // exceptions and continues dispatch, so clear it now and report each
+      // one after dispatch completes.
+      if let Err(error) = call_listener(env, func, item.is_ondequeue, codec_obj, event_obj) {
+        thrown.push(thrown_value(env, error));
       }
     }
     if stop_immediate.load(Ordering::SeqCst) {
@@ -567,6 +694,45 @@ pub(crate) fn dispatch(
   for exc in thrown {
     report_exception(env, exc);
   }
+}
+
+/// Call a listener: a function with the codec as `this` (undefined if it is gone), or the
+/// handleEvent() of an object, which an event handler does not have.
+fn call_listener(
+  env: &Env,
+  listener: Unknown,
+  is_event_handler: bool,
+  codec: Option<Object>,
+  event: Object,
+) -> Result<()> {
+  let mut this = ptr::null_mut();
+  check_status!(unsafe { sys::napi_get_undefined(env.raw(), &mut this) })?;
+  if let Some(codec) = codec {
+    this = codec.raw();
+  }
+  let mut function = listener;
+  if listener.get_type()? != ValueType::Function {
+    if is_event_handler {
+      return Ok(());
+    }
+    this = listener.raw();
+    function = Object::from_raw(env.raw(), this).get_named_property("handleEvent")?;
+    if function.get_type()? != ValueType::Function {
+      let message = "The provided value has no handleEvent() to call.";
+      return Err(throw_as_native_error(env, type_error(message)));
+    }
+  }
+  let mut result = ptr::null_mut();
+  check_status!(unsafe {
+    sys::napi_call_function(
+      env.raw(),
+      this,
+      function.raw(),
+      1,
+      [event.raw()].as_ptr(),
+      &mut result,
+    )
+  })
 }
 
 /// Report one listener exception as an uncaught error via the microtask queue, with a native

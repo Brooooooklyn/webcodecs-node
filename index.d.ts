@@ -56,6 +56,8 @@ export interface AddEventListenerOptions {
   capture?: boolean
   once?: boolean
   passive?: boolean
+  /** Removes the listener when it is aborted */
+  signal?: AbortSignal
 }
 
 /** Options for removeEventListener (W3C DOM spec) */
@@ -346,17 +348,21 @@ export declare class AudioDecoder {
   /** Add an event listener for the specified event type */
   addEventListener(
     eventType: string,
-    callback: (event: Event) => unknown,
+    callback: ((event: Event) => unknown) | { handleEvent(event: Event): unknown } | null | undefined,
     options?: AddEventListenerOptions | boolean | undefined | null,
   ): void
   /** Remove an event listener for the specified event type */
   removeEventListener(
     eventType: string,
-    callback: (event: Event) => unknown,
+    callback: ((event: Event) => unknown) | { handleEvent(event: Event): unknown } | null | undefined,
     options?: EventListenerOptions | boolean | undefined | null,
   ): void
-  /** Dispatch an event to all registered listeners */
-  dispatchEvent(eventType: string): boolean
+  /**
+   * Dispatch an event to all registered listeners. A string stands for an event of that type.
+   *
+   * Returns false if a listener canceled the event.
+   */
+  dispatchEvent(event: Event | string): boolean
 }
 
 /**
@@ -435,17 +441,21 @@ export declare class AudioEncoder {
   /** Add an event listener for the specified event type */
   addEventListener(
     eventType: string,
-    callback: (event: Event) => unknown,
+    callback: ((event: Event) => unknown) | { handleEvent(event: Event): unknown } | null | undefined,
     options?: AddEventListenerOptions | boolean | undefined | null,
   ): void
   /** Remove an event listener for the specified event type */
   removeEventListener(
     eventType: string,
-    callback: (event: Event) => unknown,
+    callback: ((event: Event) => unknown) | { handleEvent(event: Event): unknown } | null | undefined,
     options?: EventListenerOptions | boolean | undefined | null,
   ): void
-  /** Dispatch an event to all registered listeners */
-  dispatchEvent(eventType: string): boolean
+  /**
+   * Dispatch an event to all registered listeners. A string stands for an event of that type.
+   *
+   * Returns false if a listener canceled the event.
+   */
+  dispatchEvent(event: Event | string): boolean
 }
 
 /**
@@ -1077,17 +1087,21 @@ export declare class VideoDecoder {
   /** Add an event listener for the specified event type */
   addEventListener(
     eventType: string,
-    callback: (event: Event) => unknown,
+    callback: ((event: Event) => unknown) | { handleEvent(event: Event): unknown } | null | undefined,
     options?: AddEventListenerOptions | boolean | undefined | null,
   ): void
   /** Remove an event listener for the specified event type */
   removeEventListener(
     eventType: string,
-    callback: (event: Event) => unknown,
+    callback: ((event: Event) => unknown) | { handleEvent(event: Event): unknown } | null | undefined,
     options?: EventListenerOptions | boolean | undefined | null,
   ): void
-  /** Dispatch an event to all registered listeners */
-  dispatchEvent(eventType: string): boolean
+  /**
+   * Dispatch an event to all registered listeners. A string stands for an event of that type.
+   *
+   * Returns false if a listener canceled the event.
+   */
+  dispatchEvent(event: Event | string): boolean
 }
 
 /**
@@ -1160,17 +1174,21 @@ export declare class VideoEncoder {
   /** Add an event listener for the specified event type */
   addEventListener(
     eventType: string,
-    callback: (event: Event) => unknown,
+    callback: ((event: Event) => unknown) | { handleEvent(event: Event): unknown } | null | undefined,
     options?: AddEventListenerOptions | boolean | undefined | null,
   ): void
   /** Remove an event listener for the specified event type */
   removeEventListener(
     eventType: string,
-    callback: (event: Event) => unknown,
+    callback: ((event: Event) => unknown) | { handleEvent(event: Event): unknown } | null | undefined,
     options?: EventListenerOptions | boolean | undefined | null,
   ): void
-  /** Dispatch an event to all registered listeners */
-  dispatchEvent(eventType: string): boolean
+  /**
+   * Dispatch an event to all registered listeners. A string stands for an event of that type.
+   *
+   * Returns false if a listener canceled the event.
+   */
+  dispatchEvent(event: Event | string): boolean
   /**
    * Check if a configuration is supported
    * Returns a Promise that resolves with support information

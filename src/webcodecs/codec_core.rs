@@ -25,7 +25,9 @@ use super::error::{
   abort_error, dom_exception_for_rejection, error_as_dom_exception, invalid_state_error,
   take_pending_exception, throw_invalid_state_error,
 };
-use super::event_target::{AddEventListenerOptions, EventListenerOptions};
+use super::event_target::{
+  AddEventListenerOptions, DispatchedEvent, EventHandler, EventListener, EventListenerOptions,
+};
 use crate::codec::Sink;
 
 /// The FFmpeg side of a codec, unconfigured by default. Every method hands over what is finished
@@ -255,12 +257,23 @@ impl<W: CodecWork> Codec<W> {
     &self,
     env: &Env,
     event_type: String,
-    callback: &FunctionRef<Unknown<'static>, UnknownReturnValue>,
+    callback: EventListener,
     options: AddEventListenerOptions,
   ) -> Result<()> {
     if let Some(codec) = self.js.object.codec(env) {
+      // The signal may outlive the codec, and does not keep it alive.
+      let queue = self.js.queue.clone();
+      let object = Rc::downgrade(&self.js.object);
+      let aborted_type = event_type.clone();
+      let on_abort = move |env: &Env, id| {
+        if let Some(object) = object.upgrade() {
+          object.listeners.remove_id(env, &aborted_type, id);
+          let queue = queue.clone();
+          JsSide::<W> { queue, object }.keep_alive(env);
+        }
+      };
       let listeners = &self.js.object.listeners;
-      listeners.add(env, codec, event_type, callback, options)?;
+      listeners.add_until_aborted(env, codec, event_type, callback, options, on_abort)?;
     }
     self.js.keep_alive(env);
     Ok(())
@@ -270,7 +283,7 @@ impl<W: CodecWork> Codec<W> {
     &self,
     env: &Env,
     event_type: &str,
-    callback: &FunctionRef<Unknown<'static>, UnknownReturnValue>,
+    callback: EventListener,
     options: EventListenerOptions,
   ) {
     let listeners = &self.js.object.listeners;
@@ -278,11 +291,7 @@ impl<W: CodecWork> Codec<W> {
     self.js.keep_alive(env);
   }
 
-  pub(crate) fn set_ondequeue(
-    &self,
-    env: &Env,
-    handler: Option<FunctionRef<Unknown<'static>, UnknownReturnValue>>,
-  ) -> Result<()> {
+  pub(crate) fn set_ondequeue(&self, env: &Env, handler: EventHandler) -> Result<()> {
     if let Some(codec) = self.js.object.codec(env) {
       let listeners = &self.js.object.listeners;
       listeners.set_ondequeue(env, codec, handler)?;
@@ -291,16 +300,14 @@ impl<W: CodecWork> Codec<W> {
     Ok(())
   }
 
-  pub(crate) fn ondequeue<'env>(
-    &self,
-    env: &'env Env,
-  ) -> Result<Option<Function<'env, Unknown<'static>, UnknownReturnValue>>> {
+  pub(crate) fn ondequeue(&self, env: &Env) -> Result<Option<Unknown<'static>>> {
     self.js.object.listeners.ondequeue(env)
   }
 
-  pub(crate) fn dispatch_event(&self, env: &Env, event_type: &str) {
-    self.js.object.dispatch(env, event_type);
+  pub(crate) fn dispatch_event(&self, env: &Env, event: DispatchedEvent) -> Result<bool> {
+    self.js.object.dispatch(env, &event);
     self.js.keep_alive(env);
+    event.is_not_canceled()
   }
 }
 

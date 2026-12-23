@@ -56,6 +56,8 @@ export interface AddEventListenerOptions {
   capture?: boolean
   once?: boolean
   passive?: boolean
+  /** Removes the listener when it is aborted */
+  signal?: AbortSignal
 }
 
 /** Options for removeEventListener (W3C DOM spec) */

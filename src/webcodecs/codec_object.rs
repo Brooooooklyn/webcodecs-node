@@ -21,8 +21,8 @@ use super::CodecState;
 use super::codec_queue::{Output, Wakeups};
 use super::error::{take_pending_exception, type_error};
 use super::event_target::{
-  DEQUEUE, EventListeners, HolderRef, anchor_callback, dispatch, link_holder, release_callback,
-  upgrade_ref,
+  DispatchedEvent, EventListeners, HolderRef, anchor_callback, dispatch, link_holder,
+  release_callback, upgrade_ref,
 };
 use super::webidl::{Dictionary, FromDictionary, dictionary_arguments};
 
@@ -175,12 +175,12 @@ impl CodecObject {
   /// Run the dequeue event. `size`: of the queue now
   pub(crate) fn dequeue(&self, env: &Env, size: u32) {
     self.size_during_event.set(Some(size));
-    self.dispatch(env, DEQUEUE);
+    self.dispatch(env, &DispatchedEvent::dequeue());
     self.size_during_event.set(None);
   }
 
-  pub(crate) fn dispatch(&self, env: &Env, event_type: &str) {
-    dispatch(env, &self.listeners, self.codec(env), event_type);
+  pub(crate) fn dispatch(&self, env: &Env, event: &DispatchedEvent) {
+    dispatch(env, &self.listeners, self.codec(env), event);
   }
 
   /// The queue size to show JS. `size`: of the queue now
