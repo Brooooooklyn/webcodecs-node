@@ -1,4 +1,4 @@
-//! Applies the changes that this project makes to FFmpeg.
+//! Applies the changes that this project makes to FFmpeg and x265.
 
 use std::fs;
 use std::io;
@@ -26,7 +26,7 @@ pub fn list(directory: &Path) -> io::Result<Vec<PathBuf>> {
   });
   patches.sort();
 
-  // An unpatched FFmpeg would build without an error, and miss features later
+  // An unpatched library would build without an error, and miss features later
   if patches.is_empty() {
     return Err(io::Error::other(format!(
       "There are no patches in {}",
@@ -249,17 +249,16 @@ mod tests {
 
   #[test]
   fn every_patch_says_what_it_does_and_why() {
-    for patch in list(&crate::patches_directory()).unwrap() {
-      let content = fs::read_to_string(&patch).unwrap();
+    let ffmpeg = list(&crate::patches_directory("ffmpeg")).unwrap();
+    let x265 = list(&crate::patches_directory("x265")).unwrap();
+    for patch in ffmpeg.iter().chain(&x265) {
+      let content = fs::read_to_string(patch).unwrap();
       let name = patch.display();
       assert!(!content.contains('\r'), "{name} has CRLF line endings");
       let (header, _) = content.split_once("\n---\n").unwrap();
       let (subject, description) = header.split_once("\n\n").unwrap();
       let title = subject.split_once("\nSubject: ").unwrap().1;
-      assert!(
-        title.starts_with("avcodec/") || title.starts_with("avformat/"),
-        "{name}: {title}"
-      );
+      assert!(title.contains(": "), "{name}: {title}");
       assert!(subject.starts_with("Date: "), "{name}: {subject}");
       assert!(!description.trim().is_empty(), "{name} has no description");
     }

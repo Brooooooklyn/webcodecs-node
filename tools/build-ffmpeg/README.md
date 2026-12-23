@@ -13,10 +13,24 @@ have: `pipx install meson`. `--help` lists all options.
 The workflow [`ffmpeg-build.yml`](../../.github/workflows/ffmpeg-build.yml) runs the tool for Linux and macOS. For Windows
 it builds FFmpeg with MSVC and takes the codecs from vcpkg.
 
+## Optimized libraries
+
+A build ends with a check that all libraries are optimized and have no debug assertions, because a build system that does
+not get told so by default builds slow ones without a word. `--check <directory>` runs it for an archive of any target, as
+the Windows jobs do. It reads the code with `llvm-objdump`, or what `OBJDUMP` says:
+
+- Without optimization, 38 % and more of the instructions of a library use the stack. With it, 2 to 21 % do.
+- A function that reports a failed assertion is only there without `NDEBUG`. libx264, libavcodec and libavformat have
+  a few assertions that are always on.
+
+`--reuse-deps` starts with the same check. It refuses the archives of the releases up to `ffmpeg-n9.0.2-brotli111`, whose
+libjxl, libogg, libvorbis and zlib are not optimized. Remove the libraries that it names from `lib`, and it builds them again.
+
 ## Patches
 
-[`patches`](patches) has the changes to FFmpeg. The tool and the Windows jobs apply them in the order of their names, and
-fail if one of them does not apply. Most add private options to the encoder wrappers, which change nothing by default:
+[`patches/ffmpeg`](patches/ffmpeg) and [`patches/x265`](patches/x265) have the changes to FFmpeg and x265. The tool and the
+Windows jobs apply them in the order of their names, and fail if one of them does not apply. Many add private options to the
+encoder wrappers of FFmpeg, which change nothing by default:
 
 | Option            | Encoders                                                     | Effect                                                                                                                                |
 | ----------------- | ------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------- |
@@ -25,6 +39,7 @@ fail if one of them does not apply. Most add private options to the encoder wrap
 | `encoder_flush`   | `libvpx`, `libvpx-vp9`, `libaom-av1`                         | `avcodec_flush_buffers()` makes a drained encoder accept frames again, without a key frame.                                           |
 | `temporal_layers` | `libx264`, `libvpx`, `libvpx-vp9`, `libaom-av1` (`realtime`) | 1 to 3 layers without delay. The packets have the entry `temporal_id` in `AV_PKT_DATA_STRINGS_METADATA`. Upper layers can be dropped. |
 | `signal`          | `libopus`                                                    | What the input is: `auto` (default), `voice` or `music`. Opus chooses its mode with it.                                               |
+| `prediction`      | `libopus`                                                    | 0 encodes the next frames without prediction from earlier ones, so that a decoder can start there. Can change between frames.         |
 
 - `libx264` applies new rates without an option, but only if it was opened with an `rc_max_rate` that is not above the
   `bit_rate`, and an `rc_buffer_size`. Otherwise it silently keeps the first `bit_rate`. It never applies a new `framerate`.
@@ -32,39 +47,56 @@ fail if one of them does not apply. Most add private options to the encoder wrap
 - `libx264` and `libx265` cannot continue after a drain. They have to be opened again.
 - VP8, VP9 and AV1 have 64 quantizers. A requested q index is rounded up to the next one of these.
 
-Other changes: `libaom-av1` accepts `cpu-used` up to 11 and decodes 8-bit streams with its 8-bit code, and `librav1e`
-encodes a key frame if `AVFrame.pict_type` requests it. The MP4 demuxer keeps the timestamps of fragments that have negative
-composition offsets, and does not let a small broken file allocate gigabytes for its index.
-
 To detect an option at run time, look it up with `av_opt_find()` in the private class of the encoder: an archive without
 the patches does not have it.
 
+Other changes to FFmpeg:
+
+- `libaom-av1` accepts `cpu-used` up to 11 and decodes 8-bit streams with its 8-bit code, and `librav1e` encodes a key frame
+  if `AVFrame.pict_type` requests it.
+- Broken input ends with an error, where a decoder waited for ever or a small file cost gigabytes or minutes: HEVC pictures
+  that refer to themselves, truncated JPEG XL files or ones with a huge Exif box, and MP4 files with broken track IDs, edit
+  lists or indexes.
+- The MP4 demuxer keeps the timestamps of fragments that have negative composition offsets. The MP4 muxer returns an error
+  for timestamps that it cannot write instead of ending the process.
+
+Changes to x265:
+
+- It builds with CMake 4 and with the clang of Apple.
+- The end of an encode with several frame threads does not wait for ever any more. As x265 has no options that can be looked
+  up, `x265_version_str` ends with `+flushfix` in the patched library.
+- The field `m_bframeDelayTime` is initialized.
+
 ### Change a patch
 
-[`edit-patches.sh`](edit-patches.sh) turns them into commits on top of an FFmpeg tag and back. It also serves to move them
-to a newer FFmpeg.
+[`edit-patches.sh`](edit-patches.sh) turns them into commits on top of the upstream revision and back. It also serves to move
+them to a newer version.
 
 ```bash
 git clone -c core.autocrlf=false --depth 1 -b n9.0.2 https://github.com/FFmpeg/FFmpeg.git ../FFmpeg
-tools/build-ffmpeg/edit-patches.sh import ../FFmpeg
+tools/build-ffmpeg/edit-patches.sh import ffmpeg ../FFmpeg
 # change and amend the commits there
-tools/build-ffmpeg/edit-patches.sh export ../FFmpeg
+tools/build-ffmpeg/edit-patches.sh export ffmpeg ../FFmpeg n9.0.2
 ```
 
-Describe in the message of a commit what it does and why. It becomes the header of the patch, with the date of the commit:
-FFmpeg's licenses ask for a notice of each change and its date.
+For x265, clone the branch `Release_4.1` of <https://bitbucket.org/multicoreware/x265_git.git>, and export from
+`origin/Release_4.1`.
 
-The tool does not touch a checkout that has other changes than the current patches. Remove `ffmpeg-src/FFmpeg` after a
-change of the patches. `--reuse-deps` builds FFmpeg again on top of an archive that already has the codecs:
+Describe in the message of a commit what it does and why. It becomes the header of the patch, with the date of the commit:
+the licenses of FFmpeg and x265 ask for a notice of each change and its date.
+
+The tool does not touch a checkout that has other changes than the current patches. Remove `ffmpeg-src/FFmpeg` or
+`ffmpeg-src/x265_git` after a change of the patches. `--reuse-deps` builds FFmpeg again on top of an archive that already has
+the codecs. Remove `lib/libx265.a` there to build x265 again as well:
 
 ```bash
 tar xzf ffmpeg-x86_64-unknown-linux-gnu.tar.gz # from the release, or built before
 cargo run --release -p build-ffmpeg -- --target x86_64-unknown-linux-gnu --output ./ffmpeg-x86_64-unknown-linux-gnu --reuse-deps
 ```
 
-[`tests/run.sh`](tests/run.sh) checks the options with the real libraries. It reads the quantizers from the bitstream,
-measures the rates, and decodes streams whose upper layers are dropped. The workflow runs it for x86_64 Linux. To run it
-with Zig:
+[`tests/run.sh`](tests/run.sh) checks the changes with the real libraries. `wrapper_options.c` reads the quantizers from the
+bitstream, measures the rates, and decodes streams whose upper layers are dropped. `robustness.c` has the broken files and
+the odd timestamps. The workflow runs both for x86_64 Linux. To run them with Zig:
 
 ```bash
 CC="zig cc -target x86_64-linux-gnu" CXX="zig c++ -target x86_64-linux-gnu" \

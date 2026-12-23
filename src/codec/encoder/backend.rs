@@ -6,7 +6,7 @@ use crate::ffi::accessors::{
   AV_CODEC_CAP_ENCODER_FLUSH, ffcodec_get_capabilities, ffcodec_get_name, ffcodec_has_option,
   ffcodec_supports_pix_fmt,
 };
-use crate::ffi::avcodec::avcodec_find_encoder_by_name;
+use crate::ffi::avcodec::{avcodec_find_encoder_by_name, x265_version_str};
 use crate::ffi::{AVCodec, AVHWDeviceType, AVPixelFormat, AVRational};
 
 use super::level;
@@ -144,6 +144,8 @@ pub struct EncoderCapabilities {
   pub resumes_after_flush: bool,
   /// `resumes_after_flush` has to be switched on with the `encoder_flush` option.
   pub flush_option: bool,
+  /// The encoder always comes to the end of a drain if it encodes several frames at once.
+  pub drains_frame_threads: bool,
 }
 
 impl EncoderCapabilities {
@@ -206,8 +208,16 @@ impl EncoderCapabilities {
       temporal_layers,
       resumes_after_flush: encoder_flush || (backend.is_hardware() && codec.has_flush_capability()),
       flush_option: encoder_flush,
+      drains_frame_threads: backend != EncoderBackend::X265 || x265_has_flush_fix(),
     }
   }
+}
+
+/// Without a patch of `tools/build-ffmpeg`, x265 can miss a wakeup while it drains and wait for
+/// ever, once in some thousand flushes. The patch marks the version.
+fn x265_has_flush_fix() -> bool {
+  let version = unsafe { CStr::from_ptr(x265_version_str) };
+  version.to_bytes().ends_with(b"+flushfix")
 }
 
 /// A codec registered in FFmpeg. AVCodec structs are static, immutable data.

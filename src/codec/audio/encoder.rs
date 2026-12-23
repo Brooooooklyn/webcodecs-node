@@ -199,6 +199,7 @@ impl AudioEncoderSettings {
     Ok(OpenEncoder {
       frame_size: context.frame_size() as usize,
       context,
+      without_prediction: false,
     })
   }
 
@@ -324,9 +325,31 @@ struct OpenEncoder {
   context: CodecContext,
   /// Samples per packet, 0 when any number goes
   frame_size: usize,
+  /// The next packet does not depend on the ones before it
+  without_prediction: bool,
 }
 
 impl OpenEncoder {
+  /// Let a decoder start with the next packet. Opus predicts from the packets
+  /// before, and a decoder without them can make the sound many times too loud.
+  /// Only a patched FFmpeg can switch that off.
+  fn start_anew(&mut self) -> CodecResult<()> {
+    if has_option(&mut self.context, c"prediction") {
+      set_option(&mut self.context, c"prediction", OptionValue::Int(0))?;
+      self.without_prediction = true;
+    }
+    Ok(())
+  }
+
+  fn encode(&mut self, frame: &Frame) -> CodecResult<Vec<Packet>> {
+    let packets = self.context.encode(Some(frame))?;
+    if self.without_prediction && !packets.is_empty() {
+      set_option(&mut self.context, c"prediction", OptionValue::Int(1))?;
+      self.without_prediction = false;
+    }
+    Ok(packets)
+  }
+
   /// Samples the encoder puts before the audio
   fn delay(&self) -> usize {
     // SAFETY: the context is valid and open
@@ -471,7 +494,8 @@ impl AudioEncoderSession {
     let pending = self.packager.pending_packets() * frame_size + self.buffer.len() + delay;
     let missing = pending.next_multiple_of(chunk_size) - pending;
     self.buffer.push_silence(delay + missing);
-    self.encode_full_frames(output)
+    self.encode_full_frames(output)?;
+    self.encoder()?.start_anew()
   }
 
   /// Encode the rest of the buffer and close the encoder: the others only give
@@ -530,7 +554,7 @@ impl AudioEncoderSession {
     frame.set_pts(self.encoded_samples);
     self.encoded_samples += frame.nb_samples() as i64;
     let encoder = self.encoder()?;
-    let packets = encoder.context.encode(Some(&frame))?;
+    let packets = encoder.encode(&frame)?;
     let (delay, frame_size) = (encoder.delay(), encoder.frame_size);
     self.emit(packets, delay, frame_size, output)
   }

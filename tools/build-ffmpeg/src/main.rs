@@ -5,6 +5,7 @@
 
 mod dav1d;
 mod patches;
+mod release_build;
 
 use std::env;
 use std::fs;
@@ -1017,6 +1018,9 @@ Cflags: -I${{includedir}}{}
     // Add policy version minimum for compatibility with older CMakeLists.txt (e.g., x265)
     cmd.arg("-DCMAKE_POLICY_VERSION_MINIMUM=3.5");
 
+    // Some of the libraries have no default, and would be built without any optimization
+    cmd.arg("-DCMAKE_BUILD_TYPE=Release");
+
     cmd.args(args);
 
     // Pass CFLAGS/CXXFLAGS to cmake if set in environment
@@ -1164,37 +1168,8 @@ Cflags: -I${{includedir}}{}
 
     let cmake_source = source.join("source");
 
-    // Patch CMakeLists.txt for newer CMake compatibility (CMake 4.0+ doesn't support OLD policies)
-    // x265's CMakeLists.txt uses deprecated cmake_policy(SET ... OLD) calls
-    let cmake_lists = cmake_source.join("CMakeLists.txt");
-    if cmake_lists.exists() {
-      self.info("Patching x265 CMakeLists.txt for CMake compatibility...");
-      let content = fs::read_to_string(&cmake_lists)?;
-      let patched = content
-        // Remove problematic cmake_policy(SET ... OLD) calls
-        .replace(
-          "cmake_policy(SET CMP0025 OLD)",
-          "# cmake_policy(SET CMP0025 OLD) # Removed for CMake 4.0+ compatibility",
-        )
-        .replace(
-          "cmake_policy(SET CMP0054 OLD)",
-          "# cmake_policy(SET CMP0054 OLD) # Removed for CMake 4.0+ compatibility",
-        )
-        // Update minimum version to avoid deprecation warnings
-        .replace(
-          "cmake_minimum_required(VERSION 2.8.8)",
-          "cmake_minimum_required(VERSION 3.10)",
-        )
-        // Apple clang reports CMAKE_CXX_COMPILER_ID "AppleClang", so x265's
-        // STREQUAL "Clang" check misses it, leaves CLANG/GCC unset, and
-        // silently drops the x86 SIMD intrinsic sources (vec/dct-*.cpp),
-        // leaving setupIntrinsic* symbols undefined. Match it as a substring
-        // so AppleClang is treated like Clang.
-        .replace(
-          "if(${CMAKE_CXX_COMPILER_ID} STREQUAL \"Clang\")",
-          "if(${CMAKE_CXX_COMPILER_ID} MATCHES \"Clang\")",
-        );
-      fs::write(&cmake_lists, patched)?;
+    if patches::apply(&source, &patches_directory("x265"))? {
+      self.info("Patched x265");
     }
     let multilib_dir = source.join("_build").join("multilib");
 
@@ -1653,6 +1628,7 @@ Cflags: -I${{includedir}}
       "--disable-shared".to_string(),
       "--disable-frontend".to_string(),
       "--with-pic".to_string(),
+      release_cflags(),
     ];
 
     // Enable NASM assembly for x86 targets (improves encoding performance)
@@ -2091,6 +2067,7 @@ Cflags: -I${{includedir}}
       "--enable-static".to_string(),
       "--disable-shared".to_string(),
       "--with-pic".to_string(),
+      release_cflags(),
     ];
 
     // Cross-compilation: set --host for autoconf target detection
@@ -2275,7 +2252,7 @@ Cflags: -I${{includedir}}
 
     let source = self.source_dir.join("FFmpeg");
     self.git_clone_at_revision(FFMPEG_REPO, &self.ffmpeg_version, &source)?;
-    if patches::apply(&source, &patches_directory())? {
+    if patches::apply(&source, &patches_directory("ffmpeg"))? {
       self.info("Applied the patches of webcodecs-node to FFmpeg");
     } else {
       self.info("The patches of webcodecs-node are already applied to FFmpeg");
@@ -2503,6 +2480,8 @@ Cflags: -I${{includedir}}
       }
     }
 
+    release_build::check_prerequisites()?;
+
     // Now, and not after the codecs that are built before dav1d
     if builds_dav1d && self.use_zig {
       let output = Command::new("meson").arg("--version").output()?;
@@ -2536,6 +2515,10 @@ Cflags: -I${{includedir}}
     }
 
     if self.reuse_deps {
+      // They stay as they are, so find out before the long build of FFmpeg
+      if self.prefix.join("lib").exists() {
+        release_build::check(&self.prefix)?;
+      }
       self.relocate_pc_files()?;
     }
     // The last library that a build installs, and the build
@@ -2569,13 +2552,22 @@ Cflags: -I${{includedir}}
     // Build FFmpeg
     self.build_ffmpeg()?;
 
-    Ok(())
+    release_build::check(&self.prefix)
   }
 }
 
-/// The changes to FFmpeg, see README.md
-fn patches_directory() -> PathBuf {
-  Path::new(env!("CARGO_MANIFEST_DIR")).join("patches")
+/// For the configure scripts that optimize only if there are no CFLAGS in the
+/// environment, and that keep the assertions
+fn release_cflags() -> String {
+  let cflags = env::var("CFLAGS").unwrap_or_default();
+  format!("CFLAGS=-O3 -DNDEBUG {cflags}")
+}
+
+/// The changes to a project, see README.md
+fn patches_directory(project: &str) -> PathBuf {
+  Path::new(env!("CARGO_MANIFEST_DIR"))
+    .join("patches")
+    .join(project)
 }
 
 /// Replace the prefix of a .pc file, also in the paths that repeat it
@@ -2596,6 +2588,7 @@ fn print_usage() {
 
 USAGE:
     build-ffmpeg [OPTIONS]
+    build-ffmpeg --check <DIR>
 
 OPTIONS:
     --ffmpeg-version <TAG>    FFmpeg git tag [default: n9.0.2]
@@ -2608,6 +2601,8 @@ OPTIONS:
     --reuse-deps              Only build the dependencies that the output directory
                               does not have, e.g. on top of a released archive
     --use-system-cc           Use system CC/CXX from environment instead of zig
+    --check <DIR>             Only check that the libraries of an FFmpeg directory are
+                              release builds, which every build does at its end
     -h, --help                Show this help message
 
 SUPPORTED TARGETS:
@@ -2620,8 +2615,9 @@ SUPPORTED TARGETS:
     x86_64-apple-darwin
     aarch64-apple-darwin
 
-ENVIRONMENT VARIABLES (when --use-system-cc is set):
-    CC, CXX, AR, RANLIB, AS   Override default compilers/tools
+ENVIRONMENT VARIABLES:
+    CC, CXX, AR, RANLIB, AS   Override default compilers/tools with --use-system-cc
+    OBJDUMP                   What the check uses instead of llvm-objdump
 
 EXAMPLE:
     cargo run --release --bin build-ffmpeg -- -o ./ffmpeg -v
@@ -2743,6 +2739,19 @@ fn parse_args() -> Result<BuildContext, String> {
 }
 
 fn main() {
+  let args: Vec<String> = env::args().collect();
+  if args.get(1).is_some_and(|arg| arg == "--check") {
+    let Some(directory) = args.get(2) else {
+      eprintln!("Error: Missing argument for --check");
+      std::process::exit(1);
+    };
+    if let Err(e) = release_build::check(Path::new(directory)) {
+      eprintln!("Error: {}", e);
+      std::process::exit(1);
+    }
+    return;
+  }
+
   let mut ctx = match parse_args() {
     Ok(ctx) => ctx,
     Err(e) => {

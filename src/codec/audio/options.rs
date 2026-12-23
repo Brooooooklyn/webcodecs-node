@@ -31,8 +31,9 @@ pub fn has_option(context: &mut CodecContext, name: &CStr) -> bool {
   !option.is_null()
 }
 
-/// Set an option of the context or of its codec before the codec opens. An
-/// option the codec lacks or a value it rejects is an error.
+/// Set an option of the context or of its codec, before the codec opens unless
+/// the option can change later. An option the codec lacks or a value it rejects is
+/// an error.
 pub fn set_option(context: &mut CodecContext, name: &CStr, value: OptionValue) -> CodecResult<()> {
   let object = context.as_mut_ptr() as *mut c_void;
   let result = unsafe {

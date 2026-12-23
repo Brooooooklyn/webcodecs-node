@@ -21,9 +21,9 @@ its port patches and actual resolved build inputs must also be retained.
 
 | Component                  | Build reference                                                                                  | Reference terms and files in `licenses/`                                                                               |
 | -------------------------- | ------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------- |
-| FFmpeg                     | `n9.0.2` with `tools/build-ffmpeg/patches`, all targets                                          | GPL-3.0-or-later for the configured build; `ffmpeg-LICENSE.md.txt`, `ffmpeg-COPYING.*.txt`                             |
+| FFmpeg                     | `n9.0.2` with `tools/build-ffmpeg/patches/ffmpeg`, all targets                                   | GPL-3.0-or-later for the configured build; `ffmpeg-LICENSE.md.txt`, `ffmpeg-COPYING.*.txt`                             |
 | x264                       | Unix: unpinned shallow clone; Windows: `0.164.3108` / `31e19f92f00c7003fa115047ce50978bc98c3a0d` | GPL-2.0-or-later; `x264-COPYING.txt`, `x264-x264.h.txt`                                                                |
-| x265                       | `Release_4.1`, multilib with alpha                                                               | GPL-2.0-or-later; `x265-COPYING.txt`, `x265-source-x265.h.txt`                                                         |
+| x265                       | `Release_4.1` with `tools/build-ffmpeg/patches/x265`, multilib with alpha, all targets           | GPL-2.0-or-later; `x265-COPYING.txt`, `x265-source-x265.h.txt`                                                         |
 | libvpx                     | `v1.15.2`                                                                                        | BSD-3-Clause and patent grant; `libvpx-LICENSE.txt`, `libvpx-PATENTS.txt`                                              |
 | libaom                     | `v3.13.1`; excluded from Windows x64 recipe                                                      | BSD-2-Clause and AOM patent license; `aom-LICENSE.txt`, `aom-PATENTS.txt`                                              |
 | rav1e                      | `v0.8.1`, Windows x64 prebuilt archive                                                           | BSD-2-Clause and patent grant; `rav1e-LICENSE.txt`, `rav1e-PATENTS.txt`; transitive dependencies require inventory     |
@@ -46,8 +46,9 @@ its port patches and actual resolved build inputs must also be retained.
 This software is based in part on the work of the Independent JPEG Group.
 FFmpeg's licensing explanation identifies IJG-derived codec files requiring
 this attribution, and so does the IJG License of libjpeg-turbo. The build recipe
-modifies libavcodec (the core of its encoder API and some of its wrappers for
-codec libraries) and the MP4 demuxer of libavformat. Each file in
+modifies libavcodec (the core of its encoder API, some of its wrappers for
+codec libraries and the HEVC decoder), the MP4 demuxer and muxer of libavformat,
+and x265 (its rate control, encoder and build files). Each file in
 `tools/build-ffmpeg/patches` states what is changed, why, and when. The archives
 of the FFmpeg releases up to `ffmpeg-n9.0.2-brotli111` were built without these
 changes, and without dav1d except for Windows. `vendor/libjpeg-turbo` is an

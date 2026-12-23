@@ -1,0 +1,22 @@
+Date: Wed, 23 Dec 2026 12:08:49 +0000
+Subject: encoder: initialize m_bframeDelayTime
+
+It is set when picture number m_bframeDelay arrives. A shorter video, of one or
+two pictures, got decode timestamps computed from uninitialized memory. No
+picture is reordered in such a video, so the delay is 0.
+---
+ source/encoder/encoder.cpp | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/source/encoder/encoder.cpp b/source/encoder/encoder.cpp
+index 2e65cb1..660af69 100644
+--- a/source/encoder/encoder.cpp
++++ b/source/encoder/encoder.cpp
+@@ -126,6 +126,7 @@ Encoder::Encoder()
+     m_reconfigureRc = false;
+     m_encodedFrameNum = 0;
+     m_pocLast = -1;
++    m_bframeDelayTime = 0;
+     m_curEncoder = 0;
+     m_numLumaWPFrames = 0;
+     m_numChromaWPFrames = 0;
