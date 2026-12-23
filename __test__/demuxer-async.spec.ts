@@ -161,11 +161,48 @@ testPipe('seek() does not wait long for an input that stalls', (t) => {
       console.log(JSON.stringify(seen))
     `)
     t.deepEqual(JSON.parse(output), [
-      'Seek has not finished within 1 s. Reads wait for it',
+      'Seek has not finished: a read of the input has not finished within 1 s. Reads wait for it',
       'Cannot seek: a read of the input has not finished within 1 s',
       true,
       'demuxing',
     ])
+  })
+})
+
+testPipe('seek() waits for an input that is slow but goes on', (t) => {
+  inDirectory((directory) => {
+    const pipe = path.join(directory, 'pipe')
+    const file = path.join(directory, 'file')
+    execFileSync('mkfifo', [pipe])
+    // Takes 2 seconds for the part that the seek has to read. Ends with an error when the pipe closes
+    const write = `
+      const bytes = fs.readFileSync(${JSON.stringify(file)})
+      const pipe = fs.openSync(${JSON.stringify(pipe)}, 'w')
+      const clock = new Int32Array(new SharedArrayBuffer(4))
+      for (let at = 0; at < bytes.length; at += 50_000) {
+        fs.writeSync(pipe, bytes.subarray(at, at + 50_000))
+        if (at >= 1_000_000) Atomics.wait(clock, 0, 0, 100)
+      }
+    `
+    const output = run(`
+      const muxer = new lib.MkvMuxer()
+      muxer.addVideoTrack({ codec: 'vp8', width: 16, height: 16 })
+      for (let i = 0; i < 100; i++) {
+        const data = new Uint8Array(20_000).map((_, n) => n * n * i)
+        muxer.addVideoChunk(new lib.EncodedVideoChunk({ type: 'key', timestamp: i * 100_000, data }))
+      }
+      fs.writeFileSync(${JSON.stringify(file)}, muxer.finalize())
+      require('node:child_process').spawn(process.execPath, ['-e', ${JSON.stringify(write)}], { stdio: 'ignore' })
+      const d = new lib.MkvDemuxer({ error() {} })
+      await d.load(${JSON.stringify(pipe)})
+      const start = performance.now()
+      d.seek(9_000_000)
+      const seconds = (performance.now() - start) / 1000
+      const { value } = await d[Symbol.asyncIterator]().next()
+      console.log(value.videoChunk.timestamp >= 9_000_000, seconds > 1)
+      d.close()
+    `)
+    t.is(output, 'true true\n')
   })
 })
 

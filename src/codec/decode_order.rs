@@ -163,12 +163,13 @@ fn lead_in(chunks: &[ChunkTimes], least_depth: usize) -> BinaryHeap<Reverse<i64>
     .collect();
   gaps.sort_unstable();
   let duration = chunks.first().map_or(0, |chunk| chunk.duration);
-  // The median, which a jump of the timestamps does not change
+  // The median, which a jump of the timestamps does not change. Those that come in between are not
+  // there yet, so it can be several pictures long.
   let gap = gaps.get(gaps.len() / 2).copied();
   let spacing = if duration > 0 {
     duration
   } else {
-    gap.unwrap_or(DEFAULT_SPACING)
+    gap.map_or(DEFAULT_SPACING, |gap| gap.min(DEFAULT_SPACING))
   };
   let spacing = spacing.clamp(1, MAX_SPACING);
   (1..=depth)
@@ -184,6 +185,8 @@ pub struct TimelineRules {
   /// The greatest distance between two decode timestamps, the longest duration, and how long a
   /// picture can wait to be shown
   pub limit: i64,
+  /// Whether the file lasts until the latest end of any chunk, instead of the end of the last one
+  pub lasts_until_latest_end: bool,
 }
 
 /// Why the times of a chunk do not fit in the file
@@ -281,21 +284,28 @@ pub struct TrackTimes {
   offset: i64,
   order: DecodeOrder,
   timeline: Timeline,
-  /// Duration of a packet that does not tell it, in units of the stream. `None` when the
-  /// container can do without.
-  default_duration: Option<i64>,
+  /// The time between the last two chunks in units of the stream. One that does not tell its
+  /// duration lasts as long.
+  step: i64,
+  /// The one before it. After a pause this tells better how long a chunk lasts.
+  step_before: i64,
+  /// The earliest start of a picture that was taken for the one on screen at zero without knowing its
+  /// duration, or 0. In microseconds
+  guessed_start: i64,
 }
 
 impl TrackTimes {
-  /// `usual_duration`: that of most chunks in microseconds, if the container has to know it
-  pub fn new(time_base: AVRational, rules: TimelineRules, usual_duration: Option<i64>) -> Self {
+  /// `usual_duration`: that of most chunks in microseconds
+  pub fn new(time_base: AVRational, rules: TimelineRules, usual_duration: i64) -> Self {
     let units = |time| from_microseconds(time, time_base);
     Self {
       time_base,
       offset: 0,
       order: DecodeOrder::default(),
       timeline: Timeline::new(rules, units(1_000).max(1), units(MAX_LEAD)),
-      default_duration: usual_duration.map(units),
+      step: units(usual_duration),
+      step_before: units(usual_duration),
+      guessed_start: 0,
     }
   }
 
@@ -389,6 +399,38 @@ impl TrackTimes {
     unsafe { av_rescale_q(time, self.time_base, AVRational::MICROSECONDS) }
   }
 
+  /// The timestamp for a picture in a file with an edit list. FFmpeg's demuxer leaves out one that
+  /// starts before zero and shows the next one at zero already, so the whole track is early. When a
+  /// picture is on screen at zero, it starts there. Times that are less than a millisecond apart are
+  /// taken for the same. `duration` is 0 if nobody said.
+  pub fn picture_start(&mut self, timestamp: i64, duration: i64) -> i64 {
+    if timestamp >= 0 {
+      return timestamp;
+    }
+    let is_guess = duration == 0;
+    let duration = if is_guess {
+      self.microseconds(self.shorter_step())
+    } else {
+      duration
+    };
+    let is_on_screen = timestamp > -1_000 || timestamp.saturating_add(duration) > 1_000;
+    // After a guess that was too long, those that are shown later cannot start before it. With
+    // B-frames, those that are shown earlier can still come.
+    if is_on_screen || is_guess && timestamp >= self.guessed_start {
+      if is_guess {
+        self.guessed_start = self.guessed_start.min(timestamp);
+      }
+      0
+    } else {
+      timestamp
+    }
+  }
+
+  /// The last step, unless that was a pause
+  fn shorter_step(&self) -> i64 {
+    self.step.min(self.step_before)
+  }
+
   /// The longest gap between two chunks in microseconds
   pub fn limit(&self) -> i64 {
     self.microseconds(self.timeline.rules.limit)
@@ -404,13 +446,14 @@ impl TrackTimes {
     let (pts, dts) = (convert(times.pts), convert(times.dts));
     let last = self.timeline.last_dts;
     let (pts, dts) = self.timeline.fit(pts, dts)?;
-    let duration = match (times.duration, &mut self.default_duration) {
-      (0, Some(default)) => {
-        // As long as the last one
-        *default = last.map_or(*default, |last| dts - last);
-        *default
-      }
-      (duration, _) => self.units(duration),
+    if let Some(last) = last.filter(|last| *last < dts) {
+      self.step_before = std::mem::replace(&mut self.step, dts - last);
+    }
+    let duration = match times.duration {
+      // After a pause, the file would last too long by the length of the pause
+      0 if self.timeline.rules.lasts_until_latest_end => self.shorter_step(),
+      0 => self.step,
+      duration => self.units(duration),
     };
     Ok(Times { pts, dts, duration })
   }
@@ -564,6 +607,7 @@ mod tests {
   const MP4: TimelineRules = TimelineRules {
     min_step: 1,
     limit: 1000,
+    lasts_until_latest_end: false,
   };
 
   fn timeline(rules: TimelineRules) -> Timeline {
@@ -638,11 +682,15 @@ mod tests {
 
   /// A track in units of `1 / 1000` s
   fn track(depth: Option<u8>) -> TrackTimes {
+    track_with(depth, MP4)
+  }
+
+  fn track_with(depth: Option<u8>, rules: TimelineRules) -> TrackTimes {
     let rules = TimelineRules {
       limit: 30_000,
-      ..MP4
+      ..rules
     };
-    let mut times = TrackTimes::new(AVRational::new(1, 1000), rules, Some(40_000));
+    let mut times = TrackTimes::new(AVRational::new(1, 1000), rules, 40_000);
     times.declare_depth(depth);
     times
   }
@@ -653,6 +701,72 @@ mod tests {
       dts: None,
       duration,
     }
+  }
+
+  #[test]
+  fn a_chunk_without_a_duration_lasts_as_long_as_the_one_before() {
+    let matroska = TimelineRules {
+      min_step: 0,
+      lasts_until_latest_end: true,
+      ..MP4
+    };
+    for (rules, after_pause) in [(MP4, 4_920), (matroska, 40)] {
+      let durations = |starts: &[i64]| {
+        let mut times = track_with(Some(0), rules);
+        let mut durations = Vec::new();
+        for &start in starts {
+          let (next, ready) = times.push(at(start, 0)).unwrap();
+          times = next;
+          durations.extend(ready.iter().map(|packet| packet.duration));
+        }
+        durations
+      };
+      assert_eq!(durations(&[0]), [40]);
+      assert_eq!(durations(&[0, 1000, 2000])[2], 1000);
+      let paused = durations(&[0, 40, 80, 5000, 5040]);
+      assert_eq!(paused, [40, 40, 40, after_pause, 40]);
+    }
+  }
+
+  #[test]
+  fn the_picture_on_screen_at_zero_starts_there() {
+    let mut times = track(Some(0));
+    assert_eq!(times.picture_start(-30_000, 20_000), -30_000);
+    assert_eq!(times.picture_start(-10_000, 20_000), 0);
+    assert_eq!(times.picture_start(-10_000, 5_000), -10_000);
+    assert_eq!(times.picture_start(5_000, 0), 5_000);
+    // Without a duration it is a guess of 40 ms. When that is too long, no picture starts before
+    // the one that was moved.
+    assert_eq!(times.picture_start(-50_000, 0), -50_000);
+    assert_eq!(times.picture_start(-30_000, 0), 0);
+    times.step = 10;
+    assert_eq!(times.picture_start(-20_000, 0), 0);
+    // B-frames that are shown before that one stay there.
+    assert_eq!(times.picture_start(-40_000, 0), -40_000);
+
+    // The last picture did not last as long as the pause before it.
+    let mut times = track(Some(0));
+    for start in [-9_000, -8_960, -4_000] {
+      times = times.push(at(start, 0)).unwrap().0;
+    }
+    assert_eq!(times.picture_start(-3_960_000, 0), -3_960_000);
+  }
+
+  #[test]
+  fn decode_times_without_durations_are_not_further_apart_than_pictures() {
+    // I P B b b at 30 fps
+    let pts = [0, 133_333, 66_667, 33_333, 100_000];
+    let mut order = order(Some(2));
+    let mut result = Vec::new();
+    for pts in pts {
+      let duration = 0;
+      result.extend(order.push(ChunkTimes {
+        duration,
+        ..chunk(pts, None)
+      }));
+    }
+    let dts: Vec<i64> = result.iter().map(|packet| packet.dts).collect();
+    assert_eq!(dts, [-66_666, -33_333, 0, 33_333, 66_667]);
   }
 
   #[test]

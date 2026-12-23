@@ -35,7 +35,7 @@ use std::ops::Deref;
 use std::pin::pin;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
 use tokio::sync::{oneshot, watch};
@@ -196,8 +196,30 @@ const MAX_PENDING_OUTPUTS: usize = 64;
 const READ_AHEAD_PACKETS: usize = 32;
 const READ_AHEAD_BYTES: usize = 1 << 20;
 
-/// The longest that seek() lets the JS thread wait for the input
+/// The longest that seek() lets the JS thread wait for one read of the input. A file without an
+/// index has to be read up to the target, however long that takes.
 const SEEK_LIMIT: Duration = Duration::from_secs(1);
+
+/// Wait for a result until `reads`, the number of reads that began, stays the same for `limit`.
+fn wait_while_reading<T>(
+  result: &mpsc::Receiver<T>,
+  limit: Duration,
+  reads: impl Fn() -> u64,
+) -> std::result::Result<T, RecvTimeoutError> {
+  let mut seen = reads();
+  loop {
+    match result.recv_timeout(limit) {
+      Err(RecvTimeoutError::Timeout) => {
+        let now = reads();
+        if now == seen {
+          return Err(RecvTimeoutError::Timeout);
+        }
+        seen = now;
+      }
+      result => return result,
+    }
+  }
+}
 
 // ============================================================================
 // DemuxerInner - Shared demuxer implementation
@@ -216,6 +238,8 @@ pub struct DemuxerInner {
   source: Mutex<Option<Source>>,
   /// Turns true with close(), for reads that are under way
   closed: watch::Sender<bool>,
+  /// How many reads of the input have begun
+  reads: Arc<AtomicU64>,
   /// Ends with the last task of `in_order`
   last_task: Mutex<Option<oneshot::Receiver<()>>>,
   pub(crate) calls: Arc<Calls>,
@@ -395,6 +419,7 @@ impl DemuxerInner {
       }),
       source: Mutex::new(None),
       closed: watch::Sender::new(false),
+      reads: Arc::default(),
       last_task: Mutex::new(None),
       calls: Arc::new(calls),
     }
@@ -503,10 +528,15 @@ impl DemuxerInner {
   ) -> Result<PromiseRaw<'env, ()>> {
     let load = self.clone().run_until_closed(move |inner| {
       let closed = inner.closed.subscribe();
+      let reads = inner.reads.clone();
       let opened = open()
         .map_err(CodecError::Container)
         .and_then(|input| {
-          let input = Cancellable::new(input, move || *closed.borrow());
+          // Asked at the start of every read
+          let input = Cancellable::new(input, move || {
+            reads.fetch_add(1, Ordering::Relaxed);
+            *closed.borrow()
+          });
           Source::open(input, inner.container)
         })
         .map_err(|e| failed(format!("Failed to open {source}: {e}")));
@@ -630,13 +660,14 @@ impl DemuxerInner {
       Ok(())
     });
     let limit = SEEK_LIMIT.as_secs();
-    match result.recv_timeout(SEEK_LIMIT) {
+    let reads = || self.reads.load(Ordering::Relaxed);
+    match wait_while_reading(&result, SEEK_LIMIT, reads) {
       Ok(result) => result,
       Err(RecvTimeoutError::Timeout) if waits.swap(false, Ordering::Relaxed) => Err(failed(
         format!("Cannot seek: a read of the input has not finished within {limit} s"),
       )),
       Err(RecvTimeoutError::Timeout) => Err(failed(format!(
-        "Seek has not finished within {limit} s. Reads wait for it"
+        "Seek has not finished: a read of the input has not finished within {limit} s. Reads wait for it"
       ))),
       Err(RecvTimeoutError::Disconnected) => Err(closed_error()),
     }
@@ -1256,6 +1287,27 @@ fn packet_duration(packet: &Packet, time_base: (i32, i32)) -> Option<i64> {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn a_result_is_waited_for_as_long_as_the_input_goes_on() {
+    let (done, result) = mpsc::channel();
+    let asked = AtomicU64::new(0);
+    // The input reads on until the result is there.
+    let reads = || {
+      let count = asked.fetch_add(1, Ordering::Relaxed);
+      if count == 5 {
+        done.send("sought").unwrap();
+      }
+      count
+    };
+    let limit = Duration::from_millis(1);
+    assert_eq!(wait_while_reading(&result, limit, reads), Ok("sought"));
+    let stalled = wait_while_reading(&result, limit, || 7);
+    assert_eq!(stalled, Err(RecvTimeoutError::Timeout));
+    drop(done);
+    let closed = wait_while_reading(&result, limit, || 7);
+    assert_eq!(closed, Err(RecvTimeoutError::Disconnected));
+  }
 
   #[test]
   fn timestamps_convert_to_microseconds() {

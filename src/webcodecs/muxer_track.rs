@@ -67,34 +67,21 @@ impl Target {
     self.is_mp4() && !self.fragmented
   }
 
-  /// The timestamp for a picture. In a file with an edit list, FFmpeg's demuxer leaves out one
-  /// that starts before zero and shows the next one at zero already, so the whole track is early.
-  /// When a picture is on screen at zero, it starts there. Times that are less than a millisecond
-  /// apart are taken for the same.
-  fn picture_start(self, timestamp: i64, duration: i64) -> i64 {
-    let is_on_screen = timestamp > -1_000 || timestamp.saturating_add(duration) > 1_000;
-    if timestamp < 0 && is_on_screen && self.has_late_header() {
-      0
-    } else {
-      timestamp
-    }
-  }
-
   fn name(self) -> String {
     let fragmented = if self.fragmented { "fragmented " } else { "" };
     format!("{fragmented}{}", self.format.name())
   }
 
-  /// The times of a track. `time_base` and `usual_duration` are for MP4: Matroska counts
-  /// milliseconds, and needs no durations.
+  /// The times of a track. `time_base` is for MP4: Matroska counts milliseconds.
   fn times(self, time_base: AVRational, usual_duration: i64) -> TrackTimes {
     if self.is_mp4() {
       let rules = TimelineRules {
         min_step: 1,
         // FFmpeg's MP4 muxer makes up another time when it is longer
         limit: i64::from(i32::MAX) - 1,
+        lasts_until_latest_end: false,
       };
-      let mut times = TrackTimes::new(time_base, rules, Some(usual_duration));
+      let mut times = TrackTimes::new(time_base, rules, usual_duration);
       // FFmpeg cuts an earlier start to 32 bits in the edit list
       times.set_start(-i64::from(i32::MAX));
       times
@@ -102,8 +89,9 @@ impl Target {
       let rules = TimelineRules {
         min_step: 0,
         limit: i64::MAX / 2,
+        lasts_until_latest_end: true,
       };
-      TrackTimes::new(AVRational::new(1, 1000), rules, None)
+      TrackTimes::new(AVRational::new(1, 1000), rules, usual_duration)
     }
   }
 }
@@ -560,8 +548,13 @@ impl VideoTrack {
     } else {
       self.duration_of_framerate()
     };
+    let start = if target.has_late_header() {
+      times.picture_start(chunk.pts, duration)
+    } else {
+      chunk.pts
+    };
     let fitting = ChunkTimes {
-      pts: target.picture_start(chunk.pts, duration),
+      pts: start,
       dts: chunk.dts.filter(|_| self.reorders()),
       duration,
     };

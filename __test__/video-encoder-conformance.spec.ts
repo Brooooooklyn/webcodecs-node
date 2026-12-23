@@ -271,6 +271,38 @@ for (const name of ['H.264', 'HEVC', 'VP9', 'AV1'] as const) {
   })
 }
 
+// The encoders keep the alpha picture apart. Only our patches give it the quantizer.
+for (const name of ['VP9', 'HEVC'] as const) {
+  test(`${name}: the quantizer of a frame counts for its alpha picture too`, async (t) => {
+    const config = configOf(name, { alpha: 'keep', bitrateMode: 'quantizer', bitrate: undefined })
+    const { member, low, high } = QUANTIZER[name]!
+    const supported = await supportOf(t, config)
+    t.is(supported, hasPatchedEncoders())
+    // Either of the two is always possible.
+    t.true(await supportOf(t, { ...config, alpha: 'discard' }))
+    t.true(await supportOf(t, { ...config, bitrateMode: 'variable' }))
+    if (!supported) {
+      const handle = await encodeMovingFrames(config, 1)
+      t.regex(handle.errors[0].message, /alpha picture.*bitrateMode.*alpha to "discard"/)
+      return
+    }
+
+    const qualityOf = async (value: number) => {
+      const handle = await encodeMovingFrames(config, 4, () => ({ [member]: { quantizer: value } }), 'I420A')
+      assertNoErrors(t, handle)
+      const pictures = await decodeOutputs(handle.outputs)
+      t.is(pictures.length, 4)
+      const alphaOf = (samples: Uint8Array) => samples.subarray(-WIDTH * HEIGHT)
+      return pictures.map(({ format, data }, i) => {
+        t.is(format, 'I420A')
+        return samplePsnr(alphaOf(data), alphaOf(planarSamples('I420A', WIDTH, HEIGHT, i)), 8)
+      })
+    }
+    const [fine, coarse] = [await qualityOf(low), await qualityOf(high)]
+    t.true(Math.min(...fine) > Math.max(...coarse) + 5, `${fine.join()} and ${coarse.join()} dB`)
+  })
+}
+
 /**
  * libvpx has 64 quantizers for the 256 q indexes. Chrome rounds up to the next one. Without our
  * patches libvpx cannot be told to go above 220, or 219 in key frames.

@@ -294,17 +294,69 @@ test('Mp4Muxer: a known frame rate makes all frames equally long', async (t) => 
   }
 })
 
-test('Mp4Muxer: a chunk without a duration lasts as long as the one before', async (t) => {
-  const video = await encodeVideo({ codec: AV1 }, { timestamps: [0, 40_000, 80_000] })
-  const muxer = new Mp4Muxer()
-  muxer.addVideoTrack({ codec: AV1, ...size })
-  for (const { chunk, metadata } of video) {
-    const { type, timestamp } = chunk
-    muxer.addVideoChunk(new EncodedVideoChunk({ type, timestamp, data: chunkData(chunk) }), metadata)
+for (const { name, Muxer, Demuxer } of [
+  { name: 'Mp4Muxer', Muxer: Mp4Muxer, Demuxer: Mp4Demuxer },
+  { name: 'WebMMuxer', Muxer: WebMMuxer, Demuxer: WebMDemuxer },
+  { name: 'MkvMuxer', Muxer: MkvMuxer, Demuxer: MkvDemuxer },
+]) {
+  test(`${name}: a chunk without a duration lasts as long as the one before`, async (t) => {
+    for (const [starts, end] of [
+      [[0], 33],
+      [[0, 40, 80], 120],
+      [[0, 1000, 2000, 3000], 4000],
+      // A pause does not count twice
+      [[0, 40, 80, 5000, 5040], 5080],
+    ] as const) {
+      const video = await encodeVideo({ codec: AV1 }, { timestamps: starts.map((time) => time * 1000) })
+      const muxer = new Muxer()
+      muxer.addVideoTrack({ codec: AV1, ...size })
+      for (const { chunk, metadata } of video) {
+        const { type, timestamp } = chunk
+        muxer.addVideoChunk(new EncodedVideoChunk({ type, timestamp, data: chunkData(chunk) }), metadata)
+      }
+      const result = await demuxAll(Demuxer, muxer.finalize())
+      muxer.close()
+      t.is(Math.floor(result.duration! / 1000), end, `${starts.join()} ms`)
+    }
+  })
+}
+
+test('Mp4Muxer: a video that starts before zero is not early without durations', async (t) => {
+  // At 10 fps, in the order I P B b b
+  const reordered = await demuxAll(Mp4Demuxer, fixture('wpt/h264_sei.mp4'))
+  const { description } = reordered.videoConfig!
+  const plain = await encodeVideo({ codec: H264 })
+  const plainDescription = plain[0].metadata!.decoderConfig!.description
+  for (const [framesPerSecond, start, expected] of [
+    [30, -40_000, [-40_000, 0, 26_667, 60_000]],
+    [30, -20_000, [0, 13_333, 46_667, 80_000]],
+    // The second one is a B-frame that comes after the third
+    [30, -90_000, [-90_000, -56_667, 0, 10_000]],
+    // The first picture may last 33 ms, so more than one seems to be on screen at zero
+    [60, -30_000, [0, 0, 3_333, 20_000]],
+    [120, -30_000, [0, 0, 0, 0, 3_333, 11_667]],
+  ] as const) {
+    for (const [chunks, given] of [
+      [plain.map(({ chunk }) => chunk), plainDescription],
+      [reordered.video, description],
+    ] as const) {
+      const muxer = new Mp4Muxer()
+      muxer.addVideoTrack({ codec: H264, ...size, description: given })
+      const order = sorted(timestamps(chunks))
+      for (const chunk of chunks) {
+        const timestamp = Math.round(start + (order.indexOf(chunk.timestamp) * 1e6) / framesPerSecond)
+        muxer.addVideoChunk(new EncodedVideoChunk({ type: chunk.type, timestamp, data: chunkData(chunk) }))
+      }
+      const { video } = await demuxAll(Mp4Demuxer, muxer.finalize())
+      muxer.close()
+      const starts = sorted(timestamps(video)).slice(0, expected.length)
+      // Pictures at the same time are a unit of 11 us apart
+      t.true(
+        starts.every((time, i) => Math.abs(time - expected[i]) <= 40),
+        `${framesPerSecond} fps from ${start}: ${starts.join()}`,
+      )
+    }
   }
-  const result = await demuxAll(Mp4Demuxer, muxer.finalize())
-  muxer.close()
-  t.is(result.duration, 120_000)
 })
 
 for (const { name, Muxer, Demuxer, options } of LAYOUTS) {

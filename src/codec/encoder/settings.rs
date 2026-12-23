@@ -166,6 +166,18 @@ impl VideoEncoderSettings {
     same_mode && with_rate == *next
   }
 
+  /// Whether nothing changes from `self` to `next` that the application would expect to find in the
+  /// description of the stream.
+  pub fn describes_same_stream(&self, next: &Self) -> bool {
+    let with_next = Self {
+      rate_control: next.rate_control,
+      realtime: next.realtime,
+      content: next.content,
+      ..self.clone()
+    };
+    with_next == *next
+  }
+
   /// Encoder threads by picture size, as in Chromium's software encoders. More threads than
   /// this only spin.
   pub fn thread_count(&self, cores: usize) -> usize {
@@ -300,6 +312,22 @@ mod tests {
     new = old.clone();
     new.width = 160;
     assert!(!old.differs_only_in_rate(&new));
+  }
+
+  #[test]
+  fn a_stream_is_the_same_until_its_picture_or_its_frame_rate_change() {
+    let old = test_settings(VideoCodec::H264);
+    let same = |change: fn(&mut VideoEncoderSettings)| {
+      let mut new = old.clone();
+      change(&mut new);
+      old.describes_same_stream(&new)
+    };
+    assert!(same(|s| s.rate_control = RateControl::Constant(1_000_000)));
+    assert!(same(|s| s.realtime = false));
+    assert!(same(|s| s.content = ContentHint::Screen));
+    assert!(!same(|s| s.frame_rate = None));
+    assert!(!same(|s| s.height = 96));
+    assert!(!same(|s| s.level = Some(40)));
   }
 
   #[test]
