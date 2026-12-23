@@ -74,6 +74,8 @@ const asserts = {
   },
   assert_approx_equals: (actual: number, expected: number, epsilon: number, description?: string) =>
     check(Math.abs(actual - expected) <= epsilon, `expected ${expected} +/- ${epsilon}, got ${actual}`, description),
+  assert_greater_than: (actual: number, expected: number, description?: string) =>
+    check(actual > expected, `expected more than ${expected}, got ${actual}`, description),
   assert_greater_than_equal: (actual: number, expected: number, description?: string) =>
     check(actual >= expected, `expected at least ${expected}, got ${actual}`, description),
   assert_less_than_equal: (actual: number, expected: number, description?: string) =>
@@ -113,33 +115,75 @@ const browser = {
   },
 }
 
-/** testharness.js's test object. */
+/** testharness.js's test object. `finished` settles with done() or the first failed step. */
 function testObject(t: ExecutionContext) {
+  let done = () => {}
+  let fail = (_error: unknown) => {}
+  const finished = new Promise<void>((resolve, reject) => {
+    done = resolve
+    fail = reject
+  })
+  finished.catch(() => {})
+  const step =
+    (run: Callback, isLast = false) =>
+    (...args: unknown[]) => {
+      try {
+        const result = run(...args)
+        if (isLast) done()
+        return result
+      } catch (error) {
+        fail(error)
+      }
+      return undefined
+    }
   return {
+    finished,
+    done,
     add_cleanup: (cleanup: () => void) => t.teardown(cleanup),
-    unreached_func: (description: string) => () => t.fail(description),
+    step: (run: Callback) => step(run)(),
+    step_func: (run: Callback) => step(run),
+    step_func_done: (run: Callback) => step(run, true),
+    step_wait: async (condition: () => boolean) => {
+      while (!condition()) await new Promise((resolve) => setTimeout(resolve, 10))
+    },
+    unreached_func: (description: string) => step(() => asserts.assert_unreached(description)),
   }
 }
+
+type TestObject = ReturnType<typeof testObject>
 
 /**
  * Registers every test of an upstream file.
  *
  * `skip` names tests that need something Node or `@napi-rs/canvas` does not have; those of a pattern
  * are reported as one. `differs` names tests whose assertions this package does not meet, with the
- * reason: they have to fail.
+ * reason: they have to fail. `variant` is one of the file's `META: variant` lines.
  */
 export function runUpstream(
   file: string,
-  { skip = [], differs = {} }: { skip?: Array<string | RegExp>; differs?: Record<string, string> } = {},
+  {
+    skip = [],
+    differs = {},
+    variant = '',
+  }: { skip?: Array<string | RegExp>; differs?: Record<string, string>; variant?: string } = {},
 ) {
   const read = (name: string) => readFileSync(join(upstream, name), 'utf8')
   const source = read(file)
   const scripts = [...source.matchAll(/^\/\/ META: script=.*\/(.*)$/gm)].map(([, name]) => read(name))
 
-  const register = (run: (t: ReturnType<typeof testObject>) => unknown, name: string) => {
-    const title = `${file}: ${name}`
+  const registerAs = (isAsyncTest: boolean) => (run: (t: TestObject) => unknown, name: string) => {
+    const title = `${file}${variant}: ${name}`
     const implementation = async (t: ExecutionContext) => {
-      await run(testObject(t))
+      const object = testObject(t)
+      // A codec does not keep the process alive, which the tests expect of a browser.
+      const keepAlive = setInterval(() => {}, 1000)
+      try {
+        const returned = Promise.resolve(run(object))
+        // A failed step fails the test at once, whatever the test still waits for.
+        await (isAsyncTest ? object.finished : Promise.race([returned, object.finished]))
+      } finally {
+        clearInterval(keepAlive)
+      }
       t.pass()
     }
     if (skip.some((entry) => (typeof entry === 'string' ? entry === name : entry.test(name)))) return
@@ -152,7 +196,16 @@ export function runUpstream(
 
   for (const entry of skip) test.serial.skip(`${file}: ${String(entry)}`, () => {})
 
-  const globals = { ...webcodecs, ...asserts, ...browser, test: register, promise_test: register }
+  const globals = {
+    ...webcodecs,
+    ...asserts,
+    ...browser,
+    location: { search: variant },
+    test: registerAs(false),
+    promise_test: registerAs(false),
+    async_test: registerAs(true),
+    promise_setup: (setup: () => Promise<void>) => test.serial.before(setup),
+  }
   const run = compileFunction([...scripts, source].join('\n'), Object.keys(globals), { filename: file })
   run(...Object.values(globals))
 }
