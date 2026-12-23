@@ -3,8 +3,9 @@
 //! Provides audio decoding functionality using FFmpeg.
 //! See: https://w3c.github.io/webcodecs/#audiodecoder-interface
 
-use crate::codec::{AudioDecoderConfig as InternalAudioDecoderConfig, CodecContext, Frame, Packet};
-use crate::ffi::AVCodecID;
+use crate::codec::CodecError;
+use crate::codec::audio::{AudioDecoderSession, AudioDecoderSettings, DecodedAudio};
+use crate::webcodecs::audio_config::{ConfigError, check_decoder, resolve_decoder};
 use crate::webcodecs::codec_epoch::{
   CancelToken, CodecEpoch, ErrorOrigin, GatedOutput, buffered_output, gated_output,
 };
@@ -54,12 +55,11 @@ enum DecoderCommand {
   Decode {
     chunk: Arc<RwLock<Option<EncodedAudioChunkInner>>>,
     timestamp: i64,
-    duration: Option<i64>,
   },
   /// Flush the decoder and send result back via response channel
   Flush(Sender<Result<()>>),
-  /// Reconfigure the decoder with a new configuration
-  Reconfigure(AudioDecoderConfig),
+  /// Replace the decoder
+  Reconfigure(AudioDecoderSettings),
 }
 
 /// AudioDecoder init dictionary per WebCodecs spec
@@ -128,10 +128,8 @@ impl FromNapiValue for AudioDecoderInit {
 /// Internal decoder state
 struct AudioDecoderInner {
   state: CodecState,
-  config: Option<InternalAudioDecoderConfig>,
-  context: Option<CodecContext>,
-  codec_string: String,
-  frame_count: u64,
+  /// The configured decoder, replaced on the worker when its turn comes
+  session: Option<AudioDecoderSession>,
   /// Number of pending decode operations (for decodeQueueSize)
   decode_queue_size: u32,
   /// Output callback (required per spec)
@@ -151,9 +149,6 @@ struct AudioDecoderInner {
   /// Queue of decoded audio data waiting to be delivered via output callback
   /// Worker pushes data here during flush; flush() drains them synchronously via FunctionRef
   pending_data: Vec<AudioData>,
-  /// Queue of timestamps from input chunks (to preserve original timestamps)
-  /// FFmpeg may return AV_NOPTS_VALUE for frame.pts(), so we track input timestamps
-  timestamp_queue: std::collections::VecDeque<(i64, Option<i64>)>,
   /// Shared with the codec, its workers and its gated callbacks
   epoch: CodecEpoch,
   /// Generation this state serves. Outputs and errors are tagged with it;
@@ -202,15 +197,30 @@ impl AudioDecoderInner {
       Some(name) => self.flushes.fail_all(name),
       None => self.flushes.abort_all(),
     }
-    self.context = None;
-    self.config = None;
-    self.codec_string.clear();
+    self.session = None;
     self.state = CodecState::Closed;
     self.failure_name = failure;
     self.pending_data.clear();
     let cleared_queue = self.decode_queue_size as usize;
     self.decode_queue_size = 0;
     CodecEventState::clear_queue(event_state, env, cleared_queue);
+  }
+
+  /// Worker: hand decoded audio to JS, or keep it for the flush that waits for it
+  fn deliver(&mut self, outputs: Vec<DecodedAudio>, for_flush: bool) {
+    for output in outputs {
+      let data = AudioData::from_internal(output.frame, output.timestamp);
+      if for_flush || self.flushes.should_buffer_outputs() {
+        self.pending_data.push(data);
+      } else if !self.is_stale() {
+        self.epoch.send_output(
+          &self.output_callback,
+          self.generation,
+          buffered_output(data),
+          &self.output_delivery,
+        );
+      }
+    }
   }
 }
 
@@ -270,16 +280,6 @@ impl Drop for AudioDecoder {
     if let Some(handle) = self.worker_handle.take() {
       let _ = handle.join();
     }
-
-    // Drain decoder to ensure codec threads finish before context drops.
-    // This prevents potential SIGSEGV with codecs that use internal threads.
-    if let Ok(mut inner) = self.inner.lock()
-      && let Some(ctx) = inner.context.as_mut()
-    {
-      ctx.flush();
-      let _ = ctx.send_packet(None);
-      while ctx.receive_frame().ok().flatten().is_some() {}
-    }
   }
 }
 
@@ -299,10 +299,7 @@ impl AudioDecoder {
     let event_state = Arc::new(RwLock::new(CodecEventState::default()));
     let inner = AudioDecoderInner {
       state: CodecState::Unconfigured,
-      config: None,
-      context: None,
-      codec_string: String::new(),
-      frame_count: 0,
+      session: None,
       decode_queue_size: 0,
       output_callback: init.output,
       event_state: event_state.clone(),
@@ -311,7 +308,6 @@ impl AudioDecoder {
       flushes: FlushTracker::default(),
       output_delivery: OutputDelivery::new(&env)?,
       pending_data: Vec::new(),
-      timestamp_queue: std::collections::VecDeque::new(),
       epoch: init.epoch.clone(),
       generation: init.epoch.current(),
     };
@@ -374,12 +370,8 @@ impl AudioDecoder {
       }
 
       match command {
-        DecoderCommand::Decode {
-          chunk,
-          timestamp,
-          duration,
-        } => {
-          Self::process_decode(&inner, &event_state, chunk, timestamp, duration, &cancel);
+        DecoderCommand::Decode { chunk, timestamp } => {
+          Self::process_decode(&inner, &event_state, chunk, timestamp, &cancel);
         }
         DecoderCommand::Flush(response_sender) => {
           let result = Self::process_flush(&inner, &event_state, &cancel);
@@ -387,8 +379,8 @@ impl AudioDecoder {
             flush.send();
           }
         }
-        DecoderCommand::Reconfigure(config) => {
-          Self::process_reconfigure(&inner, &config, &cancel);
+        DecoderCommand::Reconfigure(settings) => {
+          Self::process_reconfigure(&inner, &event_state, &settings, &cancel);
         }
       }
     }
@@ -400,7 +392,6 @@ impl AudioDecoder {
     event_state: &Arc<RwLock<CodecEventState>>,
     chunk: Arc<RwLock<Option<EncodedAudioChunkInner>>>,
     timestamp: i64,
-    duration: Option<i64>,
     cancel: &CancelToken,
   ) {
     let mut guard = match inner.lock() {
@@ -462,94 +453,22 @@ impl AudioDecoder {
       return;
     }
 
-    // Store the original timestamp for output (FFmpeg may return AV_NOPTS_VALUE)
-    // Must be done before borrowing context to satisfy borrow checker
-    guard.timestamp_queue.push_back((timestamp, duration));
-
-    // Get context
-    let context = match guard.context.as_mut() {
-      Some(ctx) => ctx,
-      None => {
-        // Remove the timestamp we just pushed since we're not decoding
-        guard.timestamp_queue.pop_back();
-        Self::close_with_error(&mut guard, event_state, "No decoder context");
-        return;
-      }
+    let mut outputs = Vec::new();
+    let result = match guard.session.as_mut() {
+      Some(session) => session.decode(data, timestamp, &mut outputs),
+      None => Err(CodecError::NotConfigured),
     };
-
-    // Decode using the internal implementation
-    let frames = match decode_audio_chunk_data(context, data, timestamp) {
-      Ok(f) => f,
-      Err(e) => {
-        guard.timestamp_queue.pop_back();
-        Self::close_with_error(&mut guard, event_state, &format!("Decode failed: {}", e));
-        return;
-      }
-    };
-
     drop(inner_lock);
 
-    guard.frame_count += 1;
-
-    // Decrement queue size and fire dequeue event (only if queue was not empty)
-    guard.dequeue_one(event_state);
-
-    // A buffering decoder may not return a frame until a later packet or
-    // flush. Preserve this input's timestamp for that eventual output.
-    if frames.is_empty() {
+    if let Err(error) = result {
+      guard.deliver(outputs, false);
+      Self::close_with_error(&mut guard, event_state, &format!("Decode failed: {error}"));
       return;
     }
 
-    // Convert internal frames to AudioData and deliver
-    // Pop the original timestamp (fallback to frame.pts() if queue empty)
-    let (output_timestamp, output_duration) =
-      guard.timestamp_queue.pop_front().unwrap_or_else(|| {
-        let pts = frames
-          .first()
-          .map(|frame| frame.pts())
-          .filter(|pts| *pts != crate::ffi::types::AV_NOPTS_VALUE)
-          .unwrap_or(0);
-        (pts, None)
-      });
-    let mut next_timestamp = output_timestamp;
-    for (i, frame) in frames.into_iter().enumerate() {
-      // For the first frame, use the original input timestamp
-      // For subsequent frames, calculate based on sample count or use frame.pts()
-      let pts = if i == 0 {
-        output_timestamp
-      } else {
-        let frame_pts = frame.pts();
-        // Use frame.pts() if valid, otherwise estimate from first frame timestamp
-        if frame_pts != crate::ffi::types::AV_NOPTS_VALUE {
-          frame_pts
-        } else {
-          next_timestamp
-        }
-      };
-      let frame_duration = if frame.sample_rate() > 0 {
-        (frame.nb_samples() as i64)
-          .saturating_mul(1_000_000)
-          .checked_div(frame.sample_rate() as i64)
-          .unwrap_or(0)
-      } else {
-        output_duration.unwrap_or(0)
-      };
-      next_timestamp = pts.saturating_add(frame_duration);
-      let audio_data = AudioData::from_internal(frame, pts);
-
-      // During flush, queue data for synchronous delivery in resolver
-      // Otherwise, use NonBlocking callback for immediate delivery
-      if guard.flushes.should_buffer_outputs() {
-        guard.pending_data.push(audio_data);
-      } else if !guard.is_stale() {
-        guard.epoch.send_output(
-          &guard.output_callback,
-          guard.generation,
-          buffered_output(audio_data),
-          &guard.output_delivery,
-        );
-      }
-    }
+    // Decrement queue size and fire dequeue event (only if queue was not empty)
+    guard.dequeue_one(event_state);
+    guard.deliver(outputs, false);
   }
 
   /// Process a flush command on the worker thread
@@ -588,63 +507,26 @@ impl AudioDecoder {
       return Ok(());
     }
 
-    let context = match guard.context.as_mut() {
-      Some(ctx) => ctx,
-      None => {
-        let message = "No decoder context";
-        Self::report_error(&mut guard, message);
-        return Err(Error::new(
-          Status::GenericFailure,
-          format!("EncodingError: {}", message),
-        ));
-      }
+    let mut outputs = Vec::new();
+    let result = match guard.session.as_mut() {
+      Some(session) => session.flush(&mut outputs),
+      None => Err(CodecError::NotConfigured),
     };
-
-    // Flush decoder
-    let frames = match context.flush_decoder() {
-      Ok(f) => f,
-      Err(e) => {
-        let message = format!("Flush failed: {}", e);
-        Self::report_error(&mut guard, &message);
-        return Err(Error::new(
-          Status::GenericFailure,
-          format!("EncodingError: {}", message),
-        ));
-      }
-    };
-
-    // Queue remaining frames for delivery (always queue during flush for synchronous delivery)
-    for frame in frames {
-      let (timestamp, _duration) = guard.timestamp_queue.pop_front().unwrap_or_else(|| {
-        let pts = frame.pts();
-        let timestamp = if pts == crate::ffi::types::AV_NOPTS_VALUE {
-          0
-        } else {
-          pts
-        };
-        let duration = (frame.duration() > 0).then_some(frame.duration());
-        (timestamp, duration)
-      });
-      let audio_data = AudioData::from_internal(frame, timestamp);
-      // Always queue during flush for synchronous delivery in resolver
-      guard.pending_data.push(audio_data);
-    }
-    guard.timestamp_queue.clear();
-
-    // Reset decoder state so it can accept more data (per W3C spec, flush should leave
-    // decoder in configured state, ready for more decode() calls)
-    if let Some(ref mut context) = guard.context {
-      context.flush();
-    }
-
-    Ok(())
+    // Always keep them for the resolver, which delivers them synchronously
+    guard.deliver(outputs, true);
+    result.map_err(|error| {
+      let message = format!("EncodingError: Flush failed: {error}");
+      Self::report_error(&mut guard, &message);
+      Error::new(Status::GenericFailure, message)
+    })
   }
 
-  /// Process a reconfigure command on the worker thread
-  /// Drains old context, clears work state, and creates new decoder context
+  /// Process a reconfigure command on the worker thread: finish what was
+  /// accepted before it, then replace the decoder
   fn process_reconfigure(
     inner: &Arc<Mutex<AudioDecoderInner>>,
-    config: &AudioDecoderConfig,
+    event_state: &Arc<RwLock<CodecEventState>>,
+    settings: &AudioDecoderSettings,
     cancel: &CancelToken,
   ) {
     let mut guard = match inner.lock() {
@@ -652,96 +534,29 @@ impl AudioDecoder {
       Err(_) => return, // Lock poisoned
     };
 
-    if cancel.is_cancelled() {
+    // An error may have closed the decoder while the command waited
+    if cancel.is_cancelled() || guard.state != CodecState::Configured {
       return;
     }
 
-    // Drain old context (codec thread safety)
-    if let Some(ctx) = guard.context.as_mut() {
-      ctx.flush();
-      let _ = ctx.send_packet(None);
-      while ctx.receive_frame().ok().flatten().is_some() {}
+    // decode_queue_size stays: decode() calls made after configure() are
+    // counted already. So does keyframe_received: configure() cleared it on the
+    // JS thread, and a key chunk may have been accepted since.
+    if let Some(mut session) = guard.session.take() {
+      let mut outputs = Vec::new();
+      let result = session.flush(&mut outputs);
+      guard.deliver(outputs, false);
+      if let Err(error) = result {
+        Self::close_with_error(&mut guard, event_state, &format!("Decode failed: {error}"));
+        return;
+      }
     }
 
-    // Clear codec-local work state. Do not reset decode_queue_size here:
-    // main-thread decode() calls after this FIFO command are already counted.
-    // keyframe_received is intentionally not cleared here: configure() already
-    // resets it synchronously on the main thread, and clearing it again on the
-    // worker would clobber a key chunk accepted after configure() returned.
-    guard.timestamp_queue.clear();
-    guard.frame_count = 0;
-
-    // Parse codec string
-    let codec = match &config.codec {
-      Some(c) if !c.is_empty() => c.clone(),
-      _ => {
-        Self::report_error(&mut guard, "codec is required");
-        return;
-      }
-    };
-
-    let sample_rate = match config.sample_rate {
-      Some(sr) if sr > 0.0 => sr,
-      _ => {
-        Self::report_error(&mut guard, "sampleRate is required and must be > 0");
-        return;
-      }
-    };
-
-    let number_of_channels = match config.number_of_channels {
-      Some(nc) if nc > 0 => nc,
-      _ => {
-        Self::report_error(&mut guard, "numberOfChannels is required and must be > 0");
-        return;
-      }
-    };
-
-    let codec_id = match parse_audio_codec_string(&codec) {
-      Ok(id) => id,
-      Err(e) => {
-        Self::report_error(
-          &mut guard,
-          &format!("NotSupportedError: Invalid codec: {}", e),
-        );
-        return;
-      }
-    };
-
-    // configure() already rejected FLAC without a description.
-
-    // Create decoder context
-    let mut context = match CodecContext::new_decoder(codec_id) {
-      Ok(ctx) => ctx,
-      Err(e) => {
-        Self::report_error(&mut guard, &format!("Failed to create decoder: {}", e));
-        return;
-      }
-    };
-
-    // Configure decoder (cast f64 sample_rate to u32 for FFmpeg)
-    let decoder_config = InternalAudioDecoderConfig {
-      codec_id,
-      sample_rate: sample_rate as u32,
-      channels: number_of_channels,
-      thread_count: 0, // Auto
-      extradata: config.description.as_ref().map(|d| d.to_vec()),
-    };
-
-    if let Err(e) = context.configure_audio_decoder(&decoder_config) {
-      Self::report_error(&mut guard, &format!("Failed to configure decoder: {}", e));
-      return;
+    match AudioDecoderSession::open(settings) {
+      Ok(session) => guard.session = Some(session),
+      // Queued work: a reset() before the error callback drops this error
+      Err(error) => Self::close_with_error(&mut guard, event_state, &unsupported_message(&error)),
     }
-
-    // Open the decoder
-    if let Err(e) = context.open() {
-      Self::report_error(&mut guard, &format!("Failed to open decoder: {}", e));
-      return;
-    }
-
-    // Update state
-    guard.context = Some(context);
-    guard.config = Some(decoder_config);
-    guard.codec_string = codec;
   }
 
   /// Report an error via callback and close the decoder
@@ -861,29 +676,11 @@ impl AudioDecoder {
     // W3C WebCodecs spec: Validate config synchronously, throw TypeError for invalid
     // https://w3c.github.io/webcodecs/#dom-audiodecoder-configure
 
-    // Validate codec - must be present and not empty
-    let codec = match &config.codec {
-      Some(c) if !c.is_empty() => c.clone(),
-      _ => return throw_type_error_unit(&env, "codec is required"),
+    let settings = match resolve_decoder(&config) {
+      Ok(settings) => Ok(settings),
+      Err(ConfigError::Invalid(message)) => return throw_type_error_unit(&env, &message),
+      Err(ConfigError::Unsupported(message)) => Err(message),
     };
-
-    // Validate sample rate - must be present and greater than 0
-    let sample_rate = match config.sample_rate {
-      Some(sr) if sr > 0.0 => sr,
-      Some(_) => return throw_type_error_unit(&env, "sampleRate must be greater than 0"),
-      None => return throw_type_error_unit(&env, "sampleRate is required"),
-    };
-
-    // Validate number of channels - must be present and greater than 0
-    let number_of_channels = match config.number_of_channels {
-      Some(nc) if nc > 0 => nc,
-      Some(_) => return throw_type_error_unit(&env, "numberOfChannels must be greater than 0"),
-      None => return throw_type_error_unit(&env, "numberOfChannels is required"),
-    };
-
-    if config.description_detached {
-      return throw_type_error_unit(&env, "Invalid config; description is detached.");
-    }
 
     let mut inner = self
       .inner
@@ -900,39 +697,28 @@ impl AudioDecoder {
     // before the worker's reconfigure command runs.
     inner.keyframe_received = false;
 
+    let settings = match settings {
+      Ok(settings) => settings,
+      Err(message) => {
+        Self::report_configure_error(&mut inner, &unsupported_message(&message));
+        return Ok(());
+      }
+    };
+
     // If already configured, queue reconfigure via microtask for W3C spec FIFO ordering
     // This ensures pending decode commands are processed before reconfiguration
     if inner.state == CodecState::Configured {
-      // Validate codec synchronously before queueing
-      let _codec_id = match parse_audio_codec_string(&codec) {
-        Ok(id) => id,
-        Err(e) => {
-          Self::report_configure_error(
-            &mut inner,
-            &format!("NotSupportedError: Invalid codec: {}", e),
-          );
-          return Ok(());
-        }
-      };
-
-      // As for a first configure(), so reset() keeps this error either way
-      if codec.to_lowercase() == "flac" && config.description.is_none() {
-        Self::report_configure_error(
-          &mut inner,
-          "NotSupportedError: FLAC codec requires a description (STREAMINFO)",
-        );
-        return Ok(());
-      }
-
-      // Queue reconfigure via microtask (runs AFTER pending decode microtasks)
       // Use Weak reference to allow close() to immediately close channel without deadlock
       drop(inner); // Release lock before microtask
       if let Some(ref sender) = self.command_sender {
         let weak_sender = Arc::downgrade(sender);
+        let cancel = self.cancel.clone();
         PromiseRaw::resolve(&env, ())?.then(move |_| {
-          // Only send if decoder hasn't been closed (weak reference can still upgrade)
-          if let Some(sender) = weak_sender.upgrade() {
-            let _ = sender.send(DecoderCommand::Reconfigure(config));
+          // Skip if reset()/close() ran since, then check the channel is still open
+          if !cancel.is_cancelled()
+            && let Some(sender) = weak_sender.upgrade()
+          {
+            let _ = sender.send(DecoderCommand::Reconfigure(settings));
           }
           Ok(())
         })?;
@@ -940,62 +726,17 @@ impl AudioDecoder {
       return Ok(());
     }
 
-    // Parse codec string to determine codec ID
-    let codec_id = match parse_audio_codec_string(&codec) {
-      Ok(id) => id,
-      Err(e) => {
-        Self::report_configure_error(
-          &mut inner,
-          &format!("NotSupportedError: Invalid codec: {}", e),
-        );
+    let session = match AudioDecoderSession::open(&settings) {
+      Ok(session) => session,
+      Err(error) => {
+        // Chrome finds this while the codec starts, which reset() cancels
+        Self::report_error_from(&mut inner, &unsupported_message(&error), ErrorOrigin::Work);
         return Ok(());
       }
     };
 
-    // W3C WebCodecs spec: FLAC codec requires description (contains STREAMINFO)
-    let codec_lower = codec.to_lowercase();
-    if codec_lower == "flac" && config.description.is_none() {
-      Self::report_configure_error(
-        &mut inner,
-        "NotSupportedError: FLAC codec requires a description (STREAMINFO)",
-      );
-      return Ok(());
-    }
-
-    // Create decoder context
-    let mut context = match CodecContext::new_decoder(codec_id) {
-      Ok(ctx) => ctx,
-      Err(e) => {
-        Self::report_configure_error(&mut inner, &format!("Failed to create decoder: {}", e));
-        return Ok(());
-      }
-    };
-
-    // Configure decoder (cast f64 sample_rate to u32 for FFmpeg)
-    let decoder_config = InternalAudioDecoderConfig {
-      codec_id,
-      sample_rate: sample_rate as u32,
-      channels: number_of_channels,
-      thread_count: 0, // Auto
-      extradata: config.description.as_ref().map(|d| d.to_vec()),
-    };
-
-    if let Err(e) = context.configure_audio_decoder(&decoder_config) {
-      Self::report_configure_error(&mut inner, &format!("Failed to configure decoder: {}", e));
-      return Ok(());
-    }
-
-    // Open the decoder
-    if let Err(e) = context.open() {
-      Self::report_configure_error(&mut inner, &format!("Failed to open decoder: {}", e));
-      return Ok(());
-    }
-
-    inner.context = Some(context);
-    inner.config = Some(decoder_config);
-    inner.codec_string = codec;
+    inner.session = Some(session);
     inner.state = CodecState::Configured;
-    inner.frame_count = 0;
     let cleared_queue = inner.decode_queue_size as usize;
     inner.decode_queue_size = 0;
     if cleared_queue > 0
@@ -1003,7 +744,6 @@ impl AudioDecoder {
     {
       es.note_queue_cleared(&env, cleared_queue);
     }
-    inner.timestamp_queue.clear();
 
     // Create new channel and worker for decode operations
     if self.command_sender.is_none() {
@@ -1025,7 +765,7 @@ impl AudioDecoder {
   #[napi]
   pub fn decode(&self, env: Env, chunk: &EncodedAudioChunk) -> Result<()> {
     // Extract data and timestamp on main thread (brief lock)
-    let (chunk, timestamp, duration) = {
+    let (chunk, timestamp) = {
       let mut inner = self
         .inner
         .lock()
@@ -1043,13 +783,6 @@ impl AudioDecoder {
         Ok(ts) => ts,
         Err(e) => {
           Self::report_error(&mut inner, &format!("Failed to get timestamp: {}", e));
-          return Ok(());
-        }
-      };
-      let duration = match chunk.duration() {
-        Ok(duration) => duration,
-        Err(e) => {
-          Self::report_error(&mut inner, &format!("Failed to get duration: {}", e));
           return Ok(());
         }
       };
@@ -1071,7 +804,7 @@ impl AudioDecoder {
         es.note_enqueue(&env);
       }
 
-      (Arc::clone(&chunk.inner), timestamp, duration)
+      (Arc::clone(&chunk.inner), timestamp)
     };
 
     // Send decode command to worker thread (deferred to microtask for W3C spec compliance)
@@ -1086,11 +819,7 @@ impl AudioDecoder {
         if !cancel.is_cancelled() {
           // Only send if decoder hasn't been closed (weak reference can still upgrade)
           if let Some(sender) = weak_sender.upgrade() {
-            let _ = sender.send(DecoderCommand::Decode {
-              chunk,
-              timestamp,
-              duration,
-            });
+            let _ = sender.send(DecoderCommand::Decode { chunk, timestamp });
           }
         }
         Ok(())
@@ -1342,12 +1071,9 @@ impl AudioDecoder {
 
     inner.flushes.abort_all();
 
-    // Drop existing context
-    inner.context = None;
-    inner.config = None;
-    inner.codec_string.clear();
+    // Drop existing decoder
+    inner.session = None;
     inner.state = CodecState::Unconfigured;
-    inner.frame_count = 0;
     let cleared_queue = inner.decode_queue_size as usize;
     inner.decode_queue_size = 0;
     CodecEventState::clear_queue(&self.event_state, &env, cleared_queue);
@@ -1357,7 +1083,6 @@ impl AudioDecoder {
     // Clear flush-related state
     inner.flushes.clear();
     inner.pending_data.clear();
-    inner.timestamp_queue.clear();
 
     // Serve the new generation. The detached pre-reset worker keeps its old,
     // now cancelled token, so it cannot resume against the new state.
@@ -1440,51 +1165,13 @@ impl AudioDecoder {
     // W3C WebCodecs spec: Validate config, reject with TypeError for invalid
     // https://w3c.github.io/webcodecs/#dom-audiodecoder-isconfigsupported
 
-    // Validate codec - must be present and not empty
-    let codec = match &config.codec {
-      Some(c) if !c.is_empty() => c.clone(),
-      Some(_) => return reject_with_type_error(env, "codec is required"),
-      None => return reject_with_type_error(env, "codec is required"),
+    let supported = match check_decoder(&config) {
+      Ok(()) => true,
+      Err(ConfigError::Invalid(message)) => return reject_with_type_error(env, &message),
+      Err(ConfigError::Unsupported(_)) => false,
     };
 
-    // Validate sample rate - must be present and greater than 0
-    match config.sample_rate {
-      Some(sr) if sr > 0.0 => {}
-      Some(_) => return reject_with_type_error(env, "sampleRate must be greater than 0"),
-      None => return reject_with_type_error(env, "sampleRate is required"),
-    };
-
-    // Validate number of channels - must be present and greater than 0
-    match config.number_of_channels {
-      Some(nc) if nc > 0 => {}
-      Some(_) => return reject_with_type_error(env, "numberOfChannels must be greater than 0"),
-      None => return reject_with_type_error(env, "numberOfChannels is required"),
-    };
-
-    if config.description_detached {
-      return reject_with_type_error(env, "Invalid config; description is detached.");
-    }
-
-    env.spawn_future(async move {
-      // Parse codec string
-      let codec_id = match parse_audio_codec_string(&codec) {
-        Ok(id) => id,
-        Err(_) => {
-          return Ok(AudioDecoderSupport {
-            supported: false,
-            config,
-          });
-        }
-      };
-
-      // Try to create decoder
-      let result = CodecContext::new_decoder(codec_id);
-
-      Ok(AudioDecoderSupport {
-        supported: result.is_ok(),
-        config,
-      })
-    })
+    env.spawn_future(async move { Ok(AudioDecoderSupport { supported, config }) })
   }
 
   // ============================================================================
@@ -1540,91 +1227,7 @@ impl AudioDecoder {
   }
 }
 
-/// Parse WebCodecs audio codec string to FFmpeg codec ID
-fn parse_audio_codec_string(codec: &str) -> Result<AVCodecID> {
-  let codec_lower = codec.to_lowercase();
-
-  // AAC variants
-  if codec_lower.starts_with("mp4a.40") || codec_lower == "aac" {
-    return Ok(AVCodecID::Aac);
-  }
-
-  // Opus
-  if codec_lower == "opus" {
-    return Ok(AVCodecID::Opus);
-  }
-
-  // MP3
-  if codec_lower == "mp3" || codec_lower == "mp4a.6b" {
-    return Ok(AVCodecID::Mp3);
-  }
-
-  // FLAC
-  if codec_lower == "flac" {
-    return Ok(AVCodecID::Flac);
-  }
-
-  // Vorbis
-  if codec_lower == "vorbis" {
-    return Ok(AVCodecID::Vorbis);
-  }
-
-  // PCM variants
-  if codec_lower == "pcm-s16" || codec_lower == "pcm_s16le" {
-    return Ok(AVCodecID::PcmS16le);
-  }
-  if codec_lower == "pcm-f32" || codec_lower == "pcm_f32le" {
-    return Ok(AVCodecID::PcmF32le);
-  }
-
-  // AC3/E-AC3
-  if codec_lower == "ac3" || codec_lower == "ac-3" {
-    return Ok(AVCodecID::Ac3);
-  }
-
-  // ALAC (Apple Lossless)
-  if codec_lower == "alac" {
-    return Ok(AVCodecID::Alac);
-  }
-
-  Err(Error::new(
-    Status::GenericFailure,
-    format!("Unsupported audio codec: {}", codec),
-  ))
-}
-
-/// Decode audio chunk data using FFmpeg
-fn decode_audio_chunk_data(
-  context: &mut CodecContext,
-  data: &[u8],
-  timestamp: i64,
-) -> Result<Vec<Frame>> {
-  // Create a packet and fill it with data
-  let mut packet = Packet::new().map_err(|e| {
-    Error::new(
-      Status::GenericFailure,
-      format!("Failed to create packet: {}", e),
-    )
-  })?;
-
-  // Allocate and copy data to packet using safe wrapper
-  // NOTE: This must be done BEFORE setting timestamps because copy_data_from
-  // calls unref() internally which would reset timestamps to AV_NOPTS_VALUE.
-  packet.copy_data_from(data).map_err(|e| {
-    Error::new(
-      Status::GenericFailure,
-      format!("Failed to copy packet data: {}", e),
-    )
-  })?;
-
-  // Set packet timestamps AFTER copying data (unref in copy_data_from resets timestamps)
-  packet.set_pts(timestamp);
-  packet.set_dts(timestamp);
-
-  // Decode
-  let frames = context
-    .decode(Some(&packet))
-    .map_err(|e| Error::new(Status::GenericFailure, format!("Decode failed: {}", e)))?;
-
-  Ok(frames)
+/// Error message for a configuration that is valid but cannot be used
+fn unsupported_message(reason: &impl std::fmt::Display) -> String {
+  format!("NotSupportedError: {reason}")
 }

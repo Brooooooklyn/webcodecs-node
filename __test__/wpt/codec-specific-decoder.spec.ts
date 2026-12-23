@@ -327,11 +327,6 @@ test('AudioDecoder: Opus isConfigSupported', async (t) => {
     numberOfChannels: 2,
   })
 
-  if (!support.supported) {
-    t.pass('Opus not supported on this platform')
-    return
-  }
-
   t.true(support.supported)
   t.is(support.config.codec, 'opus')
   t.is(support.config.sampleRate, 48000)
@@ -345,11 +340,7 @@ test('AudioDecoder: Opus mono', async (t) => {
     numberOfChannels: 1,
   })
 
-  if (!support.supported) {
-    t.pass('Opus mono not supported')
-    return
-  }
-
+  t.true(support.supported)
   const decoder = new AudioDecoder({
     output: () => {},
     error: () => {},
@@ -365,18 +356,6 @@ test('AudioDecoder: Opus mono', async (t) => {
   decoder.close()
 })
 
-test('AudioDecoder: Opus file', async (t) => {
-  let opusData: Buffer
-  try {
-    opusData = readFileSync(join(fixturesPath, 'sfx-opus.ogg'))
-  } catch {
-    t.pass('Opus fixture not available')
-    return
-  }
-
-  t.true(opusData.length > 0, 'fixture loaded')
-})
-
 // ============================================================================
 // Audio Codec Tests - AAC
 // ============================================================================
@@ -388,37 +367,8 @@ test('AudioDecoder: AAC isConfigSupported', async (t) => {
     numberOfChannels: 2,
   })
 
-  if (!support.supported) {
-    t.pass('AAC not supported on this platform')
-    return
-  }
-
   t.true(support.supported)
   t.is(support.config.codec, 'mp4a.40.2')
-})
-
-test('AudioDecoder: AAC ADTS file', async (t) => {
-  let aacData: Buffer
-  try {
-    aacData = readFileSync(join(fixturesPath, 'sfx.adts'))
-  } catch {
-    t.pass('AAC ADTS fixture not available')
-    return
-  }
-
-  t.true(aacData.length > 0, 'fixture loaded')
-})
-
-test('AudioDecoder: AAC MP4 file', async (t) => {
-  let aacData: Buffer
-  try {
-    aacData = readFileSync(join(fixturesPath, 'sfx-aac.mp4'))
-  } catch {
-    t.pass('AAC MP4 fixture not available')
-    return
-  }
-
-  t.true(aacData.length > 0, 'fixture loaded')
 })
 
 // ============================================================================
@@ -432,24 +382,7 @@ test('AudioDecoder: MP3 isConfigSupported', async (t) => {
     numberOfChannels: 2,
   })
 
-  if (!support.supported) {
-    t.pass('MP3 not supported on this platform')
-    return
-  }
-
   t.true(support.supported)
-})
-
-test('AudioDecoder: MP3 file', async (t) => {
-  let mp3Data: Buffer
-  try {
-    mp3Data = readFileSync(join(fixturesPath, 'sfx.mp3'))
-  } catch {
-    t.pass('MP3 fixture not available')
-    return
-  }
-
-  t.true(mp3Data.length > 0, 'fixture loaded')
 })
 
 // ============================================================================
@@ -463,24 +396,7 @@ test('AudioDecoder: FLAC isConfigSupported', async (t) => {
     numberOfChannels: 2,
   })
 
-  if (!support.supported) {
-    t.pass('FLAC not supported on this platform')
-    return
-  }
-
   t.true(support.supported)
-})
-
-test('AudioDecoder: FLAC file', async (t) => {
-  let flacData: Buffer
-  try {
-    flacData = readFileSync(join(fixturesPath, 'sfx.flac'))
-  } catch {
-    t.pass('FLAC fixture not available')
-    return
-  }
-
-  t.true(flacData.length > 0, 'fixture loaded')
 })
 
 // ============================================================================
@@ -494,25 +410,7 @@ test('AudioDecoder: Vorbis isConfigSupported', async (t) => {
     numberOfChannels: 2,
   })
 
-  // Vorbis typically requires description
-  if (!support.supported) {
-    t.pass('Vorbis not supported (may require description)')
-    return
-  }
-
   t.true(support.supported)
-})
-
-test('AudioDecoder: Vorbis file', async (t) => {
-  let vorbisData: Buffer
-  try {
-    vorbisData = readFileSync(join(fixturesPath, 'sfx-vorbis.ogg'))
-  } catch {
-    t.pass('Vorbis fixture not available')
-    return
-  }
-
-  t.true(vorbisData.length > 0, 'fixture loaded')
 })
 
 // Minimal Ogg page parser — reassembles packets across page lacing
@@ -694,36 +592,6 @@ test('AudioDecoder: reconfigure snapshots description at configure() time', asyn
 })
 
 // ============================================================================
-// Audio Codec Tests - PCM/WAV
-// ============================================================================
-
-test('AudioDecoder: PCM WAV files exist', async (t) => {
-  const wavFiles = [
-    'sfx.wav',
-    'sfx-s16.wav',
-    'sfx-s24.wav',
-    'sfx-s32.wav',
-    'sfx-f32.wav',
-    'sfx-alaw.wav',
-    'sfx-ulaw.wav',
-  ]
-
-  let foundCount = 0
-  for (const file of wavFiles) {
-    try {
-      const data = readFileSync(join(fixturesPath, file))
-      if (data.length > 0) {
-        foundCount++
-      }
-    } catch {
-      // File not available
-    }
-  }
-
-  t.true(foundCount >= 0, `Found ${foundCount} WAV fixtures`)
-})
-
-// ============================================================================
 // Codec String Parsing Tests
 // ============================================================================
 
@@ -768,7 +636,7 @@ test('AudioDecoder: various AAC codec strings', async (t) => {
       sampleRate: 44100,
       numberOfChannels: 2,
     })
-    t.true(typeof support.supported === 'boolean', `${codec} returns valid support status`)
+    t.true(support.supported, codec)
   }
 })
 
@@ -783,10 +651,7 @@ test('AudioDecoder: various sample rates', async (t) => {
     numberOfChannels: 2,
   })
 
-  if (!support.supported) {
-    t.pass('Opus not supported')
-    return
-  }
+  t.true(support.supported)
 
   const sampleRates = [8000, 12000, 16000, 24000, 48000]
 
@@ -796,8 +661,7 @@ test('AudioDecoder: various sample rates', async (t) => {
       sampleRate,
       numberOfChannels: 2,
     })
-    // Opus should support various sample rates
-    t.true(typeof result.supported === 'boolean', `${sampleRate}Hz returns valid support status`)
+    t.true(result.supported, `${sampleRate} Hz`)
   }
 })
 
@@ -812,10 +676,7 @@ test('AudioDecoder: various channel counts', async (t) => {
     numberOfChannels: 2,
   })
 
-  if (!support.supported) {
-    t.pass('Opus not supported')
-    return
-  }
+  t.true(support.supported)
 
   // Test mono and stereo (most commonly supported)
   for (const channels of [1, 2]) {
@@ -824,7 +685,7 @@ test('AudioDecoder: various channel counts', async (t) => {
       sampleRate: 48000,
       numberOfChannels: channels,
     })
-    t.true(typeof result.supported === 'boolean', `${channels} channels returns valid support status`)
+    t.true(result.supported, `${channels} channels`)
   }
 })
 
@@ -884,10 +745,7 @@ test('AudioDecoder: corrupt data triggers error', async (t) => {
     numberOfChannels: 2,
   })
 
-  if (!support.supported) {
-    t.pass('Opus not supported')
-    return
-  }
+  t.true(support.supported)
 
   const { init, outputs, gotError } = createErrorTrackingCodecInit<AudioData>()
 
@@ -914,16 +772,13 @@ test('AudioDecoder: corrupt data triggers error', async (t) => {
 
   decoder.decode(corruptChunk)
 
-  // flush() may reject with DOMException (Node < 22 compatibility)
-  try {
-    await decoder.flush()
-    t.fail('flush should have thrown')
-  } catch (e) {
-    t.true(e instanceof Error || e instanceof DOMException, 'should be Error or DOMException')
-  }
+  await t.throwsAsync(decoder.flush(), { instanceOf: DOMException, name: 'EncodingError' })
 
   const error = await gotError
-  t.true(error instanceof Error)
+  t.true(error instanceof DOMException)
+  t.is(error.name, 'EncodingError')
+  t.is(outputs.length, 0)
+  t.is(decoder.state, 'closed')
 })
 
 // ============================================================================

@@ -379,11 +379,8 @@ test('AudioDecoder: roundtrip with Opus', async (t) => {
   await encoder.flush()
   encoder.close()
 
-  // Skip if encoder didn't produce any chunks (may need more data)
-  if (encodedChunks.length === 0) {
-    t.pass('Encoder needs more data to produce output')
-    return
-  }
+  // 10 packets of input, and one for what the encoder looks ahead
+  t.is(encodedChunks.length, 11)
 
   // Decode
   const { decoder, audioOutputs } = createTestDecoder()
@@ -394,24 +391,18 @@ test('AudioDecoder: roundtrip with Opus', async (t) => {
   })
 
   for (const chunk of encodedChunks) {
-    // Note: This may fail if the encoded data requires specific decoder config
-    // For Opus, we may need extradata (OpusHead)
-    try {
-      decoder.decode(chunk)
-    } catch {
-      // May fail without proper Opus header, that's expected
-    }
+    decoder.decode(chunk)
   }
 
   await decoder.flush()
 
-  // Clean up decoded audio
+  t.is(audioOutputs.length, encodedChunks.length)
   for (const audio of audioOutputs) {
+    t.is(audio.numberOfFrames, 960)
     audio.close()
   }
 
   decoder.close()
-  t.pass()
 })
 
 // ============================================================================

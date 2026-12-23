@@ -176,30 +176,3 @@ pub enum CodecError {
 }
 
 pub type CodecResult<T> = Result<T, CodecError>;
-
-/// Audio decoder configuration
-#[derive(Debug, Clone)]
-pub struct AudioDecoderConfig {
-  /// Codec ID
-  pub codec_id: AVCodecID,
-  /// Sample rate (may be 0 if unknown)
-  pub sample_rate: u32,
-  /// Number of channels (may be 0 if unknown)
-  pub channels: u32,
-  /// Number of threads (0 for auto)
-  pub thread_count: u32,
-  /// Extra data (codec-specific)
-  pub extradata: Option<Vec<u8>>,
-}
-
-impl Default for AudioDecoderConfig {
-  fn default() -> Self {
-    Self {
-      codec_id: AVCodecID::Aac,
-      sample_rate: 0,
-      channels: 0,
-      thread_count: 0,
-      extradata: None,
-    }
-  }
-}
