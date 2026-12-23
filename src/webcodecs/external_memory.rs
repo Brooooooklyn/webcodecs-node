@@ -9,7 +9,9 @@
 //! the last one. That is right for garbage, but not for a program that opens and closes the same few
 //! frames over and over: 8 pictures in 4K are 100 MB. So V8 learns of objects that can be closed only
 //! when there are more of them than such a program needs. Codecs have a limit of their own, or the few
-//! that work all the time would leave nothing of it for their frames.
+//! that work all the time would leave nothing of it for their frames. And as a single one can keep more
+//! than 64 MB, V8 learns of a quarter of what they keep: a server above the limit that opens and closes
+//! them would have a full collection for each.
 
 use std::cell::Cell;
 use std::sync::OnceLock;
@@ -29,14 +31,14 @@ pub(crate) enum Keeper {
 }
 
 impl Keeper {
-  /// V8 does not learn of the first so many bytes.
-  const fn normal_bytes(self) -> i64 {
+  /// What V8 learns when the objects of this kind keep so many bytes
+  fn known_bytes(self, kept: i64) -> i64 {
     match self {
-      Self::Chunk => 0,
+      Self::Chunk => kept,
       // 10 pictures in 4K with 10 bits
-      Self::Open => 256 << 20,
+      Self::Open => (kept - (256 << 20)).max(0),
       // 8 encoders in 1080p, or a few in 4K
-      Self::Codec => 1 << 30,
+      Self::Codec => (kept - (1 << 30)).max(0) / 4,
     }
   }
 }
@@ -118,10 +120,9 @@ impl Drop for ExternalMemory {
 fn adjust(env: sys::napi_env, bytes: i64, keeper: Keeper) {
   let change = KEPT_BYTES.with(|kept| {
     let kept = &kept[keeper as usize];
-    let unusual = || (kept.get() - keeper.normal_bytes()).max(0);
-    let before = unusual();
+    let before = keeper.known_bytes(kept.get());
     kept.set(kept.get().saturating_add(bytes));
-    unusual() - before
+    keeper.known_bytes(kept.get()) - before
   });
   if change != 0 {
     tell_v8(env, change);
@@ -290,10 +291,17 @@ mod tests {
       codec.update(NO_ENV, Keeper::Codec, 500 << 20);
       (KNOWN.get() - known) >> 20
     });
-    assert_eq!(told, [0, 0, 1500 - 1024]);
+    assert_eq!(told, [0, 0, (1500 - 1024) / 4]);
     let frame = ExternalMemory::default();
     frame.report_open(NO_ENV, 200 << 20);
-    assert_eq!((KNOWN.get() - known) >> 20, 1500 - 1024);
+    assert_eq!((KNOWN.get() - known) >> 20, (1500 - 1024) / 4);
+    // One more in 1080p, of the largest kind, is less than what V8 collects for.
+    let before = KNOWN.get();
+    let mut another = ExternalMemory::default();
+    another.update(NO_ENV, Keeper::Codec, 210 << 20);
+    assert!((1..64 << 20).contains(&(KNOWN.get() - before)));
+    drop(another);
+    assert_eq!(KNOWN.get(), before);
     codecs[0].update(NO_ENV, Keeper::Codec, 0);
     assert_eq!(KNOWN.get(), known);
     drop(codecs);

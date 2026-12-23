@@ -228,6 +228,19 @@ const scenarios = {
     return { major: major(), states: [...new Set(kept.map((codec) => codec.state))] }
   },
 
+  /** How many full collections a program causes that has many codecs open and opens and closes others */
+  async turnover(total) {
+    globalThis.kept = Array.from({ length: 8 }, () => codec(VideoEncoder))
+    for (let i = 0; i < 10; i++) await turn()
+    const major = fullCollections()
+    for (let i = 0; i < total; i++) {
+      codec(VideoEncoder).close()
+      await turn()
+    }
+    await turn()
+    return { major: major() }
+  },
+
   /** The MB of the process after 4 encoders with short queues of pictures in 1080p are done */
   async pictures(format) {
     const [width, height, count] = [1920, 1080, 60]

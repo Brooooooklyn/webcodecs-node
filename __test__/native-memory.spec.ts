@@ -45,7 +45,7 @@ test('image decoders that nobody closed are collected with their files and frame
 
 for (const name of ['VideoEncoder', 'VideoDecoder']) {
   test(`${name}: codecs that nobody closed are collected long before they fill the memory`, async (t) => {
-    // V8 hears of about the fifth or eleventh. How many come while it collects depends on the machine.
+    // V8 hears of them from about the fifth or eleventh on. How many come while it collects depends on the machine.
     const { peak } = await probe<{ peak: number }>('codecs', name, '200')
     t.true(peak < 100, `${peak} of 200 codecs for pictures in 4K left`)
   })
@@ -59,6 +59,11 @@ for (const [way, state] of Object.entries(ends)) {
     t.true(major < 5, `${major} full collections for 200 codecs`)
   })
 }
+
+test('a program with many codecs can open and close others without full collections', async (t) => {
+  const { major } = await probe<{ major: number }>('turnover', '200')
+  t.true(major < 10, `${major} full collections for 200 codecs`)
+})
 
 // Other systems count memory in use in ways of their own.
 const testLinux = process.platform === 'linux' ? test : test.skip
