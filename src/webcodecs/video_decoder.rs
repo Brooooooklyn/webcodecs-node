@@ -19,6 +19,7 @@ use crate::webcodecs::codec_core::Codec;
 use crate::webcodecs::codec_object::CodecInit;
 use crate::webcodecs::encoded_video_chunk::InternalSlice;
 use crate::webcodecs::error::{throw_data_error, throw_type_error_unit, type_error};
+use crate::webcodecs::event_target::{AddEventListenerOptions, EventListenerOptions};
 use crate::webcodecs::webidl::{FromDictionary, Instance, check_new, promise};
 use crate::webcodecs::{CodecState, EncodedVideoChunk, EncodedVideoChunkType, VideoDecoderConfig};
 pub(crate) use config::DEVICES;
@@ -29,22 +30,6 @@ use napi_derive::napi;
 use session::DecoderSession;
 use std::cell::Cell;
 use worker::DecoderWork;
-
-/// Options for addEventListener (W3C DOM spec)
-#[napi(object)]
-#[derive(Debug, Clone, Default)]
-pub struct VideoDecoderAddEventListenerOptions {
-  pub capture: Option<bool>,
-  pub once: Option<bool>,
-  pub passive: Option<bool>,
-}
-
-/// Options for removeEventListener (W3C DOM spec)
-#[napi(object)]
-#[derive(Debug, Clone, Default)]
-pub struct VideoDecoderEventListenerOptions {
-  pub capture: Option<bool>,
-}
 
 /// Result of isConfigSupported per WebCodecs spec
 #[napi(object)]
@@ -260,41 +245,35 @@ impl VideoDecoder {
   /// Add an event listener for the specified event type
   #[napi(
     catch_unwind,
-    ts_args_type = "eventType: string, callback: (event: Event) => unknown, options?: VideoDecoderAddEventListenerOptions | undefined | null"
+    ts_args_type = "eventType: string, callback: (event: Event) => unknown, options?: AddEventListenerOptions | boolean | undefined | null"
   )]
   pub fn add_event_listener(
     &self,
     env: Env,
     event_type: String,
     callback: FunctionRef<Unknown<'static>, UnknownReturnValue>,
-    options: Option<VideoDecoderAddEventListenerOptions>,
+    options: AddEventListenerOptions,
   ) -> Result<()> {
-    let options = options.unwrap_or_default();
-    self.codec.add_event_listener(
-      &env,
-      event_type,
-      &callback,
-      options.once.unwrap_or(false),
-      options.capture.unwrap_or(false),
-    )
+    self
+      .codec
+      .add_event_listener(&env, event_type, &callback, options)
   }
 
   /// Remove an event listener for the specified event type
   #[napi(
     catch_unwind,
-    ts_args_type = "eventType: string, callback: (event: Event) => unknown, options?: VideoDecoderEventListenerOptions | undefined | null"
+    ts_args_type = "eventType: string, callback: (event: Event) => unknown, options?: EventListenerOptions | boolean | undefined | null"
   )]
   pub fn remove_event_listener(
     &self,
     env: Env,
     event_type: String,
     callback: FunctionRef<Unknown<'static>, UnknownReturnValue>,
-    options: Option<VideoDecoderEventListenerOptions>,
+    options: EventListenerOptions,
   ) -> Result<()> {
-    let capture = options.unwrap_or_default().capture.unwrap_or(false);
     self
       .codec
-      .remove_event_listener(&env, &event_type, &callback, capture);
+      .remove_event_listener(&env, &event_type, &callback, options);
     Ok(())
   }
 

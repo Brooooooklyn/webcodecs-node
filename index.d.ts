@@ -48,6 +48,30 @@ export interface CanvasLike {
 }
 
 // ============================================================================
+// EventTarget Types
+// ============================================================================
+
+/** Options for addEventListener (W3C DOM spec) */
+export interface AddEventListenerOptions {
+  capture?: boolean
+  once?: boolean
+  passive?: boolean
+}
+
+/** Options for removeEventListener (W3C DOM spec) */
+export interface EventListenerOptions {
+  capture?: boolean
+}
+
+// All codecs take the same options. These names are for code that uses them already.
+export type AudioDecoderAddEventListenerOptions = AddEventListenerOptions
+export type AudioDecoderEventListenerOptions = EventListenerOptions
+export type AudioEncoderAddEventListenerOptions = AddEventListenerOptions
+export type AudioEncoderEventListenerOptions = EventListenerOptions
+export type VideoDecoderAddEventListenerOptions = AddEventListenerOptions
+export type VideoDecoderEventListenerOptions = EventListenerOptions
+
+// ============================================================================
 // Muxer/Demuxer Types
 // ============================================================================
 
@@ -323,13 +347,13 @@ export declare class AudioDecoder {
   addEventListener(
     eventType: string,
     callback: (event: Event) => unknown,
-    options?: AudioDecoderAddEventListenerOptions | undefined | null,
+    options?: AddEventListenerOptions | boolean | undefined | null,
   ): void
   /** Remove an event listener for the specified event type */
   removeEventListener(
     eventType: string,
     callback: (event: Event) => unknown,
-    options?: AudioDecoderEventListenerOptions | undefined | null,
+    options?: EventListenerOptions | boolean | undefined | null,
   ): void
   /** Dispatch an event to all registered listeners */
   dispatchEvent(eventType: string): boolean
@@ -412,13 +436,13 @@ export declare class AudioEncoder {
   addEventListener(
     eventType: string,
     callback: (event: Event) => unknown,
-    options?: AudioEncoderAddEventListenerOptions | undefined | null,
+    options?: AddEventListenerOptions | boolean | undefined | null,
   ): void
   /** Remove an event listener for the specified event type */
   removeEventListener(
     eventType: string,
     callback: (event: Event) => unknown,
-    options?: AudioEncoderEventListenerOptions | undefined | null,
+    options?: EventListenerOptions | boolean | undefined | null,
   ): void
   /** Dispatch an event to all registered listeners */
   dispatchEvent(eventType: string): boolean
@@ -1042,13 +1066,13 @@ export declare class VideoDecoder {
   addEventListener(
     eventType: string,
     callback: (event: Event) => unknown,
-    options?: VideoDecoderAddEventListenerOptions | undefined | null,
+    options?: AddEventListenerOptions | boolean | undefined | null,
   ): void
   /** Remove an event listener for the specified event type */
   removeEventListener(
     eventType: string,
     callback: (event: Event) => unknown,
-    options?: VideoDecoderEventListenerOptions | undefined | null,
+    options?: EventListenerOptions | boolean | undefined | null,
   ): void
   /** Dispatch an event to all registered listeners */
   dispatchEvent(eventType: string): boolean
@@ -1125,13 +1149,13 @@ export declare class VideoEncoder {
   addEventListener(
     eventType: string,
     callback: (event: Event) => unknown,
-    options?: AddEventListenerOptions | undefined | null,
+    options?: AddEventListenerOptions | boolean | undefined | null,
   ): void
   /** Remove an event listener for the specified event type */
   removeEventListener(
     eventType: string,
     callback: (event: Event) => unknown,
-    options?: EventListenerOptions | undefined | null,
+    options?: EventListenerOptions | boolean | undefined | null,
   ): void
   /** Dispatch an event to all registered listeners */
   dispatchEvent(eventType: string): boolean
@@ -1423,13 +1447,6 @@ export interface AacEncoderConfig {
   format?: AacBitstreamFormat
 }
 
-/** Options for addEventListener (W3C DOM spec) */
-export interface AddEventListenerOptions {
-  capture?: boolean
-  once?: boolean
-  passive?: boolean
-}
-
 /**
  * Alpha channel handling option (W3C WebCodecs spec)
  * Default is "discard" per spec
@@ -1446,13 +1463,6 @@ export interface AudioDataCopyToOptions {
   frameCount?: number
   /** Target format for conversion (optional) */
   format?: AudioSampleFormat
-}
-
-/** Options for addEventListener (W3C DOM spec) */
-export interface AudioDecoderAddEventListenerOptions {
-  capture?: boolean
-  once?: boolean
-  passive?: boolean
 }
 
 /** JavaScript-facing audio decoder config type */
@@ -1479,11 +1489,6 @@ export interface AudioDecoderConfigOutput {
   description?: Uint8Array
 }
 
-/** Options for removeEventListener (W3C DOM spec) */
-export interface AudioDecoderEventListenerOptions {
-  capture?: boolean
-}
-
 /** Audio decoder support information */
 export interface AudioDecoderSupport {
   /** Whether the configuration is supported */
@@ -1492,20 +1497,8 @@ export interface AudioDecoderSupport {
   config: AudioDecoderConfig
 }
 
-/** Options for addEventListener (W3C DOM spec) */
-export interface AudioEncoderAddEventListenerOptions {
-  capture?: boolean
-  once?: boolean
-  passive?: boolean
-}
-
 /** Encode options for audio */
 export interface AudioEncoderEncodeOptions {}
-
-/** Options for removeEventListener (W3C DOM spec) */
-export interface AudioEncoderEventListenerOptions {
-  capture?: boolean
-}
 
 /** Audio encoder support information */
 export interface AudioEncoderSupport {
@@ -1663,11 +1656,6 @@ export interface EncodedVideoChunkMetadataJs {
 
 /** Type of encoded video chunk */
 export type EncodedVideoChunkType = 'key' | 'delta'
-
-/** Options for removeEventListener (W3C DOM spec) */
-export interface EventListenerOptions {
-  capture?: boolean
-}
 
 /** FLAC encoder configuration (W3C WebCodecs FLAC Registration) */
 export interface FlacEncoderConfig {
@@ -1923,13 +1911,6 @@ export interface SvcOutputMetadataJs {
 /** Video color primaries (W3C WebCodecs spec) */
 export type VideoColorPrimaries = 'bt709' | 'bt470bg' | 'smpte170m' | 'bt2020' | 'smpte432'
 
-/** Options for addEventListener (W3C DOM spec) */
-export interface VideoDecoderAddEventListenerOptions {
-  capture?: boolean
-  once?: boolean
-  passive?: boolean
-}
-
 /** JavaScript-facing decoder config type */
 export interface VideoDecoderConfigJs {
   /** Codec string */
@@ -1964,11 +1945,6 @@ export interface VideoDecoderConfigOutput {
   rotation?: number
   /** Horizontal flip per W3C spec */
   flip?: boolean
-}
-
-/** Options for removeEventListener (W3C DOM spec) */
-export interface VideoDecoderEventListenerOptions {
-  capture?: boolean
 }
 
 /** Result of isConfigSupported per WebCodecs spec */

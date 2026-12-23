@@ -48,6 +48,30 @@ export interface CanvasLike {
 }
 
 // ============================================================================
+// EventTarget Types
+// ============================================================================
+
+/** Options for addEventListener (W3C DOM spec) */
+export interface AddEventListenerOptions {
+  capture?: boolean
+  once?: boolean
+  passive?: boolean
+}
+
+/** Options for removeEventListener (W3C DOM spec) */
+export interface EventListenerOptions {
+  capture?: boolean
+}
+
+// All codecs take the same options. These names are for code that uses them already.
+export type AudioDecoderAddEventListenerOptions = AddEventListenerOptions
+export type AudioDecoderEventListenerOptions = EventListenerOptions
+export type AudioEncoderAddEventListenerOptions = AddEventListenerOptions
+export type AudioEncoderEventListenerOptions = EventListenerOptions
+export type VideoDecoderAddEventListenerOptions = AddEventListenerOptions
+export type VideoDecoderEventListenerOptions = EventListenerOptions
+
+// ============================================================================
 // Muxer/Demuxer Types
 // ============================================================================
 

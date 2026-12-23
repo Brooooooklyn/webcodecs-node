@@ -373,6 +373,12 @@ pub(crate) fn sequence<'env, T>(
   }
 }
 
+/// Whether a union of a dictionary and a boolean takes `value` as a dictionary.
+pub(crate) fn is_dictionary(value: &Unknown) -> Result<bool> {
+  let undefined_or_null = matches!(value.get_type()?, ValueType::Undefined | ValueType::Null);
+  Ok(undefined_or_null || is_js_object(value)?)
+}
+
 /// Whether `value` is an ECMAScript Object (a function is one).
 fn is_js_object(value: &Unknown) -> Result<bool> {
   Ok(matches!(

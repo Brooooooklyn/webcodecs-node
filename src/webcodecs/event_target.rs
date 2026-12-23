@@ -19,11 +19,64 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::after_task::after_task_with_napi;
 use super::error::new_event;
+use super::webidl::{Dictionary, FromDictionary, boolean, dictionary_arguments, is_dictionary};
 
 /// The one event that a codec fires itself
 pub(crate) const DEQUEUE: &str = "dequeue";
 
 type Listener = FunctionRef<Unknown<'static>, UnknownReturnValue>;
+
+/// What addEventListener() takes: a dictionary, or a boolean for `capture`
+pub struct AddEventListenerOptions {
+  capture: bool,
+  once: bool,
+}
+
+/// What removeEventListener() takes: a dictionary, or a boolean for `capture`
+pub struct EventListenerOptions {
+  capture: bool,
+}
+
+impl FromDictionary<'_> for AddEventListenerOptions {
+  const NAME: &'static str = "AddEventListenerOptions";
+
+  fn read(options: &Dictionary) -> Result<Self> {
+    Ok(Self {
+      capture: options.get("capture", boolean)?.unwrap_or(false),
+      once: options.get("once", boolean)?.unwrap_or(false),
+    })
+  }
+
+  fn convert(value: Unknown) -> Result<Self> {
+    if is_dictionary(&value)? {
+      return Self::read(&Dictionary::new(value, Self::NAME)?);
+    }
+    let capture = boolean(value)?;
+    Ok(Self {
+      capture,
+      once: false,
+    })
+  }
+}
+
+impl FromDictionary<'_> for EventListenerOptions {
+  const NAME: &'static str = "EventListenerOptions";
+
+  fn read(options: &Dictionary) -> Result<Self> {
+    let capture = options.get("capture", boolean)?.unwrap_or(false);
+    Ok(Self { capture })
+  }
+
+  fn convert(value: Unknown) -> Result<Self> {
+    if is_dictionary(&value)? {
+      return Self::read(&Dictionary::new(value, Self::NAME)?);
+    }
+    let capture = boolean(value)?;
+    Ok(Self { capture })
+  }
+}
+
+dictionary_arguments!(AddEventListenerOptions, EventListenerOptions);
 
 /// A registered event listener. `callback` is a WEAK napi_ref — the JS
 /// callback is kept alive by the per-env anchor store (see [`AnchorStore`]),
@@ -94,9 +147,9 @@ impl EventListeners {
     codec: Object,
     event_type: String,
     callback: &Listener,
-    once: bool,
-    capture: bool,
+    options: AddEventListenerOptions,
   ) -> Result<()> {
+    let AddEventListenerOptions { capture, once } = options;
     let (mut registry, holder) = self.with_holder(env, codec)?;
     if registry
       .position(env, &event_type, callback, capture)
@@ -121,9 +174,15 @@ impl EventListeners {
 
   /// DOM removeEventListener: remove the listener whose callback strict-equals the one passed with
   /// a matching capture flag.
-  pub(crate) fn remove(&self, env: &Env, event_type: &str, callback: &Listener, capture: bool) {
+  pub(crate) fn remove(
+    &self,
+    env: &Env,
+    event_type: &str,
+    callback: &Listener,
+    options: EventListenerOptions,
+  ) {
     let mut registry = self.0.borrow_mut();
-    if let Some(index) = registry.position(env, event_type, callback, capture) {
+    if let Some(index) = registry.position(env, event_type, callback, options.capture) {
       registry.remove(env, event_type, index);
     }
   }

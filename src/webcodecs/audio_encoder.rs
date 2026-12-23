@@ -10,6 +10,7 @@ use crate::webcodecs::codec_core::{Codec, CodecWork, unsupported};
 use crate::webcodecs::codec_object::CodecInit;
 use crate::webcodecs::codec_queue::Output;
 use crate::webcodecs::error::{throw_type_error_unit, type_error};
+use crate::webcodecs::event_target::{AddEventListenerOptions, EventListenerOptions};
 use crate::webcodecs::webidl::{FromDictionary, Instance, check_new, promise};
 use crate::webcodecs::{
   AudioData, AudioEncoderConfig, AudioEncoderSupport, CodecState, EncodedAudioChunk,
@@ -17,22 +18,6 @@ use crate::webcodecs::{
 use napi::bindgen_prelude::*;
 use napi::threadsafe_function::UnknownReturnValue;
 use napi_derive::napi;
-
-/// Options for addEventListener (W3C DOM spec)
-#[napi(object)]
-#[derive(Debug, Clone, Default)]
-pub struct AudioEncoderAddEventListenerOptions {
-  pub capture: Option<bool>,
-  pub once: Option<bool>,
-  pub passive: Option<bool>,
-}
-
-/// Options for removeEventListener (W3C DOM spec)
-#[napi(object)]
-#[derive(Debug, Clone, Default)]
-pub struct AudioEncoderEventListenerOptions {
-  pub capture: Option<bool>,
-}
 
 /// Output callback metadata for audio
 #[napi(object)]
@@ -328,41 +313,35 @@ impl AudioEncoder {
   /// Add an event listener for the specified event type
   #[napi(
     catch_unwind,
-    ts_args_type = "eventType: string, callback: (event: Event) => unknown, options?: AudioEncoderAddEventListenerOptions | undefined | null"
+    ts_args_type = "eventType: string, callback: (event: Event) => unknown, options?: AddEventListenerOptions | boolean | undefined | null"
   )]
   pub fn add_event_listener(
     &self,
     env: Env,
     event_type: String,
     callback: FunctionRef<Unknown<'static>, UnknownReturnValue>,
-    options: Option<AudioEncoderAddEventListenerOptions>,
+    options: AddEventListenerOptions,
   ) -> Result<()> {
-    let options = options.unwrap_or_default();
-    self.codec.add_event_listener(
-      &env,
-      event_type,
-      &callback,
-      options.once.unwrap_or(false),
-      options.capture.unwrap_or(false),
-    )
+    self
+      .codec
+      .add_event_listener(&env, event_type, &callback, options)
   }
 
   /// Remove an event listener for the specified event type
   #[napi(
     catch_unwind,
-    ts_args_type = "eventType: string, callback: (event: Event) => unknown, options?: AudioEncoderEventListenerOptions | undefined | null"
+    ts_args_type = "eventType: string, callback: (event: Event) => unknown, options?: EventListenerOptions | boolean | undefined | null"
   )]
   pub fn remove_event_listener(
     &self,
     env: Env,
     event_type: String,
     callback: FunctionRef<Unknown<'static>, UnknownReturnValue>,
-    options: Option<AudioEncoderEventListenerOptions>,
+    options: EventListenerOptions,
   ) -> Result<()> {
-    let capture = options.unwrap_or_default().capture.unwrap_or(false);
     self
       .codec
-      .remove_event_listener(&env, &event_type, &callback, capture);
+      .remove_event_listener(&env, &event_type, &callback, options);
     Ok(())
   }
 

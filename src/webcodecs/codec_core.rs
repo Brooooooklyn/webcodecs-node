@@ -25,6 +25,7 @@ use super::error::{
   abort_error, dom_exception_for_rejection, error_as_dom_exception, invalid_state_error,
   take_pending_exception, throw_invalid_state_error,
 };
+use super::event_target::{AddEventListenerOptions, EventListenerOptions};
 use crate::codec::Sink;
 
 /// The FFmpeg side of a codec, unconfigured by default. Every method hands over what is finished
@@ -255,12 +256,11 @@ impl<W: CodecWork> Codec<W> {
     env: &Env,
     event_type: String,
     callback: &FunctionRef<Unknown<'static>, UnknownReturnValue>,
-    once: bool,
-    capture: bool,
+    options: AddEventListenerOptions,
   ) -> Result<()> {
     if let Some(codec) = self.js.object.codec(env) {
       let listeners = &self.js.object.listeners;
-      listeners.add(env, codec, event_type, callback, once, capture)?;
+      listeners.add(env, codec, event_type, callback, options)?;
     }
     self.js.keep_alive(env);
     Ok(())
@@ -271,10 +271,10 @@ impl<W: CodecWork> Codec<W> {
     env: &Env,
     event_type: &str,
     callback: &FunctionRef<Unknown<'static>, UnknownReturnValue>,
-    capture: bool,
+    options: EventListenerOptions,
   ) {
     let listeners = &self.js.object.listeners;
-    listeners.remove(env, event_type, callback, capture);
+    listeners.remove(env, event_type, callback, options);
     self.js.keep_alive(env);
   }
 
