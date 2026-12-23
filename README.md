@@ -444,6 +444,12 @@ Pre-built binaries are available for:
 | Linux (musl)             | x64, arm64   |
 | Linux (glibc, gnueabihf) | armv7        |
 
+On Windows x64, AV1 is encoded by rav1e, on all other platforms by libaom. With rav1e:
+
+- Each chunk comes 13 frames late, even with `latencyMode: 'realtime'`.
+- The first frame after a `flush()` is a key frame.
+- `scalabilityMode` with temporal layers and `bitrateMode: 'quantizer'` are not supported, and neither are pictures smaller than 16x16.
+
 ## W3C Web Platform Tests Compliance
 
 This implementation is validated against the [W3C Web Platform Tests](https://github.com/web-platform-tests/wpt) for WebCodecs.

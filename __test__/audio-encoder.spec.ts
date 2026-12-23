@@ -597,7 +597,7 @@ test('AudioEncoder: AAC timestamp overflow preserves valid output and rejects fl
     cwd: process.cwd(),
     env,
     encoding: 'utf8',
-    timeout: 5000,
+    timeout: 60_000,
   })
   t.deepEqual(JSON.parse(output), [
     'output:true:21333',

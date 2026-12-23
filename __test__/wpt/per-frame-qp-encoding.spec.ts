@@ -17,7 +17,7 @@ import {
   VideoEncoderEncodeOptions,
 } from '../../index.js'
 import type { VideoEncoderConfig } from '../../standard.js'
-import { hasPatchedEncoders } from '../helpers/ffmpeg-archive.js'
+import { encodesInSoftware, hasAv1LayersAndQuantizer } from '../helpers/ffmpeg-archive.js'
 import { checkEncoderSupport, createDottedFrame, validateBlackDots } from '../helpers/wpt-frame-utils.js'
 
 // Reset hardware fallback state before each test
@@ -42,6 +42,7 @@ const codecConfigs: CodecTestConfig[] = [
       bitrate: 1_000_000,
       bitrateMode: 'quantizer',
       framerate: 30,
+      hardwareAcceleration: 'prefer-software',
     },
     qpRange: { min: 1, max: 255 },
     setQp: (options, value) => {
@@ -57,6 +58,7 @@ const codecConfigs: CodecTestConfig[] = [
       bitrate: 1_000_000,
       bitrateMode: 'quantizer',
       framerate: 30,
+      hardwareAcceleration: 'prefer-software',
     },
     qpRange: { min: 1, max: 255 },
     setQp: (options, value) => {
@@ -72,6 +74,7 @@ const codecConfigs: CodecTestConfig[] = [
       bitrate: 1_000_000,
       bitrateMode: 'quantizer',
       framerate: 30,
+      hardwareAcceleration: 'prefer-software',
     },
     qpRange: { min: 1, max: 255 },
     setQp: (options, value) => {
@@ -87,6 +90,7 @@ const codecConfigs: CodecTestConfig[] = [
       bitrate: 1_000_000,
       bitrateMode: 'quantizer',
       framerate: 30,
+      hardwareAcceleration: 'prefer-software',
       avc: { format: 'annexb' },
     },
     qpRange: { min: 1, max: 51 },
@@ -103,6 +107,7 @@ const codecConfigs: CodecTestConfig[] = [
       bitrate: 1_000_000,
       bitrateMode: 'quantizer',
       framerate: 30,
+      hardwareAcceleration: 'prefer-software',
       hevc: { format: 'annexb' },
     },
     qpRange: { min: 1, max: 51 },
@@ -125,8 +130,8 @@ async function runPerFrameQpTest(
   validateResult: boolean,
 ): Promise<void> {
   const { encoderConfig } = config
-  // The libaom wrapper of FFmpeg takes a quantizer per frame only with our patches.
-  if (!(await checkEncoderSupport(t, encoderConfig, config.name !== 'AV1' || hasPatchedEncoders()))) return
+  const expected = config.name === 'AV1' ? hasAv1LayersAndQuantizer() : encodesInSoftware(encoderConfig.codec)
+  if (!(await checkEncoderSupport(t, encoderConfig, expected))) return
 
   const framesToEncode = 12
   const errors: string[] = []
@@ -176,6 +181,7 @@ async function runPerFrameQpTest(
     codec: encoderConfig.codec,
     codedWidth: encoderConfig.width,
     codedHeight: encoderConfig.height,
+    hardwareAcceleration: encoderConfig.hardwareAcceleration,
   })
   for (const chunk of chunks) decoder.decode(chunk)
   await decoder.flush()

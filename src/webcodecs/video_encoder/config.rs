@@ -367,6 +367,11 @@ mod tests {
     assert_eq!(settings.temporal_layers, 1);
   }
 
+  fn av1_is_encoded_by_rav1e() -> bool {
+    let plan = resolve(&config("av1", 64, 64)).unwrap().plan;
+    plan.software.name == "librav1e"
+  }
+
   #[test]
   fn tiny_and_odd_sizes_encode() {
     for (codec, size) in [
@@ -382,7 +387,9 @@ mod tests {
       for mode in [LatencyMode::Quality, LatencyMode::Realtime] {
         let mut config = config(codec, size, size);
         config.latency_mode = Some(mode);
-        assert!(is_supported(&config), "{codec} {size}");
+        // rav1e needs 16 pixels.
+        let expected = codec != "av1" || size >= 16 || !av1_is_encoded_by_rav1e();
+        assert_eq!(is_supported(&config), expected, "{codec} {size}");
       }
     }
     assert!(!is_supported(&config("h264", 17, 16)));

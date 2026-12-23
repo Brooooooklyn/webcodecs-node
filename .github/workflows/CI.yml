@@ -347,6 +347,10 @@ jobs:
           export CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER=arm-linux-gnueabihf-gcc
           pnpm build --target armv7-unknown-linux-gnueabihf
 
+      # No test runs on armv7, and the official Node hides the missing dependency.
+      - name: Check that the addon depends on libstdc++
+        run: arm-linux-gnueabihf-readelf -d webcodecs.linux-arm-gnueabihf.node | grep 'NEEDED.*libstdc++'
+
       # Fork pull requests get no id-token: write, so attestation cannot run there.
       - name: Attest build provenance
         uses: actions/attest-build-provenance@v4

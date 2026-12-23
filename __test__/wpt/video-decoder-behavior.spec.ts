@@ -201,7 +201,7 @@ test('VideoDecoder: reconfigure does not clobber accepted key chunk', async (t) 
   decoder.decode(keyChunk)
 
   // Queue drain proves the worker ran the queued Reconfigure then the Decode
-  await waitFor(() => decoder.decodeQueueSize === 0, 'decode queue drained', 30_000)
+  await waitFor(() => decoder.decodeQueueSize === 0, 'decode queue drained')
 
   // The key was already accepted — a later delta must not throw
   t.notThrows(() => decoder.decode(deltaChunk), 'delta after accepted key should not throw')
@@ -605,7 +605,7 @@ test('VideoDecoder: optimizeForLatency decoding', async (t) => {
   decoder.decode(chunks[0])
 
   // With optimizeForLatency, frame should be output without flushing
-  await waitFor(() => outputReceived, 'Output should be received without flush', 5000)
+  await waitFor(() => outputReceived, 'Output should be received without flush')
 
   t.true(outputReceived)
 

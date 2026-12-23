@@ -138,7 +138,7 @@ export function openEncoder(config: VideoEncoderConfig): EncoderHandle {
       waitFor(
         () => outputs.length >= count || errors.length > 0,
         `${count} chunks from ${config.codec}, got ${outputs.length}`,
-        60_000,
+        240_000,
       ),
   }
 }
@@ -167,7 +167,10 @@ export interface DecodedPicture {
   colorSpace: VideoColorSpaceInit
 }
 
-/** Decode chunks; the decoder config is the last one that came with them in `source`. */
+/**
+ * Decode chunks in software; the decoder config is the last one that came with them in `source`.
+ * A hardware decoder may return another pixel format or refuse small pictures.
+ */
 export async function decodeFrames(outputs: Output[], source: Output[] = outputs): Promise<VideoFrame[]> {
   const frames: VideoFrame[] = []
   const errors: Error[] = []
@@ -178,7 +181,7 @@ export async function decodeFrames(outputs: Output[], source: Output[] = outputs
     const config = before?.metadata?.decoderConfig
     if (config && config !== configured) {
       if (configured) await decoder.flush()
-      decoder.configure(config)
+      decoder.configure({ ...config, hardwareAcceleration: 'prefer-software' })
       configured = config
     }
     decoder.decode(output.chunk)

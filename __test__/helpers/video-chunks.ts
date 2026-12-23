@@ -12,6 +12,7 @@ import type { VideoDecoderConfig, VideoEncoderConfig } from '../../index.js'
 const fixtures = path.join(path.dirname(fileURLToPath(import.meta.url)), '../fixtures')
 
 export interface Video {
+  /** Asks for a software decoder. A hardware decoder may return other pixel formats. */
   config: VideoDecoderConfig
   chunks: EncodedVideoChunk[]
 }
@@ -75,7 +76,7 @@ export async function encodeVideo(
   encoder.close()
   if (error) throw error
   if (!decoderConfig) throw new Error('No decoderConfig')
-  return { config: decoderConfig, chunks }
+  return { config: { ...decoderConfig, hardwareAcceleration: 'prefer-software' }, chunks }
 }
 
 /** The first chunks of an MP4 fixture. */
@@ -94,7 +95,7 @@ export async function readVideo(fixture: string, count?: number): Promise<Video>
   demuxer.close()
   if (error) throw error
   if (!config) throw new Error(`${fixture} has no video`)
-  return { config, chunks }
+  return { config: { ...config, hardwareAcceleration: 'prefer-software' }, chunks }
 }
 
 /** A decoder that collects its frames and errors. Closes the frames when `close()` is called. */

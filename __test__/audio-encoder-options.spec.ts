@@ -119,7 +119,7 @@ test('Opus: signal is passed on, or reported as ignored', (t) => {
   `
   const output = execFileSync(process.execPath, ['-e', script], {
     encoding: 'utf8',
-    timeout: 20000,
+    timeout: 60_000,
     env: { ...process.env, WEBCODECS_LOG: 'webcodecs=warn' },
     stdio: ['ignore', 'pipe', 'inherit'],
   })

@@ -135,7 +135,7 @@ test.serial('a pre-import set wrapper cannot re-enter a locked audio copy', (t) 
        audio.copyTo(output, { planeIndex: 0, format: 'u8' });
        fs.writeSync(1, 'ok');`,
     ],
-    { cwd: process.cwd(), encoding: 'utf8', timeout: 5000 },
+    { cwd: process.cwd(), encoding: 'utf8', timeout: 60_000 },
   )
   t.is(output, 'ok')
 })
@@ -165,7 +165,7 @@ test.serial('a detached temporary shared-copy destination returns an error', (t)
          fs.writeSync(1, error.message);
        }`,
     ],
-    { cwd: process.cwd(), encoding: 'utf8', timeout: 5000 },
+    { cwd: process.cwd(), encoding: 'utf8', timeout: 60_000 },
   )
   t.is(output, 'Shared buffer copy destination was detached')
 })

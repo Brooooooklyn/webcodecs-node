@@ -171,7 +171,7 @@ test('AudioDecoder: reset suppresses outputs', async (t) => {
   }
 
   // Wait for first output and reset
-  await waitFor(() => resetDone, 'Reset should happen after first output', 5000)
+  await waitFor(() => resetDone, 'Reset should happen after first output')
 
   t.true(resetDone)
   t.is(decoder.decodeQueueSize, 0, 'queue should be empty after reset')
@@ -210,7 +210,7 @@ test('AudioDecoder: reset during flush', async (t) => {
   flushPromise = decoder.flush()
 
   // Wait for output and reset
-  await waitFor(() => outputs >= 1, 'Should get at least one output', 5000)
+  await waitFor(() => outputs >= 1, 'Should get at least one output')
 
   // Flush should have been aborted
   const flushError = await t.throwsAsync(flushPromise)
@@ -465,7 +465,7 @@ test('AudioDecoder: reconfigure does not clobber accepted key chunk', async (t) 
 
   // Opus packets are self-contained: output proves the worker has processed
   // both the queued Reconfigure and the Decode command
-  await waitFor(() => outputs.length > 0, 'output after reconfigure', 30_000)
+  await waitFor(() => outputs.length > 0, 'output after reconfigure')
 
   // The key was already accepted — a later delta must not throw
   t.notThrows(() => decoder.decode(deltaChunk), 'delta after accepted key should not throw')

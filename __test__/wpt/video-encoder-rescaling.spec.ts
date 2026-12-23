@@ -83,7 +83,15 @@ function fourColors(format: 'RGBX' | 'I420', width: number, height: number): Uin
 async function rescalingTest(t: ExecutionContext, name: string, format: 'RGBX' | 'I420'): Promise<void> {
   for (const { from, to } of SCALES) {
     const [width, height] = to
-    const handle = openEncoder({ ...VARIANTS[name], width, height, framerate: 30, bitrate: 3_000_000 })
+    const handle = openEncoder({
+      ...VARIANTS[name],
+      width,
+      height,
+      framerate: 30,
+      bitrate: 3_000_000,
+      // Hardware encoders do not take the smallest sizes.
+      hardwareAcceleration: 'prefer-software',
+    })
     const frame = new VideoFrame(fourColors(format, from[0], from[1]), {
       format: format as VideoPixelFormat,
       codedWidth: from[0],

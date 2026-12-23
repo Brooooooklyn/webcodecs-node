@@ -936,7 +936,11 @@ fn link_static_ffmpeg(lib_dir: &Path, target_os: &str, extra_lib_dir: Option<&Pa
     match target_os {
       "macos" => println!("cargo:rustc-link-lib=c++"),
       "linux" => {
-        if target_arch == "arm" || target_env == "musl" {
+        if target_arch == "arm" {
+          // It has to follow the archives. The linker drops a library that nothing before it
+          // needs, and the addon then loads only into a process that brings libstdc++ itself.
+          println!("cargo:rustc-link-arg=-lstdc++");
+        } else if target_env == "musl" {
           println!("cargo:rustc-link-lib=stdc++");
         } else {
           // Link libc++ and its ABI dependency statically using explicit full paths.
