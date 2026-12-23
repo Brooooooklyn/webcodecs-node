@@ -350,3 +350,65 @@ test('AudioData: sine tone has expected amplitude', (t) => {
 
   audio.close()
 })
+
+const LAYOUTS = [
+  ['u8', Uint8Array],
+  ['s16', Int16Array],
+  ['s32', Int32Array],
+  ['f32', Float32Array],
+] as const
+
+test('AudioData: copyTo() changes the layout of any sample type, from any frame on', (t) => {
+  const [frames, channels] = [7, 3]
+  for (const [type, Samples] of LAYOUTS) {
+    for (const from of [type, `${type}-planar`] as const) {
+      // Sample n of channel c is 10 * c + n
+      const data = new Samples(frames * channels)
+      for (let i = 0; i < frames; i++) {
+        for (let c = 0; c < channels; c++) data[from === type ? i * channels + c : c * frames + i] = 10 * c + i
+      }
+      const audio = new AudioData({
+        format: from,
+        sampleRate: 48000,
+        numberOfFrames: frames,
+        numberOfChannels: channels,
+        timestamp: 0,
+        data,
+      })
+      const interleaved = new Samples(3 * channels)
+      audio.copyTo(interleaved, { planeIndex: 0, format: type, frameOffset: 2, frameCount: 3 })
+      t.deepEqual([...interleaved], [2, 12, 22, 3, 13, 23, 4, 14, 24], `${from} to ${type}`)
+      for (let c = 0; c < channels; c++) {
+        const plane = new Samples(5)
+        audio.copyTo(plane, { planeIndex: c, format: `${type}-planar`, frameOffset: 2 })
+        t.deepEqual(
+          [...plane],
+          [2, 3, 4, 5, 6].map((n) => 10 * c + n),
+          `${from} to ${type}-planar`,
+        )
+      }
+      audio.close()
+    }
+  }
+})
+
+test('AudioData: copyTo() of no frames writes nothing', (t) => {
+  for (const [type, Samples] of LAYOUTS) {
+    const audio = new AudioData({
+      format: type,
+      sampleRate: 48000,
+      numberOfFrames: 4,
+      numberOfChannels: 2,
+      timestamp: 0,
+      data: new Samples(8).fill(1),
+    })
+    for (const format of ['u8', 's16', 's32', 'f32', 'u8-planar', 's16-planar', 's32-planar', 'f32-planar'] as const) {
+      const options = { planeIndex: 0, format, frameCount: 0 }
+      t.is(audio.allocationSize(options), 0)
+      const destination = new Uint8Array(4).fill(7)
+      audio.copyTo(destination, options)
+      t.deepEqual([...destination], [7, 7, 7, 7], `${type} to ${format}`)
+    }
+    audio.close()
+  }
+})
