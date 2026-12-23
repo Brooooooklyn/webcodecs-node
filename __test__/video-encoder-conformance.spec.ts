@@ -537,6 +537,22 @@ test('odd sizes work where the codec allows them', async (t) => {
   }
 })
 
+test('AV1: the description holds the sequence header of the key frame and its level', async (t) => {
+  for (const latencyMode of ['quality', 'realtime'] as const) {
+    const handle = await encodeMovingFrames(configOf('AV1', { latencyMode }), 1)
+    assertNoErrors(t, handle)
+    const [{ data, metadata }] = handle.outputs
+    const record = Buffer.from(metadata!.decoderConfig!.description as Uint8Array)
+    t.is(record[0], 0x81)
+    // Profile 0 and the lowest level for the picture
+    t.is(record[1], 0)
+    t.is(record[2] & 0b1111_1100, 0b0000_1100)
+    const header = record.subarray(4)
+    t.is(header[0] >> 3, 1, 'a sequence header')
+    t.true(Buffer.from(data).includes(header))
+  }
+})
+
 test('Annex B output carries its parameter sets and has no description', async (t) => {
   const cases = [
     { codec: CODECS['H.264'], avc: { format: 'annexb' as const }, parse: parseAvc },

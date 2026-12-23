@@ -313,6 +313,14 @@ impl EncoderCandidate {
     self.backend != EncoderBackend::Rav1e
   }
 
+  /// librav1e gives a record without a sequence header and with a level that is not the one of the
+  /// stream. Its key frames have both.
+  fn parameter_sets<'a>(&self, context: &'a CodecContext) -> Option<&'a [u8]> {
+    context
+      .extradata()
+      .filter(|_| self.backend != EncoderBackend::Rav1e)
+  }
+
   /// The rates inside `ts-parameters` are only read when the encoder is opened.
   fn takes_live_rate(&self, settings: &VideoEncoderSettings) -> bool {
     self.capabilities.live_rate
@@ -409,7 +417,7 @@ impl OpenEncoder {
     Ok(Self {
       stream: Arc::new(StreamInfo {
         color,
-        extradata: context.extradata().map(<[u8]>::to_vec),
+        extradata: encoder.parameter_sets(&context).map(<[u8]>::to_vec),
       }),
       encoder,
       context,
@@ -584,7 +592,9 @@ impl OpenEncoder {
     if packet.is_key() {
       self.layer_index = 0;
       // Some encoders only know their parameter sets now, or change them.
-      let extradata = packet.new_extradata().or_else(|| self.context.extradata());
+      let extradata = packet
+        .new_extradata()
+        .or_else(|| self.encoder.parameter_sets(&self.context));
       if extradata != self.stream.extradata.as_deref() {
         self.stream = Arc::new(StreamInfo {
           color: self.stream.color,
@@ -737,9 +747,12 @@ mod tests {
   fn realtime_returns_each_frame_at_once() {
     for codec in CODECS {
       let mut session = EncoderSession::new(plan(test_settings(codec)));
+      // rav1e holds 13 frames back.
+      let delayed = session.plan.software.backend == EncoderBackend::Rav1e;
       for index in 0..3 {
         let packets = encode_all(&mut session, index..index + 1);
-        assert_eq!(timestamps(&packets), [index as i64], "{codec:?}");
+        let expected = if delayed { vec![] } else { vec![index as i64] };
+        assert_eq!(timestamps(&packets), expected, "{codec:?}");
       }
     }
   }

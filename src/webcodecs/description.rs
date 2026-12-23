@@ -525,7 +525,11 @@ mod tests {
     ] {
       let label = format!("{codec:?} {profile} {bit_depth} {chroma:?}");
       let (key_frame, extradata) = encode(settings(codec, profile, bit_depth, chroma));
-      let extradata = extradata.expect("a global header");
+      let extradata = match codec {
+        // rav1e has it only in the key frame.
+        Av1 => extradata.unwrap_or_else(|| key_frame.clone()),
+        _ => extradata.expect("a global header"),
+      };
       let record = match codec {
         H264 => avcc(Some(&extradata), &key_frame),
         Hevc => hvcc(Some(&extradata), &key_frame),
@@ -580,7 +584,7 @@ mod tests {
     let (key_frame, extradata) = encode(settings(VideoCodec::Av1, 0, 8, Chroma::Yuv420));
     assert_eq!(
       convert_obu_extradata_to_av1c(&key_frame),
-      convert_obu_extradata_to_av1c(&extradata.unwrap())
+      convert_obu_extradata_to_av1c(extradata.as_ref().unwrap_or(&key_frame))
     );
   }
 
@@ -619,8 +623,8 @@ mod tests {
     let hevc = extradata.unwrap();
     let (_, extradata) = encode(settings(VideoCodec::H264, 100, 8, Chroma::Yuv420));
     let h264 = extradata.unwrap();
-    let (_, extradata) = encode(settings(VideoCodec::Av1, 0, 8, Chroma::Yuv420));
-    let av1 = extradata.unwrap();
+    let (key_frame, extradata) = encode(settings(VideoCodec::Av1, 0, 8, Chroma::Yuv420));
+    let av1 = extradata.unwrap_or(key_frame);
     for length in 0..hevc.len().max(h264.len()).max(av1.len()) {
       // Some prefixes are whole sets. What matters is that none panics.
       let _ = avcc(Some(&h264[..length.min(h264.len())]), &[]);
