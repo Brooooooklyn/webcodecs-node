@@ -1093,10 +1093,6 @@ int ffcodecpar_get_level(const AVCodecParameters* par) {
     return par->level;
 }
 
-void ffcodecpar_set_video_delay(AVCodecParameters* par, int video_delay) {
-    par->video_delay = video_delay;
-}
-
 /* ============================================================================
  * AVIOContext Accessors
  * ============================================================================ */

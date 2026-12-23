@@ -3,7 +3,7 @@
 //! Provides muxing and demuxing functionality for container formats.
 
 use super::types::*;
-use std::os::raw::{c_char, c_int, c_uint, c_void};
+use std::os::raw::{c_char, c_int, c_void};
 
 // ============================================================================
 // Opaque Types (format-specific)
@@ -365,65 +365,12 @@ unsafe extern "C" {
   /// Force flushing of buffered data to the output
   pub fn avio_flush(s: *mut AVIOContext);
 
-  /// Open a file for I/O
-  ///
-  /// # Arguments
-  /// * `s` - Pointer to receive the I/O context
-  /// * `url` - URL/filename to open
-  /// * `flags` - AVIO_FLAG_* flags
-  ///
-  /// # Returns
-  /// * >= 0 on success
-  /// * Negative AVERROR on error
-  pub fn avio_open(s: *mut *mut AVIOContext, url: *const c_char, flags: c_int) -> c_int;
-
-  /// Close an I/O context opened by avio_open
-  ///
-  /// # Returns
-  /// * 0 on success
-  /// * Negative AVERROR on error
-  pub fn avio_close(s: *mut AVIOContext) -> c_int;
-
-  /// Open a file for I/O with additional options
-  pub fn avio_open2(
-    s: *mut *mut AVIOContext,
-    url: *const c_char,
-    flags: c_int,
-    int_cb: *const c_void,
-    options: *mut *mut AVDictionary,
-  ) -> c_int;
-
   // ========================================================================
   // Format Detection
   // ========================================================================
 
-  /// Guess the output format by short name, filename, or MIME type
-  ///
-  /// # Arguments
-  /// * `short_name` - Format short name (e.g., "mp4", "webm")
-  /// * `filename` - Filename with extension
-  /// * `mime_type` - MIME type
-  ///
-  /// # Returns
-  /// Pointer to output format, or NULL if not found
-  pub fn av_guess_format(
-    short_name: *const c_char,
-    filename: *const c_char,
-    mime_type: *const c_char,
-  ) -> *const AVOutputFormat;
-
   /// Find an input format by short name (NULL if not compiled in)
   pub fn av_find_input_format(short_name: *const c_char) -> *const AVInputFormat;
-
-  /// Probe the input buffer to determine the input format
-  pub fn av_probe_input_buffer2(
-    pb: *mut AVIOContext,
-    fmt: *mut *const AVInputFormat,
-    url: *const c_char,
-    logctx: *mut c_void,
-    offset: c_uint,
-    max_probe_size: c_uint,
-  ) -> c_int;
 
   // ========================================================================
   // Codec Parameters
@@ -530,14 +477,4 @@ pub mod avfmt_flag {
   pub const GLOBALHEADER: c_int = 0x0040;
   /// Format wants AVPicture structure for raw picture data
   pub const RAWPICTURE: c_int = 0x0020;
-}
-
-// ============================================================================
-// Helper Functions
-// ============================================================================
-
-/// Find output format by short name (safe wrapper)
-pub fn find_output_format(short_name: &str) -> *const AVOutputFormat {
-  let c_name = std::ffi::CString::new(short_name).unwrap();
-  unsafe { av_guess_format(c_name.as_ptr(), std::ptr::null(), std::ptr::null()) }
 }

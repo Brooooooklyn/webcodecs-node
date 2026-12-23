@@ -384,7 +384,6 @@ unsafe extern "C" {
   pub fn ffcodecpar_set_sample_aspect_ratio(par: *mut AVCodecParameters, num: c_int, den: c_int);
   pub fn ffcodecpar_get_profile(par: *const AVCodecParameters) -> c_int;
   pub fn ffcodecpar_get_level(par: *const AVCodecParameters) -> c_int;
-  pub fn ffcodecpar_set_video_delay(par: *mut AVCodecParameters, video_delay: c_int);
 
   // ========================================================================
   // AVIOContext Accessors

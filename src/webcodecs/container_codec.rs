@@ -16,7 +16,7 @@ use crate::webcodecs::video_frame::{
 use crate::webcodecs::{convert_annexb_extradata_to_avcc, convert_annexb_extradata_to_hvcc};
 
 /// Length of the FLAC STREAMINFO block, which is FFmpeg's FLAC extradata.
-const FLAC_STREAMINFO_LEN: usize = 34;
+pub(crate) const FLAC_STREAMINFO_LEN: usize = 34;
 
 /// What precedes STREAMINFO in a FLAC stream: the marker, then the header of a
 /// metadata block that is the last one, of type 0 and 34 bytes long.

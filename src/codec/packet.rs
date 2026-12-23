@@ -15,6 +15,7 @@ use crate::ffi::{
   },
   pkt_flag, pkt_side_data_type,
 };
+use std::os::raw::c_int;
 use std::ptr::NonNull;
 
 use super::CodecError;
@@ -231,20 +232,25 @@ impl Packet {
   ///
   /// This is used to attach alpha channel data to a packet for VP9 alpha.
   pub fn add_matroska_blockadditional(&mut self, data: &[u8]) -> Result<(), CodecError> {
-    let side_data = unsafe {
-      av_packet_new_side_data(
-        self.as_mut_ptr(),
-        pkt_side_data_type::AV_PKT_DATA_MATROSKA_BLOCKADDITIONAL, // 15
-        data.len(),
-      )
-    };
+    self.set_side_data(
+      pkt_side_data_type::AV_PKT_DATA_MATROSKA_BLOCKADDITIONAL,
+      data,
+    )
+  }
+
+  /// Say that the codec description changes to `extradata` with this packet
+  pub fn set_new_extradata(&mut self, extradata: &[u8]) -> Result<(), CodecError> {
+    self.set_side_data(pkt_side_data_type::AV_PKT_DATA_NEW_EXTRADATA, extradata)
+  }
+
+  /// Set the side data of one kind, in place of any that is there
+  fn set_side_data(&mut self, kind: c_int, data: &[u8]) -> Result<(), CodecError> {
+    let side_data = unsafe { av_packet_new_side_data(self.as_mut_ptr(), kind, data.len()) };
     if side_data.is_null() {
       return Err(CodecError::AllocationFailed("packet side data"));
     }
-    // Copy FROM input data TO the newly allocated side data buffer
-    unsafe {
-      std::slice::from_raw_parts_mut(side_data, data.len()).copy_from_slice(data);
-    }
+    // SAFETY: FFmpeg allocated `data.len()` bytes
+    unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), side_data, data.len()) };
     Ok(())
   }
 
