@@ -12,20 +12,23 @@ import type {
 } from '../../index.js'
 import { waitFor } from './wpt-utils.js'
 
-const FRAME_US = 33_333
+export const FRAME_US = 33_333
 
 interface YuvLayout {
   bitDepth: number
   /** Chroma subsampling as shifts. */
   shiftX: number
   shiftY: number
+  alpha?: boolean
 }
 
 const YUV_LAYOUTS: Partial<Record<VideoPixelFormat, YuvLayout>> = {
   I420: { bitDepth: 8, shiftX: 1, shiftY: 1 },
+  I420A: { bitDepth: 8, shiftX: 1, shiftY: 1, alpha: true },
   I422: { bitDepth: 8, shiftX: 1, shiftY: 0 },
   I444: { bitDepth: 8, shiftX: 0, shiftY: 0 },
   I420P10: { bitDepth: 10, shiftX: 1, shiftY: 1 },
+  I420AP10: { bitDepth: 10, shiftX: 1, shiftY: 1, alpha: true },
   I422P10: { bitDepth: 10, shiftX: 1, shiftY: 0 },
   I444P10: { bitDepth: 10, shiftX: 0, shiftY: 0 },
   I420P12: { bitDepth: 12, shiftX: 1, shiftY: 1 },
@@ -43,7 +46,7 @@ export interface FrameInit {
 export function planarSamples(format: VideoPixelFormat, width: number, height: number, index: number): Uint8Array {
   const layout = YUV_LAYOUTS[format]
   if (!layout) throw new Error(`no generator for ${format}`)
-  const { bitDepth, shiftX, shiftY } = layout
+  const { bitDepth, shiftX, shiftY, alpha } = layout
   const max = 2 ** bitDepth - 1
   const samples: number[] = []
   const plane = (w: number, h: number, scale: number, phase: number) => {
@@ -62,6 +65,7 @@ export function planarSamples(format: VideoPixelFormat, width: number, height: n
   const chromaHeight = (height + shiftY) >> shiftY
   plane(chromaWidth, chromaHeight, 1 << shiftX, 40)
   plane(chromaWidth, chromaHeight, 1 << shiftX, 90)
+  if (alpha) plane(width, height, 1, 150)
   return bitDepth === 8 ? Uint8Array.from(samples) : new Uint8Array(Uint16Array.from(samples).buffer)
 }
 

@@ -8,6 +8,7 @@ import test, { type ExecutionContext } from 'ava'
 
 import { AudioEncoder, AudioDecoder, type AudioDecoderConfig, type AudioEncoderConfig } from '../index.js'
 import { chunkBytes, decodeAll, encodeAll, noise, signalToNoise, tones } from './helpers/audio-codec.js'
+import { hasPatchedEncoders } from './helpers/ffmpeg-archive.js'
 
 const OPUS = { codec: 'opus', sampleRate: 48000, numberOfChannels: 2, bitrate: 64000 }
 const FLAC = { codec: 'flac', sampleRate: 48000, numberOfChannels: 2 }
@@ -124,8 +125,8 @@ test('Opus: signal is passed on, or reported as ignored', (t) => {
   })
   const [auto, voice] = [...output.matchAll(/result (\w+)/g)].map((match) => match[1])
   const warned = /signal/i.test(output.replaceAll(/result \w+/g, ''))
-  t.true(auto !== voice || warned, 'neither an effect nor a warning')
-  t.false(auto !== voice && warned, 'a warning although it had an effect')
+  t.is(auto !== voice, hasPatchedEncoders(), 'an effect')
+  t.is(warned, !hasPatchedEncoders(), 'a warning')
 })
 
 test('Opus: more than two channels take native frame durations only', async (t) => {

@@ -12,12 +12,14 @@ use crate::codec::{
   CodecContext, CodecError, CodecResult, DecoderConfig, Frame, Packet, download_hw_frame,
 };
 use crate::ffi::{AV_NOPTS_VALUE, AVCodecID, AVHWDeviceType};
+use crate::webcodecs::bitstream::h264::H264Sps;
+use crate::webcodecs::bitstream::nal::{has_valid_nal, to_framing};
+use crate::webcodecs::bitstream::{display_event_count, h264_in_band_sps};
 use crate::webcodecs::decoded_frame::{DecodedSource, decoded_frame_format};
 use crate::webcodecs::encoded_video_chunk::InternalSlice;
 use crate::webcodecs::{EncodedVideoChunkInner, EncodedVideoChunkType, VideoFrame};
 use napi::bindgen_prelude::Either;
 
-use super::bitstream::{H264Sps, display_event_count, h264_in_band_sps, has_valid_nal, to_framing};
 use super::color::complete_color;
 use super::config::DecoderPlan;
 
@@ -626,6 +628,9 @@ mod tests {
         width: 320,
         height: 240,
         reorder_depth,
+        chroma_format_idc: 1,
+        luma_depth: 8,
+        chroma_depth: 8,
       })
     };
     for low_delay in [false, true] {
@@ -703,7 +708,7 @@ mod tests {
       context.open().unwrap();
       context
     };
-    let sps = h264_in_band_sps(H264, super::super::bitstream::NalFraming::AnnexB);
+    let sps = h264_in_band_sps(H264, crate::webcodecs::bitstream::NalFraming::AnnexB);
     let mut session = on_broken_hardware(silent());
     session.sps = sps;
     let mut frames = Vec::new();

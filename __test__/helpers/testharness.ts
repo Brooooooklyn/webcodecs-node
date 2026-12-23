@@ -74,6 +74,8 @@ const asserts = {
   },
   assert_approx_equals: (actual: number, expected: number, epsilon: number, description?: string) =>
     check(Math.abs(actual - expected) <= epsilon, `expected ${expected} +/- ${epsilon}, got ${actual}`, description),
+  assert_greater_than: (actual: number, expected: number, description?: string) =>
+    check(actual > expected, `expected more than ${expected}, got ${actual}`, description),
   assert_greater_than_equal: (actual: number, expected: number, description?: string) =>
     check(actual >= expected, `expected at least ${expected}, got ${actual}`, description),
   assert_less_than_equal: (actual: number, expected: number, description?: string) =>
@@ -103,6 +105,9 @@ function asOffscreenCanvas(canvas: Canvas) {
 const browser = {
   self: globalThis,
   step_timeout: setTimeout,
+  fetch: async (name: string) => ({
+    arrayBuffer: async () => new Uint8Array(readFileSync(join(upstream, '../../fixtures/wpt', name))).buffer,
+  }),
   OffscreenCanvas: function OffscreenCanvas(width: number, height: number) {
     return asOffscreenCanvas(createCanvas(width, height))
   },

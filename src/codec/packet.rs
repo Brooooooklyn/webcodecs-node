@@ -10,7 +10,7 @@ use crate::ffi::{
     ffpkt_size, ffpkt_stream_index,
   },
   avcodec::{
-    av_new_packet, av_packet_alloc, av_packet_free, av_packet_get_side_data,
+    av_new_packet, av_packet_alloc, av_packet_copy_props, av_packet_free, av_packet_get_side_data,
     av_packet_new_side_data, av_packet_ref, av_packet_unref,
   },
   pkt_flag, pkt_side_data_type,
@@ -307,6 +307,14 @@ impl Packet {
     let ret = unsafe { av_packet_ref(new_packet.ptr.as_ptr(), self.as_ptr()) };
     ffi::check_error(ret)?;
     Ok(new_packet)
+  }
+
+  /// This packet with other data: a copy with the same times, flags and side data
+  pub fn with_data(&self, data: &[u8]) -> Result<Self, CodecError> {
+    let mut packet = Self::new()?;
+    packet.copy_data_from(data)?;
+    ffi::check_error(unsafe { av_packet_copy_props(packet.as_mut_ptr(), self.as_ptr()) })?;
+    Ok(packet)
   }
 
   /// Allocate packet buffer and copy data from a slice

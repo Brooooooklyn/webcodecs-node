@@ -16,11 +16,11 @@ use crate::webcodecs::after_task::after_task;
 use crate::webcodecs::apng::{self, CrcMemo, PngParse};
 use crate::webcodecs::avif::{self, Avif, AvifImage, AvifSamples};
 use crate::webcodecs::bmp_decoder::{self, BmpDecoder};
-use crate::webcodecs::buffer_source::{self, Uint8ArrayCopy};
+use crate::webcodecs::buffer_source::{self, TransferList, Uint8ArrayCopy};
 use crate::webcodecs::decoded_frame::{DecodedSource, avif_frame, decoded_frame_format};
 use crate::webcodecs::error::{
   DOMExceptionName, abort_error, dom_exception_for_rejection, invalid_state_error,
-  native_dom_exception_error, native_range_error, take_pending_exception,
+  native_dom_exception_error, native_range_error, take_pending_exception, throw_as_native_error,
   throw_invalid_state_error,
 };
 use crate::webcodecs::gif_decoder::{self, GifDecoder};
@@ -85,6 +85,8 @@ pub struct ImageDecoderInit<'env> {
   pub desired_height: Option<u32>,
   /// Whether to prefer animation (for animated formats)
   pub prefer_animation: Option<bool>,
+  /// Buffers to detach, once `data` is copied
+  transfer: Option<TransferList>,
 }
 
 /// Read an optional `[EnforceRange] unsigned long` member of ImageDecoderInit the way Chrome
@@ -160,6 +162,8 @@ impl<'env> FromNapiValue for ImageDecoderInit<'env> {
     let desired_height = enforce_range_unsigned_long(&env_wrapper, &obj, "desiredHeight")?;
     let desired_width = enforce_range_unsigned_long(&env_wrapper, &obj, "desiredWidth")?;
     let prefer_animation: Option<bool> = obj.get("preferAnimation").ok().flatten();
+    let transfer =
+      TransferList::read(&obj).map_err(|error| throw_as_native_error(&env_wrapper, error))?;
 
     // Get data - a BufferSource or a ReadableStream
     let data_napi_value: napi::sys::napi_value = {
@@ -182,6 +186,7 @@ impl<'env> FromNapiValue for ImageDecoderInit<'env> {
       desired_width,
       desired_height,
       prefer_animation,
+      transfer,
     })
   }
 }
@@ -762,6 +767,9 @@ impl ImageDecoder {
         env.throw_type_error("No image data provided", None)?;
         return Err(Error::new(Status::InvalidArg, "No image data provided"));
       }
+      if let Some(transfer) = init.transfer {
+        transfer.detach(env)?;
+      }
       {
         let mut inner_guard = inner
           .lock()
@@ -808,6 +816,9 @@ impl ImageDecoder {
           .with_property_attributes(PropertyAttributes::default()),
       ])?;
     } else if let Ok(stream) = unsafe { init.data.cast::<ReadableStream<Uint8ArrayCopy>>() } {
+      if let Some(transfer) = init.transfer {
+        transfer.detach(env)?;
+      }
       // Each chunk is copied on the JS thread when its read() settles, before
       // the bytes cross to the decode task: the producer may detach or reuse
       // a chunk's buffer right after enqueueing it.

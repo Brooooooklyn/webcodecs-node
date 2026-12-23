@@ -1,6 +1,9 @@
 //! What a codec string asks of an encoder.
 
 use crate::codec::encoder::{Chroma, LevelVariant, VideoCodec};
+use crate::ffi::AVCodecID;
+use crate::webcodecs::bitstream::CodecString;
+use crate::webcodecs::bitstream::codec_string::{Av1String, AvcString, HevcString, Vp9String};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct CodecSelection {
@@ -28,53 +31,34 @@ impl CodecSelection {
   /// `None` when the string is malformed or names something no encoder here produces. The
   /// colour fields are checked but not used: the colour space comes with the frames.
   pub fn parse(codec: &str) -> Option<Self> {
-    // Chrome calls the short names of codecs with profiles ambiguous. They stay for
-    // compatibility and mean the most common profile.
-    match codec {
-      "vp8" => return Some(Self::new(VideoCodec::Vp8, 0, 8, Chroma::Yuv420)),
-      "vp9" => return Some(Self::new(VideoCodec::Vp9, 0, 8, Chroma::Yuv420)),
-      "av1" | "av01" => return Some(Self::new(VideoCodec::Av1, 0, 8, Chroma::Yuv420)),
-      "h264" | "avc1" | "avc3" => {
-        return Some(Self::new(VideoCodec::H264, 100, 8, Chroma::Yuv420));
+    match CodecString::parse(codec)? {
+      // The short names mean the most common profile.
+      CodecString::Short(codec) => {
+        let (codec, profile) = match codec {
+          AVCodecID::H264 => (VideoCodec::H264, 100),
+          AVCodecID::Hevc => (VideoCodec::Hevc, 1),
+          AVCodecID::Vp8 => (VideoCodec::Vp8, 0),
+          AVCodecID::Vp9 => (VideoCodec::Vp9, 0),
+          AVCodecID::Av1 => (VideoCodec::Av1, 0),
+          _ => return None,
+        };
+        Some(Self::new(codec, profile, 8, Chroma::Yuv420))
       }
-      "h265" | "hevc" | "hvc1" | "hev1" => {
-        return Some(Self::new(VideoCodec::Hevc, 1, 8, Chroma::Yuv420));
-      }
-      _ => {}
-    }
-    let (name, fields) = codec.split_once('.')?;
-    let fields: Vec<&str> = fields.split('.').collect();
-    match name {
-      "avc1" | "avc3" => parse_avc(&fields),
-      "hvc1" | "hev1" => parse_hevc(&fields),
-      "vp09" => parse_vp9(&fields),
-      "av01" => parse_av1(&fields),
-      _ => None,
+      CodecString::Avc(avc) => select_avc(avc),
+      CodecString::Hevc(hevc) => select_hevc(hevc),
+      CodecString::Vp9(vp9) => select_vp9(vp9),
+      CodecString::Av1(av1) => select_av1(av1),
     }
   }
 }
 
-fn decimal(field: &str, digits: usize) -> Option<u8> {
-  let valid = field.len() == digits && field.bytes().all(|byte| byte.is_ascii_digit());
-  valid.then(|| field.parse().ok())?
-}
-
-fn hex(field: &str) -> Option<u8> {
-  let valid = matches!(field.len(), 1 | 2) && field.bytes().all(|byte| byte.is_ascii_hexdigit());
-  valid.then(|| u8::from_str_radix(field, 16).ok())?
-}
-
-/// `PPCCLL`: profile_idc, constraint flags and level_idc in hexadecimal.
-fn parse_avc(fields: &[&str]) -> Option<CodecSelection> {
-  let &[field] = fields else { return None };
-  if field.len() != 6 {
-    return None;
-  }
-  let profile = hex(field.get(0..2)?)?;
-  let constraints = hex(field.get(2..4)?)?;
-  let level = hex(field.get(4..6)?)?;
+fn select_avc(avc: AvcString) -> Option<CodecSelection> {
+  let AvcString {
+    profile,
+    constraints,
+    level,
+  } = avc;
   let constraint_set3 = constraints & 0x10 != 0;
-
   let (bit_depth, chroma) = match profile {
     66 | 77 | 100 => (8, Chroma::Yuv420),
     110 => (10, Chroma::Yuv420),
@@ -82,68 +66,55 @@ fn parse_avc(fields: &[&str]) -> Option<CodecSelection> {
     244 => (8, Chroma::Yuv444),
     _ => return None,
   };
-  let mut selection = CodecSelection::new(VideoCodec::H264, profile, bit_depth, chroma);
   // In the profiles above High the flag means intra pictures only.
   if profile > 100 && constraint_set3 {
     return None;
   }
-  selection.level_variant = match level {
+  let level_variant = match level {
     11 if profile < 100 && constraint_set3 => LevelVariant::H264Level1b,
     9 => LevelVariant::H264Level1b,
-    10..=13 | 20..=22 | 30..=32 | 40..=42 | 50..=52 | 60..=62 => LevelVariant::Normal,
-    _ => return None,
+    _ => LevelVariant::Normal,
   };
-  selection.level = Some(level);
-  Some(selection)
+  Some(CodecSelection {
+    level: Some(level),
+    level_variant,
+    ..CodecSelection::new(VideoCodec::H264, profile, bit_depth, chroma)
+  })
 }
 
-/// `P.C.TL[.X]*` of ISO/IEC 14496-15: profile, compatibility flags, tier and level, and up to
-/// six bytes of constraint flags.
-fn parse_hevc(fields: &[&str]) -> Option<CodecSelection> {
-  let &[profile, compatibility, tier_level, ref constraints @ ..] = fields else {
-    return None;
-  };
-  let is_hex = |field: &str| field.bytes().all(|byte| byte.is_ascii_hexdigit());
-  if !(1..=8).contains(&compatibility.len()) || !is_hex(compatibility) || constraints.len() > 6 {
+fn select_hevc(hevc: HevcString) -> Option<CodecSelection> {
+  let HevcString { profile, level, .. } = hevc;
+  if hevc.profile_space != 0 {
     return None;
   }
-  let constraints: Vec<u8> = constraints
-    .iter()
-    .map(|field| hex(field))
-    .collect::<Option<_>>()?;
-
-  let profile = decimal(profile, profile.len())?;
   let (bit_depth, chroma) = match profile {
     1 => (8, Chroma::Yuv420),
     2 => (10, Chroma::Yuv420),
-    4 => range_extensions_format(&constraints)?,
+    4 => range_extensions_format(&hevc.constraints)?,
     _ => return None,
   };
-  let mut selection = CodecSelection::new(VideoCodec::Hevc, profile, bit_depth, chroma);
-
-  let level = tier_level.get(1..)?;
-  let level = decimal(level, level.len())?;
   if !matches!(
     level,
     30 | 60 | 63 | 90 | 93 | 120 | 123 | 150 | 153 | 156 | 180 | 183 | 186
   ) {
     return None;
   }
-  selection.level = Some(level);
-  selection.level_variant = match tier_level.as_bytes()[0] {
-    b'L' => LevelVariant::Normal,
+  let level_variant = match hevc.high_tier {
+    false => LevelVariant::Normal,
     // There is no high tier below level 4.
-    b'H' if level >= 120 => LevelVariant::HevcHighTier,
-    _ => return None,
+    true if level >= 120 => LevelVariant::HevcHighTier,
+    true => return None,
   };
-  Some(selection)
+  Some(CodecSelection {
+    level: Some(level),
+    level_variant,
+    ..CodecSelection::new(VideoCodec::Hevc, profile, bit_depth, chroma)
+  })
 }
 
 /// The format range extensions share one profile number. The constraint flags say what a
 /// stream may use, and the encoder gets the most precise format they allow.
-fn range_extensions_format(constraints: &[u8]) -> Option<(u8, Chroma)> {
-  let first = constraints.first().copied().unwrap_or(0);
-  let second = constraints.get(1).copied().unwrap_or(0);
+fn range_extensions_format(&[first, second, ..]: &[u8; 6]) -> Option<(u8, Chroma)> {
   const MAX_10_BIT: u8 = 0x04;
   const MAX_8_BIT: u8 = 0x02;
   const MAX_422: u8 = 0x01;
@@ -169,84 +140,49 @@ fn range_extensions_format(constraints: &[u8]) -> Option<(u8, Chroma)> {
   Some((bit_depth, chroma))
 }
 
-/// Profile, level, bit depth, chroma, three colour fields and the range, all but the first
-/// three optional.
-fn parse_vp9(fields: &[&str]) -> Option<CodecSelection> {
-  let fields: Vec<u8> = fields
-    .iter()
-    .map(|field| decimal(field, 2))
-    .collect::<Option<_>>()?;
-  let &[profile, level, bit_depth, ref optional @ ..] = fields.as_slice() else {
-    return None;
-  };
-  if optional.len() > 5
-    || !matches!(
-      level,
-      10 | 11 | 20 | 21 | 30 | 31 | 40 | 41 | 50 | 51 | 52 | 60 | 61 | 62
-    )
-  {
-    return None;
-  }
+fn select_vp9(vp9: Vp9String) -> Option<CodecSelection> {
+  let Vp9String {
+    profile,
+    level,
+    bit_depth,
+    chroma,
+    ..
+  } = vp9;
   let wants_422_or_444 = profile == 1 || profile == 3;
-  let chroma = match optional.first() {
+  let chroma = match chroma {
     None if wants_422_or_444 => Chroma::Yuv444,
     None | Some(0 | 1) => Chroma::Yuv420,
     Some(2) => Chroma::Yuv422,
-    Some(3) => Chroma::Yuv444,
-    Some(_) => return None,
+    Some(_) => Chroma::Yuv444,
   };
-  let depth_fits = match profile {
-    0 | 1 => bit_depth == 8,
-    2 | 3 => bit_depth == 10 || bit_depth == 12,
-    _ => false,
-  };
+  let depth_fits = (bit_depth == 8) == (profile <= 1);
   if !depth_fits || wants_422_or_444 == (chroma == Chroma::Yuv420) {
     return None;
   }
-  let selection = CodecSelection::new(VideoCodec::Vp9, profile, bit_depth, chroma);
   Some(CodecSelection {
     level: Some(level),
-    ..selection
+    ..CodecSelection::new(VideoCodec::Vp9, profile, bit_depth, chroma)
   })
 }
 
-/// Profile, level and tier, bit depth, monochrome, chroma, three colour fields and the range,
-/// all but the first three optional.
-fn parse_av1(fields: &[&str]) -> Option<CodecSelection> {
-  let &[profile, level_tier, bit_depth, ref optional @ ..] = fields else {
-    return None;
-  };
-  let profile = decimal(profile, 1)?;
-  let level = decimal(level_tier.strip_suffix(['M', 'H'])?, 2)?;
-  let bit_depth = decimal(bit_depth, 2)?;
-  if level > 23 && level != 31 {
-    return None;
-  }
-  const OPTIONAL_DIGITS: [usize; 6] = [1, 3, 2, 2, 2, 1];
-  if optional.len() > OPTIONAL_DIGITS.len() {
+fn select_av1(av1: Av1String) -> Option<CodecSelection> {
+  let Av1String {
+    profile,
+    level,
+    bit_depth,
+    ..
+  } = av1;
+  // 24 to 30 are reserved, 31 is no limit.
+  if av1.monochrome || (24..31).contains(&level) {
     return None;
   }
-  for (field, digits) in optional.iter().zip(OPTIONAL_DIGITS) {
-    decimal(field, digits)?;
-  }
-  if optional
-    .first()
-    .is_some_and(|monochrome| *monochrome != "0")
-  {
-    return None;
-  }
-  let default_chroma = match profile {
-    0 => Chroma::Yuv420,
-    1 => Chroma::Yuv444,
-    _ => Chroma::Yuv422,
-  };
-  // Subsampling in x and y, then the position of the chroma samples.
-  let chroma = match optional.get(1).and_then(|field| field.get(..2)) {
-    None => default_chroma,
-    Some("11") => Chroma::Yuv420,
-    Some("10") => Chroma::Yuv422,
-    Some("00") => Chroma::Yuv444,
-    Some(_) => return None,
+  let chroma = match av1.chroma {
+    Some((true, true, _)) => Chroma::Yuv420,
+    Some((true, false, _)) => Chroma::Yuv422,
+    Some(_) => Chroma::Yuv444,
+    None if profile == 0 => Chroma::Yuv420,
+    None if profile == 1 => Chroma::Yuv444,
+    None => Chroma::Yuv422,
   };
   let valid = match (profile, bit_depth) {
     (0, 8 | 10) => chroma == Chroma::Yuv420,
@@ -255,13 +191,9 @@ fn parse_av1(fields: &[&str]) -> Option<CodecSelection> {
     (2, 12) => true,
     _ => false,
   };
-  if !valid {
-    return None;
-  }
-  let selection = CodecSelection::new(VideoCodec::Av1, profile, bit_depth, chroma);
-  Some(CodecSelection {
+  valid.then_some(CodecSelection {
     level: Some(level),
-    ..selection
+    ..CodecSelection::new(VideoCodec::Av1, profile, bit_depth, chroma)
   })
 }
 
@@ -326,7 +258,7 @@ mod tests {
   }
 
   #[test]
-  fn malformed_and_unsupported_strings() {
+  fn strings_that_no_encoder_does() {
     for codec in [
       "",
       "vP8",
@@ -334,7 +266,6 @@ mod tests {
       "vp08.00.10.08",
       " vp09.00.10.08 ",
       "vp09.00.10",
-      "vp09.0.10.08",
       "vp09.00.12.08",
       "vp09.00.10.10",
       "vp09.02.10.08",
@@ -358,7 +289,7 @@ mod tests {
       "hvc1.C99.6FFFFFF.L93",
       "hvc1.1.6.L94",
       "hvc1.1.6.H93",
-      "hvc1.1.6.M93",
+      "hvc1.A1.6.L93",
       "hvc1.1.6.L93.B0.0.0.0.0.0.0",
       "hvc1.1..L93",
       "hvc1.4.10.L93.9E.28",

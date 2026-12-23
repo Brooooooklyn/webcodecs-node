@@ -28,6 +28,8 @@ enum Source {
 pub struct DecodeOrder {
   /// Whether the codec can code pictures in another order than it shows them
   reorders: bool,
+  /// How many pictures the stream says can come before one that is shown earlier
+  declared_depth: usize,
   source: Source,
   /// Decode timestamp and duration of the last packet
   last: Option<(i64, i64)>,
@@ -37,9 +39,16 @@ impl DecodeOrder {
   pub fn new(reorders: bool) -> Self {
     Self {
       reorders,
+      declared_depth: 0,
       source: Source::Unknown,
       last: None,
     }
+  }
+
+  /// Tell what the stream says of its reordering, before the first packet. The first packets alone
+  /// do not show it when reordering starts later.
+  pub fn declare_depth(&mut self, depth: u8) {
+    self.declared_depth = usize::from(depth).min(MAX_REORDER);
   }
 
   /// Whether packets are held back.
@@ -94,7 +103,8 @@ impl DecodeOrder {
     };
 
     let times: Vec<i64> = held.iter().map(Packet::pts).collect();
-    let mut waiting = lead_in(&times);
+    let duration = held.first().map_or(0, Packet::duration);
+    let mut waiting = lead_in(&times, duration, self.declared_depth);
     for packet in &mut held {
       packet.set_dts(next_dts(&mut waiting, packet.pts()));
     }
@@ -111,18 +121,23 @@ fn next_dts(waiting: &mut BinaryHeap<Reverse<i64>>, pts: i64) -> i64 {
 }
 
 /// Timestamps from before the first picture, one for each picture that others
-/// overtake, so that no decode timestamp is later than its presentation.
-fn lead_in(times: &[i64]) -> BinaryHeap<Reverse<i64>> {
+/// overtake, so that no decode timestamp is later than its presentation. At least
+/// `declared_depth` pictures overtake. `duration` is that of the first picture.
+fn lead_in(times: &[i64], duration: i64, declared_depth: usize) -> BinaryHeap<Reverse<i64>> {
   let depth = times
     .iter()
     .enumerate()
     .map(|(i, time)| times[..i].iter().filter(|&earlier| earlier > time).count())
     .max()
-    .unwrap_or(0) as i64;
+    .unwrap_or(0)
+    .max(declared_depth) as i64;
   let first = times.iter().copied().min().unwrap_or(0);
   let last = times.iter().copied().max().unwrap_or(0);
-  let gaps = (times.len() as i64 - 1).max(1);
-  let spacing = (last.saturating_sub(first) / gaps).max(1);
+  let spacing = match times.len() as i64 - 1 {
+    gaps @ 1.. => last.saturating_sub(first) / gaps,
+    _ => duration,
+  }
+  .max(1);
   (1..=depth)
     .map(|k| Reverse(first.saturating_sub(k * spacing)))
     .collect()
@@ -231,6 +246,20 @@ mod tests {
       assert!(result.iter().all(|(pts, dts)| dts <= pts), "{result:?}");
       assert_eq!(result[0].1, -20, "two pictures overtake");
     }
+  }
+
+  #[test]
+  fn reordering_that_starts_late_needs_the_declared_depth() {
+    let pts: Vec<i64> = (0..20).map(|i| i * 10 - 200).chain(pyramid(5)).collect();
+    let mut order = DecodeOrder::new(true);
+    order.declare_depth(2);
+    let result = run(&mut order, &pts);
+    assert_eq!(result.iter().map(|t| t.0).collect::<Vec<_>>(), pts);
+    assert!(result.windows(2).all(|w| w[0].1 < w[1].1), "{result:?}");
+    assert!(result.iter().all(|(pts, dts)| dts <= pts), "{result:?}");
+    // Without it, the decode times go back.
+    let result = run(&mut DecodeOrder::new(true), &pts);
+    assert!(result.windows(2).any(|w| w[0].1 > w[1].1), "{result:?}");
   }
 
   #[test]

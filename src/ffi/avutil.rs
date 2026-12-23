@@ -118,6 +118,10 @@ unsafe extern "C" {
     align: c_int,
   ) -> c_int;
 
+  /// The bytes that a row of `plane` takes, without padding: 0 when the format has no such plane,
+  /// negative when it has no planes at all (a hardware surface)
+  pub fn av_image_get_linesize(pix_fmt: c_int, width: c_int, plane: c_int) -> c_int;
+
   /// Copy image data from src to dst
   pub fn av_image_copy(
     dst_data: *mut *mut u8,
@@ -356,11 +360,6 @@ pub mod rounding {
 // ============================================================================
 // Helper Functions
 // ============================================================================
-
-/// Get the size in bytes needed for a video frame
-pub fn image_buffer_size(format: AVPixelFormat, width: i32, height: i32) -> i32 {
-  unsafe { av_image_get_buffer_size(format.as_raw(), width, height, 1) }
-}
 
 // ============================================================================
 // Option Search Flags (for av_opt_set family)

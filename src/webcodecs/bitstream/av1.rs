@@ -1,0 +1,393 @@
+//! AV1: open bitstream units, the av1C record and what makes a key frame.
+
+use super::bits::{BitReader, Bytes};
+
+const OBU_SEQUENCE_HEADER: u8 = 1;
+const OBU_TEMPORAL_DELIMITER: u8 = 2;
+const OBU_FRAME_HEADER: u8 = 3;
+const OBU_FRAME: u8 = 6;
+
+const HAS_EXTENSION: u8 = 0b100;
+const HAS_SIZE: u8 = 0b10;
+
+/// An open bitstream unit.
+#[derive(Debug, Clone, Copy)]
+struct Obu<'a> {
+  header: u8,
+  extension: Option<u8>,
+  payload: &'a [u8],
+  /// The whole unit.
+  data: &'a [u8],
+}
+
+impl Obu<'_> {
+  fn kind(&self) -> u8 {
+    self.header >> 3 & 0xf
+  }
+
+  /// The unit with its size. Only the last one of a temporal unit may be without.
+  fn with_size(&self) -> Vec<u8> {
+    if self.header & HAS_SIZE != 0 {
+      return self.data.to_vec();
+    }
+    let mut data = vec![self.header | HAS_SIZE];
+    data.extend(self.extension);
+    let mut size = self.payload.len();
+    while size > 0x7f {
+      data.push(size as u8 | 0x80);
+      size >>= 7;
+    }
+    data.push(size as u8);
+    data.extend(self.payload);
+    data
+  }
+}
+
+/// The units of a chunk, up to the first broken one.
+fn obus(data: &[u8]) -> impl Iterator<Item = Obu<'_>> {
+  let mut bytes = Bytes(data);
+  std::iter::from_fn(move || {
+    let start = bytes.0;
+    let header = bytes.u8()?;
+    const FORBIDDEN: u8 = 0x80;
+    if header & FORBIDDEN != 0 {
+      return None;
+    }
+    let extension = match header & HAS_EXTENSION {
+      0 => None,
+      _ => Some(bytes.u8()?),
+    };
+    let size = match header & HAS_SIZE {
+      0 => bytes.0.len(),
+      _ => bytes.leb128()?,
+    };
+    Some(Obu {
+      header,
+      extension,
+      payload: bytes.take(size)?,
+      data: &start[..start.len() - bytes.0.len()],
+    })
+  })
+}
+
+/// The first sequence header OBU, with its size.
+pub fn sequence_header(data: &[u8]) -> Option<Vec<u8>> {
+  let header = obus(data).find(|obu| obu.kind() == OBU_SEQUENCE_HEADER)?;
+  Some(header.with_size())
+}
+
+/// A temporal unit with a sequence header in front, behind the temporal delimiter if it has one.
+pub fn with_sequence_header(unit: &[u8], header: &[u8]) -> Vec<u8> {
+  let delimiter = obus(unit)
+    .next()
+    .filter(|obu| obu.kind() == OBU_TEMPORAL_DELIMITER)
+    .map_or(0, |obu| obu.data.len());
+  let (delimiter, rest) = unit.split_at(delimiter);
+  [delimiter, header, rest].concat()
+}
+
+/// The start of an AV1CodecConfigurationRecord ("AV1 Codec ISO Media File Format Binding",
+/// 2.3.3), which repeats parts of the sequence header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Av1Config {
+  pub profile: u8,
+  /// seq_level_idx
+  pub level: u8,
+  pub high_tier: bool,
+  pub bit_depth: u8,
+  pub monochrome: bool,
+  pub subsampling_x: bool,
+  pub subsampling_y: bool,
+  pub chroma_sample_position: u8,
+}
+
+/// Marker and version
+const AV1C_START: u8 = 0x81;
+const AV1C_LEN: usize = 4;
+
+/// Whether extradata is an av1C record. As an OBU header its first byte would have the forbidden
+/// bit.
+pub fn is_av1c(extradata: &[u8]) -> bool {
+  extradata.len() >= AV1C_LEN && extradata[0] == AV1C_START
+}
+
+/// The OBUs in a record.
+pub fn av1c_obus(record: &[u8]) -> &[u8] {
+  record.get(AV1C_LEN..).unwrap_or_default()
+}
+
+impl Av1Config {
+  pub fn from_record(record: &[u8]) -> Option<Self> {
+    if !is_av1c(record) {
+      return None;
+    }
+    let (first, second) = (record[1], record[2]);
+    let flag = |bit: u8| second >> bit & 1 != 0;
+    let (subsampling_x, subsampling_y) = (flag(3), flag(2));
+    Some(Self {
+      profile: first >> 5,
+      level: first & 0x1f,
+      high_tier: flag(7),
+      bit_depth: match (flag(6), flag(5)) {
+        (true, true) => 12,
+        (true, false) => 10,
+        (false, _) => 8,
+      },
+      monochrome: flag(4),
+      subsampling_x,
+      subsampling_y,
+      chroma_sample_position: if subsampling_x && subsampling_y {
+        second & 3
+      } else {
+        0
+      },
+    })
+  }
+
+  /// Read the payload of a sequence header OBU (AV1 specification, 5.5).
+  fn from_sequence_header(payload: &[u8]) -> Option<Self> {
+    let mut reader = BitReader::new(payload);
+    let profile = reader.bits(3)? as u8;
+    let _still_picture = reader.bit()?;
+    let reduced = reader.bit()?;
+    let (level, high_tier) = if reduced {
+      (reader.bits(5)? as u8, false)
+    } else {
+      operating_point(&mut reader)?
+    };
+
+    let width_bits = reader.bits(4)? as usize + 1;
+    let height_bits = reader.bits(4)? as usize + 1;
+    reader.skip(width_bits + height_bits);
+    if !reduced && reader.bit()? {
+      // Sizes of the frame ids
+      reader.skip(7);
+    }
+    // Superblock size, filter intra, intra edge filter
+    reader.skip(3);
+    if !reduced {
+      // Compound tools, warped motion, dual filter
+      reader.skip(4);
+      let order_hint = reader.bit()?;
+      if order_hint {
+        reader.skip(2);
+      }
+      let screen_content_tools = reader.bit()? || reader.bit()?;
+      if screen_content_tools && !reader.bit()? {
+        reader.skip(1);
+      }
+      if order_hint {
+        reader.skip(3);
+      }
+    }
+    // Superres, CDEF, loop restoration
+    reader.skip(3);
+
+    let high_bitdepth = reader.bit()?;
+    let twelve_bit = profile == 2 && high_bitdepth && reader.bit()?;
+    let monochrome = profile != 1 && reader.bit()?;
+    let color = if reader.bit()? {
+      [reader.u8()?, reader.u8()?, reader.u8()?]
+    } else {
+      [2, 2, 2]
+    };
+    const SRGB: [u8; 3] = [1, 13, 0];
+    let (subsampling_x, subsampling_y) = if monochrome {
+      (true, true)
+    } else if color == SRGB {
+      (false, false)
+    } else {
+      let _full_range = reader.bit()?;
+      match profile {
+        0 => (true, true),
+        1 => (false, false),
+        _ if twelve_bit => {
+          let x = reader.bit()?;
+          (x, x && reader.bit()?)
+        }
+        _ => (true, false),
+      }
+    };
+    let chroma_sample_position = if !monochrome && subsampling_x && subsampling_y {
+      reader.bits(2)? as u8
+    } else {
+      0
+    };
+    Some(Self {
+      profile,
+      level,
+      high_tier,
+      bit_depth: match (high_bitdepth, twelve_bit) {
+        (_, true) => 12,
+        (true, _) => 10,
+        _ => 8,
+      },
+      monochrome,
+      subsampling_x,
+      subsampling_y,
+      chroma_sample_position,
+    })
+  }
+
+  /// The four bytes of the record before its OBUs.
+  fn to_record(self) -> [u8; AV1C_LEN] {
+    let flags = [
+      self.high_tier,
+      self.bit_depth > 8,
+      self.bit_depth == 12,
+      self.monochrome,
+      self.subsampling_x,
+      self.subsampling_y,
+    ];
+    let flags = flags
+      .iter()
+      .fold(0, |byte, flag| byte << 1 | u8::from(*flag));
+    [
+      AV1C_START,
+      self.profile << 5 | self.level,
+      flags << 2 | self.chroma_sample_position,
+      // No initial presentation delay
+      0,
+    ]
+  }
+}
+
+/// Read up to the end of the operating points. Returns the level and tier of the first.
+fn operating_point(reader: &mut BitReader) -> Option<(u8, bool)> {
+  let mut delay_bits = None;
+  let has_timing_info = reader.bit()?;
+  if has_timing_info {
+    reader.skip(64);
+    let equal_picture_interval = reader.bit()?;
+    if equal_picture_interval {
+      reader.ue()?;
+    }
+    let has_decoder_model = reader.bit()?;
+    if has_decoder_model {
+      delay_bits = Some(reader.bits(5)? as usize + 1);
+      reader.skip(42);
+    }
+  }
+  let has_display_delay = reader.bit()?;
+  let mut first = None;
+  for _ in 0..=reader.bits(5)? {
+    reader.skip(12);
+    let level = reader.bits(5)? as u8;
+    let high_tier = level > 7 && reader.bit()?;
+    if let Some(bits) = delay_bits
+      && reader.bit()?
+    {
+      reader.skip(2 * bits + 1);
+    }
+    if has_display_delay && reader.bit()? {
+      reader.skip(4);
+    }
+    first.get_or_insert((level, high_tier));
+  }
+  first
+}
+
+/// The av1C record for a record or for OBUs with a sequence header.
+pub fn av1c(data: &[u8]) -> Option<Vec<u8>> {
+  if is_av1c(data) {
+    return Some(data.to_vec());
+  }
+  let header = obus(data).find(|obu| obu.kind() == OBU_SEQUENCE_HEADER)?;
+  let config = Av1Config::from_sequence_header(header.payload)?;
+  Some([&config.to_record()[..], &header.with_size()].concat())
+}
+
+/// The first frame header of the temporal unit is a KEY_FRAME (AV1 specification, 5.9.2). A unit
+/// without a frame header, or that is no sequence of OBUs at all, is none.
+pub(super) fn is_key_frame(data: &[u8]) -> bool {
+  for obu in obus(data) {
+    let Some(&first) = obu.payload.first() else {
+      continue;
+    };
+    match obu.kind() {
+      // reduced_still_picture_header: the frame header has no type then, it is a key frame.
+      OBU_SEQUENCE_HEADER if first & 0x08 != 0 => return true,
+      OBU_FRAME_HEADER | OBU_FRAME => {
+        let show_existing_frame = first & 0x80 != 0;
+        return !show_existing_frame && first >> 5 & 0x3 == 0;
+      }
+      _ => {}
+    }
+  }
+  false
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  const HEADER: [u8; 5] = [0x0a, 0x03, 1, 2, 3];
+  const DELIMITER: [u8; 2] = [0x12, 0];
+  const FRAME: [u8; 4] = [0x32, 0x02, 9, 9];
+
+  #[test]
+  fn the_sequence_header_of_a_unit() {
+    let unit = [&DELIMITER[..], &HEADER, &FRAME].concat();
+    assert_eq!(sequence_header(&unit).as_deref(), Some(&HEADER[..]));
+    assert_eq!(sequence_header(&FRAME), None);
+    // The last unit may have no size, but the record must have it.
+    assert_eq!(
+      sequence_header(&[0x08, 1, 2, 3]).as_deref(),
+      Some(&HEADER[..])
+    );
+    let long = [&[0x0c, 0x20][..], &[7; 200]].concat();
+    let sized = sequence_header(&long).unwrap();
+    assert_eq!(sized[..4], [0x0e, 0x20, 0xc8, 0x01]);
+    assert_eq!(sequence_header(&sized), Some(sized));
+
+    // sizes that run past the end, or that do not end
+    for broken in [
+      &[0x0a, 0x7f, 1][..],
+      &[0x0a, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+      &[0x0a],
+      &[0x0e],
+      &[0x8a, 0x03, 1, 2, 3],
+    ] {
+      assert_eq!(sequence_header(broken), None);
+    }
+  }
+
+  #[test]
+  fn a_sequence_header_goes_behind_the_delimiter() {
+    let unit = [&DELIMITER[..], &FRAME].concat();
+    assert_eq!(
+      with_sequence_header(&unit, &HEADER),
+      [&DELIMITER[..], &HEADER, &FRAME].concat()
+    );
+    assert_eq!(
+      with_sequence_header(&FRAME, &HEADER),
+      [&HEADER[..], &FRAME].concat()
+    );
+  }
+
+  #[test]
+  fn records_say_what_they_were_made_from() {
+    for bit_depth in [8, 10, 12] {
+      for (monochrome, x, y, position) in [
+        (false, true, true, 2),
+        (true, true, true, 0),
+        (false, true, false, 0),
+        (false, false, false, 0),
+      ] {
+        let config = Av1Config {
+          profile: 2,
+          level: 13,
+          high_tier: true,
+          bit_depth,
+          monochrome,
+          subsampling_x: x,
+          subsampling_y: y,
+          chroma_sample_position: position,
+        };
+        assert_eq!(Av1Config::from_record(&config.to_record()), Some(config));
+      }
+    }
+    assert_eq!(Av1Config::from_record(&[0x81, 0]), None);
+    assert_eq!(Av1Config::from_record(&HEADER), None);
+  }
+}

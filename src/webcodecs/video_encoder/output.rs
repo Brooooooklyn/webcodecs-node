@@ -4,11 +4,12 @@ use napi::bindgen_prelude::{Either, Uint8Array};
 
 use crate::codec::Frame;
 use crate::codec::encoder::{ColorTags, EncodedPacket, VideoCodec};
-use crate::ffi::{AVColorPrimaries, AVColorRange, AVColorSpace, AVColorTransferCharacteristic};
-use crate::webcodecs::description::{
-  avcc, convert_annexb_to_length_prefixed, convert_obu_extradata_to_av1c, hvcc,
-  is_configuration_record,
+use crate::ffi::{
+  AVCodecID, AVColorPrimaries, AVColorRange, AVColorSpace, AVColorTransferCharacteristic,
 };
+use crate::webcodecs::bitstream;
+use crate::webcodecs::bitstream::h264::is_avcc;
+use crate::webcodecs::bitstream::nal::{annexb_nals, to_length_prefixed};
 use crate::webcodecs::{
   EncodedVideoChunk, EncodedVideoChunkType, VideoColorPrimaries, VideoColorSpaceInit,
   VideoMatrixCoefficients, VideoTransferCharacteristics,
@@ -77,7 +78,10 @@ impl OutputStream {
       alpha_side_data: self.alpha(&encoded),
     };
 
+    // An encoder whose extradata is a record (avcC, or hvcC, which starts the same) already
+    // writes lengths.
     let extradata = encoded.stream.extradata.as_deref();
+    let is_annexb = !extradata.is_some_and(is_avcc);
     let EncodedPacket {
       packet,
       timestamp,
@@ -85,11 +89,10 @@ impl OutputStream {
       ..
     } = encoded;
     let decode_timestamp = packet.dts();
-    let data = if self.format.length_prefixed && !extradata.is_some_and(is_configuration_record) {
-      Either::A(convert_annexb_to_length_prefixed(packet.as_slice()))
-    } else {
-      Either::B(packet)
-    };
+    let prefixed = (self.format.length_prefixed && is_annexb)
+      .then(|| to_length_prefixed(&annexb_nals(packet.as_slice()), 4))
+      .flatten();
+    let data = prefixed.map_or_else(|| Either::B(packet), Either::A);
     let chunk_type = if is_key {
       EncodedVideoChunkType::Key
     } else {
@@ -104,14 +107,15 @@ impl OutputStream {
   fn new_decoder_config(&mut self, encoded: &EncodedPacket) -> Option<VideoDecoderConfigOutput> {
     let extradata = encoded.stream.extradata.as_deref();
     let data = encoded.packet.as_slice();
-    let description = match self.format.codec {
-      VideoCodec::H264 if self.format.length_prefixed => Some(avcc(extradata, data)),
-      VideoCodec::Hevc if self.format.length_prefixed => Some(hvcc(extradata, data)),
+    let codec = match self.format.codec {
+      VideoCodec::H264 if self.format.length_prefixed => Some(AVCodecID::H264),
+      VideoCodec::Hevc if self.format.length_prefixed => Some(AVCodecID::Hevc),
       // The AV1 registration has no description. It is an extension the muxers need, and
       // decoders ignore it.
-      VideoCodec::Av1 => Some(convert_obu_extradata_to_av1c(extradata.unwrap_or(data))),
+      VideoCodec::Av1 => Some(AVCodecID::Av1),
       _ => None,
     };
+    let description = codec.map(|codec| bitstream::description(codec, extradata, data));
     if description == Some(None) {
       // Without parameter sets the config would be useless, so it has to wait for a key frame
       // that has them.
@@ -135,14 +139,17 @@ impl OutputStream {
     Some(output)
   }
 
-  /// The encoded alpha plane of VP8 and VP9: a Matroska BlockAdditional, which starts with its
-  /// 8-byte id. HEVC keeps alpha inside the bitstream.
+  /// The encoded alpha plane of VP8 and VP9. FFmpeg gives it as a Matroska BlockAdditional, whose
+  /// data follows its 8-byte id. HEVC keeps alpha inside the bitstream.
   fn alpha(&self, encoded: &EncodedPacket) -> Option<Uint8Array> {
     if !self.format.alpha || self.format.codec == VideoCodec::Hevc {
       return None;
     }
-    let data = encoded.packet.get_matroska_blockadditional()?;
-    (data.len() > 8).then(|| Uint8Array::from(data.to_vec()))
+    let (_id, data) = encoded
+      .packet
+      .get_matroska_blockadditional()?
+      .split_first_chunk::<8>()?;
+    (!data.is_empty()).then(|| Uint8Array::from(data.to_vec()))
   }
 }
 

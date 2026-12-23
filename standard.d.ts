@@ -69,7 +69,7 @@ export interface EncodedAudioChunkInit {
   duration?: number
   /** Encoded audio data */
   data: BufferSource
-  /** ArrayBuffers to transfer (optional, for zero-copy) */
+  /** ArrayBuffers to detach: the chunk copies its data, and these buffers become unusable */
   transfer?: ArrayBuffer[]
 }
 
@@ -428,7 +428,7 @@ export interface AudioDataInit {
   timestamp: number
   /** Audio data */
   data: BufferSource
-  /** ArrayBuffers to transfer */
+  /** ArrayBuffers to detach: the AudioData copies its data, and these buffers become unusable */
   transfer?: ArrayBuffer[]
 }
 
@@ -453,6 +453,6 @@ export interface ImageDecoderInit {
   desiredHeight?: number
   /** Prefer animation */
   preferAnimation?: boolean
-  /** ArrayBuffers to transfer */
+  /** ArrayBuffers to detach: the decoder copies its data, and these buffers become unusable */
   transfer?: ArrayBuffer[]
 }

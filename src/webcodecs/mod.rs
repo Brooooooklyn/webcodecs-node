@@ -11,17 +11,16 @@ mod audio_decoder;
 mod audio_encoder;
 mod avif;
 mod avif_rgb;
+pub(crate) mod bitstream;
 pub mod bmp_decoder;
 pub(crate) mod buffer_source;
 #[cfg(test)]
 mod chrome_cases;
 pub(crate) mod codec_epoch;
 pub(crate) mod codec_pressure;
-pub mod codec_string;
 pub(crate) mod container_codec;
 pub(crate) mod decoded_frame;
 pub mod demuxer_base;
-pub(crate) mod description;
 mod encoded_audio_chunk;
 mod encoded_video_chunk;
 pub mod error;
@@ -65,7 +64,6 @@ pub use encoded_video_chunk::{
   EncodedVideoChunkType, HardwareAcceleration, HevcBitstreamFormat, HevcEncoderConfig, LatencyMode,
   VideoDecoderConfig, VideoEncoderBitrateMode, VideoEncoderConfig,
 };
-pub(crate) use encoded_video_chunk::{convert_avcc_to_annexb, is_avcc_format};
 pub use hardware::{
   HardwareAccelerator, get_available_hardware_accelerators, get_hardware_accelerators,
   get_preferred_hardware_accelerator, is_hardware_accelerator_available,

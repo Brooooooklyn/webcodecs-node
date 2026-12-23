@@ -4,6 +4,8 @@
 //! samples, and some players (Safari, QuickTime) play nothing else. 'hev1'
 //! allows them in the samples too.
 
+use crate::webcodecs::bitstream::hevc::{self, Hvcc};
+
 /// Which sample entry to write for an HEVC track
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum HevcSampleEntry {
@@ -55,120 +57,47 @@ impl Hvc1Context {
   }
 }
 
-/// Parse an hvcC (HVCDecoderConfigurationRecord). When the record is
-/// well-formed and carries at least one VPS, SPS, and PPS NAL, return the
-/// length-prefix size (1-4 bytes) together with the parameter-set payloads.
-/// Returns None for malformed or incomplete records.
-///
-/// Layout per ISO/IEC 14496-15: byte 0 is configurationVersion (must be 1) in
-/// a 23-byte fixed header, byte 21 low 2 bits are lengthSizeMinusOne (only
-/// 0, 1, 3 are defined — 2 is reserved and rejected), byte 22
-/// is numOfArrays, then per array: 1 header byte (low 6 bits are the NAL unit
-/// type), u16-be numNalus, and per NAL a u16-be length followed by the NAL
-/// data. Every payload must hold at least the 2-byte NAL header, with
-/// forbidden_zero_bit clear and nuh_temporal_id_plus1 nonzero, and its
-/// header type must match the array's declared type. Multi-layer records
-/// (nuh_layer_id != 0 in any parameter set, e.g. HEVC alpha) are rejected:
-/// movenc drops nonzero-layer arrays when writing hvcC, so 'hvc1' would lose
-/// the additional layers and 'hev1' must be used instead. Records exceeding
-/// movenc's parameter-set count limits (16 VPS, 16 SPS, 64 PPS) are likewise
-/// rejected: FFmpeg's hvcc_write fails on them and mov_write_hvcc_tag ignores
-/// that error, producing an empty hvcC box.
+/// The length-prefix size and the parameter sets of a record that a 'hvc1'
+/// entry can be written for. `None` when it is malformed, when it does not have
+/// at least one VPS, SPS and PPS, or when FFmpeg would not write all of it:
+/// movenc drops the arrays of other layers (nuh_layer_id != 0, HEVC alpha), and
+/// writes an empty hvcC box for more than 16 VPS, 16 SPS or 64 PPS.
 fn parse_hvcc_parameter_sets_complete(extradata: &[u8]) -> Option<(usize, Vec<Vec<u8>>)> {
-  const NAL_TYPE_VPS: u8 = 32;
-  const NAL_TYPE_SPS: u8 = 33;
-  const NAL_TYPE_PPS: u8 = 34;
-  // FFmpeg's HEVC_MAX_VPS_COUNT / HEVC_MAX_SPS_COUNT / HEVC_MAX_PPS_COUNT
-  const MAX_VPS_COUNT: usize = 16;
-  const MAX_SPS_COUNT: usize = 16;
-  const MAX_PPS_COUNT: usize = 64;
-
-  if extradata.len() < 23 || extradata[0] != 1 {
-    return None;
-  }
-  // lengthSizeMinusOne is unsigned int(2): only 0/1/3 (1/2/4-byte prefixes)
-  // are defined; the reserved value 2 would misparse ordinary samples as
-  // 3-byte-prefixed NALs under 'hvc1'
-  let len_size_minus_one = extradata[21] & 0x03;
-  if len_size_minus_one == 2 {
-    return None;
-  }
-  let len_size = usize::from(len_size_minus_one) + 1;
-  let num_arrays = usize::from(extradata[22]);
-
-  let mut offset = 23;
-  let mut parameter_sets = Vec::new();
-  let (mut has_vps, mut has_sps, mut has_pps) = (false, false, false);
-  let (mut vps_count, mut sps_count, mut pps_count) = (0usize, 0usize, 0usize);
-  for _ in 0..num_arrays {
-    let header = *extradata.get(offset)?;
-    let array_type = header & 0x3f;
-    let num_nalus = usize::from(u16::from_be_bytes([
-      *extradata.get(offset + 1)?,
-      *extradata.get(offset + 2)?,
-    ]));
-    offset += 3;
-    for _ in 0..num_nalus {
-      let nal_len = usize::from(u16::from_be_bytes([
-        *extradata.get(offset)?,
-        *extradata.get(offset + 1)?,
-      ]));
-      offset += 2;
-      if nal_len < 2 || extradata.len() - offset < nal_len {
-        return None;
-      }
-      let payload = &extradata[offset..offset + nal_len];
-      // The NAL header must itself be valid — forbidden_zero_bit clear and
-      // nuh_temporal_id_plus1 nonzero. A malformed header still type-matches
-      // (the forbidden bit is masked off below) but poisons the cached
-      // parameter sets: valid in-band copies then differ and get rejected
-      // instead of being preserved under the 'hev1' fallback
-      if payload[0] & 0x80 != 0 || payload[1] & 0x07 == 0 {
-        return None;
-      }
-      // The NAL header type must match the array's declared type
-      if (payload[0] >> 1) & 0x3f != array_type {
-        return None;
-      }
-      // Reject multi-layer records ('hev1'): movenc drops nonzero-layer
-      // arrays when writing hvcC, which would lose e.g. the alpha layer
-      let nuh_layer_id = (u32::from(payload[0] & 0x01) << 5) | u32::from(payload[1] >> 3);
-      if (NAL_TYPE_VPS..=NAL_TYPE_PPS).contains(&array_type) && nuh_layer_id != 0 {
-        return None;
-      }
-      match array_type {
-        NAL_TYPE_VPS => {
-          has_vps = true;
-          vps_count += 1;
-        }
-        NAL_TYPE_SPS => {
-          has_sps = true;
-          sps_count += 1;
-        }
-        NAL_TYPE_PPS => {
-          has_pps = true;
-          pps_count += 1;
-        }
-        _ => {}
-      }
-      if (NAL_TYPE_VPS..=NAL_TYPE_PPS).contains(&array_type) {
-        parameter_sets.push(payload.to_vec());
-      }
-      offset += nal_len;
+  // FFmpeg's HEVC_MAX_VPS_COUNT, HEVC_MAX_SPS_COUNT and HEVC_MAX_PPS_COUNT
+  const MAX_COUNTS: [(u8, usize); 3] = [
+    (hevc::NAL_VPS, 16),
+    (hevc::NAL_SPS, 16),
+    (hevc::NAL_PPS, 64),
+  ];
+  // Version 0 is from before the standard, and so are the promises of such a file
+  let record = Hvcc::parse(extradata).filter(|_| extradata[0] == 1)?;
+  // A malformed NAL header poisons the sets: valid in-band copies then differ
+  // and get rejected instead of being preserved under 'hev1'
+  let is_valid = |array_type: u8, nal: &[u8]| match nal {
+    [first, second, ..] => {
+      let has_valid_header = first & 0x80 == 0 && second & 0x07 != 0;
+      has_valid_header
+        && hevc::nal_type(nal) == array_type
+        && (!hevc::is_parameter_set(nal) || hevc::layer(nal) == 0)
     }
-  }
-
-  // movenc's hvcc_write rejects records over these limits and the caller
-  // ignores the error, yielding an empty hvcC box
-  if vps_count > MAX_VPS_COUNT || sps_count > MAX_SPS_COUNT || pps_count > MAX_PPS_COUNT {
+    _ => false,
+  };
+  let all_valid = record
+    .arrays
+    .iter()
+    .all(|(array_type, nals)| nals.iter().all(|nal| is_valid(*array_type, nal)));
+  if !all_valid || !record.trailing.is_empty() {
     return None;
   }
-
-  if offset == extradata.len() && has_vps && has_sps && has_pps {
-    Some((len_size, parameter_sets))
-  } else {
-    None
-  }
+  let sets: Vec<Vec<u8>> = record.parameter_sets().map(<[u8]>::to_vec).collect();
+  let counts_fit = MAX_COUNTS.iter().all(|&(wanted, max)| {
+    let count = sets
+      .iter()
+      .filter(|nal| hevc::nal_type(nal) == wanted)
+      .count();
+    (1..=max).contains(&count)
+  });
+  counts_fit.then_some((usize::from(record.length_size), sets))
 }
 
 /// Strip VPS/SPS/PPS NAL units from a length-prefixed HEVC sample when they
@@ -186,9 +115,6 @@ fn strip_hevc_parameter_sets(
   len_size: usize,
   known: &[Vec<u8>],
 ) -> std::result::Result<Option<Vec<u8>>, String> {
-  const NAL_TYPE_VPS: u8 = 32;
-  const NAL_TYPE_PPS: u8 = 34;
-
   let mut offset = 0;
   let mut out: Option<Vec<u8>> = None;
   while offset < data.len() {
@@ -218,8 +144,7 @@ fn strip_hevc_parameter_sets(
       return Err("malformed HEVC sample: NAL overruns end of sample".to_string());
     }
     let nal = &data[nal_start..nal_start + nal_len];
-    let nal_type = (nal[0] >> 1) & 0x3f;
-    let is_ps = (NAL_TYPE_VPS..=NAL_TYPE_PPS).contains(&nal_type);
+    let is_ps = hevc::is_parameter_set(nal);
     if is_ps && !known.iter().any(|k| k.as_slice() == nal) {
       return Err(
         "HEVC sample carries an in-band parameter set update absent from the hvcC \
@@ -248,6 +173,7 @@ mod tests {
   fn build_hvcc(configuration_version: u8, arrays: &[(u8, Vec<Vec<u8>>)]) -> Vec<u8> {
     let mut out = vec![0u8; 23];
     out[0] = configuration_version;
+    out[1] = 1; // Main profile
     out[21] = 0xff; // lengthSizeMinusOne = 3 -> 4-byte prefixes
     out[22] = arrays.len() as u8;
     for (nal_type, nals) in arrays {

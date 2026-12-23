@@ -5,9 +5,10 @@
 
 use crate::codec::Frame;
 use crate::ffi::AVSampleFormat;
-use crate::webcodecs::buffer_source;
+use crate::webcodecs::buffer_source::{self, TransferList};
 use crate::webcodecs::error::{
-  enforce_range_long_long, invalid_state_error, native_range_error, throw_invalid_state_error,
+  enforce_range_long_long, invalid_state_error, native_range_error, throw_as_native_error,
+  throw_invalid_state_error,
 };
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
@@ -252,6 +253,8 @@ pub struct AudioDataInit {
   pub timestamp: i64,
   /// Raw audio sample data (required) - BufferSource per spec
   pub data: Vec<u8>,
+  /// Buffers to detach, once nothing can fail any more
+  transfer: Option<TransferList>,
 }
 
 /// Helper to throw TypeError and return an error
@@ -312,6 +315,9 @@ impl FromNapiValue for AudioDataInit {
       None => return Err(throw_type_error(env, "timestamp is required")),
     };
 
+    let transfer =
+      TransferList::read(&obj).map_err(|error| throw_as_native_error(&env_wrapper, error))?;
+
     // Validate data - required field, any BufferSource. The view is located
     // with engine calls, not its (overridable) buffer/byteOffset/byteLength
     // properties, and its bytes are copied before any other JS runs.
@@ -324,6 +330,7 @@ impl FromNapiValue for AudioDataInit {
       number_of_channels,
       timestamp,
       data,
+      transfer,
     })
   }
 }
@@ -443,6 +450,10 @@ impl AudioData {
 
     // Set timestamps
     frame.set_pts(init.timestamp);
+
+    if let Some(transfer) = init.transfer {
+      transfer.detach(&env)?;
+    }
 
     let inner = AudioDataInner {
       frame: frame.into_shared(),

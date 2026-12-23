@@ -5,9 +5,11 @@
 
 use crate::codec::Packet;
 use crate::codec::audio::{EncodedAudio, EncodedData};
-use crate::webcodecs::buffer_source::{self, BufferSourceMember};
+use crate::webcodecs::buffer_source::{self, BufferSourceMember, TransferList};
 use crate::webcodecs::encoded_video_chunk::InternalSlice;
-use crate::webcodecs::error::{enforce_range_long_long, enforce_range_unsigned_long_long_optional};
+use crate::webcodecs::error::{
+  enforce_range_long_long, enforce_range_unsigned_long_long_optional, throw_as_native_error,
+};
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
 use std::sync::{Arc, RwLock};
@@ -90,10 +92,16 @@ impl FromNapiValue for EncodedAudioChunkInit {
       enforce_range_unsigned_long_long_optional(&env_wrapper, duration_f64, "duration")?
         .map(|v| v.min(i64::MAX as u64) as i64);
 
+    let transfer =
+      TransferList::read(&obj).map_err(|error| throw_as_native_error(&env_wrapper, error))?;
     // Validate data - required field, any BufferSource. Per W3C spec the chunk
     // owns a copy of the bytes. The view is located with engine calls, not its
-    // (overridable) buffer/byteOffset/byteLength properties.
+    // (overridable) buffer/byteOffset/byteLength properties. Read last, so that
+    // no getter can change the bytes after they are copied.
     let data = buffer_source::copy_required_data(env, &obj)?;
+    if let Some(transfer) = transfer {
+      transfer.detach(&env_wrapper)?;
+    }
 
     Ok(EncodedAudioChunkInit {
       chunk_type,

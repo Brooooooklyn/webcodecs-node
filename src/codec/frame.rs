@@ -47,10 +47,12 @@ use crate::ffi::{
     ffframe_set_quality,
     ffframe_set_sample_rate,
     ffframe_set_width,
+    ffpixfmt_describe,
   },
   avutil::{
     av_frame_alloc, av_frame_copy, av_frame_copy_props, av_frame_free, av_frame_get_buffer,
-    av_frame_make_writable, av_frame_ref, av_frame_unref,
+    av_frame_make_writable, av_frame_ref, av_frame_unref, av_image_copy_to_buffer,
+    av_image_get_linesize,
   },
 };
 use parking_lot::RwLock;
@@ -506,165 +508,61 @@ impl Frame {
     unsafe { ffframe_linesize(self.as_ptr(), plane as i32) }
   }
 
-  /// Get plane data as a slice (read-only)
-  ///
-  /// Returns None if the plane doesn't exist or has no data
+  /// Bytes from the first sample of a plane to its last one. The last row ends there: in a frame
+  /// that the decoder cropped, its padding may lie outside of the buffer.
+  fn plane_len(&self, plane: usize) -> Option<usize> {
+    let format = self.format_raw();
+    let stride = usize::try_from(self.linesize(plane)).ok()?;
+    let index = i32::try_from(plane).ok()?;
+    let mut description = [0; 5];
+    // Both fail for the surfaces of hardware
+    let row = unsafe { av_image_get_linesize(format, self.width() as i32, index) };
+    let row = usize::try_from(row).ok().filter(|&row| row != 0)?;
+    ffi::check_error(unsafe { ffpixfmt_describe(format, description.as_mut_ptr()) }).ok()?;
+    let [_, _, _, log2_chroma_h, _] = description;
+    let shift = match plane {
+      1 | 2 => log2_chroma_h,
+      _ => 0,
+    };
+    let rows = (self.height() as usize).div_ceil(1 << shift);
+    (stride >= row).then_some(rows.checked_sub(1)? * stride + row)
+  }
+
+  /// The rows of a plane, `linesize` bytes apart. `None` when the format has no such plane, when
+  /// the frame has no data or when its rows are upside down.
   pub fn plane_data(&self, plane: usize) -> Option<&[u8]> {
-    let ptr = self.data(plane);
-    if ptr.is_null() {
-      return None;
-    }
-
-    let linesize = self.linesize(plane);
-    if linesize <= 0 {
-      return None;
-    }
-
-    let height = match plane {
-      0 => self.height() as usize,
-      1 | 2 => {
-        // For YUV420, chroma planes are half height
-        match self.format() {
-          AVPixelFormat::Yuv420p | AVPixelFormat::Nv12 | AVPixelFormat::Yuva420p => {
-            (self.height() as usize).div_ceil(2)
-          }
-          _ => self.height() as usize,
-        }
-      }
-      3 => self.height() as usize, // Alpha plane
-      _ => return None,
-    };
-
-    let size = linesize as usize * height;
-    Some(unsafe { std::slice::from_raw_parts(ptr, size) })
+    let data = self.data(plane);
+    let len = self.plane_len(plane)?;
+    // SAFETY: FFmpeg allocates every row of the format, `linesize` bytes apart
+    (!data.is_null()).then(|| unsafe { std::slice::from_raw_parts(data, len) })
   }
 
-  /// Get mutable plane data as a slice
+  /// See `plane_data`
   pub fn plane_data_mut(&mut self, plane: usize) -> Option<&mut [u8]> {
-    let ptr = self.data_mut(plane);
-    if ptr.is_null() {
-      return None;
-    }
-
-    let linesize = self.linesize(plane);
-    if linesize <= 0 {
-      return None;
-    }
-
-    let height = match plane {
-      0 => self.height() as usize,
-      1 | 2 => match self.format() {
-        // 8-bit and 10/12-bit 4:2:0 formats: U/V planes are half height
-        AVPixelFormat::Yuv420p
-        | AVPixelFormat::Nv12
-        | AVPixelFormat::Nv21
-        | AVPixelFormat::Yuva420p
-        | AVPixelFormat::Yuv420p10le
-        | AVPixelFormat::Yuv420p12le
-        | AVPixelFormat::Yuva420p10le => (self.height() as usize).div_ceil(2),
-        _ => self.height() as usize,
-      },
-      3 => self.height() as usize,
-      _ => return None,
-    };
-
-    let size = linesize as usize * height;
-    Some(unsafe { std::slice::from_raw_parts_mut(ptr, size) })
+    let data = self.data_mut(plane);
+    let len = self.plane_len(plane)?;
+    // SAFETY: as above, and `&mut self` makes the slice the only one of this frame
+    (!data.is_null()).then(|| unsafe { std::slice::from_raw_parts_mut(data, len) })
   }
 
-  /// Copy frame data to a contiguous buffer
+  /// Copy the planes into `buffer`, one after the other and without padding. Returns their size.
   pub fn copy_to_buffer(&self, buffer: &mut [u8]) -> Result<usize, CodecError> {
-    let format = self.format();
-    let num_planes = format.num_planes();
-    let mut offset = 0;
-
-    for plane in 0..num_planes {
-      if let Some(data) = self.plane_data(plane) {
-        let linesize = self.linesize(plane) as usize;
-        let width_bytes = match plane {
-          0 => match format {
-            // RGBA/BGRA formats: 4 bytes per pixel
-            AVPixelFormat::Rgba
-            | AVPixelFormat::Bgra
-            | AVPixelFormat::Argb
-            | AVPixelFormat::Abgr => self.width() as usize * 4,
-            // RGB24/BGR24: 3 bytes per pixel
-            AVPixelFormat::Rgb24 | AVPixelFormat::Bgr24 => self.width() as usize * 3,
-            // 8-bit 4:2:2 formats: Y plane is full width (1 byte per sample)
-            AVPixelFormat::Yuv422p | AVPixelFormat::Yuva422p => self.width() as usize,
-            // 8-bit 4:4:4 formats: Y plane is full width (1 byte per sample)
-            AVPixelFormat::Yuv444p | AVPixelFormat::Yuva444p => self.width() as usize,
-            // 10-bit and 12-bit formats: 2 bytes per sample
-            AVPixelFormat::Yuv420p10le
-            | AVPixelFormat::Yuv420p12le
-            | AVPixelFormat::Yuva420p10le
-            | AVPixelFormat::Yuv422p10le
-            | AVPixelFormat::Yuv422p12le
-            | AVPixelFormat::Yuva422p10le
-            | AVPixelFormat::Yuv444p10le
-            | AVPixelFormat::Yuv444p12le
-            | AVPixelFormat::Yuva444p10le => self.width() as usize * 2,
-            // Default: 1 byte per pixel (8-bit YUV Y plane)
-            _ => self.width() as usize,
-          },
-          _ => match format {
-            // 8-bit 4:2:0 formats: U/V planes are half width
-            AVPixelFormat::Yuv420p | AVPixelFormat::Yuva420p => (self.width() as usize).div_ceil(2),
-            // NV12: UV interleaved, full width
-            AVPixelFormat::Nv12 | AVPixelFormat::Nv21 => self.width() as usize,
-            // 8-bit 4:2:2 formats: U/V planes are half width
-            AVPixelFormat::Yuv422p | AVPixelFormat::Yuva422p => (self.width() as usize).div_ceil(2),
-            // 8-bit 4:4:4 formats: U/V planes are full width
-            AVPixelFormat::Yuv444p | AVPixelFormat::Yuva444p => self.width() as usize,
-            // 10-bit and 12-bit 4:2:0: U/V planes are half width, 2 bytes per sample
-            AVPixelFormat::Yuv420p10le
-            | AVPixelFormat::Yuv420p12le
-            | AVPixelFormat::Yuva420p10le => (self.width() as usize).div_ceil(2) * 2,
-            // 10-bit and 12-bit 4:2:2: U/V planes are half width, 2 bytes per sample
-            AVPixelFormat::Yuv422p10le
-            | AVPixelFormat::Yuv422p12le
-            | AVPixelFormat::Yuva422p10le => (self.width() as usize).div_ceil(2) * 2,
-            // 10-bit and 12-bit 4:4:4: U/V planes are full width, 2 bytes per sample
-            AVPixelFormat::Yuv444p10le
-            | AVPixelFormat::Yuv444p12le
-            | AVPixelFormat::Yuva444p10le => self.width() as usize * 2,
-            _ => self.width() as usize,
-          },
-        };
-
-        let height = match plane {
-          0 | 3 => self.height() as usize,
-          _ => match format {
-            // 8-bit and 10/12-bit 4:2:0 formats: U/V planes are half height
-            AVPixelFormat::Yuv420p
-            | AVPixelFormat::Nv12
-            | AVPixelFormat::Nv21
-            | AVPixelFormat::Yuva420p
-            | AVPixelFormat::Yuv420p10le
-            | AVPixelFormat::Yuv420p12le
-            | AVPixelFormat::Yuva420p10le => (self.height() as usize).div_ceil(2),
-            _ => self.height() as usize,
-          },
-        };
-
-        // Copy row by row (handle stride)
-        for row in 0..height {
-          let src_start = row * linesize;
-          let dst_start = offset + row * width_bytes;
-
-          if dst_start + width_bytes > buffer.len() {
-            return Err(CodecError::InvalidConfig("Buffer too small".into()));
-          }
-
-          buffer[dst_start..dst_start + width_bytes]
-            .copy_from_slice(&data[src_start..src_start + width_bytes]);
-        }
-
-        offset += width_bytes * height;
-      }
-    }
-
-    Ok(offset)
+    let data = [0, 1, 2, 3].map(|plane| self.data(plane));
+    let linesize = [0, 1, 2, 3].map(|plane| self.linesize(plane));
+    let written = unsafe {
+      av_image_copy_to_buffer(
+        buffer.as_mut_ptr(),
+        i32::try_from(buffer.len()).unwrap_or(i32::MAX),
+        data.as_ptr(),
+        linesize.as_ptr(),
+        self.format_raw(),
+        self.width() as i32,
+        self.height() as i32,
+        1,
+      )
+    };
+    ffi::check_error(written)?;
+    Ok(written as usize)
   }
 
   // ========================================================================
@@ -985,6 +883,91 @@ mod tests {
     assert!(!frame.data(0).is_null());
     assert!(!frame.data(1).is_null());
     assert!(!frame.data(2).is_null());
+  }
+
+  #[test]
+  fn planes_have_the_size_that_ffmpeg_gives_them() {
+    use crate::ffi::avutil::{av_get_pix_fmt, av_image_get_buffer_size};
+    let of_name = |name: &str| {
+      let name = std::ffi::CString::new(name).unwrap();
+      unsafe { av_get_pix_fmt(name.as_ptr()) }
+    };
+    for (name, planes) in [
+      ("yuv420p", 3),
+      ("yuv422p", 3),
+      ("yuv444p", 3),
+      ("yuv440p", 3),
+      ("yuv410p", 3),
+      ("yuva420p", 4),
+      ("yuva422p", 4),
+      ("yuva444p", 4),
+      ("yuv420p10le", 3),
+      ("yuv422p10le", 3),
+      ("yuv444p10le", 3),
+      ("yuva420p10le", 4),
+      ("yuva422p10le", 4),
+      ("yuva444p10le", 4),
+      ("yuv420p12le", 3),
+      ("yuv422p12le", 3),
+      ("yuv444p12le", 3),
+      ("nv12", 2),
+      ("nv21", 2),
+      ("nv16", 2),
+      ("nv24", 2),
+      ("p010le", 2),
+      ("p012le", 2),
+      ("p210le", 2),
+      ("p410le", 2),
+      ("rgba", 1),
+      ("bgr0", 1),
+      ("rgb24", 1),
+      ("gbrp", 3),
+      ("gbrp12le", 3),
+      ("gbrap", 4),
+      ("gray", 1),
+      ("gray10le", 1),
+      ("ya8", 1),
+      ("yuyv422", 1),
+      ("rgba64be", 1),
+    ] {
+      let format = of_name(name);
+      assert_ne!(format, -1, "{name}");
+      for (width, height) in [(1, 1), (17, 9), (64, 48)] {
+        let mut frame = Frame::new().unwrap();
+        unsafe {
+          ffframe_set_width(frame.as_mut_ptr(), width);
+          ffframe_set_height(frame.as_mut_ptr(), height);
+          ffframe_set_format(frame.as_mut_ptr(), format);
+          assert_eq!(av_frame_get_buffer(frame.as_mut_ptr(), 32), 0, "{name}");
+        }
+        let mut packed = Vec::new();
+        for plane in 0..planes {
+          let stride = frame.linesize(plane) as usize;
+          let data = frame.plane_data_mut(plane).unwrap();
+          data.fill(plane as u8 + 1);
+          let last = data.len() % stride;
+          let row = if last == 0 { stride } else { last };
+          data
+            .chunks(stride)
+            .for_each(|line| packed.extend_from_slice(&line[..row]));
+        }
+        assert!(frame.plane_data(planes).is_none(), "{name}");
+        // What FFmpeg finds in the planes is what was put there
+        let size = unsafe { av_image_get_buffer_size(format, width, height, 1) };
+        let mut copy = vec![0; size as usize];
+        assert_eq!(frame.copy_to_buffer(&mut copy).unwrap(), size as usize);
+        assert_eq!(copy, packed, "{name} {width}x{height}");
+        assert!(frame.copy_to_buffer(&mut copy[1..]).is_err());
+      }
+    }
+  }
+
+  #[test]
+  fn a_surface_has_no_planes() {
+    let mut frame = Frame::new_video(64, 48, AVPixelFormat::Nv12).unwrap();
+    unsafe { ffframe_set_format(frame.as_mut_ptr(), AVPixelFormat::Vaapi.as_raw()) };
+    assert!(frame.plane_data(0).is_none());
+    assert!(frame.copy_to_buffer(&mut [0; 64 * 48 * 2]).is_err());
   }
 
   #[test]

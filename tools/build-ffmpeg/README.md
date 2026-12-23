@@ -15,7 +15,7 @@ it builds FFmpeg with MSVC and takes the codecs from vcpkg.
 ## Patches
 
 [`patches`](patches) has the changes to FFmpeg. The tool and the Windows jobs apply them in the order of their names, and
-fail if one of them does not apply. They add private options to the encoder wrappers, which are all off by default:
+fail if one of them does not apply. Most add private options to the encoder wrappers, which change nothing by default:
 
 | Option            | Encoders                                                     | Effect                                                                                                                                |
 | ----------------- | ------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------- |
@@ -23,6 +23,7 @@ fail if one of them does not apply. They add private options to the encoder wrap
 | `live_config`     | `libvpx`, `libvpx-vp9`, `libaom-av1`                         | Applies a new `bit_rate`, `rc_max_rate`, `rc_min_rate` or `rc_buffer_size` to the next frame, without a key frame.                    |
 | `encoder_flush`   | `libvpx`, `libvpx-vp9`, `libaom-av1`                         | `avcodec_flush_buffers()` makes a drained encoder accept frames again, without a key frame.                                           |
 | `temporal_layers` | `libx264`, `libvpx`, `libvpx-vp9`, `libaom-av1` (`realtime`) | 1 to 3 layers without delay. The packets have the entry `temporal_id` in `AV_PKT_DATA_STRINGS_METADATA`. Upper layers can be dropped. |
+| `signal`          | `libopus`                                                    | What the input is: `auto` (default), `voice` or `music`. Opus chooses its mode with it.                                               |
 
 - `libx264` applies new rates without an option, if it was opened with `rc_max_rate` and `rc_buffer_size`.
 - `libx265` has no `live_config`, because `x265_encoder_reconfig()` accepts a new bitrate, but does not follow it.
@@ -30,7 +31,8 @@ fail if one of them does not apply. They add private options to the encoder wrap
 - VP8, VP9 and AV1 have 64 quantizers. A requested q index is rounded up to the next one of these.
 
 Other changes: `libaom-av1` accepts `cpu-used` up to 11 and decodes 8-bit streams with its 8-bit code, and `librav1e`
-encodes a key frame if `AVFrame.pict_type` requests it.
+encodes a key frame if `AVFrame.pict_type` requests it. The MP4 demuxer keeps the timestamps of fragments that have negative
+composition offsets, and does not let a small broken file allocate gigabytes for its index.
 
 To detect an option at run time, look it up with `av_opt_find()` in the private class of the encoder: an archive without
 the patches does not have it.

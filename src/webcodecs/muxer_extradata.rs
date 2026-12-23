@@ -6,6 +6,11 @@
 //! decoder needs.
 
 use crate::ffi::AVCodecID;
+use crate::webcodecs::bitstream;
+use crate::webcodecs::bitstream::av1::{av1c_obus, is_av1c, sequence_header};
+use crate::webcodecs::bitstream::h264::{self, Avcc};
+use crate::webcodecs::bitstream::hevc::{self, Hvcc};
+use crate::webcodecs::bitstream::nal::{annexb_nals, has_start_code, to_annexb};
 use crate::webcodecs::container_codec::FLAC_STREAMINFO_LEN;
 
 /// Sampling rates in the order that an AAC AudioSpecificConfig numbers them
@@ -24,11 +29,8 @@ pub fn video_extradata(
   first_chunk: &[u8],
 ) -> Result<Option<Vec<u8>>, String> {
   match codec_id {
-    AVCodecID::H264 => {
-      avc_extradata(codec_id, "H.264", "avcC", 7, description, first_chunk).map(Some)
-    }
-    AVCodecID::Hevc => {
-      avc_extradata(codec_id, "HEVC", "hvcC", 23, description, first_chunk).map(Some)
+    AVCodecID::H264 | AVCodecID::Hevc => {
+      nal_unit_extradata(codec_id, description, first_chunk).map(Some)
     }
     AVCodecID::Av1 => av1_extradata(description, first_chunk).map(Some),
     // Their registrations define no description
@@ -37,28 +39,42 @@ pub fn video_extradata(
   }
 }
 
-/// `min_len`: the length of a record with nothing optional in it.
-fn avc_extradata(
+/// A record, or parameter sets in Annex B form. The latter make FFmpeg take
+/// Annex B chunks.
+fn nal_unit_extradata(
   codec_id: AVCodecID,
-  codec: &str,
-  record: &str,
-  min_len: usize,
   description: Option<&[u8]>,
   first_chunk: &[u8],
 ) -> Result<Vec<u8>, String> {
-  match description {
-    Some([1, ..]) if first_chunk.starts_with(&[0, 0, 0, 1]) => Err(format!(
-      "The {codec} chunk looks like Annex B (start code), but the track description says length-prefixed NAL units"
-    )),
-    // Version 0 is in old HEVC files
-    Some(data) if data.len() >= min_len && data[0] <= 1 || is_annexb(data) => Ok(data.to_vec()),
-    Some(_) => Err(format!("The {codec} description is not an {record} record")),
-    None => parameter_sets(codec_id, first_chunk).ok_or_else(|| {
+  let (codec, record) = match codec_id {
+    AVCodecID::H264 => ("H.264", "avcC"),
+    _ => ("HEVC", "hvcC"),
+  };
+  let Some(description) = description else {
+    return parameter_sets(codec_id, first_chunk).ok_or_else(|| {
       format!(
         "The {codec} track has no description, and its first chunk is not an Annex B key frame with parameter sets"
       )
-    }),
+    });
+  };
+  if has_start_code(description) {
+    return Ok(description.to_vec());
   }
+  let is_record = match codec_id {
+    AVCodecID::H264 => Avcc::parse(description).is_some(),
+    _ => Hvcc::parse(description).is_some(),
+  };
+  if !is_record {
+    return Err(format!("The {codec} description is not an {record} record"));
+  }
+  if first_chunk.starts_with(&[0, 0, 0, 1]) {
+    return Err(format!(
+      "The {codec} chunk looks like Annex B (start code), but the track description says length-prefixed NAL units"
+    ));
+  }
+  // FFmpeg writes an empty box for the hvcC of an old file, whose version is 0
+  bitstream::description(codec_id, Some(description), &[])
+    .ok_or_else(|| format!("The {codec} description is not an {record} record"))
 }
 
 /// A sequence header, of which FFmpeg makes the av1C record. Better than a
@@ -70,108 +86,34 @@ fn av1_extradata(description: Option<&[u8]>, first_chunk: &[u8]) -> Result<Vec<u
     return Err("The AV1 description is not an av1C record".to_string());
   }
   record
-    .and_then(|data| sequence_header(&data[4..]))
+    .and_then(|data| sequence_header(av1c_obus(data)))
     .or_else(|| sequence_header(first_chunk))
     // The sequence header is optional in the record
-    .or(record)
-    .map(<[u8]>::to_vec)
+    .or_else(|| record.map(<[u8]>::to_vec))
     .ok_or_else(|| {
       "The AV1 track has no description, and its first chunk has no sequence header".to_string()
     })
 }
 
-/// Marker and version, then three bytes before the configuration OBUs
-pub fn is_av1c(data: &[u8]) -> bool {
-  data.len() >= 4 && data[0] == 0x81
-}
-
-fn is_annexb(data: &[u8]) -> bool {
-  data.starts_with(&[0, 0, 1]) || data.starts_with(&[0, 0, 0, 1])
-}
-
 /// The SPS and PPS (and VPS) of an Annex B access unit, in Annex B form.
 fn parameter_sets(codec_id: AVCodecID, access_unit: &[u8]) -> Option<Vec<u8>> {
-  if !is_annexb(access_unit) {
+  if !has_start_code(access_unit) {
     return None;
   }
-  let is_h264 = codec_id == AVCodecID::H264;
-  let needed: &[u8] = if is_h264 { &[7, 8] } else { &[32, 33, 34] };
-  let mut found = 0u8;
-  let mut sets = Vec::new();
-  for nal in annexb_nal_units(access_unit) {
-    let header = *nal.first()?;
-    let nal_type = if is_h264 {
-      header & 0x1F
-    } else {
-      header >> 1 & 0x3F
-    };
-    if let Some(i) = needed.iter().position(|&wanted| wanted == nal_type) {
-      found |= 1 << i;
-      sets.extend_from_slice(&[0, 0, 0, 1]);
-      sets.extend_from_slice(nal);
-    }
-  }
-  (found.count_ones() as usize == needed.len()).then_some(sets)
-}
-
-/// The NAL units between the start codes of `data`, without trailing zeros.
-fn annexb_nal_units(data: &[u8]) -> impl Iterator<Item = &[u8]> {
-  let mut rest = next_nal_unit(data);
-  std::iter::from_fn(move || {
-    let nal = rest?;
-    let end = nal
-      .windows(3)
-      .position(|w| w == [0, 0, 1])
-      .unwrap_or(nal.len());
-    rest = next_nal_unit(&nal[end..]);
-    let len = nal[..end]
-      .iter()
-      .rposition(|&byte| byte != 0)
-      .map_or(0, |i| i + 1);
-    Some(&nal[..len])
-  })
-  .filter(|nal| !nal.is_empty())
-}
-
-/// What follows the first start code.
-fn next_nal_unit(data: &[u8]) -> Option<&[u8]> {
-  let start = data.windows(3).position(|w| w == [0, 0, 1])?;
-  data.get(start + 3..)
-}
-
-/// The first sequence header OBU in a series of OBUs, with its header.
-fn sequence_header(mut data: &[u8]) -> Option<&[u8]> {
-  const OBU_SEQUENCE_HEADER: u8 = 1;
-  while let Some(&header) = data.first() {
-    let has_extension = header & 0b100 != 0;
-    let has_size = header & 0b10 != 0;
-    // The forbidden bit is set, or the end is not known
-    if header & 0x80 != 0 || !has_size {
-      return None;
-    }
-    let size_at = 1 + usize::from(has_extension);
-    let (size, size_len) = leb128(data.get(size_at..)?)?;
-    let end = (size_at + size_len).checked_add(size)?;
-    let obu = data.get(..end)?;
-    if header >> 3 & 0b1111 == OBU_SEQUENCE_HEADER {
-      return Some(obu);
-    }
-    data = &data[end..];
-  }
-  None
-}
-
-/// An AV1 leb128 value that fits 32 bits, and its length.
-fn leb128(data: &[u8]) -> Option<(usize, usize)> {
-  let mut value = 0u64;
-  for (i, &byte) in data.iter().take(8).enumerate() {
-    value |= u64::from(byte & 0x7F) << (i * 7);
-    if byte & 0x80 == 0 {
-      let value = u32::try_from(value).ok()?;
-      return Some((usize::try_from(value).ok()?, i + 1));
-    }
-  }
-  None
+  let nal_type = match codec_id {
+    AVCodecID::H264 => h264::nal_type,
+    _ => hevc::nal_type,
+  };
+  let needed: &[u8] = match codec_id {
+    AVCodecID::H264 => &[h264::NAL_SPS, h264::NAL_PPS],
+    _ => &[hevc::NAL_VPS, hevc::NAL_SPS, hevc::NAL_PPS],
+  };
+  let mut sets = annexb_nals(access_unit);
+  sets.retain(|nal| needed.contains(&nal_type(nal)));
+  let is_complete = needed
+    .iter()
+    .all(|&wanted| sets.iter().any(|nal| nal_type(nal) == wanted));
+  is_complete.then(|| to_annexb(&sets))
 }
 
 /// What the config of an audio track says
@@ -410,8 +352,19 @@ mod tests {
       video_extradata(AVCodecID::H264, Some(&avcc), chunk),
       Ok(Some(avcc.to_vec()))
     );
+    // Version 0 of old files, as the standard has it now
+    let mut hvcc = [0; 23];
+    (hvcc[1], hvcc[21]) = (1, 3);
+    let extradata = video_extradata(AVCodecID::Hevc, Some(&hvcc), chunk).unwrap();
+    hvcc[0] = 1;
+    assert_eq!(extradata, Some(hvcc.to_vec()));
     for (codec_id, description) in [
       (AVCodecID::H264, &avcc[..6]),
+      // a set that is longer than the record
+      (
+        AVCodecID::H264,
+        &[1, 0x42, 0, 0x1F, 0xFF, 0xE1, 0, 9, 0x67, 0],
+      ),
       (AVCodecID::H264, b"avcC\x01\x42\0\x1F"),
       (AVCodecID::Hevc, &avcc),
       (AVCodecID::Av1, &avcc),
@@ -443,15 +396,6 @@ mod tests {
       Ok(Some(empty_record.to_vec()))
     );
     assert!(extradata(None, &frame).is_err());
-    // sizes that run past the end, or that do not end
-    for broken in [
-      &[0x0A, 0x7F, 1][..],
-      &[0x0A, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF],
-      &[0x0A],
-      &[0x0E],
-    ] {
-      assert!(extradata(None, broken).is_err());
-    }
   }
 
   #[test]
