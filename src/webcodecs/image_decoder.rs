@@ -183,13 +183,13 @@ pub struct ImageDecodeResult {
 #[napi]
 impl ImageDecodeResult {
   /// Get the decoded image
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn image(&self, env: Env) -> Result<VideoFrame> {
     self.image.clone_frame(env)
   }
 
   /// Get whether the decode is complete
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn complete(&self) -> bool {
     self.complete
   }
@@ -245,7 +245,7 @@ pub struct ImageTrack {
 #[napi]
 impl ImageTrack {
   /// Whether this track is animated
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn animated(&self) -> Result<bool> {
     let inner = self
       .track_list_inner
@@ -261,7 +261,7 @@ impl ImageTrack {
   }
 
   /// Number of frames in this track
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn frame_count(&self) -> Result<u32> {
     let inner = self
       .track_list_inner
@@ -277,7 +277,7 @@ impl ImageTrack {
   }
 
   /// Number of times the animation repeats (Infinity for infinite)
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn repetition_count(&self) -> Result<f64> {
     let inner = self
       .track_list_inner
@@ -293,7 +293,7 @@ impl ImageTrack {
   }
 
   /// Whether this track is currently selected (W3C spec - writable)
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn selected(&self) -> Result<bool> {
     let inner = self
       .track_list_inner
@@ -304,7 +304,7 @@ impl ImageTrack {
 
   /// Set whether this track is selected (W3C spec - writable)
   /// Setting to true deselects all other tracks
-  #[napi(setter)]
+  #[napi(catch_unwind, setter)]
   pub fn set_selected(&self, value: bool) -> Result<()> {
     let mut inner = self
       .track_list_inner
@@ -357,7 +357,7 @@ impl Clone for ImageTrackList {
 #[napi]
 impl ImageTrackList {
   /// Get the number of tracks
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn length(&self) -> Result<u32> {
     let inner = self
       .inner
@@ -367,7 +367,7 @@ impl ImageTrackList {
   }
 
   /// Get the currently selected track (if any)
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn selected_track(&self) -> Result<Option<ImageTrack>> {
     let inner = self
       .inner
@@ -384,7 +384,7 @@ impl ImageTrackList {
   }
 
   /// Get the selected track index (W3C spec: returns -1 if no track selected)
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn selected_index(&self) -> Result<i32> {
     let inner = self
       .inner
@@ -394,7 +394,7 @@ impl ImageTrackList {
   }
 
   /// Promise that resolves when track metadata is available (W3C spec)
-  #[napi(getter, ts_return_type = "Promise<void>")]
+  #[napi(catch_unwind, getter, ts_return_type = "Promise<void>")]
   pub fn ready<'env>(&self, env: &'env Env) -> Result<PromiseRaw<'env, ()>> {
     let tracks = self.clone();
     let wait = async move {
@@ -420,7 +420,7 @@ impl ImageTrackList {
   }
 
   /// Get track at specified index (W3C spec)
-  #[napi]
+  #[napi(catch_unwind)]
   pub fn item(&self, index: u32) -> Result<Option<ImageTrack>> {
     let inner = self
       .inner
@@ -686,7 +686,7 @@ impl ImageDecoder {
   /// Create a new ImageDecoder
   /// Supports a BufferSource (copied here) or a ReadableStream as data source per W3C spec.
   /// ReadableStream input is buffered without a fixed size limit.
-  #[napi(constructor)]
+  #[napi(catch_unwind, constructor)]
   pub fn new<'env>(env: &'env Env, mut this: This, init: ImageDecoderInit<'env>) -> Result<Self> {
     let id = NEXT_DECODER_ID.fetch_add(1, Ordering::Relaxed);
     let mut stream_handle = None;
@@ -1123,7 +1123,7 @@ impl ImageDecoder {
   }
 
   /// Whether the data is fully buffered
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn complete(&self) -> Result<bool> {
     let inner = self
       .inner
@@ -1134,7 +1134,7 @@ impl ImageDecoder {
 
   /// Promise that resolves when data is fully loaded (per WebCodecs spec)
   /// Returns a new promise chained from the stored promise (allows multiple accesses)
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn completed(&self, this: This) -> Result<PromiseRaw<'_, ()>> {
     // Get stored promise from this and chain a new promise for this access. Like Chrome, also
     // once the decoder is closed, and never report its rejection as unhandled.
@@ -1145,7 +1145,7 @@ impl ImageDecoder {
   }
 
   /// Get the MIME type
-  #[napi(getter, js_name = "type")]
+  #[napi(catch_unwind, getter, js_name = "type")]
   pub fn get_type(&self) -> Result<String> {
     let inner = self
       .inner
@@ -1155,7 +1155,7 @@ impl ImageDecoder {
   }
 
   /// Get the track list
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn tracks(&self) -> Result<ImageTrackList> {
     let inner = self
       .inner
@@ -1165,7 +1165,10 @@ impl ImageDecoder {
   }
 
   /// Decode the image (or a specific frame)
-  #[napi(ts_args_type = "this: this, options?: ImageDecodeOptions | undefined | null")]
+  #[napi(
+    catch_unwind,
+    ts_args_type = "this: this, options?: ImageDecodeOptions | undefined | null"
+  )]
   pub fn decode<'env>(
     &self,
     env: &'env Env,
@@ -1386,7 +1389,7 @@ impl ImageDecoder {
 
   /// Reset the decoder
   /// Clears cached frames - next decode() will re-decode from stored data
-  #[napi]
+  #[napi(catch_unwind)]
   pub fn reset(&self, env: Env) -> Result<()> {
     let (closed, made) = {
       let mut inner = self
@@ -1413,7 +1416,7 @@ impl ImageDecoder {
 
   /// Close the decoder: what is pending rejects with AbortError, and a ReadableStream that has not
   /// ended is cancelled.
-  #[napi]
+  #[napi(catch_unwind)]
   pub fn close(&self, env: Env) -> Result<()> {
     // Like Chrome (ImageDecoderExternal::close), `completed` and then every decode() call not
     // settled yet reject now, in call order. Not when a failure closed the decoder first: those
@@ -1439,7 +1442,7 @@ impl ImageDecoder {
   }
 
   /// Whether this ImageDecoder has been closed (W3C WebCodecs spec)
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn closed(&self) -> Result<bool> {
     let inner = self
       .inner
@@ -1449,7 +1452,7 @@ impl ImageDecoder {
   }
 
   /// Check if a MIME type is supported
-  #[napi(ts_args_type = "mimeType: string")]
+  #[napi(catch_unwind, ts_args_type = "mimeType: string")]
   pub fn is_type_supported<'env>(
     env: &'env Env,
     mime_type: Unknown,

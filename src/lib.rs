@@ -282,4 +282,44 @@ mod tests {
     });
     assert_eq!(quiet, "");
   }
+
+  /// The functions of a source file that JS calls and that do not catch panics
+  fn functions_without_catch(source: &str) -> impl Iterator<Item = &str> {
+    source.split("#[napi").skip(1).filter_map(|rest| {
+      let end = match rest.as_bytes()[0] {
+        b']' => 0,
+        b'(' => rest.find(")]")?,
+        _ => return None,
+      };
+      let (arguments, item) = rest.split_at(end);
+      let item = item
+        .lines()
+        .skip(1)
+        .map(str::trim)
+        .find(|line| !line.starts_with("//") && !line.starts_with("#["))?;
+      // napi-rs has no `catch_unwind` for the hook that runs while the module loads.
+      let catches = arguments.contains("catch_unwind") || arguments.contains("module_exports");
+      (item.contains("fn ") && !catches).then_some(item)
+    })
+  }
+
+  /// Without `catch_unwind` a panic ends the process: it cannot unwind into JS.
+  #[test]
+  fn every_function_that_js_calls_catches_panics() {
+    let mut directories = vec![concat!(env!("CARGO_MANIFEST_DIR"), "/src").into()];
+    let mut missing = Vec::new();
+    while let Some(directory) = directories.pop() {
+      for entry in std::fs::read_dir::<std::path::PathBuf>(directory).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+          directories.push(path);
+        } else if path.extension().is_some_and(|extension| extension == "rs") {
+          let source = std::fs::read_to_string(&path).unwrap();
+          let functions = functions_without_catch(&source);
+          missing.extend(functions.map(|function| format!("{}: {function}", path.display())));
+        }
+      }
+    }
+    assert!(missing.is_empty(), "add catch_unwind to {missing:#?}");
+  }
 }

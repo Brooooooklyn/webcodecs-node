@@ -64,7 +64,7 @@ fn name_of(device: AVHWDeviceType) -> Option<&'static str> {
 ///
 /// "available" means that the device opens. Some of them are only reported:
 /// VideoEncoder and VideoDecoder do not use "dxva2", "vdpau" and "vulkan".
-#[napi]
+#[napi(catch_unwind)]
 pub fn get_hardware_accelerators() -> Vec<HardwareAccelerator> {
   ACCELERATORS
     .iter()
@@ -77,7 +77,7 @@ pub fn get_hardware_accelerators() -> Vec<HardwareAccelerator> {
 }
 
 /// Get available hardware accelerators (only those that can be used)
-#[napi]
+#[napi(catch_unwind)]
 pub fn get_available_hardware_accelerators() -> Vec<String> {
   get_hardware_accelerators()
     .into_iter()
@@ -87,7 +87,7 @@ pub fn get_available_hardware_accelerators() -> Vec<String> {
 }
 
 /// Check if a specific hardware accelerator is available
-#[napi]
+#[napi(catch_unwind)]
 pub fn is_hardware_accelerator_available(name: String) -> bool {
   let name = match name.as_str() {
     "nvenc" => "cuda",
@@ -105,7 +105,7 @@ pub fn is_hardware_accelerator_available(name: String) -> bool {
 /// else a VideoEncoder. The two have the same order, except that on Windows
 /// decoders start with Direct3D and encoders with the interface of the GPU's
 /// vendor.
-#[napi]
+#[napi(catch_unwind)]
 pub fn get_preferred_hardware_accelerator() -> Option<String> {
   devices_in_use()
     .find(|device| HwDeviceContext::is_available(*device))

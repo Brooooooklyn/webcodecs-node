@@ -184,7 +184,7 @@ pub struct EncodedVideoChunk {
 #[napi]
 impl EncodedVideoChunk {
   /// Create a new EncodedVideoChunk
-  #[napi(constructor)]
+  #[napi(catch_unwind, constructor)]
   pub fn new(init: EncodedVideoChunkInit) -> Result<Self> {
     let inner = EncodedVideoChunkInner {
       data: init.data,
@@ -242,19 +242,19 @@ impl EncodedVideoChunk {
   }
 
   /// Get the chunk type
-  #[napi(getter, js_name = "type")]
+  #[napi(catch_unwind, getter, js_name = "type")]
   pub fn chunk_type(&self) -> Result<EncodedVideoChunkType> {
     self.with_inner(|inner| Ok(inner.chunk_type))
   }
 
   /// Get the timestamp in microseconds
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn timestamp(&self) -> Result<i64> {
     self.with_inner(|inner| Ok(inner.timestamp_us))
   }
 
   /// Get the duration in microseconds
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn duration(&self) -> Result<Option<i64>> {
     self.with_inner(|inner| Ok(inner.duration_us))
   }
@@ -274,14 +274,14 @@ impl EncodedVideoChunk {
   }
 
   /// Get the byte length of the encoded data
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn byte_length(&self) -> Result<u32> {
     self.with_inner(|inner| Ok(inner.data.len() as u32))
   }
 
   /// Copy the encoded data to a BufferSource
   /// W3C spec: throws TypeError if destination is too small
-  #[napi(ts_args_type = "destination: AllowSharedBufferSource")]
+  #[napi(catch_unwind, ts_args_type = "destination: AllowSharedBufferSource")]
   pub fn copy_to(&self, env: Env, destination: Unknown) -> Result<()> {
     let destination = buffer_source::copy_to_destination(env.raw(), &destination)?;
     let shared_data = self.with_inner(|inner| {

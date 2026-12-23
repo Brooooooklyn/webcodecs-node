@@ -90,7 +90,7 @@ impl VideoDecoder {
   /// Create a new VideoDecoder with init dictionary (per WebCodecs spec)
   ///
   /// @param init - Init dictionary containing output and error callbacks
-  #[napi(constructor)]
+  #[napi(catch_unwind, constructor)]
   pub fn new(
     env: Env,
     this: This,
@@ -107,13 +107,13 @@ impl VideoDecoder {
   }
 
   /// Get decoder state
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn state(&self) -> CodecState {
     self.codec.state()
   }
 
   /// Get number of pending decode operations (per WebCodecs spec)
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn decode_queue_size(&self) -> u32 {
     self.codec.queue_size()
   }
@@ -123,6 +123,7 @@ impl VideoDecoder {
   /// The dequeue event fires when decodeQueueSize decreases,
   /// allowing backpressure management.
   #[napi(
+    catch_unwind,
     setter,
     ts_args_type = "callback: ((event: Event) => unknown) | undefined | null"
   )]
@@ -135,7 +136,11 @@ impl VideoDecoder {
   }
 
   /// Get the dequeue event handler (per WebCodecs spec)
-  #[napi(getter, ts_return_type = "((event: Event) => unknown) | null")]
+  #[napi(
+    catch_unwind,
+    getter,
+    ts_return_type = "((event: Event) => unknown) | null"
+  )]
   pub fn get_ondequeue<'env>(
     &self,
     env: &'env Env,
@@ -150,7 +155,7 @@ impl VideoDecoder {
   ///
   /// `hardwareAcceleration: 'prefer-hardware'` uses the platform's decoder where there is one, and
   /// software otherwise. `'no-preference'` uses software.
-  #[napi]
+  #[napi(catch_unwind)]
   pub fn configure(&self, env: Env, config: VideoDecoderConfig) -> Result<()> {
     // https://w3c.github.io/webcodecs/#dom-videodecoder-configure
     if let Some(message) = invalid_config(&config) {
@@ -166,7 +171,7 @@ impl VideoDecoder {
   }
 
   /// Decode an encoded video chunk
-  #[napi]
+  #[napi(catch_unwind)]
   pub fn decode(
     &self,
     env: Env,
@@ -200,20 +205,20 @@ impl VideoDecoder {
 
   /// Flush the decoder
   /// Returns a Promise that resolves when flushing is complete
-  #[napi(ts_return_type = "Promise<void>")]
+  #[napi(catch_unwind, ts_return_type = "Promise<void>")]
   pub fn flush<'env>(&self, env: &'env Env) -> Result<PromiseRaw<'env, Unknown<'env>>> {
     self.key_chunk_required.set(true);
     self.codec.flush(env)
   }
 
   /// Reset the decoder
-  #[napi]
+  #[napi(catch_unwind)]
   pub fn reset(&self, env: Env) -> Result<()> {
     self.codec.reset(&env)
   }
 
   /// Close the decoder
-  #[napi]
+  #[napi(catch_unwind)]
   pub fn close(&self, env: Env) -> Result<()> {
     self.codec.close(&env)
   }
@@ -223,7 +228,7 @@ impl VideoDecoder {
   ///
   /// W3C WebCodecs spec: Throws TypeError for invalid configs,
   /// returns { supported: false } for valid but unsupported configs.
-  #[napi(ts_args_type = "config: VideoDecoderConfig")]
+  #[napi(catch_unwind, ts_args_type = "config: VideoDecoderConfig")]
   pub fn is_config_supported<'env>(
     env: &'env Env,
     config: Unknown,
@@ -253,6 +258,7 @@ impl VideoDecoder {
 
   /// Add an event listener for the specified event type
   #[napi(
+    catch_unwind,
     ts_args_type = "eventType: string, callback: (event: Event) => unknown, options?: VideoDecoderAddEventListenerOptions | undefined | null"
   )]
   pub fn add_event_listener(
@@ -274,6 +280,7 @@ impl VideoDecoder {
 
   /// Remove an event listener for the specified event type
   #[napi(
+    catch_unwind,
     ts_args_type = "eventType: string, callback: (event: Event) => unknown, options?: VideoDecoderEventListenerOptions | undefined | null"
   )]
   pub fn remove_event_listener(
@@ -291,7 +298,7 @@ impl VideoDecoder {
   }
 
   /// Dispatch an event to all registered listeners
-  #[napi]
+  #[napi(catch_unwind)]
   pub fn dispatch_event(&self, env: Env, event_type: String) -> Result<bool> {
     self.codec.dispatch_event(&env, &event_type);
     Ok(true) // Event was not cancelled

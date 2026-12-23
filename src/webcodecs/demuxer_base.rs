@@ -880,7 +880,7 @@ macro_rules! demuxer_members {
     #[napi]
     impl $class {
       /// Create a demuxer. It reads nothing before `load()` or `loadBuffer()`.
-      #[napi(constructor)]
+      #[napi(catch_unwind, constructor)]
       pub fn new(init: $init) -> Result<Self> {
         Ok(Self {
           inner: Arc::new(DemuxerInner::new($container, init)),
@@ -890,7 +890,7 @@ macro_rules! demuxer_members {
       /// Load a file
       ///
       /// `path` is always the name of a local file. It is never read as a URL.
-      #[napi(ts_return_type = "Promise<void>")]
+      #[napi(catch_unwind, ts_return_type = "Promise<void>")]
       pub fn load<'env>(&self, env: &'env Env, path: String) -> Result<PromiseRaw<'env, ()>> {
         self.inner.load_file(env, path)
       }
@@ -899,7 +899,11 @@ macro_rules! demuxer_members {
       ///
       /// The bytes are copied when this is called, so the caller may reuse,
       /// detach or resize the buffer afterwards.
-      #[napi(ts_args_type = "data: Uint8Array", ts_return_type = "Promise<void>")]
+      #[napi(
+        catch_unwind,
+        ts_args_type = "data: Uint8Array",
+        ts_return_type = "Promise<void>"
+      )]
       pub fn load_buffer<'env>(
         &self,
         env: &'env Env,
@@ -909,37 +913,37 @@ macro_rules! demuxer_members {
       }
 
       /// Get all tracks
-      #[napi(getter)]
+      #[napi(catch_unwind, getter)]
       pub fn tracks(&self) -> Result<Vec<DemuxerTrackInfo>> {
         Ok(self.inner.tracks())
       }
 
       /// Get container duration in microseconds
-      #[napi(getter)]
+      #[napi(catch_unwind, getter)]
       pub fn duration(&self) -> Result<Option<i64>> {
         Ok(self.inner.duration())
       }
 
       /// Get video decoder configuration for the selected video track
-      #[napi(getter)]
+      #[napi(catch_unwind, getter)]
       pub fn video_decoder_config(&self) -> Result<Option<DemuxerVideoDecoderConfig>> {
         Ok(self.inner.video_decoder_config())
       }
 
       /// Get audio decoder configuration for the selected audio track
-      #[napi(getter)]
+      #[napi(catch_unwind, getter)]
       pub fn audio_decoder_config(&self) -> Result<Option<DemuxerAudioDecoderConfig>> {
         Ok(self.inner.audio_decoder_config())
       }
 
       /// Select a video track by index
-      #[napi]
+      #[napi(catch_unwind)]
       pub fn select_video_track(&self, track_index: i32) -> Result<()> {
         self.inner.select_video_track(track_index)
       }
 
       /// Select an audio track by index
-      #[napi]
+      #[napi(catch_unwind)]
       pub fn select_audio_track(&self, track_index: i32) -> Result<()> {
         self.inner.select_audio_track(track_index)
       }
@@ -953,7 +957,7 @@ macro_rules! demuxer_members {
       /// before. A callback that needs longer can return a promise: when 64 of
       /// them are pending, no more chunks are read until one is settled. A
       /// promise that is rejected ends demuxing with an error, like an exception.
-      #[napi]
+      #[napi(catch_unwind)]
       pub fn demux(&self, env: &Env, count: Option<u32>) -> Result<()> {
         let session = self.inner.demux(count)?;
         // The promise that nobody gets keeps the process alive until the end
@@ -977,7 +981,7 @@ macro_rules! demuxer_members {
       ///
       /// Note: For streaming use cases, prefer the async iterator pattern:
       /// `for await (const chunk of demuxer) { ... }`
-      #[napi(ts_return_type = "Promise<void>")]
+      #[napi(catch_unwind, ts_return_type = "Promise<void>")]
       pub fn demux_async<'env>(
         &self,
         env: &'env Env,
@@ -988,20 +992,20 @@ macro_rules! demuxer_members {
       }
 
       /// Seek to a timestamp in microseconds
-      #[napi]
+      #[napi(catch_unwind)]
       pub fn seek(&self, timestamp_us: i64) -> Result<()> {
         self.inner.seek(timestamp_us)
       }
 
       /// Close the demuxer and release resources
-      #[napi]
+      #[napi(catch_unwind)]
       pub fn close(&self) -> Result<()> {
         self.inner.close();
         Ok(())
       }
 
       /// Get the current state of the demuxer
-      #[napi(getter)]
+      #[napi(catch_unwind, getter)]
       pub fn state(&self) -> Result<String> {
         Ok(self.inner.state_string().to_string())
       }

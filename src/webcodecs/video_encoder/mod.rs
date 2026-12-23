@@ -66,7 +66,7 @@ impl VideoEncoder {
   /// Create a new VideoEncoder with init dictionary (per WebCodecs spec)
   ///
   /// @param init - Init dictionary containing output and error callbacks
-  #[napi(constructor)]
+  #[napi(catch_unwind, constructor)]
   pub fn new(
     env: Env,
     this: This,
@@ -82,13 +82,13 @@ impl VideoEncoder {
   }
 
   /// Get encoder state
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn state(&self) -> CodecState {
     self.codec.state()
   }
 
   /// Get number of pending encode operations (per WebCodecs spec)
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn encode_queue_size(&self) -> u32 {
     self.codec.queue_size()
   }
@@ -98,6 +98,7 @@ impl VideoEncoder {
   /// The dequeue event fires when encodeQueueSize decreases,
   /// allowing backpressure management.
   #[napi(
+    catch_unwind,
     setter,
     ts_args_type = "callback: ((event: Event) => unknown) | undefined | null"
   )]
@@ -110,7 +111,11 @@ impl VideoEncoder {
   }
 
   /// Get the dequeue event handler (per WebCodecs spec)
-  #[napi(getter, ts_return_type = "((event: Event) => unknown) | null")]
+  #[napi(
+    catch_unwind,
+    getter,
+    ts_return_type = "((event: Event) => unknown) | null"
+  )]
   pub fn get_ondequeue<'env>(
     &self,
     env: &'env Env,
@@ -123,7 +128,7 @@ impl VideoEncoder {
   /// On a configured encoder, the chunks of every frame encoded before come out before the new
   /// config takes effect. If only `bitrate` or `framerate` change, encoders that can do so take
   /// them without a key frame.
-  #[napi]
+  #[napi(catch_unwind)]
   pub fn configure(&self, env: Env, config: VideoEncoderConfig) -> Result<()> {
     // https://w3c.github.io/webcodecs/#dom-videoencoder-configure
     if let Some(message) = config::type_error(&config) {
@@ -136,7 +141,7 @@ impl VideoEncoder {
   }
 
   /// Encode a frame
-  #[napi]
+  #[napi(catch_unwind)]
   pub fn encode(
     &self,
     env: Env,
@@ -185,19 +190,19 @@ impl VideoEncoder {
 
   /// Flush the encoder
   /// Returns a Promise that resolves when flushing is complete
-  #[napi(ts_return_type = "Promise<void>")]
+  #[napi(catch_unwind, ts_return_type = "Promise<void>")]
   pub fn flush<'env>(&self, env: &'env Env) -> Result<PromiseRaw<'env, Unknown<'env>>> {
     self.codec.flush(env)
   }
 
   /// Reset the encoder
-  #[napi]
+  #[napi(catch_unwind)]
   pub fn reset(&self, env: Env) -> Result<()> {
     self.codec.reset(&env)
   }
 
   /// Close the encoder
-  #[napi]
+  #[napi(catch_unwind)]
   pub fn close(&self, env: Env) -> Result<()> {
     self.codec.close(&env)
   }
@@ -208,6 +213,7 @@ impl VideoEncoder {
 
   /// Add an event listener for the specified event type
   #[napi(
+    catch_unwind,
     ts_args_type = "eventType: string, callback: (event: Event) => unknown, options?: AddEventListenerOptions | undefined | null"
   )]
   pub fn add_event_listener(
@@ -229,6 +235,7 @@ impl VideoEncoder {
 
   /// Remove an event listener for the specified event type
   #[napi(
+    catch_unwind,
     ts_args_type = "eventType: string, callback: (event: Event) => unknown, options?: EventListenerOptions | undefined | null"
   )]
   pub fn remove_event_listener(
@@ -246,7 +253,7 @@ impl VideoEncoder {
   }
 
   /// Dispatch an event to all registered listeners
-  #[napi]
+  #[napi(catch_unwind)]
   pub fn dispatch_event(&self, env: Env, event_type: String) -> Result<bool> {
     self.codec.dispatch_event(&env, &event_type);
     Ok(true) // Event was not cancelled
@@ -257,7 +264,7 @@ impl VideoEncoder {
   ///
   /// W3C WebCodecs spec: Throws TypeError for invalid configs,
   /// returns { supported: false } for valid but unsupported configs.
-  #[napi(ts_args_type = "config: VideoEncoderConfig")]
+  #[napi(catch_unwind, ts_args_type = "config: VideoEncoderConfig")]
   pub fn is_config_supported<'env>(
     env: &'env Env,
     config: Unknown,

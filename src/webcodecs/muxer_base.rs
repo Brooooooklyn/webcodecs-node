@@ -1532,7 +1532,7 @@ macro_rules! muxer_members {
     #[napi]
     impl $class {
       /// Create a muxer. Its tracks come first, then the chunks.
-      #[napi(constructor)]
+      #[napi(catch_unwind, constructor)]
       pub fn new(options: Option<$options>) -> Result<Self> {
         let inner = MuxerInner::new($format, options.unwrap_or_default().into())?;
         Ok(Self {
@@ -1543,7 +1543,7 @@ macro_rules! muxer_members {
       /// Add a video track to the muxer
       ///
       /// Must be called before adding any chunks.
-      #[napi]
+      #[napi(catch_unwind)]
       pub fn add_video_track(&self, config: $video_config) -> Result<()> {
         with_muxer(&self.inner, |muxer| muxer.add_video_track(config.into()))
       }
@@ -1551,7 +1551,7 @@ macro_rules! muxer_members {
       /// Add an audio track to the muxer
       ///
       /// Must be called before adding any chunks.
-      #[napi]
+      #[napi(catch_unwind)]
       pub fn add_audio_track(&self, config: $audio_config) -> Result<()> {
         with_muxer(&self.inner, |muxer| muxer.add_audio_track(config.into()))
       }
@@ -1561,7 +1561,7 @@ macro_rules! muxer_members {
       /// Chunks come in decode order, as from a VideoEncoder's output callback.
       /// Pass the metadata of that callback too: the decoderConfig of the first
       /// chunk brings the codec description and the colour space.
-      #[napi]
+      #[napi(catch_unwind)]
       pub fn add_video_chunk(
         &self,
         chunk: &EncodedVideoChunk,
@@ -1575,7 +1575,7 @@ macro_rules! muxer_members {
       /// Add an encoded audio chunk to the muxer
       ///
       /// The chunk and its metadata come from an AudioEncoder's output callback.
-      #[napi]
+      #[napi(catch_unwind)]
       pub fn add_audio_chunk(
         &self,
         chunk: &EncodedAudioChunk,
@@ -1592,7 +1592,7 @@ macro_rules! muxer_members {
       /// fragment (MP4) or cluster (WebM and Matroska), which otherwise takes
       /// about a second of media. The file header is written by then, so a
       /// track without a chunk has to have its description in the track config.
-      #[napi]
+      #[napi(catch_unwind)]
       pub fn flush(&self) -> Result<()> {
         with_muxer(&self.inner, MuxerInner::flush)
       }
@@ -1601,7 +1601,7 @@ macro_rules! muxer_members {
       ///
       /// After calling this, no more chunks can be added.
       /// In streaming mode the result is empty, and `read()` returns the rest.
-      #[napi]
+      #[napi(catch_unwind)]
       pub fn finalize(&self) -> Result<Uint8Array> {
         with_muxer(&self.inner, MuxerInner::finalize).map(Uint8Array::new)
       }
@@ -1610,20 +1610,20 @@ macro_rules! muxer_members {
       ///
       /// Returns available data, or null if no data is ready yet.
       /// Returns empty Uint8Array when streaming is finished.
-      #[napi]
+      #[napi(catch_unwind)]
       pub fn read(&self) -> Result<Option<Uint8Array>> {
         let data = with_muxer(&self.inner, |muxer| muxer.read_streaming())?;
         Ok(data.map(Uint8Array::new))
       }
 
       /// Check if muxer is in streaming mode
-      #[napi(getter)]
+      #[napi(catch_unwind, getter)]
       pub fn is_streaming(&self) -> Result<bool> {
         with_muxer(&self.inner, |muxer| Ok(muxer.is_streaming()))
       }
 
       /// Check if streaming is finished (streaming mode only)
-      #[napi(getter)]
+      #[napi(catch_unwind, getter)]
       pub fn is_finished(&self) -> Result<bool> {
         with_muxer(&self.inner, |muxer| muxer.is_streaming_finished())
       }
@@ -1632,14 +1632,14 @@ macro_rules! muxer_members {
       ///
       /// This is called automatically when the muxer is garbage collected,
       /// but can be called explicitly to release resources early.
-      #[napi]
+      #[napi(catch_unwind)]
       pub fn close(&self) -> Result<()> {
         *lock_muxer(&self.inner)? = None;
         Ok(())
       }
 
       /// Get the current state of the muxer
-      #[napi(getter)]
+      #[napi(catch_unwind, getter)]
       pub fn state(&self) -> Result<String> {
         let state = match lock_muxer(&self.inner)?.as_ref() {
           Some(muxer) => muxer.state_string(),

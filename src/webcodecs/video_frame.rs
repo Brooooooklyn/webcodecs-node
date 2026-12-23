@@ -406,7 +406,7 @@ pub struct VideoColorSpace {
 #[napi]
 impl VideoColorSpace {
   /// Create a new VideoColorSpace
-  #[napi(constructor)]
+  #[napi(catch_unwind, constructor)]
   pub fn new(init: Option<VideoColorSpaceInit>) -> Self {
     match init {
       Some(init) => VideoColorSpace {
@@ -455,25 +455,25 @@ impl VideoColorSpace {
   }
 
   /// Get color primaries
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn primaries(&self) -> Option<VideoColorPrimaries> {
     self.primaries
   }
 
   /// Get transfer characteristics
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn transfer(&self) -> Option<VideoTransferCharacteristics> {
     self.transfer
   }
 
   /// Get matrix coefficients
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn matrix(&self) -> Option<VideoMatrixCoefficients> {
     self.matrix
   }
 
   /// Get full range flag
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn full_range(&self) -> Option<bool> {
     self.full_range
   }
@@ -491,7 +491,7 @@ impl VideoColorSpace {
   /// Convert to JSON-compatible object (W3C spec uses toJSON)
   ///
   /// Per W3C spec, toJSON() returns explicit null for unset fields.
-  #[napi(js_name = "toJSON")]
+  #[napi(catch_unwind, js_name = "toJSON")]
   pub fn to_json(&self, env: Env) -> Result<Object<'_>> {
     use napi::sys;
     let raw_env = env.raw();
@@ -791,6 +791,7 @@ impl DOMRectReadOnly {
   ///
   /// Arguments convert like WebIDL `unrestricted double` (ToNumber), as in browsers.
   #[napi(
+    catch_unwind,
     constructor,
     ts_args_type = "x?: number | undefined | null, y?: number | undefined | null, width?: number | undefined | null, height?: number | undefined | null"
   )]
@@ -808,7 +809,11 @@ impl DOMRectReadOnly {
   }
 
   /// Create a DOMRectReadOnly from a DOMRectInit dictionary (Geometry Interfaces `fromRect`)
-  #[napi(js_name = "fromRect", ts_args_type = "other?: DOMRectInit")]
+  #[napi(
+    catch_unwind,
+    js_name = "fromRect",
+    ts_args_type = "other?: DOMRectInit"
+  )]
   pub fn from_rect(other: DOMRectInit) -> DOMRectReadOnly {
     let (x, y, width, height) = other.values();
     DOMRectReadOnly {
@@ -820,55 +825,55 @@ impl DOMRectReadOnly {
   }
 
   /// X coordinate
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn x(&self) -> f64 {
     self.x
   }
 
   /// Y coordinate
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn y(&self) -> f64 {
     self.y
   }
 
   /// Width
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn width(&self) -> f64 {
     self.width
   }
 
   /// Height
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn height(&self) -> f64 {
     self.height
   }
 
   /// Top edge: min(y, y + height), NaN if either is NaN
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn top(&self) -> f64 {
     rect_edges(self.y, self.height).0
   }
 
   /// Right edge: max(x, x + width), NaN if either is NaN
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn right(&self) -> f64 {
     rect_edges(self.x, self.width).1
   }
 
   /// Bottom edge: max(y, y + height), NaN if either is NaN
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn bottom(&self) -> f64 {
     rect_edges(self.y, self.height).1
   }
 
   /// Left edge: min(x, x + width), NaN if either is NaN
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn left(&self) -> f64 {
     rect_edges(self.x, self.width).0
   }
 
   /// Convert to JSON (W3C spec uses toJSON)
-  #[napi(js_name = "toJSON")]
+  #[napi(catch_unwind, js_name = "toJSON")]
   pub fn to_json(&self) -> DOMRectJSON {
     DOMRectJSON {
       x: self.x,
@@ -1860,6 +1865,7 @@ impl VideoFrame {
   /// 2. `new VideoFrame(source, init?)` - from another VideoFrame with optional VideoFrameInit
   /// 3. `new VideoFrame(canvas, init)` - from @napi-rs/canvas Canvas (requires timestamp in init)
   #[napi(
+    catch_unwind,
     constructor,
     ts_args_type = "source: VideoFrame | AllowSharedBufferSource | CanvasLike, init?: VideoFrameBufferInit | VideoFrameInit"
   )]
@@ -2403,7 +2409,7 @@ impl VideoFrame {
   }
 
   /// Get the pixel format
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn format(&self) -> Result<Option<VideoPixelFormat>> {
     let guard = self
       .inner
@@ -2417,7 +2423,7 @@ impl VideoFrame {
   }
 
   /// Get the coded width in pixels (returns 0 when closed per W3C spec)
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn coded_width(&self) -> Result<u32> {
     let guard = self
       .inner
@@ -2431,7 +2437,7 @@ impl VideoFrame {
   }
 
   /// Get the coded height in pixels (returns 0 when closed per W3C spec)
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn coded_height(&self) -> Result<u32> {
     let guard = self
       .inner
@@ -2445,7 +2451,7 @@ impl VideoFrame {
   }
 
   /// Get the display width in pixels (returns 0 when closed per W3C spec)
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn display_width(&self) -> Result<u32> {
     let guard = self
       .inner
@@ -2463,7 +2469,7 @@ impl VideoFrame {
   }
 
   /// Get the display height in pixels (returns 0 when closed per W3C spec)
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn display_height(&self) -> Result<u32> {
     let guard = self
       .inner
@@ -2483,7 +2489,7 @@ impl VideoFrame {
   /// Get the coded rect (the region containing valid pixel data)
   /// Returns DOMRectReadOnly per W3C WebCodecs spec
   /// Returns null after the resource is closed.
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn coded_rect(&self) -> Result<Option<DOMRectReadOnly>> {
     let guard = self
       .inner
@@ -2507,7 +2513,7 @@ impl VideoFrame {
   /// Get the visible rect (the region of coded data that should be displayed)
   /// Returns DOMRectReadOnly per W3C WebCodecs spec
   /// Returns null after the resource is closed.
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn visible_rect(&self) -> Result<Option<DOMRectReadOnly>> {
     let guard = self
       .inner
@@ -2528,7 +2534,7 @@ impl VideoFrame {
   /// Get the presentation timestamp in microseconds
   /// Per W3C spec: "The timestamp getter steps are to return [[timestamp]]"
   /// The timestamp is preserved even after close() - only resource reference is cleared
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn timestamp(&self) -> Result<i64> {
     Ok(self.timestamp_us)
   }
@@ -2536,13 +2542,13 @@ impl VideoFrame {
   /// Get the duration in microseconds
   /// Per W3C spec: "The duration getter steps are to return [[duration]]"
   /// The duration is preserved even after close() - only resource reference is cleared
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn duration(&self) -> Result<Option<i64>> {
     Ok(self.duration_us)
   }
 
   /// Get the color space parameters
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn color_space(&self) -> Result<VideoColorSpace> {
     let guard = self
       .inner
@@ -2555,7 +2561,7 @@ impl VideoFrame {
   }
 
   /// Get whether this VideoFrame has been closed (W3C WebCodecs spec)
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn closed(&self) -> Result<bool> {
     let guard = self
       .inner
@@ -2571,7 +2577,7 @@ impl VideoFrame {
   /// - NV12, NV21: 2 planes
   /// - I420, I422, I444: 3 planes
   /// - I420A, I422A, I444A: 4 planes
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn number_of_planes(&self, env: Env) -> Result<u32> {
     let guard = self
       .inner
@@ -2592,7 +2598,7 @@ impl VideoFrame {
 
   /// Get the rotation in degrees clockwise (0, 90, 180, 270) - W3C WebCodecs spec
   /// Returns 0 after close (Close VideoFrame resets [[rotation]]).
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn rotation(&self) -> Result<f64> {
     let guard = self
       .inner
@@ -2603,7 +2609,7 @@ impl VideoFrame {
 
   /// Get whether horizontal flip is applied - W3C WebCodecs spec
   /// Returns false after close (Close VideoFrame resets [[flip]]).
-  #[napi(getter)]
+  #[napi(catch_unwind, getter)]
   pub fn flip(&self) -> Result<bool> {
     let guard = self
       .inner
@@ -2614,7 +2620,7 @@ impl VideoFrame {
 
   /// Get the metadata associated with this VideoFrame - W3C WebCodecs spec
   /// Currently returns an empty metadata object as members are defined in the registry
-  #[napi]
+  #[napi(catch_unwind)]
   pub fn metadata(&self, env: Env) -> Result<VideoFrameMetadata> {
     self
       .with_inner(|_inner| Ok(VideoFrameMetadata {}))
@@ -2622,7 +2628,10 @@ impl VideoFrame {
   }
 
   /// Calculate the allocation size needed for copyTo
-  #[napi(ts_args_type = "options?: VideoFrameCopyToOptions | undefined | null")]
+  #[napi(
+    catch_unwind,
+    ts_args_type = "options?: VideoFrameCopyToOptions | undefined | null"
+  )]
   pub fn allocation_size(&self, env: Env, options: Unknown) -> Result<u32> {
     self
       .allocation_size_of(&env, options)
@@ -2715,6 +2724,7 @@ impl VideoFrame {
   // call. So the destination is looked up only after the getters have run, and it is never
   // written once JS can run again (no later write, no write from another thread).
   #[napi(
+    catch_unwind,
     ts_args_type = "destination: AllowSharedBufferSource, options?: VideoFrameCopyToOptions | undefined | null",
     ts_return_type = "Promise<PlaneLayout[]>"
   )]
@@ -3073,7 +3083,7 @@ impl VideoFrame {
   ///
   /// This creates a new VideoFrame that shares the underlying pixel data with the original.
   /// Both frames will reference the same Arc<RwLock<Frame>>, so no pixel data is copied.
-  #[napi(js_name = "clone")]
+  #[napi(catch_unwind, js_name = "clone")]
   pub fn clone_frame(&self, env: Env) -> Result<VideoFrame> {
     // Check closed state and throw native DOMException
     let guard = self
@@ -3111,7 +3121,7 @@ impl VideoFrame {
   /// Note: timestamp and duration remain accessible after close; rotation becomes 0,
   /// flip false, codedRect and visibleRect null, every colorSpace field becomes null,
   /// and callbacks registered with registerVideoFrameCloseObserver run synchronously.
-  #[napi(ts_args_type = "")]
+  #[napi(catch_unwind, ts_args_type = "")]
   pub fn close(&self, env: Env) -> Result<()> {
     let mut guard = self
       .inner
@@ -3307,6 +3317,7 @@ impl VideoFrame {
 
 /// Native canvas-provider interop, separate from the browser VideoFrame interface.
 #[napi(
+  catch_unwind,
   js_name = "createVideoFrameFromRGBA16Float",
   ts_args_type = "data: Uint16Array, init: Omit<VideoFrameBufferInit, 'format' | 'layout' | 'transfer'> & {rotation?: number; flip?: boolean; alpha?: 'keep' | 'discard'}"
 )]
@@ -3334,6 +3345,7 @@ pub fn create_video_frame_from_rgba16_float(
 /// `frame` is not a VideoFrame, InvalidStateError if it is closed, and NotSupportedError if it does
 /// not hold an RGBA16Float image.
 #[napi(
+  catch_unwind,
   js_name = "copyVideoFrameRGBA16Float",
   ts_args_type = "frame: VideoFrame"
 )]
@@ -3356,6 +3368,7 @@ impl Drop for VideoFrame {
 
 /// Native image consumers subscribe to explicit close without changing the browser interface.
 #[napi(
+  catch_unwind,
   js_name = "registerVideoFrameCloseObserver",
   ts_args_type = "frame: VideoFrame, callback: () => void"
 )]
