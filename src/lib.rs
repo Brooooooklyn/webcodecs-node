@@ -213,8 +213,9 @@ pub use webcodecs::{
 
 #[cfg(test)]
 mod tests {
-  use std::io::Write;
   use std::sync::{Arc, Mutex};
+
+  use napi::bindgen_prelude::{MaybeTypeTag, type_tag_from_ident};
 
   use super::*;
 
@@ -281,6 +282,25 @@ mod tests {
       open();
     });
     assert_eq!(quiet, "");
+  }
+
+  /// The tag that objects of the class must have. Only the napi8 feature of napi-rs checks tags, and
+  /// without it this does not compile.
+  fn tag<T: MaybeTypeTag>() -> (u64, u64) {
+    let tag = T::type_tag();
+    (tag.lower, tag.upper)
+  }
+
+  /// Two releases in one process lay out their objects differently, so each has its own tags.
+  /// build.ts gives the crate the version of the package.
+  #[test]
+  fn type_tags_contain_the_version_of_the_package() {
+    let package = include_str!("../package.json");
+    let (_, version) = package.split_once("\"version\": \"").unwrap();
+    let (version, _) = version.split_once('"').unwrap();
+    let class = "webcodecs_node::webcodecs::video_frame::VideoFrame";
+    let expected = type_tag_from_ident(&format!("webcodecs-node@{version}::{class}"));
+    assert_eq!(tag::<VideoFrame>(), (expected.lower, expected.upper));
   }
 
   /// The functions of a source file that JS calls and that do not catch panics
