@@ -6,10 +6,10 @@ This directory contains tests ported from the [W3C Web Platform Tests](https://g
 
 | Status      | Count |
 | ----------- | ----- |
-| **Passing** | 686   |
+| **Passing** | 724   |
 | **Skipped** | 0     |
 | **Failing** | 0     |
-| **Total**   | 686   |
+| **Total**   | 724   |
 
 ## Test Files Overview
 
@@ -17,13 +17,13 @@ This directory contains tests ported from the [W3C Web Platform Tests](https://g
 
 | File                                 | Tests                             | Notes                                                |
 | ------------------------------------ | --------------------------------- | ---------------------------------------------------- |
-| `upstream.spec.ts`                   | 152 passing, 4 failing, 6 skipped | WPT's own files, unmodified (see below)              |
+| `upstream.spec.ts`                   | 190 passing, 4 failing, 6 skipped | WPT's own files, unmodified (see below)              |
 | `video-frame-wpt.spec.ts`            | 128 passing                       | All pixel formats, format conversion, security (WPT) |
 | `../video-frame-orientation.spec.ts` | 30 passing                        | Rotation, flip properties and combinations           |
 
 `upstream.spec.ts` runs the files in `upstream/` with the part of testharness.js in `../helpers/testharness.ts`:
-`encoded-video-chunk`, `videoFrame-construction`, `videoFrame-copyTo`, `videoFrame-copyTo-rgb`, `videoFrame-odd-size` and
-`videoFrame-orientation`. To update them, copy the files again and change the commit in the spec.
+`encoded-video-chunk`, `encoded-audio-chunk`, `audio-data`, `transfering`, `videoFrame-construction`,
+`videoFrame-copyTo`, `videoFrame-copyTo-rgb`, `videoFrame-odd-size` and `videoFrame-orientation`. To update them, copy the files again and change the commit in the spec.
 
 - **Failing:** `I420AP12`, `I422AP12` and `I444AP12` are not supported. A frame made from data keeps the coded size it is
   given; WPT expects the size of `visibleRect`, because Chrome copies only that part (the spec allows both).
@@ -214,7 +214,7 @@ VideoFrame `rotation` and `flip` properties are fully implemented:
 
 ### Transfer Tests
 
-- `transfering.https.any.js` → `transfering.spec.ts` ✅ (VideoFrame and EncodedVideoChunk)
+- `transfering.https.any.js` → `upstream.spec.ts` ✅, with more cases of every `transfer` member in `transfering.spec.ts`
 
 ---
 

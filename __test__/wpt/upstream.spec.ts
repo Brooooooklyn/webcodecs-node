@@ -1,11 +1,17 @@
 /**
- * WPT's VideoFrame and EncodedVideoChunk tests, unmodified: upstream/ holds copies of the files at
+ * WPT's tests of the classes that hold data, unmodified: upstream/ holds copies of the files at
  * https://github.com/web-platform-tests/wpt/tree/146d8da75992b51c71af28aedcd679e6bb26761c/webcodecs
  */
 
 import { runUpstream } from '../helpers/testharness.js'
 
 runUpstream('encoded-video-chunk.any.js')
+
+runUpstream('encoded-audio-chunk.any.js')
+
+runUpstream('audio-data.any.js')
+
+runUpstream('transfering.https.any.js')
 
 runUpstream('videoFrame-construction.any.js', {
   skip: [
