@@ -45,17 +45,18 @@ test('image decoders that nobody closed are collected with their files and frame
 
 for (const name of ['VideoEncoder', 'VideoDecoder']) {
   test(`${name}: codecs that nobody closed are collected long before they fill the memory`, async (t) => {
-    const { peak } = await probe<{ peak: number }>('codecs', name, '30')
-    t.true(peak < 15, `${peak} of 30 codecs for pictures in 4K left`)
+    // V8 hears of about the fifth or eleventh. How many come while it collects depends on the machine.
+    const { peak } = await probe<{ peak: number }>('codecs', name, '200')
+    t.true(peak < 100, `${peak} of 200 codecs for pictures in 4K left`)
   })
 }
 
 const ends = { close: 'closed', reset: 'unconfigured', unsupported: 'closed', error: 'closed' }
 for (const [way, state] of Object.entries(ends)) {
   test(`codecs whose work has ended keep nothing for the garbage collector to find (${way})`, async (t) => {
-    const { major, states } = await probe<{ major: number; states: string[] }>('ended', way, '40')
+    const { major, states } = await probe<{ major: number; states: string[] }>('ended', way, '200')
     t.deepEqual(states, [state])
-    t.true(major < 5, `${major} full collections for 40 codecs`)
+    t.true(major < 5, `${major} full collections for 200 codecs`)
   })
 }
 
