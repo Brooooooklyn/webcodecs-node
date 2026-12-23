@@ -16,6 +16,7 @@ pub mod webcodecs;
 
 use napi_derive::module_init;
 use std::ffi::CStr;
+use std::io::Write;
 use std::os::raw::{c_char, c_int, c_void};
 
 /// FFmpeg log callback that redirects to tracing
@@ -114,18 +115,25 @@ fn init() {
     ffi::avutil::av_log_set_callback(Some(ffmpeg_log_callback));
   }
 
-  // Usage without the `regex` feature.
+  // `Targets` works without the `regex` feature.
   // <https://github.com/tokio-rs/tracing/issues/1436#issuecomment-918528013>
-  tracing_subscriber::registry()
-    .with(std::env::var("WEBCODECS_LOG").map_or_else(
-      |_| Targets::new(),
-      |env_var| {
-        use std::str::FromStr;
-        Targets::from_str(&env_var).unwrap()
-      },
-    ))
+  let targets = std::env::var_os("WEBCODECS_LOG").map_or_else(Targets::new, |value| {
+    let value = value.to_string_lossy();
+    // A panic here would end the process, and JS could not catch it.
+    value.parse().unwrap_or_else(|error| {
+      // Fails if stderr is closed
+      let _ = writeln!(
+        std::io::stderr(),
+        "WEBCODECS_LOG={value} is ignored ({error}). It takes a level or <target>=<level>, separated \
+         by commas. Targets: ffmpeg, webcodecs. Levels: off, error, warn, info, debug, trace."
+      );
+      Targets::new()
+    })
+  });
+  let _ = tracing_subscriber::registry()
+    .with(targets)
     .with(tracing_subscriber::fmt::layer())
-    .init();
+    .try_init();
 }
 
 // Re-export WebCodecs types at crate root
