@@ -242,9 +242,8 @@ runTest('Mp4Demuxer: rejects overlapping callback demux sessions', async (t) => 
   await waitFor(
     () => demuxer.state === 'demuxing' || outputCount > 0,
     'callback demux session to start',
-    60_000,
   )
-  await waitFor(() => demuxer.state !== 'demuxing', 'callback demux session to finish', 60_000)
+  await waitFor(() => demuxer.state !== 'demuxing', 'callback demux session to finish')
   t.is(demuxer.state, 'ready')
   t.is(outputCount, 100)
   await t.notThrowsAsync(() => demuxer.demuxAsync(1))

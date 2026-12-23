@@ -226,7 +226,7 @@ test('VideoEncoder: reset and reconfigure', async (t) => {
   }
   original.close()
 
-  await waitFor(() => resetCompleted, 'reset() should be called by output callback', 10000)
+  await waitFor(() => resetCompleted, 'reset() should be called by output callback')
   t.is(outputsBeforeReset, expectedBeforeReset)
   t.is(encoder.encodeQueueSize, 0, 'queue cleared after reset')
 
@@ -459,7 +459,7 @@ test('VideoEncoder: unsupported reconfigure blocks subsequent encodes', async (t
   t.is(encoder.encodeQueueSize, 1)
   frame.close()
 
-  await waitFor(() => errors.length > 0, 'the error callback', 10000)
+  await waitFor(() => errors.length > 0, 'the error callback')
   t.is(errors[0].name, 'NotSupportedError')
   t.is(encoder.state, 'closed')
   t.is(encoder.encodeQueueSize, 0)

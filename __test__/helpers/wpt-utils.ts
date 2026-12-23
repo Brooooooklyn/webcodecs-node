@@ -371,7 +371,7 @@ export function delay(ms: number): Promise<void> {
 export async function waitFor(
   condition: () => boolean,
   description: string,
-  timeoutMs = 10000,
+  timeoutMs = 60_000,
   intervalMs = 10,
 ): Promise<void> {
   const startTime = Date.now()

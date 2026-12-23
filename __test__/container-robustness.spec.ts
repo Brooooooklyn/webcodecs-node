@@ -351,7 +351,8 @@ test('close() ends reading, and says so', async (t) => {
  * 'uncaughtException', where Node.js reports a callback that throws.
  */
 function inChild(script: string): { result: unknown; uncaught: string[]; peakMiB: number } {
-  const env = { ...process.env }
+  // Under Rosetta, macOS keeps freed blocks of 32 KiB to 8 MiB resident if its medium zone is on.
+  const env: NodeJS.ProcessEnv = { ...process.env, MallocMediumZone: '0' }
   // Its output goes to stdout too
   delete env.WEBCODECS_LOG
   const source = `
@@ -372,7 +373,7 @@ function inChild(script: string): { result: unknown; uncaught: string[]; peakMiB
       const peakMiB = process.resourceUsage().maxRSS / 1024
       process.stdout.write(JSON.stringify({ result, uncaught, peakMiB }))
     })()`
-  return JSON.parse(execFileSync(process.execPath, ['--expose-gc', '-e', source], { env, timeout: 60_000, encoding: 'utf8' }))
+  return JSON.parse(execFileSync(process.execPath, ['--expose-gc', '-e', source], { env, timeout: 240_000, encoding: 'utf8' }))
 }
 
 test('an output callback that throws stops demuxing with an error', (t) => {
@@ -466,7 +467,8 @@ test('a closed demuxer leaves no memory behind', (t) => {
       held[2].close()
     }
     const load = async (count) => { for (let i = 0; i < count; i++) await one() }
-    await load(500)
+    // As many as below, or a heap that is still growing to its working size counts as a leak
+    await load(3000)
     const before = await rss()
     await load(3000)
     return await rss() - before

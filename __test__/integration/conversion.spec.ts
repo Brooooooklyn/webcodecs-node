@@ -34,13 +34,18 @@ const __dirname = dirname(__filename)
 const fixturesPath = join(__dirname, '..', 'fixtures')
 const filePath = join(fixturesPath, 'small_buck_bunny.mp4')
 
+// Mediabunny waits for outputs and dequeue events, which do not keep Node running.
+let keepAlive: NodeJS.Timeout
+test.before(() => {
+  keepAlive = setInterval(() => {}, 1000)
+})
+test.after.always(() => clearInterval(keepAlive))
+
 // ============================================================================
 // Video Conversion Tests
 // ============================================================================
 
 test('Conversion: encode and decode AVC', async (t) => {
-  t.timeout(30_000)
-
   const input = new Input({
     source: new FilePathSource(filePath),
     formats: ALL_FORMATS,
@@ -93,8 +98,6 @@ test('Conversion: encode and decode AVC', async (t) => {
 })
 
 test('Conversion: encode and decode HEVC', async (t) => {
-  t.timeout(30_000)
-
   const input = new Input({
     source: new FilePathSource(filePath),
     formats: ALL_FORMATS,
@@ -147,8 +150,6 @@ test('Conversion: encode and decode HEVC', async (t) => {
 })
 
 test('Conversion: encode and decode VP8', async (t) => {
-  t.timeout(30_000)
-
   const input = new Input({
     source: new FilePathSource(filePath),
     formats: ALL_FORMATS,
@@ -201,8 +202,6 @@ test('Conversion: encode and decode VP8', async (t) => {
 })
 
 test('Conversion: encode and decode VP9', async (t) => {
-  t.timeout(30_000)
-
   const input = new Input({
     source: new FilePathSource(filePath),
     formats: ALL_FORMATS,
@@ -255,8 +254,6 @@ test('Conversion: encode and decode VP9', async (t) => {
 })
 
 test('Conversion: encode and decode AV1', async (t) => {
-  t.timeout(60_000) // AV1 is slower
-
   const input = new Input({
     source: new FilePathSource(filePath),
     formats: ALL_FORMATS,
@@ -313,8 +310,6 @@ test('Conversion: encode and decode AV1', async (t) => {
 // ============================================================================
 
 test('Conversion: encode and decode AAC', async (t) => {
-  t.timeout(30_000)
-
   const input = new Input({
     source: new FilePathSource(filePath),
     formats: ALL_FORMATS,
@@ -366,8 +361,6 @@ test('Conversion: encode and decode AAC', async (t) => {
 })
 
 test('Conversion: encode and decode Opus', async (t) => {
-  t.timeout(60_000)
-
   const input = new Input({
     source: new FilePathSource(filePath),
     formats: ALL_FORMATS,
@@ -419,8 +412,6 @@ test('Conversion: encode and decode Opus', async (t) => {
 })
 
 test('Conversion: encode and decode FLAC', async (t) => {
-  t.timeout(60_000)
-
   const input = new Input({
     source: new FilePathSource(filePath),
     formats: ALL_FORMATS,
@@ -474,8 +465,6 @@ test('Conversion: encode and decode FLAC', async (t) => {
 // SKIPPED: the fixture has 5.1 channels. AudioEncoder.isConfigSupported() accepts them for MP3, but
 // the encoder fails, so mediabunny does not mix them down.
 test.skip('Conversion: encode and decode MP3', async (t) => {
-  t.timeout(60_000)
-
   const input = new Input({
     source: new FilePathSource(filePath),
     formats: ALL_FORMATS,
