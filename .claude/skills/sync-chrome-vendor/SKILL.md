@@ -46,12 +46,13 @@ table below follows one Chrome stable version: the `chrome:` line of
      size check in `read_header`), `CalculateMaxDecodedBytes` (desired size) and
      `SetEmbeddedColorProfile` (when an ICC profile makes Chrome transform at decode time)
    - `third_party/blink/renderer/modules/webcodecs/image_decoder_core.cc`: no YUV after an
-     RGB decode of partial data (`rgb_decode` and `jpeg_frame` in
-     `src/webcodecs/image_decoder.rs`) and the color tags set at the end of `decode()`
+     RGB decode of partial data (`rgb_decode` in `src/webcodecs/image_decoder/state.rs`,
+     `jpeg_frame` in `jpeg.rs` there) and the color tags set at the end of `decode()`
    - `third_party/blink/renderer/modules/webcodecs/image_decoder_external.cc`: when a failure
      rejects `tracks.ready`, the pending decodes and `completed` (`SetFailed`, `OnMetadata`),
-     followed by `jpeg_frame`, `apply_frame_failure`, `end_with_frame_failure`,
-     `close_if_metadata_failed` and `closed_error`
+     followed by `jpeg_frame` (`jpeg.rs` in `src/webcodecs/image_decoder`), `apply_frame_failure`,
+     `close_if_metadata_failed` and `closed_error` (`failure.rs`) and `end_with_frame_failure`
+     (`stream.rs`)
    - `media/base/limits.h` `kMaxDimension`: Chrome rejects a decoded frame wider or taller
      than this
    - PNG and APNG: Skia's `src/codec/SkPngRustCodec.cpp` and `src/codec/SkCodec.cpp` (at the
@@ -64,11 +65,11 @@ table below follows one Chrome stable version: the `chrome:` line of
      `src/dec/vp8l_dec.c` (at the libwebp revision in DEPS), ported in
      `src/webcodecs/webp.rs`, and `third_party/blink/renderer/platform/image-decoders/webp/webp_image_decoder.cc`
      (`UpdateDemuxer`: when the header is ready, truncated files, a parse error after the header;
-     frame blending), followed by `read_webp` in `src/webcodecs/image_decoder.rs` and `draw`
-     in `webp.rs`
+     frame blending), followed by `read_webp` in `src/webcodecs/image_decoder/webp.rs` and `draw`
+     in `src/webcodecs/webp.rs`
    - `third_party/blink/renderer/platform/image-decoders/skia/skia_image_decoder_base.cc`:
-     which frame failures fail the decoder (`SetFailedFrameIndex`), followed by `read_png` and
-     `layered_frames` in `src/webcodecs/image_decoder.rs`
+     which frame failures fail the decoder (`SetFailedFrameIndex`), followed by `read_png` in
+     `src/webcodecs/image_decoder/png.rs` and `layered_frames` in `layered.rs` there
    - the libjpeg-turbo `BUILD.gn` (in the vendored revision): the `defines` of `libjpeg`,
      `libjpeg12`, `libjpeg16`, `simd` and `libjpeg_simd_config`, and the `simd_asm` flags.
      `build.rs` copies them by hand: `NO_GETENV` and `NO_PUTENV` on the decoder files,
@@ -154,7 +155,7 @@ table below follows one Chrome stable version: the `chrome:` line of
 - ICC profiles that Chrome applies at decode time with skcms (a CMYK profile on CMYK/YCCK,
   an RGB or gray profile Skia cannot hold exactly). Matching them needs skcms.
 
-`src/webcodecs/image_decoder.rs` has these, outside the JPEG decoder:
+`src/webcodecs/image_decoder` has these, outside the JPEG decoder:
 
 - A stream that stays open after its last byte: a waiting decode() resolves (or fails) at the
   close, or at the next probe when the data has doubled (all formats but JPEG, PNG and WebP).
@@ -292,10 +293,10 @@ too.
 | -------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | libjpeg-turbo, decoder and SIMD files  | `src/third_party/libjpeg_turbo` = `chromium/deps/libjpeg_turbo` @ `640f254ad0fa`                                                                        | `vendor/libjpeg-turbo`, `tools/sync-libjpeg-turbo.mjs`                                                                                                                         |
 | Blink JPEG decode settings             | `third_party/blink/renderer/platform/image-decoders/jpeg/jpeg_image_decoder.cc` @ 155.0.8059.79                                                         | `src/ffi/jpeg_blink.c`, `src/codec/jpeg.rs`                                                                                                                                    |
-| JPEG M/8 scale rule                    | same file, `DesiredScaleNumerator` @ 155.0.8059.79                                                                                                      | `jpeg_scale_numerator` in `src/webcodecs/image_decoder.rs`                                                                                                                     |
-| WebCodecs YUV gate and color tags      | `third_party/blink/renderer/modules/webcodecs/image_decoder_core.cc` @ 155.0.8059.79                                                                    | `rgb_decode` and `jpeg_frame` in `src/webcodecs/image_decoder.rs`, the color tags in `src/ffi/jpeg_blink.c`                                                                    |
-| WebCodecs failure schedule             | `third_party/blink/renderer/modules/webcodecs/image_decoder_external.cc` @ 155.0.8059.79                                                                | `jpeg_frame`, `apply_frame_failure`, `close_if_metadata_failed` and `closed_error` in `src/webcodecs/image_decoder.rs`                                                         |
-| WebCodecs decode schedule              | `image_decoder_external.cc` and `image_decoder_core.cc` (same directory as above) @ 155.0.8059.79                                                       | `FrameCall`, `JpegChunkReader` and `jpeg_frame` in `src/webcodecs/image_decoder.rs`                                                                                            |
+| JPEG M/8 scale rule                    | same file, `DesiredScaleNumerator` @ 155.0.8059.79                                                                                                      | `jpeg_scale_numerator` in `src/webcodecs/image_decoder/jpeg.rs`                                                                                                                |
+| WebCodecs YUV gate and color tags      | `third_party/blink/renderer/modules/webcodecs/image_decoder_core.cc` @ 155.0.8059.79                                                                    | `rgb_decode` and `jpeg_frame` in `src/webcodecs/image_decoder` (`state.rs`, `jpeg.rs`), the color tags in `src/ffi/jpeg_blink.c`                                               |
+| WebCodecs failure schedule             | `third_party/blink/renderer/modules/webcodecs/image_decoder_external.cc` @ 155.0.8059.79                                                                | `jpeg_frame`, `apply_frame_failure`, `close_if_metadata_failed` and `closed_error` in `src/webcodecs/image_decoder` (`jpeg.rs`, `failure.rs`)                                  |
+| WebCodecs decode schedule              | `image_decoder_external.cc` and `image_decoder_core.cc` (same directory as above) @ 155.0.8059.79                                                       | `FrameCall`, `JpegChunkReader` and `jpeg_frame` in `src/webcodecs/image_decoder` (`decode.rs`, `jpeg_stream.rs`, `jpeg.rs`)                                                    |
 | libwebp fancy upsampler and YUV to RGB | `src/third_party/libwebp/src` @ `b43b2caa710c`: `src/dsp/upsampling.c`, `src/dec/io_dec.c`, `src/dsp/yuv.h`                                             | `scalar`, `upsample`, `bgra` in `crates/pixel-simd/src/webp/mod.rs`; `fancy` in `crates/pixel-simd/src/webp/rows.rs`                                                           |
 | libwebp SSE2 upsampler and YUV to RGB  | same @ `b43b2caa710c`: `src/dsp/upsampling_sse2.c`, `src/dsp/yuv_sse2.c`                                                                                | `crates/pixel-simd/src/webp/x86.rs`, `row_pair` in `webp/rows.rs`; `webp/wasm.rs` is the same code in simd128 and the AVX2 code is SSE2 widened (neither has an upstream file) |
 | libwebp NEON upsampler and YUV to RGB  | same @ `b43b2caa710c`: `src/dsp/upsampling_neon.c`                                                                                                      | `crates/pixel-simd/src/webp/neon.rs` (16 lanes instead of 8)                                                                                                                   |
@@ -305,5 +306,5 @@ too.
 | png crate chunk and CRC rules          | `third_party/rust/chromium_crates_io/vendor/png-v0_18` (0.18.1) @ 155.0.8059.79: `src/decoder/stream.rs`, `src/decoder/read_decoder.rs`                 | `parse_with` in `src/webcodecs/apng.rs`                                                                                                                                        |
 | Skia APNG frames                       | `src/third_party/skia` @ `29ed1e87a0a5`: `src/codec/SkPngRustCodec.cpp` (frame count, repetition count, `blendRow`), `src/codec/SkCodec.cpp`            | `make_layout`, `alpha_and_required_frame`, `blend_over` in `src/webcodecs/apng.rs`                                                                                             |
 | libwebp demuxer and header parse       | `src/third_party/libwebp/src` @ `b43b2caa710c`: `src/demux/demux.c`, `src/dec/webp_dec.c`, `src/dec/vp8_dec.c`, `src/dec/vp8l_dec.c`                    | `demux`, `features`, `raw_still` in `src/webcodecs/webp.rs`                                                                                                                    |
-| Blink WebP decoder                     | `third_party/blink/renderer/platform/image-decoders/webp/webp_image_decoder.cc` @ 155.0.8059.79, `image_decoder.cc` (`FindRequiredPreviousFrame`)       | `read_webp` in `src/webcodecs/image_decoder.rs`; `anim_frames`, `draw`, `blend_non_premultiplied` in `src/webcodecs/webp.rs`                                                   |
-| Blink frame failures (PNG, WebP)       | `third_party/blink/renderer/platform/image-decoders/skia/skia_image_decoder_base.cc` @ 155.0.8059.79                                                    | `read_png`, `layered_frames` in `src/webcodecs/image_decoder.rs`                                                                                                               |
+| Blink WebP decoder                     | `third_party/blink/renderer/platform/image-decoders/webp/webp_image_decoder.cc` @ 155.0.8059.79, `image_decoder.cc` (`FindRequiredPreviousFrame`)       | `read_webp` in `src/webcodecs/image_decoder/webp.rs`; `anim_frames`, `draw`, `blend_non_premultiplied` in `src/webcodecs/webp.rs`                                              |
+| Blink frame failures (PNG, WebP)       | `third_party/blink/renderer/platform/image-decoders/skia/skia_image_decoder_base.cc` @ 155.0.8059.79                                                    | `read_png`, `layered_frames` in `src/webcodecs/image_decoder` (`png.rs`, `layered.rs`)                                                                                         |
