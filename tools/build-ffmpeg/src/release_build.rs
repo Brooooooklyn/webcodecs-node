@@ -12,7 +12,7 @@ use std::process::{Command, Stdio};
 
 /// Largest share of the instructions that may use the stack. Code without
 /// optimization keeps every variable there. That makes 38 to 52 % in the
-/// libraries of all targets, and 2 to 21 % with optimization.
+/// libraries of all targets, and 2 to 24 % with optimization.
 const MAX_STACK_SHARE: f64 = 0.30;
 
 /// What a failed assert() calls in glibc, musl, macOS and the CRT of Windows
