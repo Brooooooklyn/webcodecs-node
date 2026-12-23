@@ -330,87 +330,9 @@ pub enum AVPixelFormat {
 }
 
 impl AVPixelFormat {
-  /// Convert from WebCodecs VideoPixelFormat string
-  pub fn from_webcodecs_format(format: &str) -> Option<Self> {
-    match format {
-      // 8-bit formats
-      "I420" => Some(Self::Yuv420p),
-      "I420A" => Some(Self::Yuva420p),
-      "I422" => Some(Self::Yuv422p),
-      "I422A" => Some(Self::Yuva422p),
-      "I444" => Some(Self::Yuv444p),
-      "I444A" => Some(Self::Yuva444p),
-      "NV12" => Some(Self::Nv12),
-      "NV21" => Some(Self::Nv21),
-      "RGBA" | "RGBX" => Some(Self::Rgba),
-      "BGRA" | "BGRX" => Some(Self::Bgra),
-      // 10-bit formats
-      "I420P10" => Some(Self::Yuv420p10le),
-      "I422P10" => Some(Self::Yuv422p10le),
-      "I444P10" => Some(Self::Yuv444p10le),
-      "I420AP10" => Some(Self::Yuva420p10le),
-      "I422AP10" => Some(Self::Yuva422p10le),
-      "I444AP10" => Some(Self::Yuva444p10le),
-      // 12-bit formats
-      "I420P12" => Some(Self::Yuv420p12le),
-      "I422P12" => Some(Self::Yuv422p12le),
-      "I444P12" => Some(Self::Yuv444p12le),
-      _ => None,
-    }
-  }
-
-  /// Convert to WebCodecs VideoPixelFormat string
-  pub fn to_webcodecs_format(&self) -> Option<&'static str> {
-    match self {
-      // 8-bit formats
-      Self::Yuv420p => Some("I420"),
-      Self::Yuva420p => Some("I420A"),
-      Self::Yuv422p => Some("I422"),
-      Self::Yuva422p => Some("I422A"),
-      Self::Yuv444p => Some("I444"),
-      Self::Yuva444p => Some("I444A"),
-      Self::Nv12 => Some("NV12"),
-      Self::Nv21 => Some("NV21"),
-      Self::Rgba => Some("RGBA"),
-      Self::Bgra => Some("BGRA"),
-      // 10-bit formats
-      Self::Yuv420p10le => Some("I420P10"),
-      Self::Yuv422p10le => Some("I422P10"),
-      Self::Yuv444p10le => Some("I444P10"),
-      Self::Yuva420p10le => Some("I420AP10"),
-      Self::Yuva422p10le => Some("I422AP10"),
-      Self::Yuva444p10le => Some("I444AP10"),
-      // 12-bit formats
-      Self::Yuv420p12le => Some("I420P12"),
-      Self::Yuv422p12le => Some("I422P12"),
-      Self::Yuv444p12le => Some("I444P12"),
-      _ => None,
-    }
-  }
-
   /// Get the raw FFmpeg pixel format value
   pub fn as_raw(&self) -> c_int {
     *self as c_int
-  }
-
-  /// Number of planes for this pixel format
-  pub fn num_planes(&self) -> usize {
-    match self {
-      // 3-plane formats (Y, U, V)
-      Self::Yuv420p | Self::Yuv422p | Self::Yuv444p => 3,
-      Self::Yuv420p10le | Self::Yuv422p10le | Self::Yuv444p10le => 3,
-      Self::Yuv420p12le | Self::Yuv422p12le | Self::Yuv444p12le => 3,
-      Self::Yuvj420p | Self::Yuvj422p | Self::Yuvj444p => 3,
-      Self::Gbrp | Self::Gbrp10le | Self::Gbrp12le => 3,
-      // 4-plane formats (Y, U, V, A)
-      Self::Yuva420p | Self::Yuva422p | Self::Yuva444p => 4,
-      Self::Yuva420p10le | Self::Yuva422p10le | Self::Yuva444p10le => 4,
-      // 2-plane formats (Y, UV interleaved)
-      Self::Nv12 | Self::Nv21 => 2,
-      // 1-plane packed formats
-      Self::Rgb24 | Self::Bgr24 | Self::Rgba | Self::Bgra | Self::Argb | Self::Abgr => 1,
-      _ => 0,
-    }
   }
 
   /// Whether this is a hardware pixel format
@@ -988,6 +910,12 @@ mod tests {
       (F::Gbrp, "gbrp"),
       (F::Gbrp10le, "gbrp10le"),
       (F::Gbrp12le, "gbrp12le"),
+      (F::Rgb0, "rgb0"),
+      (F::Bgr0, "bgr0"),
+      (F::Gray16be, "gray16be"),
+      (F::Ya16be, "ya16be"),
+      (F::Rgb48be, "rgb48be"),
+      (F::Rgba64be, "rgba64be"),
       (F::Videotoolbox, "videotoolbox_vld"),
       (F::Cuda, "cuda"),
       (F::Vaapi, "vaapi"),

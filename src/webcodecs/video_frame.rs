@@ -4011,6 +4011,57 @@ mod tests {
   }
 
   #[test]
+  fn the_planes_of_every_format_are_those_of_ffmpeg() {
+    use VideoPixelFormat as F;
+    for format in [
+      F::I420,
+      F::I420A,
+      F::I422,
+      F::I422A,
+      F::I444,
+      F::I444A,
+      F::NV12,
+      F::NV21,
+      F::RGBA,
+      F::RGBX,
+      F::BGRA,
+      F::BGRX,
+      F::I420P10,
+      F::I420AP10,
+      F::I422P10,
+      F::I422AP10,
+      F::I444P10,
+      F::I444AP10,
+      F::I420P12,
+      F::I422P12,
+      F::I444P12,
+    ] {
+      let av = format.to_av_format();
+      let without_x = match format {
+        F::RGBX => F::RGBA,
+        F::BGRX => F::BGRA,
+        format => format,
+      };
+      assert_eq!(F::from_av_format(av), Some(without_x));
+      for (width, height) in [(1, 1), (17, 9), (64, 48)] {
+        let frame = Frame::new_video(width, height, av).unwrap();
+        let planes = VideoFrame::get_number_of_planes(format);
+        assert!(frame.plane_data(planes as usize).is_none(), "{format:?}");
+        for plane in 0..planes {
+          let row = VideoFrame::get_min_plane_stride(format, width, plane) as usize;
+          let rows = VideoFrame::get_plane_height(format, height, plane) as usize;
+          let stride = frame.linesize(plane as usize) as usize;
+          assert_eq!(
+            frame.plane_data(plane as usize).unwrap().len(),
+            (rows - 1) * stride + row,
+            "{format:?}, plane {plane} of {width}x{height}"
+          );
+        }
+      }
+    }
+  }
+
+  #[test]
   fn copy_reads_and_writes_only_inside_the_planes() {
     let mut frame = Frame::new_video(16, 16, AVPixelFormat::Yuv420p).unwrap();
     for plane in 0..3 {
