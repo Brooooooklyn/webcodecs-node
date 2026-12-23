@@ -154,7 +154,7 @@ for (const entry of CODECS) {
       const segment = outputs.slice(from)
       const rate = segment[0].sampleRate
       const total = segment.reduce((sum, data) => sum + data.numberOfFrames, 0)
-      if (config.codec !== 'opus' || i === 0) t.is(segment[0].timestamp, chunks[start].timestamp)
+      t.is(segment[0].timestamp, chunks[start].timestamp)
       t.true(total / rate >= 5000 / sampleRate, `segment ${i} has ${total} frames`)
     }
     decoder.close()
