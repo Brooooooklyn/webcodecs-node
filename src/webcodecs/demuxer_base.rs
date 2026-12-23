@@ -6,16 +6,18 @@
 
 use crate::codec::demuxer::{DemuxerContext, InputContainer, MediaType, StreamInfo};
 use crate::codec::io_buffer::{BufferInput, Cancellable, FileInput, InputStream};
-use crate::codec::{CodecError, Packet};
+use crate::codec::{CodecError, EncodedData, Packet};
 use crate::ffi::avutil::av_rescale_q;
 use crate::ffi::{AV_NOPTS_VALUE, AVRational};
 use crate::webcodecs::bitstream::change::LaterDescription;
 use crate::webcodecs::buffer_source;
 use crate::webcodecs::container_codec::{codec_string, description};
 use crate::webcodecs::encoded_audio_chunk::{
-  EncodedAudioChunk, EncodedAudioChunkInit, EncodedAudioChunkType,
+  EncodedAudioChunk, EncodedAudioChunkInner, EncodedAudioChunkType,
 };
-use crate::webcodecs::encoded_video_chunk::{EncodedVideoChunk, EncodedVideoChunkType};
+use crate::webcodecs::encoded_video_chunk::{
+  EncodedVideoChunk, EncodedVideoChunkInner, EncodedVideoChunkType,
+};
 use crate::webcodecs::error::{throw_as_native_error, type_error};
 use crate::webcodecs::video_frame::VideoColorSpaceInit;
 use crate::webcodecs::webidl::{Dictionary, FromDictionary, dictionary_arguments, nullable};
@@ -1121,17 +1123,24 @@ fn video_chunk(packet: Packet, time_base: (i32, i32)) -> EncodedVideoChunk {
   };
   let dts = packet.dts();
   let dts_us = (dts != AV_NOPTS_VALUE).then(|| to_microseconds(dts, time_base));
-  let timestamp = packet_timestamp(&packet, time_base);
-  let duration = packet_duration(&packet, time_base);
-  EncodedVideoChunk::from_demux_packet(packet, chunk_type, timestamp, dts_us, duration)
+  EncodedVideoChunk::from(EncodedVideoChunkInner {
+    chunk_type,
+    timestamp_us: packet_timestamp(&packet, time_base),
+    duration_us: packet_duration(&packet, time_base),
+    dts_us,
+    data: EncodedData::Packet(packet),
+  })
 }
 
 fn audio_chunk(packet: Packet, stream: &StreamInfo) -> EncodedAudioChunk {
-  EncodedAudioChunk::from_init(EncodedAudioChunkInit {
+  let timestamp = packet_timestamp(&packet, stream.time_base);
+  EncodedAudioChunk::from(EncodedAudioChunkInner {
     chunk_type: EncodedAudioChunkType::Key,
-    timestamp: packet_timestamp(&packet, stream.time_base).saturating_add(priming_rounding(stream)),
-    duration: packet_duration(&packet, stream.time_base),
-    data: Either::B(packet),
+    timestamp_us: timestamp.saturating_add(priming_rounding(stream)),
+    duration_us: packet_duration(&packet, stream.time_base),
+    // Containers take the delay off.
+    delay_us: Some(0),
+    data: EncodedData::Packet(packet),
   })
 }
 

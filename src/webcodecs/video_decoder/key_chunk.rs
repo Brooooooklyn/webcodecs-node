@@ -72,7 +72,7 @@ mod tests {
 
   fn check(codec: &str, description: Option<Vec<u8>>) -> KeyChunkCheck {
     let config = VideoDecoderConfig {
-      codec: Some(codec.into()),
+      codec: codec.into(),
       description,
       ..Default::default()
     };

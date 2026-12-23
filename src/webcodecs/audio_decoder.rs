@@ -11,7 +11,7 @@ use crate::webcodecs::audio_config::{ConfigError, check_decoder, resolve_decoder
 use crate::webcodecs::codec_core::{Codec, CodecWork, unsupported};
 use crate::webcodecs::codec_object::CodecInit;
 use crate::webcodecs::codec_queue::Output;
-use crate::webcodecs::encoded_audio_chunk::EncodedAudioChunkInner;
+use crate::webcodecs::encoded_audio_chunk::{EncodedAudioChunkInner, EncodedAudioChunkType};
 use crate::webcodecs::error::{throw_data_error, throw_type_error, type_error};
 use crate::webcodecs::event_target::{AddEventListenerOptions, EventListenerOptions};
 use crate::webcodecs::webidl::{FromDictionary, Instance, check_new, promise};
@@ -22,7 +22,7 @@ use napi::bindgen_prelude::*;
 use napi::threadsafe_function::UnknownReturnValue;
 use napi_derive::napi;
 use std::cell::Cell;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
 /// What an AudioDecoder does on its worker thread
 #[derive(Default)]
@@ -30,13 +30,10 @@ struct DecoderWork {
   session: Option<AudioDecoderSession>,
 }
 
-/// The chunk to decode, and its timestamp
-type DecodeRequest = (Arc<RwLock<Option<EncodedAudioChunkInner>>>, i64);
-
 impl CodecWork for DecoderWork {
   const NAME: &'static str = "AudioDecoder";
   type Config = AudioDecoderSettings;
-  type Input = DecodeRequest;
+  type Input = Arc<EncodedAudioChunkInner>;
 
   fn configure(
     &mut self,
@@ -54,25 +51,18 @@ impl CodecWork for DecoderWork {
 
   fn process(
     &mut self,
-    (chunk, timestamp): DecodeRequest,
+    chunk: Arc<EncodedAudioChunkInner>,
     outputs: &mut dyn Sink<Output>,
   ) -> std::result::Result<(), String> {
-    let chunk = chunk
-      .read()
-      .map_err(|_| "Failed to read chunk: lock poisoned")?;
-    let chunk = chunk
-      .as_ref()
-      .ok_or("Failed to read chunk: chunk is closed")?;
-    let data = match &chunk.data {
-      Either::A(data) => data.as_slice(),
-      Either::B(packet) => packet.as_slice(),
-    };
+    let data = chunk.data.as_slice();
     // W3C spec: Empty data should trigger EncodingError
     if data.is_empty() {
       return Err("EncodingError: Cannot decode empty audio chunk data".into());
     }
     let session = self.session.as_mut().ok_or("No decoder")?;
-    let result = session.decode(data, timestamp, &mut |data| outputs.push(output(data)));
+    let result = session.decode(data, chunk.timestamp_us, &mut |data| {
+      outputs.push(output(data))
+    });
     result.map_err(|error| format!("Decode failed: {error}"))
   }
 
@@ -209,15 +199,14 @@ impl AudioDecoder {
     #[napi(ts_arg_type = "EncodedAudioChunk")] chunk: Instance<EncodedAudioChunk>,
   ) -> Result<()> {
     self.codec.check_configured(&env, "decode")?;
-    let timestamp = chunk.get_timestamp()?;
     // W3C spec: throw DataError if first chunk is not a keyframe
     if self.key_chunk_required.get() {
-      if !chunk.is_key() {
+      if chunk.inner.chunk_type != EncodedAudioChunkType::Key {
         return throw_data_error(&env, "First chunk must be a keyframe");
       }
       self.key_chunk_required.set(false);
     }
-    self.codec.process(&env, (chunk.inner.clone(), timestamp))
+    self.codec.process(&env, chunk.inner.clone())
   }
 
   /// Flush the decoder

@@ -25,6 +25,34 @@ pub struct Packet {
   ptr: NonNull<AVPacket>,
 }
 
+/// The data of an encoded chunk
+pub enum EncodedData {
+  /// From an encoder or a demuxer, with side data that a decoder or a muxer may want
+  Packet(Packet),
+  Bytes(Vec<u8>),
+}
+
+impl EncodedData {
+  pub fn as_slice(&self) -> &[u8] {
+    match self {
+      Self::Packet(packet) => packet.as_slice(),
+      Self::Bytes(bytes) => bytes,
+    }
+  }
+
+  /// A packet of its own, which shares the data with the packet here
+  pub fn to_packet(&self) -> Result<Packet, CodecError> {
+    match self {
+      Self::Packet(packet) => packet.shallow_clone(),
+      Self::Bytes(bytes) => {
+        let mut packet = Packet::new()?;
+        packet.copy_data_from(bytes)?;
+        Ok(packet)
+      }
+    }
+  }
+}
+
 impl Packet {
   /// Allocate a new empty packet
   pub fn new() -> Result<Self, CodecError> {
@@ -323,17 +351,6 @@ impl Drop for Packet {
 // whose references FFmpeg counts atomically.
 unsafe impl Send for Packet {}
 unsafe impl Sync for Packet {}
-
-impl std::fmt::Debug for Packet {
-  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    f.debug_struct("Packet")
-      .field("size", &self.size())
-      .field("pts", &self.pts())
-      .field("dts", &self.dts())
-      .field("is_key", &self.is_key())
-      .finish()
-  }
-}
 
 #[cfg(test)]
 mod tests {

@@ -65,7 +65,7 @@ struct EncoderWork {
 
 fn output(encoded: EncodedAudio, decoder_config: Option<AudioDecoderConfigOutput>) -> Output {
   let bytes = encoded.data.as_slice().len();
-  let chunk = EncodedAudioChunk::from_encoded(encoded);
+  let chunk = EncodedAudioChunk::from(encoded);
   let metadata = EncodedAudioChunkMetadata { decoder_config };
   Output::new(bytes, FnArgs::from((chunk, metadata)))
 }
@@ -228,7 +228,7 @@ impl AudioEncoder {
     };
     self.codec.check_open(&env, "configure")?;
     let configuration = settings.map(|settings| Configuration {
-      codec: config.codec.unwrap_or_default(),
+      codec: config.codec,
       settings,
     });
     self.codec.configure(&env, configuration)

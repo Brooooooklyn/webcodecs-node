@@ -235,6 +235,15 @@ pub(crate) fn promise<'env, T: ToNapiValue>(
   Ok(PromiseRaw::new(env.raw(), promise.raw()))
 }
 
+/// Sets a member of a dictionary for JS, which is left out when it has no value.
+pub(crate) fn set_member<T: ToNapiValue>(
+  dictionary: &mut Object,
+  name: &str,
+  value: Option<T>,
+) -> Result<()> {
+  value.map_or(Ok(()), |value| dictionary.set(name, value))
+}
+
 /// `T?`: null is a value of its own.
 pub(crate) fn nullable<'env, T>(
   convert: impl FnOnce(Unknown<'env>) -> Result<T>,

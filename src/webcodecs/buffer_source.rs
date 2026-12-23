@@ -601,6 +601,20 @@ pub(crate) fn copy_to_destination(
   }
 }
 
+/// `copyTo()` of an encoded chunk
+pub(crate) fn copy_chunk_to(env: sys::napi_env, destination: &Unknown, data: &[u8]) -> Result<()> {
+  let destination = copy_to_destination(env, destination)?;
+  if destination.len() < data.len() {
+    let message = format!(
+      "destination is too small: need {} bytes, got {}",
+      data.len(),
+      destination.len()
+    );
+    return Err(throw_type_error(env, &message));
+  }
+  destination.write_from_slice(data)
+}
+
 /// Like [`inspect`], but accepts only a `Uint8Array` (this includes Node.js
 /// `Buffer`) and fails with "Expected a Uint8Array" for anything else.
 ///

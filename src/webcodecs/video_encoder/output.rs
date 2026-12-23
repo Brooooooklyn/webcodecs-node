@@ -1,17 +1,17 @@
 //! Turns the packets of the encoder session into chunks and their metadata.
 
-use napi::bindgen_prelude::{Either, Uint8Array};
+use napi::bindgen_prelude::Uint8Array;
 
-use crate::codec::Frame;
 use crate::codec::encoder::{ColorTags, EncodedPacket, VideoCodec};
+use crate::codec::{EncodedData, Frame};
 use crate::ffi::{AVCodecID, AVColorRange};
 use crate::webcodecs::bitstream;
 use crate::webcodecs::bitstream::h264::is_avcc;
 use crate::webcodecs::bitstream::nal::{annexb_nals, to_length_prefixed};
 use crate::webcodecs::video_frame::color_range;
 use crate::webcodecs::{
-  EncodedVideoChunk, EncodedVideoChunkType, VideoColorPrimaries, VideoColorSpaceInit,
-  VideoMatrixCoefficients, VideoTransferCharacteristics,
+  EncodedVideoChunk, EncodedVideoChunkInner, EncodedVideoChunkType, VideoColorPrimaries,
+  VideoColorSpaceInit, VideoMatrixCoefficients, VideoTransferCharacteristics,
 };
 
 use super::types::{EncodedVideoChunkMetadata, SvcOutputMetadata, VideoDecoderConfigOutput};
@@ -87,18 +87,23 @@ impl OutputStream {
       duration,
       ..
     } = encoded;
-    let decode_timestamp = packet.dts();
+    let dts_us = Some(packet.dts());
     let prefixed = (self.format.length_prefixed && is_annexb)
       .then(|| to_length_prefixed(&annexb_nals(packet.as_slice()), 4))
       .flatten();
-    let data = prefixed.map_or_else(|| Either::B(packet), Either::A);
+    let data = prefixed.map_or_else(|| EncodedData::Packet(packet), EncodedData::Bytes);
     let chunk_type = if is_key {
       EncodedVideoChunkType::Key
     } else {
       EncodedVideoChunkType::Delta
     };
-    let chunk =
-      EncodedVideoChunk::from_encoder(data, chunk_type, timestamp, duration, decode_timestamp);
+    let chunk = EncodedVideoChunk::from(EncodedVideoChunkInner {
+      data,
+      chunk_type,
+      timestamp_us: timestamp,
+      duration_us: duration,
+      dts_us,
+    });
     (chunk, metadata)
   }
 

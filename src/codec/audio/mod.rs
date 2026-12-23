@@ -16,7 +16,7 @@ mod refusal;
 pub use decoder::{AudioDecoderSession, AudioDecoderSettings, DecodedAudio};
 pub use encoder::{
   AacFormat, AudioEncoderCodec, AudioEncoderSession, AudioEncoderSettings, EncodedAudio,
-  EncodedData, OpusApplication, OpusEncoderSettings, OpusSignal, PcmFormat,
+  OpusApplication, OpusEncoderSettings, OpusSignal, PcmFormat,
 };
 pub use opus::OpusHead;
 pub use refusal::{explain_decoder, explain_encoder};

@@ -15,7 +15,6 @@ mod worker;
 
 use crate::webcodecs::codec_core::Codec;
 use crate::webcodecs::codec_object::CodecInit;
-use crate::webcodecs::encoded_video_chunk::InternalSlice;
 use crate::webcodecs::error::{throw_data_error, throw_type_error, type_error};
 use crate::webcodecs::event_target::{AddEventListenerOptions, EventListenerOptions};
 use crate::webcodecs::webidl::{FromDictionary, Instance, check_new, promise};
@@ -172,8 +171,7 @@ impl VideoDecoder {
 
   /// Why the first chunk after configure() or flush() cannot be the first.
   fn key_chunk_error(&self, chunk: &EncodedVideoChunk) -> Option<String> {
-    let guard = chunk.inner.read().ok()?;
-    let chunk = guard.as_ref()?;
+    let chunk = &chunk.inner;
     if chunk.chunk_type != EncodedVideoChunkType::Key {
       return Some(REQUIRED.into());
     }

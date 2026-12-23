@@ -25,7 +25,7 @@ pub use context::CodecContext;
 pub use frame::Frame;
 pub use hwdevice::HwDeviceContext;
 pub use hwframes::{HwFrameContext, download_hw_frame};
-pub use packet::Packet;
+pub use packet::{EncodedData, Packet};
 pub use scaler::Scaler;
 
 use crate::ffi::{AVCodecID, AVPixelFormat};
