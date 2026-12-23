@@ -2161,7 +2161,7 @@ includedir=${{prefix}}/include
 Name: libjxl
 Description: JPEG XL image format reference implementation
 Version: {}
-Requires: libjxl_threads libhwy libbrotlidec libbrotlienc lcms2
+Requires: libjxl_cms libjxl_threads libhwy libbrotlidec libbrotlienc lcms2
 Libs: -L${{libdir}} -ljxl
 Libs.private: {} -lm
 Cflags: -I${{includedir}}
@@ -2189,11 +2189,9 @@ Cflags: -I${{includedir}}
     );
     fs::write(pkgconfig_dir.join("libjxl_threads.pc"), jxl_threads_pc)?;
 
-    // libjxl_cms.pc (optional, may not be built)
-    let jxl_cms_lib = self.prefix.join("lib").join("libjxl_cms.a");
-    if jxl_cms_lib.exists() {
-      let jxl_cms_pc = format!(
-        r#"prefix={}
+    // libjxl_cms.pc
+    let jxl_cms_pc = format!(
+      r#"prefix={}
 exec_prefix=${{prefix}}
 libdir=${{exec_prefix}}/lib
 includedir=${{prefix}}/include
@@ -2205,11 +2203,9 @@ Requires: lcms2
 Libs: -L${{libdir}} -ljxl_cms
 Cflags: -I${{includedir}}
 "#,
-        prefix_str, jxl_version
-      );
-      fs::write(pkgconfig_dir.join("libjxl_cms.pc"), jxl_cms_pc)?;
-      self.log("Generated libjxl_cms.pc");
-    }
+      prefix_str, jxl_version
+    );
+    fs::write(pkgconfig_dir.join("libjxl_cms.pc"), jxl_cms_pc)?;
 
     self.log("Generated libjxl .pc files");
     self.info("libjxl built successfully");
