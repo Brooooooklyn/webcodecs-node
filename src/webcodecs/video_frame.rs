@@ -535,6 +535,26 @@ impl VideoColorSpace {
     }
   }
 
+  /// https://w3c.github.io/webcodecs/#srgb-color-space
+  fn srgb() -> Self {
+    Self::from_components(
+      Some(VideoColorPrimaries::Bt709),
+      Some(VideoTransferCharacteristics::Iec6196621),
+      Some(VideoMatrixCoefficients::Rgb),
+      Some(true),
+    )
+  }
+
+  /// https://w3c.github.io/webcodecs/#rec709-color-space
+  fn rec709() -> Self {
+    Self::from_components(
+      Some(VideoColorPrimaries::Bt709),
+      Some(VideoTransferCharacteristics::Bt709),
+      Some(VideoMatrixCoefficients::Bt709),
+      Some(false),
+    )
+  }
+
   /// Get color primaries
   #[napi(getter)]
   pub fn primaries(&self) -> Option<VideoColorPrimaries> {
@@ -2274,12 +2294,7 @@ impl VideoFrame {
     };
     let color_space = match init.color_space {
       Some(color) => VideoColorSpace::new(Some(color)),
-      None => VideoColorSpace::from_components(
-        Some(VideoColorPrimaries::Bt709),
-        Some(VideoTransferCharacteristics::Iec6196621),
-        Some(VideoMatrixCoefficients::Rgb),
-        Some(true),
-      ),
+      None => VideoColorSpace::srgb(),
     };
     Ok(Self::from_inner(VideoFrameInner {
       resource,
@@ -2462,18 +2477,13 @@ impl VideoFrame {
       frame.set_duration(duration);
     }
 
+    // https://w3c.github.io/webcodecs/#videoframe-pick-color-space
     let color_space = if init.color_space.is_some() {
       VideoColorSpace::new(init.color_space)
     } else if format.is_rgb() {
-      // Default to sRGB color space for RGB formats per W3C spec
-      VideoColorSpace::from_components(
-        Some(VideoColorPrimaries::Bt709),
-        Some(VideoTransferCharacteristics::Iec6196621), // sRGB
-        Some(VideoMatrixCoefficients::Rgb),
-        Some(true), // fullRange
-      )
+      VideoColorSpace::srgb()
     } else {
-      VideoColorSpace::new(None)
+      VideoColorSpace::rec709()
     };
 
     if let Some(transfer) = init.transfer {
@@ -2518,19 +2528,10 @@ impl VideoFrame {
       .map_err(|_| Error::new(Status::InvalidArg, "Canvas has no height property"))?
       .ok_or_else(|| Error::new(Status::InvalidArg, "Canvas has no height property"))?;
 
-    // Validate dimensions (must be > 0)
-    if width == 0 {
-      let _ = env.throw_type_error("Canvas width must be greater than 0", None);
+    if width == 0 || height == 0 {
       return Err(Error::new(
-        Status::InvalidArg,
-        "Canvas width must be greater than 0",
-      ));
-    }
-    if height == 0 {
-      let _ = env.throw_type_error("Canvas height must be greater than 0", None);
-      return Err(Error::new(
-        Status::InvalidArg,
-        "Canvas height must be greater than 0",
+        Status::GenericFailure,
+        "InvalidStateError: The canvas has no pixels",
       ));
     }
 
