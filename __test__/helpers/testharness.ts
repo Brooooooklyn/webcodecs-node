@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url'
 import { inspect, isDeepStrictEqual } from 'node:util'
 import { compileFunction } from 'node:vm'
 
-import * as webcodecs from '../../index.js'
+import webcodecs from '../../index.js'
 
 const upstream = join(dirname(fileURLToPath(import.meta.url)), '../wpt/upstream')
 
