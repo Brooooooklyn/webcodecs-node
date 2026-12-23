@@ -36,6 +36,7 @@ mod image_decoder;
 pub(crate) mod image_hints;
 mod mkv_demuxer;
 mod mkv_muxer;
+mod module_load;
 mod mp4_demuxer;
 mod mp4_muxer;
 pub mod muxer_base;
