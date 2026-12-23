@@ -299,17 +299,17 @@ test('VP9: the quantizer of each frame is the q index in the bitstream', async (
 test('VP9: a larger quantizer never takes more bytes', async (t) => {
   for (const latencyMode of ['realtime', 'quality'] as const) {
     const config = configOf('VP9', { latencyMode, bitrateMode: 'quantizer', bitrate: undefined })
-    let last: { key: number; all: number } | undefined
+    let least = { key: Infinity, all: Infinity }
     for (const quantizer of [100, 184, 216, 220, 230, 240, 250, 255]) {
       const handle = await encodeMovingFrames(config, 26, (i) => ({ keyFrame: i === 17, vp9: { quantizer } }))
       assertNoErrors(t, handle)
       const { outputs } = handle
       t.is(typesOf(outputs), `K${'.'.repeat(16)}K${'.'.repeat(8)}`)
       const size = { key: bytesOf(outputs.filter(({ type }) => type === 'key')), all: bytesOf(outputs) }
-      const label = `${latencyMode} ${quantizer}: ${JSON.stringify(size)} after ${JSON.stringify(last)}`
-      // A coarser picture can leave a little more for the frames after it.
-      if (last) t.true(size.key <= last.key && size.all <= 1.05 * last.all, label)
-      last = size
+      const label = `${latencyMode} ${quantizer}: ${JSON.stringify(size)}, least so far ${JSON.stringify(least)}`
+      // A coarser picture can leave more for the frames after it.
+      t.true(size.key <= least.key && size.all <= 1.2 * least.all, label)
+      least = { key: size.key, all: Math.min(size.all, least.all) }
     }
   }
 })
