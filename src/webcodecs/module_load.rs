@@ -18,6 +18,7 @@ pub fn on_module_load(exports: Object, env: Env) -> Result<()> {
   super::buffer_source::capture_typed_array_set(&env)?;
   capture_buffer_flag_getters(&env)?;
   super::webidl::capture_iterator_symbol(&env)?;
+  super::image_decoder::install_track_iterator(&env, &exports)?;
   try_install_dom_rect_read_only_shape(&env, &exports);
   Ok(())
 }

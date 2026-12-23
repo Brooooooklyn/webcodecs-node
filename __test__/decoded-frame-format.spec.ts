@@ -1454,11 +1454,15 @@ test('ImageDecoder: a streamed AVIF track that ends before its last samples fail
   // A decode() made before the data ended, of a frame whose samples never come (cut 100 bytes
   // into sample 1)
   const early = new ImageDecoder({ data: avifStream(data.slice(0, 2041)), type: 'image/avif' })
-  await t.throwsAsync(early.decode({ frameIndex: 1 }), {
+  const failing = t.throwsAsync(early.decode({ frameIndex: 1 }), {
     name: 'EncodingError',
     message: 'Failed to decode frame at index 1',
   })
-  t.is(early.tracks.selectedTrack?.frameCount, 3)
+  await early.tracks.ready
+  const track = early.tracks.selectedTrack
+  await failing
+  t.is(track?.frameCount, 3)
+  t.is(early.tracks.length, 0)
   t.true(early.closed)
 })
 
@@ -1764,7 +1768,7 @@ test('ImageDecoder: a complete AVIF that ends before a box its brands need fails
     t.true(decoder.complete)
     t.true(decoder.closed)
     // Chrome ends the data on a stream error as at its end. (Chrome then resolves `completed`;
-    // here it rejects with the stream's error, for every format.)
+    // here it rejects with a NotReadableError, for every format.)
     const failing = new ImageDecoder({ data: avifErrorStream(data), type: 'image/avif' })
     const failed = failing.completed
     await t.throwsAsync(failing.tracks.ready, metadataError, `${label}, stream error`)

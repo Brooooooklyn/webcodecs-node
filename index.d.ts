@@ -189,6 +189,12 @@ export interface MkvDemuxer {
   [Symbol.asyncIterator](): AsyncGenerator<DemuxerChunk, void, void>
 }
 
+/** The tracks of an image are in its list by their index, and can be iterated. */
+export interface ImageTrackList {
+  readonly [index: number]: ImageTrack
+  [Symbol.iterator](): IterableIterator<ImageTrack>
+}
+
 export type TypedArray =
   | Int8Array
   | Uint8Array
@@ -557,17 +563,14 @@ export declare class ImageDecoder {
   constructor(init: ImageDecoderInit)
   /** Whether the data is fully buffered */
   get complete(): boolean
-  /**
-   * Promise that resolves when data is fully loaded (per WebCodecs spec)
-   * Returns a new promise chained from the stored promise (allows multiple accesses)
-   */
+  /** Promise that resolves when data is fully loaded (per WebCodecs spec) */
   get completed(): Promise<undefined>
   /** Get the MIME type */
   get type(): string
-  /** Get the track list */
+  /** The tracks of the image: always the same object */
   get tracks(): ImageTrackList
   /** Decode the image (or a specific frame) */
-  decode(this: this, options?: ImageDecodeOptions | undefined | null): Promise<ImageDecodeResult>
+  decode(options?: ImageDecodeOptions | undefined | null): Promise<ImageDecodeResult>
   /**
    * Reset the decoder
    * Drops the decoded frames: the next decode() decodes from the stored data
@@ -584,34 +587,34 @@ export declare class ImageDecoder {
   static isTypeSupported(mimeType: string): Promise<boolean>
 }
 
-/** Image track information (W3C spec - class with writable selected property) */
+/** A track of an image: a still picture, or an animation */
 export declare class ImageTrack {
   /** Whether this track is animated */
   get animated(): boolean
-  /** Number of frames in this track */
+  /** Number of frames in this track. Grows while the data of an animation arrives. */
   get frameCount(): number
   /** Number of times the animation repeats (Infinity for infinite) */
   get repetitionCount(): number
-  /** Whether this track is currently selected (W3C spec - writable) */
+  /** Whether decode() decodes this track */
   get selected(): boolean
-  /**
-   * Set whether this track is selected (W3C spec - writable)
-   * Setting to true deselects all other tracks
-   */
-  set selected(value: boolean)
+  /** Select this track, or none. Pending decode() calls then reject with an AbortError. */
+  set selected(selected: boolean)
 }
 
-/** Image track list (W3C spec) */
+/** The tracks of an image. Empty until `ready` resolves, and once the decoder is closed. */
 export declare class ImageTrackList {
-  /** Get the number of tracks */
+  /** Number of tracks */
   get length(): number
-  /** Get the currently selected track (if any) */
+  /** The track that decode() decodes, if any */
   get selectedTrack(): ImageTrack | null
-  /** Get the selected track index (W3C spec: returns -1 if no track selected) */
+  /** The index of the selected track, or -1 */
   get selectedIndex(): number
-  /** Promise that resolves when track metadata is available (W3C spec) */
+  /** Resolves when the tracks are known */
   get ready(): Promise<void>
-  /** Get track at specified index (W3C spec) */
+  /**
+   * The same as `tracks[index]`, but null for an index without a track. An extension: neither the
+   * specification nor Chrome has it.
+   */
   item(index: number): ImageTrack | null
 }
 

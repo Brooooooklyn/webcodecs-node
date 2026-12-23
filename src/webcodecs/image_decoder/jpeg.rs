@@ -5,6 +5,7 @@ use super::frame_cache::DecodedFrame;
 use super::hooks::after_jpeg_decode;
 use super::read::FrameCall;
 use super::state::ImageDecoderInner;
+use super::tracks::ImageTrackData;
 use crate::codec::jpeg::{JpegDecode, decode_jpeg, jpeg_info};
 use crate::ffi::AVPixelFormat;
 use crate::webcodecs::VideoPixelFormat;
@@ -29,7 +30,7 @@ impl Drop for JpegFill<'_> {
     if guard.jpeg_fill == Some(self.epoch) {
       guard.jpeg_fill = None;
     }
-    guard.decode_notify.notify_waiters();
+    guard.wake();
   }
 }
 
@@ -99,6 +100,8 @@ pub(super) fn jpeg_frame(
     Ok(None) => return Err(reject_metadata(inner, true)),
     Err(_) => return Err(reject_metadata(inner, false)),
   };
+  let track = ImageTrackData::new(1, None);
+  inner.lock().tracks.lock().update(vec![track], 0);
   let scale = desired.map_or(8, |desired| {
     jpeg_scale_numerator(info.width, info.height, desired)
   });

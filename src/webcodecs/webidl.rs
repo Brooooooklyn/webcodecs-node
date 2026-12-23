@@ -496,7 +496,7 @@ pub(super) fn capture_iterator_symbol(env: &Env) -> Result<()> {
 }
 
 /// The `Symbol.iterator` captured for `env`.
-fn iterator_symbol<'env>(env: napi::sys::napi_env) -> Result<Unknown<'env>> {
+pub(super) fn iterator_symbol<'env>(env: napi::sys::napi_env) -> Result<Unknown<'env>> {
   let key = env as usize;
   let reference = match ITERATOR_SYMBOLS.with(|symbols| symbols.borrow().get(&key).copied()) {
     Some(reference) => reference,

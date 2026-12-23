@@ -105,6 +105,44 @@ test('close() after the end of a stream leaves completed resolved', async (t) =>
   }
 })
 
+test('completed rejects with a NotReadableError when the stream fails', async (t) => {
+  const failure = new RangeError('stream broke')
+  for (const { type, data } of files) {
+    for (const [label, size, rest] of [
+      ['a header', 12, 'InvalidStateError: Failed to retrieve track metadata.'],
+      ['all bytes', data.length, 'resolved'],
+    ] as const) {
+      let fail!: () => void
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(data.subarray(0, size))
+          fail = () => controller.error(failure)
+        },
+      })
+      const decoder = new ImageDecoder({ data: stream, type })
+      const ready = outcome(decoder.tracks.ready)
+      // The error drops what the stream has not given yet
+      await turn()
+      fail()
+      const error = (await t.throwsAsync(decoder.completed))!
+      t.true(error instanceof DOMException, `${type}, ${label}`)
+      t.is(`${error.name}: ${error.message}`, 'NotReadableError: stream broke', `${type}, ${label}`)
+      t.is(error.cause, failure, `${type}, ${label}`)
+      t.is(await ready, rest, `${type}, ${label}`)
+      decoder.close()
+    }
+  }
+})
+
+test('a chunk that is not a Uint8Array fails the decoder and cancels its stream', async (t) => {
+  for (const { type } of files) {
+    const { cancelled, ready, completed } = open(type, { chunks: ['text' as unknown as Uint8Array] })
+    t.is(await completed, 'DataError: The stream gave a chunk that is not a Uint8Array', type)
+    t.is(await ready, 'InvalidStateError: Failed to retrieve track metadata.', type)
+    t.is(cancelled.length, 1, type)
+  }
+})
+
 test('a decoder that fails cancels its stream', async (t) => {
   for (const { type } of files.slice(0, 3)) {
     const { decoder, cancelled, ready, completed, decoded } = open(type, { chunks: [new Uint8Array(2000).fill(7)] })

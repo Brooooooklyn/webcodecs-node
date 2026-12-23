@@ -4,7 +4,7 @@ use super::decode::decode_frame;
 use super::hooks::{AFTER_JPEG_DECODE, BEFORE_FRAME};
 use super::read::{FrameCall, read_data};
 use super::state::{ImageDecoderInner, close_decoder};
-use super::tracks::{ImageTrackData, ImageTrackList};
+use super::tracks::{ImageTrackData, Tracks};
 use crate::ffi::AVCodecID;
 use parking_lot::Mutex;
 use std::cell::Cell;
@@ -27,15 +27,16 @@ pub(super) fn decoder(
   codec_id: AVCodecID,
   mime_type: &str,
 ) -> Arc<Mutex<ImageDecoderInner>> {
-  let tracks = ImageTrackList::with_track(ImageTrackData::new(1, None));
-  tracks.ready.store(true, Ordering::Release);
+  let mut tracks = Tracks::default();
+  tracks.update(vec![ImageTrackData::new(1, None)], 0);
   Arc::new(Mutex::new(ImageDecoderInner {
     data: Arc::new(data.to_vec()),
     mime_type: mime_type.to_string(),
     codec_id: Some(codec_id),
     complete: Arc::new(AtomicBool::new(true)),
     all_data: true,
-    tracks,
+    tracks: Arc::new(Mutex::new(tracks)),
+    ready: true,
     ..Default::default()
   }))
 }
@@ -107,8 +108,8 @@ pub(super) fn unread_decoder(
   let inner = decoder(data, codec_id, "");
   {
     let mut guard = inner.lock();
-    guard.tracks.ready.store(false, Ordering::Release);
-    guard.tracks.inner.lock().tracks[0] = ImageTrackData::initial(Some(codec_id));
+    guard.ready = false;
+    guard.tracks = Arc::default();
     if open {
       guard.all_data = false;
       guard.complete.store(false, Ordering::Release);
@@ -122,9 +123,7 @@ pub(super) type TrackOf = (bool, u32, f64);
 
 /// The track of a decoder
 pub(super) fn track_of(inner: &Arc<Mutex<ImageDecoderInner>>) -> TrackOf {
-  let guard = inner.lock();
-  let tracks = guard.tracks.inner.lock();
-  let track = &tracks.tracks[0];
+  let track = inner.lock().tracks.lock().first();
   (track.animated, track.frame_count, track.repetition_count)
 }
 

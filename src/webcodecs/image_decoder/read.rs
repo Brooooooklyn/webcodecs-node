@@ -40,12 +40,15 @@ pub(super) enum FrameCall {
   Arrival(u64),
 }
 
+/// Why there is nothing to decode when an image has no complete header
+pub(super) const INCOMPLETE: &str = "Incomplete image data";
+
 /// What a read found
 pub(super) type Read = (ImageTrackData, Box<dyn ImageFrames>);
 
 /// Why a read found no image
 pub(super) enum Unread {
-  /// Its header has not all arrived. When that was all the data, what decode() rejects with.
+  /// Its header has not all arrived
   Incomplete,
   /// Chrome fails the metadata (`at_end`: see `reject_metadata`)
   Rejected { at_end: bool },
@@ -57,8 +60,6 @@ pub(super) enum Unread {
   /// The data of the read before is gone, until a read finds it again: the track stays, and every
   /// decode() waits
   Lost,
-  /// Chrome has no such image, or none that this reads. decode() rejects with it.
-  Error(Error),
 }
 
 /// Whether the stream's collector reads this format after every chunk: like Chrome, which reads
@@ -107,9 +108,8 @@ pub(super) fn read_data(
     Some(AVCodecID::Webp) => read_webp(&data, &mut webp, data_complete),
     Some(AVCodecID::Jpegxl) => read_jxl(&data, data_complete),
     Some(AVCodecID::Av1) => read_avif(&data, prefer_animation, data_complete, stream_ended),
-    // An unknown MIME type is accepted by the constructor and rejects decode(), as in the
-    // specification
-    _ => Err(Unread::Error(unsupported(inner))),
+    // Nothing decodes it (`ImageDecoderInner::unsupported`)
+    _ => return Ok(()),
   };
   let mut guard = inner.lock();
   if guard.closed {
@@ -135,30 +135,13 @@ pub(super) fn read_data(
       drop(guard);
       return Err(reject_metadata(inner, at_end));
     }
-    Err(Unread::Incomplete) => {
-      let error = Error::from_reason("Incomplete image data");
-      guard.unread = Some(error.reason.clone());
-      return Err(error);
-    }
-    Err(Unread::Error(error)) => {
-      guard.unread = Some(error.reason.clone());
-      return Err(error);
-    }
+    Err(Unread::Incomplete) => return Err(Error::from_reason(INCOMPLETE)),
   };
-  if let Some(stored) = guard.tracks.inner.lock().tracks.get_mut(0) {
-    *stored = track.clone();
-  }
   guard.image = Some(Arc::new(Image {
     data_len: data.len(),
     frame_count: track.frame_count as usize,
     frames,
   }));
+  guard.tracks.lock().update(vec![track], 0);
   Ok(())
-}
-
-fn unsupported(inner: &Arc<Mutex<ImageDecoderInner>>) -> Error {
-  Error::from_reason(format!(
-    "Unsupported image type: {}",
-    inner.lock().mime_type
-  ))
 }

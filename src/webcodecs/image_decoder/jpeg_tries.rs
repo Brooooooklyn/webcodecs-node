@@ -1,9 +1,9 @@
 //! When a decode() of a JPEG on an open stream tries the data so far
 
 use super::failure::frame_failed;
-use super::jpeg_stream::JpegItem;
 use super::promises::clear_pending_exception;
-use super::state::ImageDecoderInner;
+use super::state::{ImageDecoderInner, update_loop};
+use super::stream_reader::StreamItem;
 use napi::bindgen_prelude::*;
 use parking_lot::Mutex;
 use std::sync::Arc;
@@ -21,7 +21,7 @@ pub(super) fn post_jpeg_decode(guard: &mut ImageDecoderInner) {
   {
     return;
   }
-  if guard.send_jpeg_item(JpegItem::Decode(guard.cache_epoch)) {
+  if guard.send_item(StreamItem::Decode(guard.cache_epoch)) {
     guard.decode_posted_bytes = guard.stream_bytes;
   }
 }
@@ -82,32 +82,38 @@ pub(super) fn queue_jpeg_post(env: &Env, inner: &Arc<Mutex<ImageDecoderInner>>, 
 
 /// One step of `queue_jpeg_post`. A reset() or a close() since the decode() drops the try, as
 /// Chrome's reset() aborts a decode it has not run yet.
-pub(super) fn jpeg_post_step(env: &Env, inner: &Arc<Mutex<ImageDecoderInner>>, post: JpegPost) {
-  let mut guard = inner.lock();
+fn jpeg_post_step(env: &Env, inner: &Arc<Mutex<ImageDecoderInner>>, post: JpegPost) {
+  let next = next_jpeg_post(&mut inner.lock(), post);
+  match next {
+    Some(next) => queue_jpeg_post(env, inner, next),
+    None => update_loop(env, inner),
+  }
+}
+
+/// The step after this one, if any
+fn next_jpeg_post(guard: &mut ImageDecoderInner, post: JpegPost) -> Option<JpegPost> {
   if guard.closed || guard.cache_epoch != post.epoch {
-    return;
+    return None;
   }
   if post.first {
     if guard.stream_closed {
       guard.jpeg_unposted = guard.jpeg_unposted.saturating_sub(1);
-      return;
+      return None;
     }
     if guard.stream_reads == post.decode_reads || guard.stream_ended {
-      finish_jpeg_post(&mut guard, post);
-      return;
+      finish_jpeg_post(guard, post);
+      return None;
     }
     guard.jpeg_drains.push(post.decode_reads);
   } else if guard.stream_reads == post.reads || guard.stream_ended {
-    finish_jpeg_post(&mut guard, post);
-    return;
+    finish_jpeg_post(guard, post);
+    return None;
   }
-  let next = JpegPost {
+  Some(JpegPost {
     reads: guard.stream_reads,
     first: false,
     ..post
-  };
-  drop(guard);
-  queue_jpeg_post(env, inner, next);
+  })
 }
 
 /// The last step of `queue_jpeg_post`: post the try, unless `post_before_end` did

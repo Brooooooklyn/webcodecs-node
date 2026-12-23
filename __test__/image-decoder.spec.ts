@@ -100,12 +100,8 @@ test('ImageDecoder detects animated GIF format', async (t) => {
   t.is(decoder.type, 'image/gif')
   t.true(decoder.complete)
 
-  // animated is set synchronously in constructor
-  const tracksBefore = decoder.tracks
-  t.true(tracksBefore.selectedTrack!.animated)
-  // Note: frameCount may be 0 or populated depending on whether
-  // background pre-parsing has completed. Use tracks.ready to
-  // reliably get the frame count (see test below).
+  await decoder.tracks.ready
+  t.true(decoder.tracks.selectedTrack!.animated)
 
   decoder.close()
 })
@@ -1530,15 +1526,11 @@ test('ImageDecoder: a close() in the decode() task or a microtask wins over a fa
   }
 })
 
-test('ImageDecoder: a close() in the decode() task or a microtask leaves the GIF track as built, every time', async (t) => {
-  // The worker thread can fill the track (frameCount, repetitionCount) before the JS task reaches
-  // close(). As for a failed metadata, a close() before the decoder signals tracks.ready inside
-  // wins: the track stays as the decoder built it. With buffer data, that signal comes in a later
-  // task, so a close() in the task that made the decoder or in a microtask wins every time, as
-  // here. A close() in a later task can come after the signal, and then keeps what the worker
-  // found. Before, the track kept what the worker found whenever the worker finished first: almost
-  // always after sync work (as after 5 ms here), now and then in the same task or a microtask, also
-  // on main. Chrome 155 has no track then.
+test('ImageDecoder: a close() in the decode() task or a microtask leaves no GIF track, every time', async (t) => {
+  // The worker thread can find the track before the JS task reaches close(). Like in Chrome, a
+  // close() before the JS thread hears of it wins: the list stays empty, and ready rejects. For a
+  // buffer that comes in a later task, so a close() in the task that made the decoder, or in a
+  // microtask, wins every time.
   const files: [string, Uint8Array][] = [
     ['two frames', TWO_FRAMES],
     ['one frame', ONE_FRAME],
@@ -1564,22 +1556,9 @@ test('ImageDecoder: a close() in the decode() task or a microtask leaves the GIF
       () => 'resolves',
       (e: Error) => `${e.name}: ${e.message}`,
     )
-  const track = (decoder: ImageDecoder) => {
-    const { frameCount, repetitionCount, animated } = decoder.tracks.selectedTrack!
-    return `frameCount ${frameCount}, repetitionCount ${repetitionCount}, animated ${animated}`
-  }
-  // the track of a new GIF decoder
-  const built = 'frameCount 0, repetitionCount Infinity, animated true'
   const seen: Record<string, Record<string, number>> = {}
   const expected: Record<string, Record<string, number>> = {}
   for (const [name, data] of files) {
-    // without a close(), the track has the metadata, and a close() after tracks.ready keeps it
-    const open = new ImageDecoder({ data, type: 'image/gif' })
-    await open.tracks.ready
-    const metadata = track(open)
-    t.not(metadata, built, name)
-    open.close()
-    t.is(track(open), metadata, `${name}, close() after tracks.ready`)
     for (const [when, schedule] of closeIn) {
       const counts: Record<string, number> = {}
       for (let i = 0; i < 50; i++) {
@@ -1587,12 +1566,12 @@ test('ImageDecoder: a close() in the decode() task or a microtask leaves the GIF
         const decoded = outcome(decoder.decode().then(({ image }) => image.close()))
         schedule(() => decoder.close())
         const ready = await outcome(decoder.tracks.ready)
-        const key = `decode() ${await decoded} | ready ${ready} | ${track(decoder)}`
+        const key = `decode() ${await decoded} | ready ${ready} | ${decoder.tracks.length} tracks`
         counts[key] = (counts[key] ?? 0) + 1
       }
       seen[`${name}, close() in ${when}`] = counts
       expected[`${name}, close() in ${when}`] = {
-        [`decode() AbortError: Aborted by failure. | ready AbortError: Aborted by failure. | ${built}`]: 50,
+        'decode() AbortError: Aborted by failure. | ready AbortError: Aborted by failure. | 0 tracks': 50,
       }
     }
   }
