@@ -19,6 +19,7 @@ use crate::webcodecs::bitstream::h264::is_avcc;
 use crate::webcodecs::bitstream::hevc::is_hvcc;
 use crate::webcodecs::video_frame::{
   VideoColorPrimaries, VideoColorSpaceInit, VideoMatrixCoefficients, VideoTransferCharacteristics,
+  color_range,
 };
 
 /// Length of the FLAC STREAMINFO block, which is FFmpeg's FLAC extradata.
@@ -253,18 +254,11 @@ impl StreamColor {
   /// The WebCodecs colour space, or `None` when the stream says nothing that
   /// WebCodecs has a name for.
   pub fn to_webcodecs(self) -> Option<VideoColorSpaceInit> {
-    let primaries = PRIMARIES
-      .iter()
-      .find(|(_, code)| *code as i32 == self.primaries)
-      .map(|(name, _)| *name);
-    let transfer = TRANSFERS
-      .iter()
-      .find(|(_, code)| *code as i32 == self.transfer)
-      .map(|(name, _)| *name);
-    let matrix = MATRICES
-      .iter()
-      .find(|(_, code)| *code as i32 == self.matrix)
-      .map(|(name, _)| *name);
+    let primaries = VideoColorPrimaries::from_av(AVColorPrimaries::from_code(self.primaries));
+    let transfer = VideoTransferCharacteristics::from_av(AVColorTransferCharacteristic::from_code(
+      self.transfer,
+    ));
+    let matrix = VideoMatrixCoefficients::from_av(AVColorSpace::from_code(self.matrix));
     let full_range = match self.range {
       range if range == AVColorRange::Jpeg as i32 => Some(true),
       range if range == AVColorRange::Mpeg as i32 => Some(false),
@@ -284,57 +278,21 @@ impl StreamColor {
     Self {
       primaries: color
         .primaries
-        .and_then(|value| PRIMARIES.iter().find(|(name, _)| *name == value))
-        .map_or(AVColorPrimaries::Unspecified, |(_, code)| *code) as i32,
+        .map_or(AVColorPrimaries::Unspecified, |value| value.to_av()) as i32,
       transfer: color
         .transfer
-        .and_then(|value| TRANSFERS.iter().find(|(name, _)| *name == value))
-        .map_or(AVColorTransferCharacteristic::Unspecified, |(_, code)| {
-          *code
+        .map_or(AVColorTransferCharacteristic::Unspecified, |value| {
+          value.to_av()
         }) as i32,
       matrix: color
         .matrix
-        .and_then(|value| MATRICES.iter().find(|(name, _)| *name == value))
-        .map_or(AVColorSpace::Unspecified, |(_, code)| *code) as i32,
-      range: match color.full_range {
-        Some(true) => AVColorRange::Jpeg,
-        Some(false) => AVColorRange::Mpeg,
-        None => AVColorRange::Unspecified,
-      } as i32,
+        .map_or(AVColorSpace::Unspecified, |value| value.to_av()) as i32,
+      range: color
+        .full_range
+        .map_or(AVColorRange::Unspecified, color_range) as i32,
     }
   }
 }
-
-const PRIMARIES: [(VideoColorPrimaries, AVColorPrimaries); 5] = [
-  (VideoColorPrimaries::Bt709, AVColorPrimaries::Bt709),
-  (VideoColorPrimaries::Bt470bg, AVColorPrimaries::Bt470bg),
-  (VideoColorPrimaries::Smpte170m, AVColorPrimaries::Smpte170m),
-  (VideoColorPrimaries::Bt2020, AVColorPrimaries::Bt2020),
-  (VideoColorPrimaries::Smpte432, AVColorPrimaries::Smpte432),
-];
-
-const TRANSFERS: [(VideoTransferCharacteristics, AVColorTransferCharacteristic); 7] = {
-  use AVColorTransferCharacteristic as Code;
-  use VideoTransferCharacteristics as Name;
-  [
-    (Name::Bt709, Code::Bt709),
-    (Name::Smpte170m, Code::Smpte170m),
-    // The two names of sRGB: the first is the one that a code maps to
-    (Name::Iec6196621, Code::Iec61966_2_1),
-    (Name::Srgb, Code::Iec61966_2_1),
-    (Name::Linear, Code::Linear),
-    (Name::Pq, Code::Smpte2084),
-    (Name::Hlg, Code::AribStdB67),
-  ]
-};
-
-const MATRICES: [(VideoMatrixCoefficients, AVColorSpace); 5] = [
-  (VideoMatrixCoefficients::Rgb, AVColorSpace::Rgb),
-  (VideoMatrixCoefficients::Bt709, AVColorSpace::Bt709),
-  (VideoMatrixCoefficients::Bt470bg, AVColorSpace::Bt470bg),
-  (VideoMatrixCoefficients::Smpte170m, AVColorSpace::Smpte170m),
-  (VideoMatrixCoefficients::Bt2020Ncl, AVColorSpace::Bt2020Ncl),
-];
 
 #[cfg(test)]
 mod tests {
