@@ -25,8 +25,6 @@ pub(super) enum WorkerCommand {
   Decode(SharedChunk),
   /// Flush the decoder and send result back via response channel
   Flush(Sender<Result<()>>),
-  /// Wakes a cancelled worker, which then drops its decoder
-  Release,
 }
 
 pub(super) struct Worker {
@@ -79,7 +77,6 @@ impl Worker {
             flush.send();
           }
         }
-        WorkerCommand::Release => {}
       }
     }
   }

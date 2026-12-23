@@ -37,7 +37,7 @@ use napi::threadsafe_function::UnknownReturnValue;
 use napi_derive::napi;
 use session::DecoderSession;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex, MutexGuard, RwLock, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::thread::JoinHandle;
 use worker::{Worker, WorkerCommand};
 
@@ -158,8 +158,6 @@ struct VideoDecoderInner {
   /// Queue of decoded frames waiting to be delivered via output callback
   /// Worker pushes frames here during flush; flush() drains them synchronously via FunctionRef
   pending_frames: Vec<VideoFrame>,
-  /// The current worker's channel, to make it drop its decoder when an error closes the codec.
-  worker: Weak<Sender<WorkerCommand>>,
 
   // ========================================================================
   // Cancellation (close()/reset() preempt queued work)
@@ -203,9 +201,6 @@ impl VideoDecoderInner {
   /// JS thread: close() ran.
   fn close_codec(&mut self, env: &Env, event_state: &Arc<RwLock<CodecEventState>>) {
     self.flushes.abort_all();
-    if let Some(worker) = self.worker.upgrade() {
-      let _ = worker.send(WorkerCommand::Release);
-    }
     self.chunk_format = None;
     self.state = CodecState::Closed;
     self.failure_name = None;
@@ -381,7 +376,6 @@ impl VideoDecoder {
       flushes: FlushTracker::default(),
       output_delivery: OutputDelivery::new(&env)?,
       pending_frames: Vec::new(),
-      worker: Weak::new(),
       epoch: init.epoch.clone(),
       generation: init.epoch.current(),
     };
@@ -400,18 +394,15 @@ impl VideoDecoder {
       cancel,
       closed: false,
     };
-    decoder.start_worker()?;
+    decoder.start_worker();
     Ok(decoder)
   }
 
   /// Starts the worker of the current generation.
-  fn start_worker(&mut self) -> Result<()> {
+  fn start_worker(&mut self) {
     let (sender, handle) = Worker::spawn(&self.inner, &self.event_state, self.cancel.clone());
-    let sender = Arc::new(sender);
-    self.lock()?.worker = Arc::downgrade(&sender);
-    self.command_sender = Some(sender);
+    self.command_sender = Some(Arc::new(sender));
     self.worker_handle = Some(handle);
-    Ok(())
   }
 
   fn lock(&self) -> Result<MutexGuard<'_, VideoDecoderInner>> {
@@ -785,7 +776,8 @@ impl VideoDecoder {
     inner.generation = generation;
     drop(inner);
     self.cancel = self.epoch.token();
-    self.start_worker()
+    self.start_worker();
+    Ok(())
   }
 
   /// Close the decoder

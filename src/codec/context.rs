@@ -828,7 +828,8 @@ impl CodecContext {
   }
 
   /// Frames the decoder holds back to put them in output order. FFmpeg raises it when the stream
-  /// turns out to need more, never lowers it. With frame threads, call it before `open()`, which copies it to them.
+  /// turns out to need more, never lowers it. With frame threads, call it before `open()`, which
+  /// copies it to them.
   pub fn set_reorder_depth(&mut self, frames: u8) {
     unsafe { ffctx_set_has_b_frames(self.ptr.as_ptr(), i32::from(frames)) }
   }
