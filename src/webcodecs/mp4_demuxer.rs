@@ -3,12 +3,11 @@
 use crate::codec::demuxer::InputContainer;
 use crate::webcodecs::demuxer_base::{
   DemuxerAudioDecoderConfig, DemuxerChunk, DemuxerInit, DemuxerInner, DemuxerTrackInfo,
-  DemuxerVideoDecoderConfig, LoadClaim, demux_with_callbacks, demuxer_members, load_buffer_from_js,
-  load_file_from_js, lock_inner, run_blocking,
+  DemuxerVideoDecoderConfig, demuxer_members,
 };
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 /// MP4 Demuxer for reading encoded video and audio from MP4 container
 ///
@@ -40,8 +39,7 @@ use std::sync::{Arc, Mutex};
 /// ```
 #[napi(async_iterator)]
 pub struct Mp4Demuxer {
-  inner: Arc<Mutex<DemuxerInner>>,
-  load_claim: LoadClaim,
+  inner: Arc<DemuxerInner>,
 }
 
 demuxer_members!(Mp4Demuxer, Mp4DemuxerInit, InputContainer::IsoBmff);

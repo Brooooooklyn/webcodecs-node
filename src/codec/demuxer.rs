@@ -4,15 +4,16 @@
 
 use super::CodecError;
 use super::avio_context::{CustomIOContext, restrict_io};
-use super::io_buffer::{BufferInput, FileInput, InputStream};
+use super::io_buffer::{BufferInput, InputStream};
 use crate::ffi::accessors::{
   ffcodecpar_get_channels, ffcodecpar_get_codec_id, ffcodecpar_get_codec_type,
   ffcodecpar_get_color_primaries, ffcodecpar_get_color_range, ffcodecpar_get_color_space,
   ffcodecpar_get_color_trc, ffcodecpar_get_extradata, ffcodecpar_get_extradata_size,
-  ffcodecpar_get_format, ffcodecpar_get_height, ffcodecpar_get_level, ffcodecpar_get_profile,
-  ffcodecpar_get_sample_rate, ffcodecpar_get_width, fffmt_get_duration, fffmt_get_nb_streams,
-  fffmt_get_stream, fffmt_set_pb, ffstream_get_avg_frame_rate, ffstream_get_codecpar_const,
-  ffstream_get_disposition, ffstream_get_duration, ffstream_get_index, ffstream_get_time_base,
+  ffcodecpar_get_format, ffcodecpar_get_height, ffcodecpar_get_initial_padding,
+  ffcodecpar_get_level, ffcodecpar_get_profile, ffcodecpar_get_sample_rate, ffcodecpar_get_width,
+  fffmt_get_duration, fffmt_get_nb_streams, fffmt_get_stream, fffmt_set_pb,
+  ffstream_get_avg_frame_rate, ffstream_get_codecpar_const, ffstream_get_disposition,
+  ffstream_get_duration, ffstream_get_index, ffstream_get_time_base,
 };
 use crate::ffi::avformat::{
   AVFormatContext, av_find_best_stream, av_find_input_format, av_read_frame, av_seek_frame,
@@ -154,6 +155,8 @@ pub struct StreamInfo {
   pub channels: Option<u32>,
   /// Audio sample format (if audio)
   pub sample_format: Option<AVSampleFormat>,
+  /// Samples from the encoder's delay at the start. The timestamps count them already.
+  pub priming: i32,
   /// Stream time base (num, den)
   pub time_base: (i32, i32),
   /// Stream duration in time_base units
@@ -206,20 +209,13 @@ pub struct DemuxerContext {
 }
 
 impl DemuxerContext {
-  /// Open a file for demuxing
-  ///
-  /// `path` is only ever a file name, never an FFmpeg URL.
-  pub fn open_file(path: &str, container: InputContainer) -> Result<Self, CodecError> {
-    let file = FileInput::open(path).map_err(|e| CodecError::Container(e.to_string()))?;
-    Self::open(file, container)
-  }
-
   /// Open a buffer for demuxing
   pub fn open_buffer(data: Vec<u8>, container: InputContainer) -> Result<Self, CodecError> {
     Self::open(BufferInput::new(data), container)
   }
 
-  fn open(
+  /// Open an input for demuxing
+  pub fn open(
     input: impl InputStream + 'static,
     container: InputContainer,
   ) -> Result<Self, CodecError> {
@@ -402,6 +398,7 @@ impl DemuxerContext {
         sample_rate,
         channels,
         sample_format,
+        priming: unsafe { ffcodecpar_get_initial_padding(codecpar) },
         time_base: (time_base_num, time_base_den),
         duration,
         extradata,

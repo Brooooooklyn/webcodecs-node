@@ -370,6 +370,9 @@ unsafe extern "C" {
   pub fn ffcodecpar_set_channels(par: *mut AVCodecParameters, channels: c_int);
   pub fn ffcodecpar_get_frame_size(par: *const AVCodecParameters) -> c_int;
   pub fn ffcodecpar_set_frame_size(par: *mut AVCodecParameters, frame_size: c_int);
+  pub fn ffcodecpar_get_initial_padding(par: *const AVCodecParameters) -> c_int;
+  pub fn ffcodecpar_set_initial_padding(par: *mut AVCodecParameters, samples: c_int);
+  pub fn ffcodecpar_set_bits_per_raw_sample(par: *mut AVCodecParameters, bits: c_int);
   pub fn ffcodecpar_get_extradata(par: *const AVCodecParameters) -> *const u8;
   pub fn ffcodecpar_get_extradata_size(par: *const AVCodecParameters) -> c_int;
   pub fn ffcodecpar_set_extradata(

@@ -1023,6 +1023,18 @@ void ffcodecpar_set_frame_size(AVCodecParameters* par, int frame_size) {
     par->frame_size = frame_size;
 }
 
+int ffcodecpar_get_initial_padding(const AVCodecParameters* par) {
+    return par->initial_padding;
+}
+
+void ffcodecpar_set_initial_padding(AVCodecParameters* par, int samples) {
+    par->initial_padding = samples;
+}
+
+void ffcodecpar_set_bits_per_raw_sample(AVCodecParameters* par, int bits) {
+    par->bits_per_raw_sample = bits;
+}
+
 const uint8_t* ffcodecpar_get_extradata(const AVCodecParameters* par) {
     return par->extradata;
 }

@@ -89,6 +89,46 @@ impl InputStream for BufferInput {
   }
 }
 
+/// An input whose reads fail once `is_cancelled` says so.
+pub struct Cancellable<I, F> {
+  input: I,
+  is_cancelled: F,
+}
+
+impl<I, F: Fn() -> bool> Cancellable<I, F> {
+  pub fn new(input: I, is_cancelled: F) -> Self {
+    Self {
+      input,
+      is_cancelled,
+    }
+  }
+}
+
+impl<I: Read, F: Fn() -> bool> Read for Cancellable<I, F> {
+  fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+    if (self.is_cancelled)() {
+      return Err(io::Error::other("the reader is closed"));
+    }
+    self.input.read(buf)
+  }
+}
+
+impl<I: Seek, F> Seek for Cancellable<I, F> {
+  fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+    self.input.seek(pos)
+  }
+}
+
+impl<I: InputStream, F: Fn() -> bool + Send> InputStream for Cancellable<I, F> {
+  fn size(&mut self) -> io::Result<u64> {
+    self.input.size()
+  }
+
+  fn is_seekable(&self) -> bool {
+    self.input.is_seekable()
+  }
+}
+
 /// A file that a demuxer reads.
 ///
 /// The operating system opens it by name, so a path that looks like an FFmpeg
