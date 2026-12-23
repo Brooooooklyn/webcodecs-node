@@ -33,6 +33,11 @@ for (const way of ['callback', 'iterator']) {
   })
 }
 
+test('demuxers that nobody closed are collected with the files that they hold', async (t) => {
+  const { peak } = await probe<{ peak: number }>('loaded', '1200')
+  t.true(peak < 700, `${peak} of 1200 MB in use`)
+})
+
 test('a program that opens and closes the same few frames causes no full collections', async (t) => {
   const { batches, major } = await probe<{ batches: number; major: number }>('batches')
   t.true(major < batches / 4, `${major} in ${batches} batches of 8 pictures in 4K`)

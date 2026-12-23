@@ -40,6 +40,18 @@ const objects = {
   ],
 }
 
+/** A file with 20 chunks of 1 MB */
+function matroska() {
+  const muxer = new MkvMuxer()
+  muxer.addVideoTrack({ codec: 'vp8', width: 64, height: 64 })
+  for (let i = 0; i < 20; i++) {
+    muxer.addVideoChunk(new EncodedVideoChunk({ type: 'key', timestamp: i * 1000, data: megabyte }))
+  }
+  const file = muxer.finalize()
+  muxer.close()
+  return file
+}
+
 const scenarios = {
   /** The most MB that were in use when `total` MB were made and dropped. */
   async dropped(name, total) {
@@ -56,15 +68,26 @@ const scenarios = {
     return { peak }
   },
 
+  /** The same for demuxers with files of 20 MB. */
+  async loaded(total) {
+    const file = matroska()
+    let used = 0
+    let peak = 0
+    const registry = new FinalizationRegistry(() => (used -= 20))
+    for (let i = 0; i < total; i += 20) {
+      const demuxer = new MkvDemuxer({ videoOutput: () => demuxer.state, error: fail })
+      registry.register(demuxer)
+      peak = Math.max(peak, (used += 20))
+      await demuxer.loadBuffer(file)
+      await demuxer.demuxAsync(1)
+      await turn()
+    }
+    return { peak }
+  },
+
   /** The same for the chunks that a demuxer gives, by way of its callback or of the async iterator. */
   async demuxed(way, total) {
-    const muxer = new MkvMuxer()
-    muxer.addVideoTrack({ codec: 'vp8', width: 64, height: 64 })
-    for (let i = 0; i < 20; i++) {
-      muxer.addVideoChunk(new EncodedVideoChunk({ type: 'key', timestamp: i * 1000, data: megabyte }))
-    }
-    const file = muxer.finalize()
-    muxer.close()
+    const file = matroska()
     let used = 0
     let peak = 0
     const registry = new FinalizationRegistry(() => used--)

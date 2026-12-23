@@ -165,7 +165,9 @@ impl CodecObject {
       return;
     };
     match output.into_args(env.raw()) {
-      Ok(args) => call(env, callback.raw(), &args),
+      Ok(args) => {
+        call(env, callback.raw(), &args);
+      }
       Err(error) => report(env, thrown_value(env, error)),
     }
   }
@@ -290,8 +292,13 @@ pub(crate) fn wake_js(wake: &Wake, Wakeups(count): Wakeups) {
   }
 }
 
-/// Call a codec callback. What it throws is an uncaught exception, as from any other task.
-pub(crate) fn call(env: &Env, callback: sys::napi_value, args: &[sys::napi_value]) {
+/// Call a callback and return what it returns. What it throws is an uncaught exception, as from any
+/// other task, and the result is None.
+pub(crate) fn call(
+  env: &Env,
+  callback: sys::napi_value,
+  args: &[sys::napi_value],
+) -> Option<sys::napi_value> {
   let mut this = ptr::null_mut();
   let mut result = ptr::null_mut();
   let status = unsafe {
@@ -305,8 +312,12 @@ pub(crate) fn call(env: &Env, callback: sys::napi_value, args: &[sys::napi_value
       &mut result,
     )
   };
-  if let Err(error) = check_status!(status) {
-    report(env, thrown_value(env, error));
+  match check_status!(status) {
+    Ok(()) => Some(result),
+    Err(error) => {
+      report(env, thrown_value(env, error));
+      None
+    }
   }
 }
 

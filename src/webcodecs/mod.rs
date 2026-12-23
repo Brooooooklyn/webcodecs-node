@@ -23,6 +23,7 @@ mod codec_queue;
 mod container_codec;
 mod decoded_frame;
 mod demuxer_base;
+mod demuxer_object;
 mod encoded_audio_chunk;
 mod encoded_video_chunk;
 mod env_workers;

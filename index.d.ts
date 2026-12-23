@@ -660,9 +660,9 @@ export declare class MkvDemuxer {
    * If count is specified, reads up to that many packets.
    * Otherwise, reads all packets until end of stream.
    *
-   * Each chunk is read after the output callback has returned for the one
+   * Each chunk is passed on after the output callback has returned for the one
    * before. A callback that needs longer can return a promise: when 64 of
-   * them are pending, no more chunks are read until one is settled. A
+   * them are pending, no more chunks come until one is settled. A
    * promise that is rejected ends demuxing with an error, like an exception.
    */
   demux(count?: number | undefined | null): void
@@ -857,9 +857,9 @@ export declare class Mp4Demuxer {
    * If count is specified, reads up to that many packets.
    * Otherwise, reads all packets until end of stream.
    *
-   * Each chunk is read after the output callback has returned for the one
+   * Each chunk is passed on after the output callback has returned for the one
    * before. A callback that needs longer can return a promise: when 64 of
-   * them are pending, no more chunks are read until one is settled. A
+   * them are pending, no more chunks come until one is settled. A
    * promise that is rejected ends demuxing with an error, like an exception.
    */
   demux(count?: number | undefined | null): void
@@ -1334,9 +1334,9 @@ export declare class WebMDemuxer {
    * If count is specified, reads up to that many packets.
    * Otherwise, reads all packets until end of stream.
    *
-   * Each chunk is read after the output callback has returned for the one
+   * Each chunk is passed on after the output callback has returned for the one
    * before. A callback that needs longer can return a promise: when 64 of
-   * them are pending, no more chunks are read until one is settled. A
+   * them are pending, no more chunks come until one is settled. A
    * promise that is rejected ends demuxing with an error, like an exception.
    */
   demux(count?: number | undefined | null): void
