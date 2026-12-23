@@ -341,6 +341,8 @@ struct Track {
   announced: Option<Vec<u8>>,
   /// The description in use, in FFmpeg's form. Known from the first chunk on.
   extradata: Option<Vec<u8>>,
+  /// The first description that was in use, which goes into the header
+  first_extradata: Option<Vec<u8>>,
   has_chunks: bool,
   output: Option<TrackOutput>,
 }
@@ -352,6 +354,7 @@ impl Track {
       description: description_bytes(description).map(<[u8]>::to_vec),
       announced: None,
       extradata: None,
+      first_extradata: None,
       has_chunks: false,
       output: None,
     }
@@ -393,26 +396,10 @@ impl Track {
     self.description.as_deref().or(given)
   }
 
-  /// The hvcC record of a stream with an alpha layer: the size of its
-  /// lengths, and its parameter sets in Annex B form. From a record
-  /// FFmpeg takes only the sets of the picture, from Annex B also those of the
-  /// alpha layer. The chunks then have to be Annex B too.
-  fn layered_hvcc(&self) -> Option<(u8, Vec<u8>)> {
-    if self.codec_id != AVCodecID::Hevc {
-      return None;
-    }
-    let hvcc = Hvcc::parse(self.extradata.as_deref()?)?;
-    let sets: Vec<_> = hvcc.parameter_sets().collect();
-    let has_layers = sets.iter().any(|set| hevc::layer(set) != 0);
-    has_layers.then(|| (hvcc.length_size, to_annexb(&sets)))
-  }
-
-  /// The extradata in the form that FFmpeg needs.
-  fn ffmpeg_extradata(&self) -> Option<Vec<u8>> {
-    match self.layered_hvcc() {
-      Some((_, sets)) => Some(sets),
-      None => self.extradata.clone(),
-    }
+  /// Use `extradata` from the start.
+  fn start_with(&mut self, extradata: Option<Vec<u8>>) {
+    self.first_extradata = ffmpeg_extradata(self.codec_id, extradata.as_deref());
+    self.extradata = extradata;
   }
 
   /// Use `new`, the description that is right from the chunk in `packet` on.
@@ -431,27 +418,34 @@ impl Track {
     if is_same {
       return Ok(());
     }
-    let old = std::mem::replace(&mut self.extradata, new);
-    let result = self.announce_extradata(target, muxer, packet);
-    if result.is_err() {
-      self.extradata = old;
+    let extradata = ffmpeg_extradata(self.codec_id, new.as_deref());
+    self.announce_extradata(
+      target,
+      muxer,
+      packet,
+      extradata.as_deref().unwrap_or_default(),
+    )?;
+    if self.has_chunks {
+      self.extradata = new;
+    } else {
+      self.start_with(new);
     }
-    result
+    Ok(())
   }
 
-  /// Tell FFmpeg of new extradata.
+  /// Tell FFmpeg of new extradata, unless it goes into a header that is still to be written.
   fn announce_extradata(
     &self,
     target: Target,
     muxer: &mut MuxerContext,
     packet: &mut Packet,
+    extradata: &[u8],
   ) -> Result<()> {
-    let extradata = self.ffmpeg_extradata().unwrap_or_default();
     match (&self.output, self.has_chunks) {
       // For the header, which is not written yet
       (None, false) => {}
       (Some(output), false) if target.has_late_header() => muxer
-        .set_extradata(output.stream_index, &extradata)
+        .set_extradata(output.stream_index, extradata)
         .map_err(codec_error)?,
       (Some(_), false) => {
         return Err(failed(
@@ -459,7 +453,7 @@ impl Track {
         ));
       }
       (_, true) if target.has_late_header() => {
-        packet.set_new_extradata(&extradata).map_err(codec_error)?
+        packet.set_new_extradata(extradata).map_err(codec_error)?
       }
       (_, true) => {
         return Err(failed(format!(
@@ -469,6 +463,28 @@ impl Track {
       }
     }
     Ok(())
+  }
+}
+
+/// The hvcC record of a stream with an alpha layer: the size of its lengths,
+/// and its parameter sets in Annex B form. From a record FFmpeg takes only the
+/// sets of the picture, from Annex B also those of the alpha layer. The chunks
+/// then have to be Annex B too.
+fn layered_hvcc(codec_id: AVCodecID, extradata: Option<&[u8]>) -> Option<(u8, Vec<u8>)> {
+  if codec_id != AVCodecID::Hevc {
+    return None;
+  }
+  let hvcc = Hvcc::parse(extradata?)?;
+  let sets: Vec<_> = hvcc.parameter_sets().collect();
+  let has_layers = sets.iter().any(|set| hevc::layer(set) != 0);
+  has_layers.then(|| (hvcc.length_size, to_annexb(&sets)))
+}
+
+/// Extradata in the form that FFmpeg needs.
+fn ffmpeg_extradata(codec_id: AVCodecID, extradata: Option<&[u8]>) -> Option<Vec<u8>> {
+  match layered_hvcc(codec_id, extradata) {
+    Some((_, sets)) => Some(sets),
+    None => extradata.map(<[u8]>::to_vec),
   }
 }
 
@@ -512,7 +528,7 @@ impl VideoTrack {
     if let Some(hvc1) = hvc1.as_ref().or(self.hvc1.as_ref())
       && let Some(stripped) = hvc1.strip(packet.as_slice()).map_err(failed)?
     {
-      *packet = with_data(packet, &stripped)?;
+      *packet = packet.with_data(&stripped).map_err(codec_error)?;
     }
 
     if !self.track.has_chunks {
@@ -532,11 +548,13 @@ impl VideoTrack {
       self.track.adopt(target, muxer, packet, extradata)?;
     }
     self.track.announced = given.or(self.track.announced.take());
-    if let Some((length_size, _)) = self.track.layered_hvcc() {
+    if let Some((length_size, _)) =
+      layered_hvcc(self.track.codec_id, self.track.extradata.as_deref())
+    {
       let nals = length_prefixed_nals(packet.as_slice(), length_size).ok_or_else(|| {
         failed("The HEVC chunk does not consist of NAL units with the length size of its hvcC")
       })?;
-      *packet = with_data(packet, &to_annexb(&nals))?;
+      *packet = packet.with_data(&to_annexb(&nals)).map_err(codec_error)?;
     }
     Ok(())
   }
@@ -625,7 +643,7 @@ impl VideoTrack {
       time_base,
       frame_rate,
       color: self.color,
-      extradata: self.track.ffmpeg_extradata(),
+      extradata: self.track.first_extradata.clone(),
       codec_tag: self.hvc1.is_some().then_some(*b"hvc1"),
     }
   }
@@ -679,7 +697,9 @@ impl AudioTrack {
     if self.track.codec_id == AVCodecID::Aac
       && let Some(header_len) = adts_header_len(packet.as_slice())
     {
-      *packet = with_data(packet, &packet.as_slice()[header_len..])?;
+      *packet = packet
+        .with_data(&packet.as_slice()[header_len..])
+        .map_err(codec_error)?;
     }
     Ok(())
   }
@@ -691,7 +711,7 @@ impl AudioTrack {
       channels: self.channels,
       sample_format: sample_format(self.track.codec_id),
       frame_size: audio_frame_size(self.track.codec_id),
-      extradata: self.track.extradata.clone(),
+      extradata: self.track.first_extradata.clone(),
     }
   }
 }
@@ -706,19 +726,6 @@ fn block_additional(alpha: &[u8]) -> Cow<'_, [u8]> {
   } else {
     Cow::Owned([&ALPHA_ID, alpha].concat())
   }
-}
-
-/// A copy of `packet` with other data.
-fn with_data(packet: &Packet, data: &[u8]) -> Result<Packet> {
-  let mut copy = Packet::new().map_err(codec_error)?;
-  copy.copy_data_from(data).map_err(codec_error)?;
-  // Notably AV_PKT_FLAG_DISCARD, which mov.c sets for samples outside of the
-  // edit list and movenc needs to keep them out of the new one
-  copy.set_flags(packet.flags());
-  if let Some(extradata) = packet.new_extradata() {
-    copy.set_new_extradata(extradata).map_err(codec_error)?;
-  }
-  Ok(copy)
 }
 
 fn codec_error(error: CodecError) -> Error {
@@ -1055,8 +1062,9 @@ impl MuxerInner {
         if !video.track.has_chunks
           && let Some(description) = &video.track.description
         {
-          video.track.extradata = video_extradata(video.track.codec_id, Some(description), &[])
+          let extradata = video_extradata(video.track.codec_id, Some(description), &[])
             .map_err(CodecError::InvalidConfig)?;
+          video.track.start_with(extradata);
         }
         Some(self.muxer.add_video_stream(&video.stream_config())?)
       }
@@ -1067,9 +1075,10 @@ impl MuxerInner {
         if !audio.track.has_chunks
           && let Some(description) = &audio.track.description
         {
-          audio.track.extradata = audio
+          let extradata = audio
             .extradata(Some(description), None)
             .map_err(CodecError::InvalidConfig)?;
+          audio.track.start_with(extradata);
         }
         Some(self.muxer.add_audio_stream(&audio.stream_config())?)
       }

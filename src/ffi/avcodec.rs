@@ -129,6 +129,9 @@ unsafe extern "C" {
   /// Create a new packet that references the same data as src
   pub fn av_packet_ref(dst: *mut AVPacket, src: *const AVPacket) -> c_int;
 
+  /// Copy everything but the data: times, flags and side data
+  pub fn av_packet_copy_props(dst: *mut AVPacket, src: *const AVPacket) -> c_int;
+
   /// Allocate new buffer for the packet with size bytes
   pub fn av_new_packet(pkt: *mut AVPacket, size: c_int) -> c_int;
 
