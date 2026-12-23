@@ -6,6 +6,7 @@
 //! and [`error_as_dom_exception`] makes the value for an error callback or a promise. The `throw_*`
 //! helpers do both steps at once.
 
+use crate::codec::CodecError;
 use napi::bindgen_prelude::*;
 
 /// The DOMException names that WebCodecs uses
@@ -37,6 +38,15 @@ impl DOMExceptionName {
       DOMExceptionName::AbortError => "AbortError",
     }
   }
+}
+
+/// An error without a name, which JS gets as a plain Error
+pub fn failed(message: impl Into<String>) -> Error {
+  Error::from_reason(message.into())
+}
+
+pub fn codec_error(error: CodecError) -> Error {
+  failed(error.to_string())
 }
 
 /// An error that names a DOMException

@@ -11,12 +11,13 @@ use crate::codec::{CodecError, Packet};
 use crate::ffi::pkt_flag;
 use crate::webcodecs::encoded_audio_chunk::EncodedAudioChunk;
 use crate::webcodecs::encoded_video_chunk::{EncodedVideoChunk, EncodedVideoChunkType};
+use crate::webcodecs::error::{codec_error, failed};
 use crate::webcodecs::muxer_config::{
   AudioTrackConfig, EncodedAudioChunkMetadataJs, EncodedVideoChunkMetadataJs, MuxerOptions,
-  VideoTrackConfig, audio_codec_id, check_audio_config, failed, video_codec_id,
+  VideoTrackConfig, audio_codec_id, check_audio_config, video_codec_id,
 };
 use crate::webcodecs::muxer_track::{
-  AudioTrack, Ready, Stream, Target, Track, TrackKind, VideoTrack, codec_error,
+  AudioTrack, Ready, Stream, Target, Track, TrackKind, VideoTrack,
 };
 use napi::bindgen_prelude::*;
 use std::borrow::Cow;

@@ -18,7 +18,7 @@ use crate::webcodecs::encoded_audio_chunk::{
 use crate::webcodecs::encoded_video_chunk::{
   EncodedVideoChunk, EncodedVideoChunkInner, EncodedVideoChunkType,
 };
-use crate::webcodecs::error::{throw_as_native_error, type_error};
+use crate::webcodecs::error::{codec_error, failed, throw_as_native_error, type_error};
 use crate::webcodecs::video_frame::VideoColorSpaceInit;
 use crate::webcodecs::webidl::{Dictionary, FromDictionary, dictionary_arguments, nullable};
 use futures::FutureExt;
@@ -172,17 +172,7 @@ pub enum DemuxerChunk {
 
 impl ToNapiValue for DemuxerChunk {
   unsafe fn to_napi_value(env: napi::sys::napi_env, val: Self) -> Result<napi::sys::napi_value> {
-    use napi::sys;
-
-    // Create empty object
-    let mut raw_obj: sys::napi_value = std::ptr::null_mut();
-    let status = unsafe { sys::napi_create_object(env, &mut raw_obj) };
-    if status != sys::Status::napi_ok {
-      return Err(Error::from_reason("Failed to create object"));
-    }
-
-    let mut obj = unsafe { Object::from_napi_value(env, raw_obj)? };
-
+    let mut obj = Object::new(&Env::from_raw(env))?;
     match val {
       Self::Video(chunk) => {
         obj.set("chunkType", "video")?;
@@ -194,7 +184,7 @@ impl ToNapiValue for DemuxerChunk {
       }
     }
 
-    unsafe { Object::to_napi_value(env, obj) }
+    Ok(obj.raw())
   }
 }
 
@@ -829,10 +819,6 @@ impl DemuxerInner {
 /// What the output callbacks still work on
 type PendingOutputs = FuturesUnordered<BoxFuture<'static, Result<()>>>;
 
-fn failed(message: impl Into<String>) -> Error {
-  Error::from_reason(message.into())
-}
-
 /// Call an output callback and wait until it returns. Returns what it still works on, if anything.
 fn deliver<T>(
   kind: &'static str,
@@ -949,26 +935,26 @@ macro_rules! demuxer_members {
 
       /// Get all tracks
       #[napi(catch_unwind, getter)]
-      pub fn tracks(&self) -> Result<Vec<DemuxerTrackInfo>> {
-        Ok(self.inner.tracks())
+      pub fn tracks(&self) -> Vec<DemuxerTrackInfo> {
+        self.inner.tracks()
       }
 
       /// Get container duration in microseconds
       #[napi(catch_unwind, getter)]
-      pub fn duration(&self) -> Result<Option<i64>> {
-        Ok(self.inner.duration())
+      pub fn duration(&self) -> Option<i64> {
+        self.inner.duration()
       }
 
       /// Get video decoder configuration for the selected video track
       #[napi(catch_unwind, getter)]
-      pub fn video_decoder_config(&self) -> Result<Option<DemuxerVideoDecoderConfig>> {
-        Ok(self.inner.video_decoder_config())
+      pub fn video_decoder_config(&self) -> Option<DemuxerVideoDecoderConfig> {
+        self.inner.video_decoder_config()
       }
 
       /// Get audio decoder configuration for the selected audio track
       #[napi(catch_unwind, getter)]
-      pub fn audio_decoder_config(&self) -> Result<Option<DemuxerAudioDecoderConfig>> {
-        Ok(self.inner.audio_decoder_config())
+      pub fn audio_decoder_config(&self) -> Option<DemuxerAudioDecoderConfig> {
+        self.inner.audio_decoder_config()
       }
 
       /// Select a video track by index
@@ -1038,9 +1024,8 @@ macro_rules! demuxer_members {
 
       /// Close the demuxer and release resources
       #[napi(catch_unwind)]
-      pub fn close(&self) -> Result<()> {
+      pub fn close(&self) {
         self.inner.close();
-        Ok(())
       }
 
       /// The state: `"unloaded"`, `"ready"`, `"demuxing"`, `"ended"`, `"failed"` or `"closed"`
@@ -1048,8 +1033,8 @@ macro_rules! demuxer_members {
       /// After an error of FFmpeg it is `"failed"`: `demux()`, `demuxAsync()`, `seek()` and the
       /// async iterator report that error again, and only `close()` is of use.
       #[napi(catch_unwind, getter)]
-      pub fn state(&self) -> Result<String> {
-        Ok(self.inner.state_string().to_string())
+      pub fn state(&self) -> String {
+        self.inner.state_string().to_string()
       }
     }
   };
@@ -1098,7 +1083,6 @@ fn track_info(stream: &StreamInfo) -> DemuxerTrackInfo {
 /// decoder may start at any of them, and also those with the first description,
 /// since a seek goes back to them.
 fn fit_decoder_config(packet: &mut Packet, change: &LaterDescription) -> Result<()> {
-  let codec_error = |error: CodecError| failed(error.to_string());
   let data = change.fit(packet.as_slice(), packet.is_key());
   if let Some(data) = data.map_err(failed)? {
     *packet = packet.with_data(&data).map_err(codec_error)?;

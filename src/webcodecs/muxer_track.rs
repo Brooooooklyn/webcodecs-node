@@ -15,9 +15,10 @@ use crate::webcodecs::bitstream::av1;
 use crate::webcodecs::bitstream::hevc::{self, Hvcc};
 use crate::webcodecs::bitstream::nal::{length_prefixed_nals, to_annexb};
 use crate::webcodecs::bitstream::reorder_depth;
+use crate::webcodecs::error::{codec_error, failed};
 use crate::webcodecs::hevc_sample_entry::{HevcSampleEntry, Hvc1Context};
 use crate::webcodecs::muxer_config::{
-  AudioDecoderConfigJs, AudioTrackConfig, VideoDecoderConfigJs, VideoTrackConfig, failed,
+  AudioDecoderConfigJs, AudioTrackConfig, VideoDecoderConfigJs, VideoTrackConfig,
 };
 use crate::webcodecs::muxer_extradata::{
   AudioTrackParameters, adts_header_len, audio_extradata, bits_per_sample, needs_description,
@@ -965,10 +966,6 @@ fn sample_format(codec_id: AVCodecID) -> AVSampleFormat {
     AVCodecID::PcmF32le => AVSampleFormat::Flt,
     _ => AVSampleFormat::Fltp,
   }
-}
-
-pub fn codec_error(error: CodecError) -> Error {
-  failed(error.to_string())
 }
 
 #[cfg(test)]
