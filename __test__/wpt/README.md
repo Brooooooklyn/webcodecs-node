@@ -15,10 +15,19 @@ This directory contains tests ported from the [W3C Web Platform Tests](https://g
 
 ### VideoFrame Tests
 
-| File                              | Tests       | Status       | Notes                                                |
-| --------------------------------- | ----------- | ------------ | ---------------------------------------------------- |
-| `video-frame-wpt.spec.ts`         | 116 passing | **Complete** | All pixel formats, format conversion, security (WPT) |
-| `video-frame-orientation.spec.ts` | 6 passing   | **Complete** | Rotation, flip properties and combinations           |
+| File                                 | Tests                             | Notes                                                |
+| ------------------------------------ | --------------------------------- | ---------------------------------------------------- |
+| `upstream.spec.ts`                   | 152 passing, 4 failing, 6 skipped | WPT's own files, unmodified (see below)              |
+| `video-frame-wpt.spec.ts`            | 128 passing                       | All pixel formats, format conversion, security (WPT) |
+| `../video-frame-orientation.spec.ts` | 30 passing                        | Rotation, flip properties and combinations           |
+
+`upstream.spec.ts` runs the files in `upstream/` with the part of testharness.js in `../helpers/testharness.ts`:
+`encoded-video-chunk`, `videoFrame-construction`, `videoFrame-copyTo`, `videoFrame-copyTo-rgb`, `videoFrame-odd-size` and
+`videoFrame-orientation`. To update them, copy the files again and change the commit in the spec.
+
+- **Failing:** `I420AP12`, `I422AP12` and `I444AP12` are not supported. A frame made from data keeps the coded size it is
+  given; WPT expects the size of `visibleRect`, because Chrome copies only that part (the spec allows both).
+- **Skipped:** tests that compare with `drawImage()` of a VideoFrame, close an ImageBitmap, or need an empty canvas.
 
 **Format Conversion (WPT `videoFrame-copyTo-rgb.any.js`):**
 
@@ -34,7 +43,7 @@ This directory contains tests ported from the [W3C Web Platform Tests](https://g
 | ------------------------------------- | ----------------------- | ------- |
 | Layout offset overflow (2³²-2)        | TypeError               | ✅ Pass |
 | Layout stride × height overflow       | TypeError               | ✅ Pass |
-| Rect alignment with format conversion | Validates source format | ✅ Pass |
+| Rect alignment with format conversion | Validates output format | ✅ Pass |
 
 **Supported Pixel Formats:**
 
@@ -87,11 +96,16 @@ This directory contains tests ported from the [W3C Web Platform Tests](https://g
 
 ### VideoDecoder Tests
 
-| File                             | Tests      | Status       | Notes                                 |
-| -------------------------------- | ---------- | ------------ | ------------------------------------- |
-| `video-decoder-behavior.spec.ts` | 16 passing | **Complete** | Decode, flush, reset, callbacks       |
-| `video-decoder-config.spec.ts`   | 17 passing | **Complete** | isConfigSupported, configure          |
-| `codec-specific-decoder.spec.ts` | 24 passing | **Complete** | H.264, VP8, VP9, AV1, SEI, interlaced |
+| File                                   | Tests       | Notes                                                                          |
+| -------------------------------------- | ----------- | ------------------------------------------------------------------------------ |
+| `video-decoder-config.spec.ts`         | 42 passing  | `video-decoder.https.any.js`                                                   |
+| `video-decoder-codec-specific.spec.ts` | 186 passing | `videoDecoder-codec-specific`, `-orientation`, `-h264-sei`, `-interlaced-h264` |
+| `video-decoder-behavior.spec.ts`       | 18 passing  | Decode, flush, reset, callbacks                                                |
+| `codec-specific-decoder.spec.ts`       | 32 passing  | Codec strings, and the audio codecs                                            |
+
+Every assertion of the first two is ported, for AV1, VP8, VP9, H.264 and H.265 (AVC/HEVC and Annex B), except:
+
+- The codec strings `vp9`, `av01` and `av1` are accepted. WPT wants `vp9` refused as ambiguous.
 
 ### AudioEncoder Tests
 
@@ -183,7 +197,7 @@ See: `src/webcodecs/video_encoder.rs` - temporal layer ID computed from frame pa
 
 These tests require browser APIs not available in Node.js:
 
-- `video-frame-serialization.any.js` - MessageChannel transfer
+- `video-frame-serialization.any.js` - MessageChannel transfer (`clone()` is tested in `video-frame-wpt.spec.ts`)
 - `audio-data-serialization.any.js` - MessageChannel transfer
 - `chunk-serialization.any.js` - Serialization
 - `videoFrame-texImage.any.js` - WebGL textures
@@ -197,9 +211,9 @@ These tests require browser APIs not available in Node.js:
 
 VideoFrame `rotation` and `flip` properties are fully implemented:
 
-- `videoFrame-orientation.any.js` → `video-frame-orientation.spec.ts` ✅
+- `videoFrame-orientation.any.js` → `upstream.spec.ts` ✅
 - `video-encoder-orientation.https.any.js` → `video-encoder-orientation.spec.ts` ✅
-- `videoDecoder-codec-specific-orientation.https.any.js` - Decoder orientation not yet ported
+- `videoDecoder-codec-specific-orientation.https.any.js` → `video-decoder-codec-specific.spec.ts` ✅
 
 ### Per-Frame QP and Content Hint Tests
 
@@ -208,23 +222,16 @@ VideoFrame `rotation` and `flip` properties are fully implemented:
 
 ### H.264 Specific Tests
 
-- `videoDecoder-h264-sei.https.any.js` → `codec-specific-decoder.spec.ts` ✅
-- `videoDecoder-interlaced-h264.https.any.js` → `codec-specific-decoder.spec.ts` ✅
+- `videoDecoder-h264-sei.https.any.js` → `video-decoder-codec-specific.spec.ts` ✅
+- `videoDecoder-interlaced-h264.https.any.js` → `video-decoder-codec-specific.spec.ts` ✅
 
-### Other Missing Tests
+### Transfer Tests
 
-- `transfering.https.any.js` - Transfer ownership (browser-only, partially applicable)
+- `transfering.https.any.js` → `transfering.spec.ts` ✅ (VideoFrame and EncodedVideoChunk)
 
 ---
 
 ## Known Implementation Gaps
-
-### Alpha Plane Extraction (8-bit)
-
-| Format  | Bit Depth     | Status                 |
-| ------- | ------------- | ---------------------- |
-| `I422A` | 8-bit + alpha | Plane extraction issue |
-| `I444A` | 8-bit + alpha | Plane extraction issue |
 
 ### Temporal SVC
 
