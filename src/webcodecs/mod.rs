@@ -44,6 +44,7 @@ mod muxer_base;
 mod muxer_config;
 mod muxer_extradata;
 mod muxer_track;
+mod orientation;
 mod video_decoder;
 mod video_encoder;
 mod video_frame;

@@ -8,6 +8,7 @@ use crate::codec::Frame;
 use crate::webcodecs::buffer_source::{self, RawBufferSource};
 use crate::webcodecs::encoded_video_chunk::AlphaOption;
 use crate::webcodecs::error::{DOMExceptionName, dom_exception, type_error};
+use crate::webcodecs::orientation::Orientation;
 use crate::webcodecs::webidl::{FromDictionary, Instance};
 
 use super::color_space::color_space_from_frame;
@@ -307,13 +308,18 @@ impl VideoFrame {
     timestamp_us: i64,
     duration_us: Option<i64>,
     has_color_space: bool,
+    orientation: Orientation,
   ) -> Self {
     let color_space = if has_color_space {
       color_space_from_frame(&frame)
     } else {
       VideoColorSpace::default()
     };
-    let inner = VideoFrameInner::of_frame(frame, format, color_space);
+    let inner = VideoFrameInner {
+      rotation: orientation.rotation.into(),
+      flip: orientation.flip,
+      ..VideoFrameInner::of_frame(frame, format, color_space)
+    };
     Self::from_inner(timestamp_us, duration_us, inner)
   }
 }

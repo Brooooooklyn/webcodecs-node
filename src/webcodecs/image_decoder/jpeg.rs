@@ -5,11 +5,11 @@ use super::frame_cache::DecodedFrame;
 use super::hooks::after_jpeg_decode;
 use super::read::FrameCall;
 use super::state::ImageDecoderInner;
-use crate::codec::Frame;
 use crate::codec::jpeg::{JpegDecode, decode_jpeg, jpeg_info};
 use crate::ffi::AVPixelFormat;
 use crate::webcodecs::VideoPixelFormat;
 use crate::webcodecs::error::invalid_state_error;
+use crate::webcodecs::orientation::Orientation;
 use napi::bindgen_prelude::*;
 use parking_lot::Mutex;
 use std::sync::Arc;
@@ -49,10 +49,9 @@ pub(super) fn read_jpeg(inner: &Arc<Mutex<ImageDecoderInner>>, call: FrameCall) 
     let desired = guard.desired_width.zip(guard.desired_height);
     (guard.data.clone(), desired, state)
   };
-  let Some((frame, format)) = jpeg_frame(inner, &data, desired, state, call)? else {
+  let Some(frame) = jpeg_frame(inner, &data, desired, state, call)? else {
     return Ok(());
   };
-  let frame = DecodedFrame::new(frame, format, None);
   let mut guard = inner.lock();
   if guard.closed {
     return Err(invalid_state_error("ImageDecoder is closed"));
@@ -88,7 +87,7 @@ pub(super) fn jpeg_frame(
   desired: Option<(u32, u32)>,
   state: JpegState,
   call: FrameCall,
-) -> Result<Option<(Frame, VideoPixelFormat)>> {
+) -> Result<Option<DecodedFrame>> {
   let all_data = state.all_data;
   let allow_yuv = all_data && !state.rgb_decode;
   let info = match jpeg_info(data, 8, allow_yuv) {
@@ -120,20 +119,21 @@ pub(super) fn jpeg_frame(
     && !all_data
     && matches!(
       result,
-      Ok(JpegDecode::Frame(_) | JpegDecode::Incomplete { rows_started: true })
+      Ok(JpegDecode::Frame { .. } | JpegDecode::Incomplete { rows_started: true })
     )
   {
     inner.lock().rgb_decode = true;
   }
   match result {
-    Ok(JpegDecode::Frame(mut frame)) => {
+    Ok(JpegDecode::Frame { mut frame, exif }) => {
       frame.set_pts(0);
       let format = match frame.format() {
         // alpha 255
         AVPixelFormat::Bgra => VideoPixelFormat::BGRX,
         yuv => VideoPixelFormat::from_av_format(yuv).unwrap_or(VideoPixelFormat::I420),
       };
-      Ok(Some((frame, format)))
+      let frame = DecodedFrame::new(frame, format, None);
+      Ok(Some(frame.oriented(Orientation::from_exif(&exif))))
     }
     // Part of the data. Chrome resolves `completed` before it tries the frame with all the data.
     Ok(JpegDecode::Incomplete { .. })

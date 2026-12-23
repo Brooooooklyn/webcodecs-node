@@ -103,7 +103,7 @@ impl PngFrames {
     let duration =
       (layout.repetition != Repetition::None).then(|| i64::from(info.duration_ms) * 1000);
     let format = bgra_format(has_alpha);
-    Some(DecodedFrame::new(frame, format, duration))
+    Some(DecodedFrame::new(frame, format, duration).oriented(layout.orientation))
   }
 
   fn compose(&self, i: usize, base: Option<Base>, picture: &Frame) -> Option<Frame> {

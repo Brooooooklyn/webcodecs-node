@@ -407,7 +407,7 @@ mod tests {
   fn jpeg_try(data: &[u8]) -> String {
     use std::hash::{DefaultHasher, Hash, Hasher};
     match decode_jpeg(data, 8, false) {
-      Ok(JpegDecode::Frame(frame)) => {
+      Ok(JpegDecode::Frame { frame, .. }) => {
         let mut bytes = vec![0u8; frame.width() as usize * frame.height() as usize * 4];
         let size = frame.copy_to_buffer(&mut bytes).unwrap();
         let mut hasher = DefaultHasher::new();

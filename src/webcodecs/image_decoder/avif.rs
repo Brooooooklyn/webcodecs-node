@@ -154,7 +154,8 @@ impl FrameReader for AvifReader {
     frame.set_pts(sequence.timestamps[i]);
     // Chrome gives every frame of an animation its duration, also 0
     let duration = (sequence.durations.len() > 1).then(|| sequence.durations[i]);
-    Some(Outcome::Frame(DecodedFrame::new(frame, format, duration)))
+    let frame = DecodedFrame::new(frame, format, duration).oriented(image.orientation);
+    Some(Outcome::Frame(frame))
   }
 }
 

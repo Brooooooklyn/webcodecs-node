@@ -162,6 +162,7 @@ fn decode_result(guard: &ImageDecoderInner, frame: DecodedFrame) -> ImageDecodeR
       timestamp,
       frame.duration,
       extract_color_space,
+      frame.orientation,
     ),
     complete: true,
   }
