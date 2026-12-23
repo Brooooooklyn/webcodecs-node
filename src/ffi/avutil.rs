@@ -115,6 +115,9 @@ unsafe extern "C" {
   /// 0 on success, negative if truncated
   pub fn av_strerror(errnum: c_int, errbuf: *mut c_char, errbuf_size: usize) -> c_int;
 
+  /// The version, with a suffix that the build chose
+  pub fn av_version_info() -> *const c_char;
+
   // ========================================================================
   // Time/Timestamp Utilities
   // ========================================================================
@@ -238,6 +241,13 @@ pub mod log_level {
   pub const WARNING: c_int = 24;
   pub const INFO: c_int = 32;
   pub const VERBOSE: c_int = 40;
+}
+
+/// Whether FFmpeg was built with the patches of `tools/build-ffmpeg`, for what they change in the
+/// decoders. The encoders have options that tell more.
+pub fn is_patched_ffmpeg() -> bool {
+  let version = unsafe { std::ffi::CStr::from_ptr(av_version_info()) };
+  version.to_bytes().ends_with(b"-webcodecs-node")
 }
 
 /// The value of the pixel format that FFmpeg calls `name`, also of one that `AVPixelFormat` does not

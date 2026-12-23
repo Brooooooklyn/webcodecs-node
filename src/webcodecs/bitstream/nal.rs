@@ -106,23 +106,20 @@ pub fn to_length_prefixed(nals: &[&[u8]], length_size: u8) -> Option<Vec<u8>> {
   Some(data)
 }
 
-/// Gives a chunk the framing its decoder was opened with. A chunk that already has it is
-/// borrowed; only a stream whose chunks do not match its description is rewritten.
-pub fn to_framing(data: &[u8], framing: NalFraming) -> Cow<'_, [u8]> {
-  let rewritten = match framing {
-    // A length of 256 to 511 looks like a start code of 3 bytes, but then lengths that add up
-    // to the chunk are no accident.
-    NalFraming::AnnexB if data.starts_with(&START_CODE) => None,
-    NalFraming::AnnexB => length_prefixed_nals(data, 4).map(|nals| to_annexb(&nals)),
-    NalFraming::LengthPrefixed(size) => {
-      if !has_start_code(data) || length_prefixed_nals(data, size).is_some() {
-        None
-      } else {
-        // One too long for the prefix: let the decoder reject the chunk as it is.
-        to_length_prefixed(&annexb_nals(data), size)
-      }
-    }
+/// Changes the framing of a chunk. One that has the right framing already is borrowed, as is one that
+/// cannot be changed because it is damaged or too long for a length: the decoder reports that.
+pub fn to_framing(data: &[u8], from: NalFraming, to: NalFraming) -> Cow<'_, [u8]> {
+  if from == to {
+    return Cow::Borrowed(data);
+  }
+  let nals = match from {
+    NalFraming::AnnexB => Some(annexb_nals(data)).filter(|nals| !nals.is_empty()),
+    NalFraming::LengthPrefixed(size) => length_prefixed_nals(data, size),
   };
+  let rewritten = nals.and_then(|nals| match to {
+    NalFraming::AnnexB => Some(to_annexb(&nals)),
+    NalFraming::LengthPrefixed(size) => to_length_prefixed(&nals, size),
+  });
   rewritten.map_or(Cow::Borrowed(data), Cow::Owned)
 }
 
@@ -158,46 +155,30 @@ mod tests {
   #[test]
   fn chunks_get_the_framing_of_their_decoder() {
     let annexb = [0, 0, 0, 1, 0x65, 7, 8, 0, 0, 1, 0x41, 9];
+    let annexb4 = [0, 0, 0, 1, 0x65, 7, 8, 0, 0, 0, 1, 0x41, 9];
     let prefixed2 = [0, 3, 0x65, 7, 8, 0, 2, 0x41, 9];
     let prefixed4 = [0, 0, 0, 3, 0x65, 7, 8, 0, 0, 0, 2, 0x41, 9];
-    let framed = |data: &[u8], framing| to_framing(data, framing).into_owned();
-
-    for (data, framing) in [
-      (&annexb[..], NalFraming::AnnexB),
-      (&prefixed2[..], NalFraming::LengthPrefixed(2)),
-      (&prefixed4[..], NalFraming::LengthPrefixed(4)),
+    let (start_codes, lengths) = (NalFraming::AnnexB, NalFraming::LengthPrefixed);
+    for (data, from, to, expected) in [
+      (&annexb[..], start_codes, lengths(2), &prefixed2[..]),
+      (&annexb, start_codes, lengths(4), &prefixed4),
+      (&prefixed4, lengths(4), start_codes, &annexb4),
     ] {
-      assert!(matches!(to_framing(data, framing), Cow::Borrowed(same) if same == data));
+      assert_eq!(to_framing(data, from, to).into_owned(), expected);
     }
-    assert_eq!(
-      framed(&annexb, NalFraming::LengthPrefixed(2)),
-      &prefixed2[..]
-    );
-    assert_eq!(
-      framed(&annexb, NalFraming::LengthPrefixed(4)),
-      &prefixed4[..]
-    );
-    let nals: [&[u8]; 2] = [&[0x65, 7, 8], &[0x41, 9]];
-    assert_eq!(
-      annexb_nals(&framed(&prefixed4, NalFraming::AnnexB)),
-      nals,
-      "4-byte lengths without a description"
-    );
 
-    // A length that reads as a start code: 256 to 511 bytes
-    let mut looks_like_annexb = vec![0, 0, 1, 2];
-    looks_like_annexb.resize(4 + 0x102, 0x41);
-    assert!(matches!(
-      to_framing(&looks_like_annexb, NalFraming::LengthPrefixed(4)),
-      Cow::Borrowed(_)
-    ));
-    assert_eq!(
-      annexb_nals(&framed(&looks_like_annexb, NalFraming::AnnexB)),
-      [&looks_like_annexb[4..]]
-    );
-    // A NAL unit too long for a 1-byte length stays as it is.
+    // The right one already, damaged, without NAL units, and one that is too long for a 1-byte length
     let mut long = vec![0, 0, 1];
     long.resize(3 + 256, 0x41);
-    assert_eq!(framed(&long, NalFraming::LengthPrefixed(1)), long);
+    for (data, from, to) in [
+      (&annexb[..], start_codes, start_codes),
+      (&prefixed4, lengths(4), lengths(4)),
+      (&prefixed4[..12], lengths(4), start_codes),
+      (&prefixed4, start_codes, lengths(4)),
+      (&annexb[..4], start_codes, lengths(4)),
+      (&long, start_codes, lengths(1)),
+    ] {
+      assert!(matches!(to_framing(data, from, to), Cow::Borrowed(same) if same == data));
+    }
   }
 }

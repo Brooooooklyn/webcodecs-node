@@ -69,6 +69,54 @@ pub fn is_key_frame(codec: AVCodecID, data: &[u8], framing: NalFraming) -> bool 
   }
 }
 
+/// How the chunks of an H.264 or HEVC stream separate their NAL units, as the key chunk that decoding
+/// starts at shows it. `decoder`: how the decoder expects them, from the description. Lengths without
+/// a description have 4 bytes.
+///
+/// This holds for all chunks of a stream, and only the first can tell: a length of 256 to 511 looks
+/// like a start code of 3 bytes, so a chunk of such a size may read as either. The first one has to
+/// start a key picture, which it does in one of the two readings only.
+pub fn stream_framing(codec: AVCodecID, key_chunk: &[u8], decoder: NalFraming) -> NalFraming {
+  if !matches!(codec, AVCodecID::H264 | AVCodecID::Hevc) {
+    return decoder;
+  }
+  let length_size = match decoder {
+    NalFraming::AnnexB => 4,
+    NalFraming::LengthPrefixed(size) => size,
+  };
+  let has_lengths = nal::length_prefixed_nals(key_chunk, length_size).is_some();
+  let is_annexb = nal::has_start_code(key_chunk) && {
+    let nals = nal::annexb_nals(key_chunk);
+    let is_key_frame = match codec {
+      AVCodecID::Hevc => hevc::is_key_frame(&nals),
+      _ => h264::is_key_frame(&nals),
+    };
+    is_key_frame && (!has_lengths || first_slice_starts_picture(codec, &nals))
+  };
+  match (is_annexb, has_lengths) {
+    (true, _) => NalFraming::AnnexB,
+    (false, true) => NalFraming::LengthPrefixed(length_size),
+    (false, false) => decoder,
+  }
+}
+
+/// Not the case for a slice made of the last byte of a length and what follows it, which is the first
+/// byte of a NAL unit.
+fn first_slice_starts_picture(codec: AVCodecID, nals: &[&[u8]]) -> bool {
+  let second_byte = |is_slice: fn(&[u8]) -> bool| {
+    let slice = nals.iter().find(|nal| is_slice(nal))?;
+    slice.get(1).copied()
+  };
+  if codec == AVCodecID::Hevc {
+    // nuh_layer_id is 0 and nuh_temporal_id_plus1 is 1 where decoding can start. As the first byte of
+    // a NAL unit this is forbidden: the lowest bit belongs to nuh_layer_id.
+    second_byte(hevc::is_slice) == Some(1)
+  } else {
+    // first_mb_in_slice is 0, which has the code 1. In a NAL unit that bit is forbidden_zero_bit.
+    second_byte(h264::is_slice).is_some_and(|byte| byte & 0x80 != 0)
+  }
+}
+
 /// Frames a chunk displays: none for a VP8, VP9 or AV1 frame that is only a reference, several for
 /// some VP9 superframes, else one. An AV1 chunk has one temporal unit here.
 pub fn display_event_count(codec: AVCodecID, data: &[u8]) -> u32 {
@@ -256,6 +304,89 @@ mod tests {
     assert!(types(hevc, &sets).have_parameter_sets(hevc));
     assert!(!types(hevc, &sets[1..]).have_parameter_sets(hevc));
     assert!(NalTypes::default().have_parameter_sets(AVCodecID::Vp9));
+  }
+
+  #[test]
+  fn the_first_key_chunk_shows_the_framing_of_a_stream() {
+    const ANNEX_B: NalFraming = NalFraming::AnnexB;
+    let lengths = NalFraming::LengthPrefixed;
+    let (h264, hevc) = (AVCodecID::H264, AVCodecID::Hevc);
+    let with_start_codes = |nals: &[Vec<u8>]| {
+      let nals = nals.iter().flat_map(|nal| [&[0, 0, 1], &nal[..]].concat());
+      nals.collect::<Vec<u8>>()
+    };
+    let with_lengths = |nals: &[Vec<u8>], size| {
+      let nals: Vec<_> = nals.iter().map(Vec::as_slice).collect();
+      nal::to_length_prefixed(&nals, size).unwrap()
+    };
+    let sized = |start: &[u8], size| {
+      let mut nal = start.to_vec();
+      nal.resize(size, 0xaa);
+      nal
+    };
+
+    // (start of an IDR picture, start of what can come before it)
+    let sei: &[u8] = &[0x06, 0x05, 0xff];
+    let hevc_sets: [&[u8]; 3] = [&[0x40, 1, 0x0c], &[0x42, 1, 1], &[0x44, 1, 0xc1]];
+    for (codec, picture, others) in [
+      (
+        h264,
+        &[0x65, 0x88, 0x84][..],
+        &[sei, &[0x67, 0x64], &[0x68, 0xee], &[9, 0x10]][..],
+      ),
+      (h264, &[0x25, 0xb8], &[]),
+      (hevc, &[0x26, 1, 0xaf], &hevc_sets),
+      (hevc, &[0x28, 1, 0xaf], &[&[0x4e, 1, 5], &[0x46, 1, 0x50]]),
+      (hevc, &[0x2a, 1, 0xaf], &[]),
+    ] {
+      let small = sized(picture, 40);
+      for size in [2, 4] {
+        // Chunks that read as both: the length of the first NAL unit is a start code with the first
+        // byte of any NAL unit, and the other way round.
+        for start in others.iter().copied().chain([picture]) {
+          for looks_like in others.iter().copied().chain([picture]) {
+            let first = sized(start, 0x100 + usize::from(looks_like[0]));
+            let mut chunk = with_lengths(&[first, small.clone()], size);
+            if size == 2 {
+              // Without this the zeros of a start code are not complete.
+              chunk.splice(0..0, [0, 0]);
+            }
+            assert!(nal::has_start_code(&chunk));
+            for (decoder, expected) in [(ANNEX_B, lengths(4)), (lengths(size), lengths(size))] {
+              if size == 4 || decoder != ANNEX_B {
+                assert_eq!(stream_framing(codec, &chunk, decoder), expected);
+              }
+            }
+          }
+          let mut chunk = with_start_codes(&[start.to_vec(), small.clone()]);
+          let length = 0x100 + usize::from(start[0]) + 4;
+          let filler = length - chunk.len();
+          chunk.extend(with_start_codes(&[sized(&[0x4c, 1], filler - 3)]));
+          assert!(nal::length_prefixed_nals(&chunk, size).is_some());
+          for decoder in [ANNEX_B, lengths(size)] {
+            assert_eq!(stream_framing(codec, &chunk, decoder), ANNEX_B);
+          }
+        }
+      }
+      // Nothing to mistake
+      let nals = [small.clone(), small.clone()];
+      for decoder in [ANNEX_B, lengths(4)] {
+        let framing = |chunk: &[u8]| stream_framing(codec, chunk, decoder);
+        assert_eq!(framing(&with_start_codes(&nals)), ANNEX_B);
+        assert_eq!(framing(&with_lengths(&nals, 4)), lengths(4));
+        assert_eq!(framing(&with_lengths(&nals, 4)[..50]), decoder);
+        assert_eq!(framing(&[]), decoder);
+        // The slices of a picture may come in any order in Baseline.
+        assert_eq!(
+          stream_framing(h264, &[0, 0, 1, 0x65, 0x40, 0xff], decoder),
+          ANNEX_B
+        );
+      }
+    }
+    assert_eq!(
+      stream_framing(AVCodecID::Vp8, &[0, 0, 0, 1, 7], ANNEX_B),
+      ANNEX_B
+    );
   }
 
   #[test]

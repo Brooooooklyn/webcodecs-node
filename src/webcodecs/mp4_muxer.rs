@@ -57,7 +57,9 @@ pub struct Mp4VideoTrackConfig {
   /// Video height in pixels
   pub height: u32,
   /// Frame rate (frames per second). All frames of a constant rate are then
-  /// equally long. Without it, timestamps are exact to the microsecond.
+  /// equally long. Without it, timestamps come out 6 microseconds off at most,
+  /// and the longest time between two frames is 6 hours. With 0 they are exact
+  /// to the microsecond, and it is 35 minutes.
   pub framerate: Option<f64>,
   /// Codec-specific description data (avcC/hvcC/av1C from encoder metadata)
   /// Default: that of the decoderConfig that comes with the first chunk

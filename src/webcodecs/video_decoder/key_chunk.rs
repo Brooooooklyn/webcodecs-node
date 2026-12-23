@@ -2,7 +2,9 @@
 
 use crate::ffi::AVCodecID;
 use crate::webcodecs::bitstream::nal::{nals, to_framing};
-use crate::webcodecs::bitstream::{NalFraming, NalTypes, description_nals, is_key_frame};
+use crate::webcodecs::bitstream::{
+  NalFraming, NalTypes, description_nals, is_key_frame, stream_framing,
+};
 
 use super::config::DecoderPlan;
 
@@ -12,6 +14,8 @@ pub(super) const REQUIRED: &str = "A key frame is required after configure() or 
 pub(super) struct KeyChunkCheck {
   codec: AVCodecID,
   framing: NalFraming,
+  /// How the chunks have their NAL units, once there was one to start with.
+  stream_framing: Option<NalFraming>,
   has_description: bool,
   /// What the description and the key chunks so far contained: a decoder keeps its parameter sets
   /// over a flush().
@@ -25,6 +29,7 @@ impl KeyChunkCheck {
     Self {
       codec: plan.codec,
       framing: plan.framing,
+      stream_framing: None,
       has_description: description.is_some(),
       known: NalTypes::of(plan.codec, &sets),
     }
@@ -37,7 +42,9 @@ impl KeyChunkCheck {
       AVCodecID::Hevc => ("HEVC formatted H.265", "VPS, SPS and PPS"),
       _ => ("", ""),
     };
-    let data = to_framing(data, self.framing);
+    let stream_framing =
+      (self.stream_framing).unwrap_or_else(|| stream_framing(self.codec, data, self.framing));
+    let data = to_framing(data, stream_framing, self.framing);
     if !is_key_frame(self.codec, &data, self.framing) {
       return Err(if sets.is_empty() || self.has_description {
         format!("An EncodedVideoChunk was marked as type `key` but wasn't a key frame. {REQUIRED}")
@@ -60,6 +67,7 @@ impl KeyChunkCheck {
       ));
     }
     self.known = known;
+    self.stream_framing = Some(stream_framing);
     Ok(())
   }
 }
@@ -128,6 +136,25 @@ mod tests {
     assert!(message.contains("(VPS, SPS and PPS)"));
     let complete: [&[u8]; 4] = [vps, sps, &[0x44, 1, 1], idr];
     assert_eq!(hevc.check(&to_annexb(&complete)), Ok(()));
+  }
+
+  #[test]
+  fn a_later_key_chunk_has_the_framing_of_the_first() {
+    let complete = [SPS, PPS, IDR];
+    let lengths = |nals: &[&[u8]]| to_length_prefixed(nals, 4).unwrap();
+    // Its size makes the start code and the type of the slice a length of all that follows.
+    let mut slice = vec![0, 0, 1, 0x65, 0x88];
+    slice.resize(4 + 0x165, 0xaa);
+    let mut annexb = check("avc1.42001E", None);
+    assert_eq!(annexb.check(&to_annexb(&complete)), Ok(()));
+    assert_eq!(annexb.check(&slice), Ok(()));
+    assert!(annexb.check(&lengths(&complete)).is_err());
+
+    // What failed does not count as the first.
+    let mut prefixed = check("avc1.42001E", None);
+    assert!(prefixed.check(&to_annexb(&[SPS, IDR])).is_err());
+    assert_eq!(prefixed.check(&lengths(&complete)), Ok(()));
+    assert_eq!(prefixed.check(&lengths(&[IDR])), Ok(()));
   }
 
   #[test]

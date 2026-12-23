@@ -66,12 +66,12 @@ const HEVC: [Level; 13] = [
 ];
 
 /// HEVC demands coding tree units of 32 samples from level 5 on. x265 uses smaller ones for
-/// pictures that are smaller on one side, so these have to stay below that.
-const NARROW: u32 = 32;
+/// pictures that are smaller on one side, and is told to for those that are 32 wide, so these have
+/// to stay below that. It crashes where both apply.
 const HIGHEST_NARROW: &Level = &HEVC[6];
 
 fn is_narrow(settings: &VideoEncoderSettings) -> bool {
-  settings.width.min(settings.height) < NARROW
+  settings.width <= 32 || settings.height < 32
 }
 
 /// The coded size of the picture in the unit of the levels. At its fastest preset x265 has no
@@ -245,6 +245,8 @@ mod tests {
     assert_eq!(hevc_level(&settings, 30.0), None);
     settings.level = Some(186);
     assert_eq!(hevc_level(&settings, 30.0), Some((186, false)));
+    (settings.width, settings.height) = (32, 128);
+    assert_eq!(hevc_level(&settings, 30.0), Some((123, true)));
   }
 
   #[test]

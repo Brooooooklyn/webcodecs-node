@@ -1844,7 +1844,9 @@ export interface Mp4VideoTrackConfig {
   height: number
   /**
    * Frame rate (frames per second). All frames of a constant rate are then
-   * equally long. Without it, timestamps are exact to the microsecond.
+   * equally long. Without it, timestamps come out 6 microseconds off at most,
+   * and the longest time between two frames is 6 hours. With 0 they are exact
+   * to the microsecond, and it is 35 minutes.
    */
   framerate?: number
   /**

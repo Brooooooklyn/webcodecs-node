@@ -5,6 +5,7 @@ use std::ops::RangeInclusive;
 use super::bits::{BitReader, Bytes};
 use super::h264::{length_size, push_units};
 use super::nal::annexb_nals;
+use crate::ffi::avutil::is_patched_ffmpeg;
 
 pub const NAL_VPS: u8 = 32;
 pub const NAL_SPS: u8 = 33;
@@ -215,7 +216,7 @@ fn hvcc_from_annexb(data: &[u8], complete: bool) -> Option<Vec<u8>> {
 }
 
 /// A NAL unit with a slice segment (ITU-T H.265, table 7-1).
-fn is_slice(nal: &[u8]) -> bool {
+pub(super) fn is_slice(nal: &[u8]) -> bool {
   nal_type(nal) < NAL_VPS
 }
 
@@ -273,18 +274,26 @@ pub(super) fn has_several_frames(nals: &[&[u8]]) -> bool {
   slices.filter(starts_picture).count() > 1
 }
 
-/// Fails when a picture parameter set turns on screen content coding, or is too damaged to tell.
+/// Fails when a picture parameter set lets pictures refer to themselves, or may do so.
 ///
-/// FFmpeg's decoder does not have those tools, but it takes the set when the profile says something
-/// else. A picture may refer to itself then, and a frame thread that waits for its own picture waits
-/// for ever.
+/// This is a tool of screen content coding, which FFmpeg's decoder does not have. Without our patches
+/// it takes the set when the profile says something else, and then a frame thread that waits for its
+/// own picture waits for ever. With them it ignores what the profile does not have, as the standard
+/// asks for.
 pub fn check_picture_parameter_sets(nals: &[&[u8]]) -> Result<(), &'static str> {
+  if is_patched_ffmpeg() {
+    return Ok(());
+  }
+  refuse_current_picture_reference(nals)
+}
+
+fn refuse_current_picture_reference(nals: &[&[u8]]) -> Result<(), &'static str> {
   // FFmpeg also goes by a start code within a NAL unit that has a length.
   let units = nals
     .iter()
     .flat_map(|nal| [*nal].into_iter().chain(annexb_nals(nal)));
   for pps in units.filter(|nal| nal_type(nal) == NAL_PPS) {
-    match has_scc_extension(pps) {
+    match may_refer_to_current_picture(pps) {
       Some(false) => {}
       Some(true) => return Err("HEVC screen content coding is not supported"),
       None => return Err("An HEVC picture parameter set is damaged"),
@@ -293,8 +302,9 @@ pub fn check_picture_parameter_sets(nals: &[&[u8]]) -> Result<(), &'static str> 
   Ok(())
 }
 
-/// pps_scc_extension_flag of a PPS NAL unit (7.3.2.3.1).
-fn has_scc_extension(nal: &[u8]) -> Option<bool> {
+/// pps_curr_pic_ref_enabled_flag of a PPS NAL unit (7.3.2.3.1), or whether it is hidden behind other
+/// extensions.
+fn may_refer_to_current_picture(nal: &[u8]) -> Option<bool> {
   let mut reader = BitReader::of_nal_payload(nal.get(2..)?, 4096);
   let r = &mut reader;
   // Of longer codes FFmpeg reads another number of bits. No value is that large.
@@ -348,8 +358,12 @@ fn has_scc_extension(nal: &[u8]) -> Option<bool> {
   if !has_extensions {
     return Some(false);
   }
-  // Range, multilayer and 3D extension
-  r.skip(3);
+  let (range, multilayer, three_d) = (r.bit()?, r.bit()?, r.bit()?);
+  let screen_content = r.bit()?;
+  let _pps_extension_4bits = r.bits(4)?;
+  if !screen_content || range || multilayer || three_d {
+    return Some(screen_content);
+  }
   r.bit()
 }
 
@@ -517,15 +531,20 @@ mod tests {
 
   #[test]
   fn picture_parameter_sets_without_screen_content_coding() {
-    let check = |bits: Bits| check_picture_parameter_sets(&[&bits.nal(&[0x44, 1])]);
+    let check = |bits: Bits| refuse_current_picture_reference(&[&bits.nal(&[0x44, 1])]);
     for full in [false, true] {
       assert_eq!(check(pps(full).u(0, 1)), Ok(()));
       // Range, multilayer and 3D extension
       assert_eq!(check(pps(full).u(0b1_1110_0000, 9)), Ok(()));
+      // The one for screen content, without and with references to the current picture
+      assert_eq!(check(pps(full).u(0b1_0001_0000, 9).u(0, 1)), Ok(()));
       let scc = check(pps(full).u(0b1_0001_0000, 9).u(1, 1));
       assert!(scc.unwrap_err().contains("screen content"));
+      // Behind another one
+      let hidden = check(pps(full).u(0b1_0011_0000, 9).u(0, 1));
+      assert!(hidden.unwrap_err().contains("screen content"));
       let set = pps(full).u(0, 1).nal(&[0x44, 1]);
-      let cut = check_picture_parameter_sets(&[&set[..set.len() / 2]]);
+      let cut = refuse_current_picture_reference(&[&set[..set.len() / 2]]);
       assert!(cut.unwrap_err().contains("damaged"), "{full}");
     }
     // 32 zeros, of which FFmpeg reads a code
@@ -540,9 +559,12 @@ mod tests {
     assert!(check(long).is_err());
 
     // Behind a start code within another NAL unit, and in the second layer
-    let scc = pps(false).u(0b1_0001_0000, 9).nal(&[0x44, 9]);
+    let scc = pps(false).u(0b1_0001_0000, 9).u(1, 1).nal(&[0x44, 9]);
     let hidden = [&[0x4e, 1, 0, 0, 1][..], &scc].concat();
-    assert!(check_picture_parameter_sets(&[&hidden]).is_err());
-    assert_eq!(check_picture_parameter_sets(&[&[0x46, 1], &[1]]), Ok(()));
+    assert!(refuse_current_picture_reference(&[&hidden]).is_err());
+    assert_eq!(
+      refuse_current_picture_reference(&[&[0x46, 1], &[1]]),
+      Ok(())
+    );
   }
 }

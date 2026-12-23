@@ -17,7 +17,7 @@ use crate::ffi::{AV_NOPTS_VALUE, AVCodecID, AVHWDeviceType};
 use crate::webcodecs::bitstream::h264::{H264Sps, MAX_REORDER_DEPTH};
 use crate::webcodecs::bitstream::nal::{nals, to_framing};
 use crate::webcodecs::bitstream::{
-  av1, display_event_count, h264_in_band_sps, has_several_frames, hevc,
+  NalFraming, av1, display_event_count, h264_in_band_sps, has_several_frames, hevc, stream_framing,
 };
 use crate::webcodecs::decoded_frame::{DecodedSource, decoded_frame_format, separate_chroma};
 use crate::webcodecs::{EncodedVideoChunkInner, EncodedVideoChunkType, VideoFrame};
@@ -307,6 +307,8 @@ pub(super) struct DecoderSession {
   /// How many of the plan's devices are out: they did not open or gave nothing. The context runs on
   /// the one after them, or in software when there is none.
   devices_out: usize,
+  /// How the chunks have their NAL units, since the first one.
+  stream_framing: Option<NalFraming>,
   /// What the open context knows about an H.264 stream.
   sps: Option<H264Sps>,
   /// HEVC: which chunks give no frame.
@@ -334,6 +336,7 @@ impl DecoderSession {
     let mut devices_out = 0;
     let context = Self::open_best(&plan, plan.sps, opener, &mut devices_out)?;
     Ok(Self {
+      stream_framing: None,
       sps: plan.sps,
       hardware_trial: (devices_out < plan.hardware.len()).then(Vec::new),
       plan,
@@ -440,11 +443,10 @@ impl DecoderSession {
     if data.is_empty() {
       return Err("Cannot decode empty frame data".into());
     }
-    let data = to_framing(data, self.plan.framing);
     if self.plan.codec == AVCodecID::Av1 {
       // One temporal unit per chunk is the rule. Like Chrome this gives the frames of all: libaom
       // would give only the last of a packet.
-      for (count, unit) in av1::temporal_units(&data).enumerate() {
+      for (count, unit) in av1::temporal_units(data).enumerate() {
         if count == MAX_TEMPORAL_UNITS {
           return Err(format!("The chunk has more than {count} temporal units"));
         }
@@ -453,16 +455,20 @@ impl DecoderSession {
       return Ok(());
     }
     if !matches!(self.plan.codec, AVCodecID::H264 | AVCodecID::Hevc) {
-      return self.decode_access_unit(chunk, &data, &[], out);
+      return self.decode_access_unit(chunk, data, &[], out);
     }
 
-    let nals = nals(&data, self.plan.framing);
-    if self.plan.codec == AVCodecID::Hevc {
+    let (codec, framing) = (self.plan.codec, self.plan.framing);
+    let stream_framing =
+      *(self.stream_framing).get_or_insert_with(|| stream_framing(codec, data, framing));
+    let data = to_framing(data, stream_framing, framing);
+    let nals = nals(&data, framing);
+    if codec == AVCodecID::Hevc {
       hevc::check_picture_parameter_sets(&nals)?;
     } else if chunk.chunk_type == EncodedVideoChunkType::Key {
       self.follow_in_band_sps(&nals, out)?;
     }
-    if has_several_frames(self.plan.codec, self.sps, &nals) {
+    if has_several_frames(codec, self.sps, &nals) {
       return Err("The chunk has more than one picture. It has to be one access unit.".into());
     }
     self.decode_access_unit(chunk, &data, &nals, out)
@@ -714,7 +720,6 @@ mod tests {
 
   use super::*;
   use crate::ffi::AVPixelFormat;
-  use crate::webcodecs::bitstream::NalFraming;
   use crate::webcodecs::{VideoDecoderConfig, VideoPixelFormat};
 
   const H264: &[u8] = include_bytes!("../../../__test__/fixtures/wpt/h264.annexb");

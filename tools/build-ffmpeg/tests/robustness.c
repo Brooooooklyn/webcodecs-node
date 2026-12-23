@@ -96,42 +96,73 @@ static AVPacket *copy_packet(const uint8_t *data, int size) {
   return pkt;
 }
 
-/* Sets pps_curr_pic_ref_enabled_flag, and what it needs, in a PPS that has no
- * extension. Returns the new size. */
-static int allow_current_picture(uint8_t *nal, int size) {
-  /* pps_extension_present_flag, only pps_scc_extension_flag of the 8 others,
-   * the flag, no colour transform, no palette, stop bit */
-  static const char bits[] = "1"
-                             "00010000"
-                             "100"
-                             "1";
-  int end = size * 8 - 1;
+/* Writes bits over the last one of a parameter set, which says that it has no
+ * extension. */
+static void extend(AVPacket **pkt, int type, const char *bits) {
+  const uint8_t start[] = {0, 0, 0, 1, type << 1, 1};
+  const uint8_t *data = (*pkt)->data;
+  int size = (*pkt)->size, from, to, end;
+  uint8_t *set;
+  AVPacket *changed;
 
-  while (!(nal[end >> 3] >> (7 - (end & 7)) & 1))
+  for (from = 0; memcmp(data + from, start, 6); from++)
+    ENSURE(from + 6 < size);
+  for (to = from + 4; data[to] || data[to + 1] || data[to + 2] > 1; to++)
+    ENSURE(to + 3 < size);
+  set = av_mallocz(to - from + 8);
+  ENSURE(set);
+  memcpy(set, data + from, to - from);
+  end = (to - from) * 8 - 1;
+  while (!(set[end >> 3] >> (7 - (end & 7)) & 1))
     end--;
-  end--; /* pps_extension_present_flag was the last one */
-  ENSURE(!(nal[end >> 3] >> (7 - (end & 7)) & 1));
-  memset(nal + size, 0, 3);
-  nal[end >> 3] &= 0xff00 >> (end & 7);
+  end--; /* The one before the stop bit */
+  ENSURE(!(set[end >> 3] >> (7 - (end & 7)) & 1));
+  set[end >> 3] &= 0xff00 >> (end & 7);
   for (const char *bit = bits; *bit; bit++, end++)
-    nal[end >> 3] |= (*bit - '0') << (7 - (end & 7));
-  return (end + 7) >> 3;
+    set[end >> 3] |= (*bit - '0') << (7 - (end & 7));
+  end = (end + 7) >> 3;
+
+  changed = av_packet_alloc();
+  ENSURE(changed && av_new_packet(changed, from + end + size - to) >= 0);
+  memcpy(changed->data, data, from);
+  memcpy(changed->data + from, set, end);
+  memcpy(changed->data + from + end, data + to, size - to);
+  av_free(set);
+  av_packet_free(pkt);
+  *pkt = changed;
 }
 
-/* A block that refers to its own picture waits for itself with frame threads */
-static void test_hevc_current_picture(void) {
-  static const uint8_t pps_start[] = {0, 0, 0, 1, 34 << 1, 1};
-  AVCodecContext *enc = new_picture_encoder("libx265", 0);
+static AVCodecContext *new_hevc_encoder(int width, int height) {
+  AVCodecContext *ctx = new_picture_encoder("libx265", 0);
+
+  ctx->width = width;
+  ctx->height = height;
+  av_opt_set(ctx->priv_data, "preset", "ultrafast", 0);
+  av_opt_set(ctx->priv_data, "tune", "zerolatency", 0);
+  av_opt_set(ctx->priv_data, "x265-params", "log-level=none:qp=20", 0);
+  ENSURE(avcodec_open2(ctx, NULL, NULL) >= 0);
+  return ctx;
+}
+
+/* Decodes a video whose PPS has pps_curr_pic_ref_enabled_flag, and whose SPS
+ * allows that or not. Returns the number of pictures. */
+static int decode_current_picture(int in_sps) {
+  /* The extension is there, only its SCC part, the flag, nothing else of that
+   * part, stop bit */
+  static const char pps[] = "1"
+                            "00010000"
+                            "100"
+                            "1";
+  static const char sps[] = "1"
+                            "00010000"
+                            "10000"
+                            "1";
+  AVCodecContext *enc = new_hevc_encoder(64, 64);
   AVCodecContext *dec =
       avcodec_alloc_context3(avcodec_find_decoder(AV_CODEC_ID_HEVC));
   AVFrame *frame = av_frame_alloc();
-  uint8_t *pps = NULL;
+  int pictures = 0;
 
-  current = "hevc";
-  av_opt_set(enc->priv_data, "preset", "ultrafast", 0);
-  av_opt_set(enc->priv_data, "tune", "zerolatency", 0);
-  av_opt_set(enc->priv_data, "x265-params", "log-level=none", 0);
-  ENSURE(avcodec_open2(enc, NULL, NULL) >= 0);
   dec->thread_count = 2;
   dec->thread_type = FF_THREAD_FRAME;
   ENSURE(frame && avcodec_open2(dec, NULL, NULL) >= 0);
@@ -142,40 +173,89 @@ static void test_hevc_current_picture(void) {
 
     ENSURE(pkt);
     if (!i) {
-      AVPacket *changed;
-      int from, to, size;
-
-      for (from = 0; memcmp(pkt->data + from, pps_start, 6); from++)
-        ENSURE(from + 6 < pkt->size);
-      for (to = from + 4;
-           pkt->data[to] || pkt->data[to + 1] || pkt->data[to + 2] > 1; to++)
-        ENSURE(to + 3 < pkt->size);
-      pps = av_mallocz(to - from + 8);
-      ENSURE(pps);
-      memcpy(pps, pkt->data + from, to - from);
-      size = allow_current_picture(pps, to - from);
-      changed = av_packet_alloc();
-      ENSURE(changed && av_new_packet(changed, pkt->size + size) >= 0);
-      memcpy(changed->data, pkt->data, from);
-      memcpy(changed->data + from, pps, size);
-      memcpy(changed->data + from + size, pkt->data + to, pkt->size - to);
-      av_shrink_packet(changed, pkt->size + size - (to - from));
-      av_packet_free(&pkt);
-      pkt = changed;
+      extend(&pkt, 34, pps);
+      if (in_sps)
+        extend(&pkt, 33, sps);
     }
     while (avcodec_send_packet(dec, pkt) == AVERROR(EAGAIN))
-      avcodec_receive_frame(dec, frame);
+      pictures += avcodec_receive_frame(dec, frame) >= 0;
     av_packet_free(&pkt);
     av_frame_free(&picture);
   }
   avcodec_send_packet(dec, NULL);
-  while (avcodec_receive_frame(dec, frame) != AVERROR_EOF)
-    ;
+  for (int ret = 0; ret != AVERROR_EOF; pictures += ret >= 0)
+    ret = avcodec_receive_frame(dec, frame);
   avcodec_free_context(&dec);
-  report(1, "a picture that refers to itself does not wait for itself");
-  av_free(pps);
   av_frame_free(&frame);
   avcodec_free_context(&enc);
+  return pictures;
+}
+
+static void test_hevc_current_picture(void) {
+  current = "hevc";
+  /* A block that refers to its own picture waits for ever with frame threads */
+  decode_current_picture(1);
+  report(1, "a picture that refers to itself does not wait for itself");
+  report(decode_current_picture(0) == 4,
+         "a PPS extension is ignored that the profile does not have");
+}
+
+/* The largest difference between a sample before and after coding */
+static int coding_error(int width, int height) {
+  AVCodecContext *enc = new_hevc_encoder(width, height);
+  AVCodecContext *dec =
+      avcodec_alloc_context3(avcodec_find_decoder(AV_CODEC_ID_HEVC));
+  AVFrame *frame = av_frame_alloc();
+  int largest = 0;
+
+  dec->flags = AV_CODEC_FLAG_LOW_DELAY;
+  dec->thread_count = 1;
+  ENSURE(frame && avcodec_open2(dec, NULL, NULL) >= 0);
+  for (int i = 0; i < 40; i++) {
+    AVFrame *picture = new_picture(enc, i);
+    AVPacket *pkt;
+
+    /* Moves to all sides, so that blocks refer to every border */
+    for (int y = 0; y < height; y++)
+      for (int x = 0; x < width; x++)
+        picture->data[0][y * picture->linesize[0] + x] =
+            128 + 60 * sin((x + 12 * sin(i / 3.0)) / 4) +
+            40 * cos((y + 12 * cos(i / 3.0)) / 5);
+    for (int plane = 1; plane < 3; plane++)
+      memset(picture->data[plane], 128,
+             (height + 1) / 2 * picture->linesize[plane]);
+    pkt = encode_one(enc, picture);
+    ENSURE(pkt && avcodec_send_packet(dec, pkt) >= 0);
+    ENSURE(avcodec_receive_frame(dec, frame) >= 0);
+    for (int y = 0; y < height; y++)
+      for (int x = 0; x < width; x++)
+        largest =
+            FFMAX(largest, abs(frame->data[0][y * frame->linesize[0] + x] -
+                               picture->data[0][y * picture->linesize[0] + x]));
+    av_packet_free(&pkt);
+    av_frame_free(&picture);
+  }
+  av_frame_free(&frame);
+  avcodec_free_context(&dec);
+  avcodec_free_context(&enc);
+  return largest;
+}
+
+/* The encoder refers to other samples than the decoder when it does not extend
+ * all borders of its pictures */
+static void test_hevc_narrow(void) {
+  static const int sizes[][2] = {{16, 16}, {32, 32}, {32, 128}, {40, 128}};
+
+  current = "libx265";
+  for (int i = 0; i < FF_ARRAY_ELEMS(sizes); i++) {
+    int width = sizes[i][0], height = sizes[i][1];
+    int error = coding_error(width, height);
+    char what[128];
+
+    snprintf(what, sizeof(what), "%dx%d pictures: samples are off by up to %d",
+             width, height, error);
+    report(error < 32, what);
+  }
 }
 
 typedef struct Outcome {
@@ -772,8 +852,13 @@ static void test_images(void) {
 
 int main(void) {
   void (*const tests[])(void) = {
-      test_hevc_current_picture, test_jxl_truncated, test_jxl_exif,
-      test_opus_prediction,      test_muxer_gaps,    test_images,
+      test_hevc_current_picture,
+      test_hevc_narrow,
+      test_jxl_truncated,
+      test_jxl_exif,
+      test_opus_prediction,
+      test_muxer_gaps,
+      test_images,
       test_fragment_index,
   };
 

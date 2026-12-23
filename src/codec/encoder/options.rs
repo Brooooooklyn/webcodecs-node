@@ -182,11 +182,15 @@ fn key_frame_interval(options: &mut Options, settings: &VideoEncoderSettings) {
 fn x264(options: &mut Options, encoder: &EncoderCandidate, settings: &VideoEncoderSettings) {
   options.set("preset", "superfast");
   if !settings.realtime {
-    // A fifth more time for 0.1 to 0.4 dB, and about 1 dB on screens. The slower presets take 1.4
-    // to 4 times as long, and without a lookahead some pictures at 1080p get worse with them.
-    options
-      .set("trellis", 1)
-      .set("partitions", "i8x8,i4x4,p8x8");
+    // Up to 0.5 dB, and about 1 dB on screens, for 1.4 times the time (Baseline: 1.1 times and up to
+    // 0.4 dB). The slower presets take 1.4 to 4 times as long, and without a lookahead some pictures
+    // at 1080p get worse with them.
+    options.set("partitions", "i8x8,i4x4,p8x8");
+    // Baseline has no CABAC, and only that has SIMD code for the trellis: Baseline would take 1.5 to
+    // 2.2 times as long with it, for nothing in camera pictures and 0.4 dB on screens.
+    if settings.profile != 66 {
+      options.set("trellis", 1);
+    }
   }
   // In both latency modes: Chrome's H.264 streams never have B-frames, and applications hand
   // the chunks to muxers that need ascending timestamps. Many also wait for the chunk of a frame
@@ -262,6 +266,12 @@ fn x265(options: &mut Options, encoder: &EncoderCandidate, settings: &VideoEncod
   // x265 writes to stderr on its own; errors are the only thing worth that.
   // Its open GOPs start with a CRA picture, which is no key frame for WebCodecs.
   let mut params = vec!["log-level=error".to_string(), "open-gop=0".to_string()];
+  if settings.width == 32 {
+    // x265 without our patches fails to extend the right border of a picture that is one coding tree
+    // unit wide, and what it predicts from there gets worse with every picture. 16 samples have no
+    // smaller unit.
+    params.push("ctu=16".into());
+  }
 
   // One frame thread. More of them save about 10 % of the time on 4 cores, but the first pictures
   // of a clip get 1 to 2 dB worse. x265 can also miss a wakeup then while it drains and wait for
@@ -964,6 +974,34 @@ mod tests {
         let given = Given::new(encoder(backend, STOCK), &settings);
         assert_eq!(given.get(name), expected, "{backend:?}");
       }
+    }
+  }
+
+  #[test]
+  fn x264_has_no_trellis_in_baseline() {
+    let mut settings = test_settings(VideoCodec::H264);
+    settings.realtime = false;
+    for (profile, trellis) in [
+      (66, None),
+      (77, Some("1")),
+      (100, Some("1")),
+      (110, Some("1")),
+    ] {
+      settings.profile = profile;
+      let given = Given::new(encoder(EncoderBackend::X264, STOCK), &settings);
+      assert_eq!(given.get("trellis"), trellis, "{profile}");
+      assert_eq!(given.get("partitions"), Some("i8x8,i4x4,p8x8"));
+    }
+  }
+
+  #[test]
+  fn x265_has_two_columns_in_a_picture_of_32_samples() {
+    let mut settings = test_settings(VideoCodec::Hevc);
+    for (width, expected) in [(16, false), (32, true), (34, false), (320, false)] {
+      settings.width = width;
+      let given = Given::new(encoder(EncoderBackend::X265, STOCK), &settings);
+      let params = given.get("x265-params").unwrap();
+      assert_eq!(params.contains("ctu=16"), expected, "{width}");
     }
   }
 
