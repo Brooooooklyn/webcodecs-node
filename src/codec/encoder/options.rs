@@ -288,18 +288,17 @@ fn x265(options: &mut Options, encoder: &EncoderCandidate, settings: &VideoEncod
   options.set("x265-params", params.join(":"));
 }
 
+/// Realtime links save bits on a shared screen. In quality mode, that would keep text from getting
+/// as sharp as the rate allows.
+fn shares_screen(settings: &VideoEncoderSettings) -> bool {
+  settings.realtime && settings.content == ContentHint::Screen
+}
+
 /// Quantizer limits and tolerances of Chromium's libvpx encoders.
 fn vpx_rate_limits(options: &mut Options, settings: &VideoEncoderSettings) {
-  let screen = settings.content == ContentHint::Screen;
+  let coarse = settings.codec == VideoCodec::Vp8 && shares_screen(settings);
   options
-    .set(
-      "qmin",
-      if screen && settings.codec == VideoCodec::Vp8 {
-        12
-      } else {
-        2
-      },
-    )
+    .set("qmin", if coarse { 12 } else { 2 })
     .set("qmax", 58)
     .set("undershoot-pct", 50)
     .set("overshoot-pct", 50);
@@ -343,10 +342,12 @@ fn ts_parameters(layers: u8, settings: &VideoEncoderSettings) -> String {
 }
 
 /// The threads of libvpx's VP8 encoder wait for each other in a spin loop: with four of them on
-/// four busy cores 1080p takes ten times as long as with one, which codes 60 pictures a second.
-/// So only larger pictures get more, and those a quarter of the cores.
+/// four busy cores 1080p takes five to ten times as long as with one, which codes 60 pictures a
+/// second in realtime mode. So only more work than that gets more, and only a quarter of the
+/// cores. Quality mode takes about four times as long.
 fn vp8_threads(settings: &VideoEncoderSettings, cores: usize) -> usize {
-  if u64::from(settings.width) * u64::from(settings.height) <= 1920 * 1088 {
+  let effort = if settings.realtime { 1 } else { 4 };
+  if u64::from(settings.width) * u64::from(settings.height) * effort <= 1920 * 1088 {
     return 1;
   }
   settings.thread_count(cores / 4)
@@ -358,17 +359,29 @@ fn vpx8(
   settings: &VideoEncoderSettings,
   cores: usize,
 ) {
-  let screen = settings.content == ContentHint::Screen;
+  if settings.realtime {
+    options
+      .set("deadline", "realtime")
+      .set("cpu-used", -6)
+      .set("max-intra-rate", 600);
+  } else {
+    // The fastest speed that codes a key frame again when its size is off. Without that, many
+    // get a fraction of the bits they may have, and the pictures of a second suffer.
+    options
+      .set("deadline", "good")
+      .set("cpu-used", 3)
+      .set("max-intra-rate", 1200);
+  }
   options
-    .set("deadline", "realtime")
-    .set("cpu-used", -6)
     .set("threads", vp8_threads(settings, cores))
+    // libvpx makes use of a lookahead and of alternate reference frames in two passes only.
     .set("lag-in-frames", 0)
-    // Of no use without lag, and refused together with an alpha plane.
     .set("auto-alt-ref", 0)
-    .set("static-thresh", if screen { 100 } else { 1 })
-    .set("max-intra-rate", 600);
-  if screen {
+    .set(
+      "static-thresh",
+      if shares_screen(settings) { 100 } else { 1 },
+    );
+  if settings.content == ContentHint::Screen {
     options.set("screen-content-mode", 1);
   }
   key_frame_interval(options, settings);
@@ -1003,6 +1016,28 @@ mod tests {
     assert_eq!(vp8_threads(&settings, 4), 1);
     assert_eq!(vp8_threads(&settings, 16), 4);
     assert_eq!(vp8_threads(&settings, 1), 1);
+
+    settings.realtime = false;
+    (settings.width, settings.height) = (640, 360);
+    assert_eq!(vp8_threads(&settings, 64), 1);
+    (settings.width, settings.height) = (1920, 1080);
+    assert_eq!(vp8_threads(&settings, 4), 1);
+    assert_eq!(vp8_threads(&settings, 8), 2);
+  }
+
+  #[test]
+  fn vp8_takes_its_time_in_quality_mode_only() {
+    let mut settings = test_settings(VideoCodec::Vp8);
+    settings.content = ContentHint::Screen;
+    for (realtime, expected) in [
+      (true, ["realtime", "-6", "12", "100"]),
+      (false, ["good", "3", "2", "1"]),
+    ] {
+      settings.realtime = realtime;
+      let given = Given::new(encoder(EncoderBackend::Vpx8, STOCK), &settings);
+      let names = ["deadline", "cpu-used", "qmin", "static-thresh"];
+      assert_eq!(names.map(|name| given.get(name).unwrap()), expected);
+    }
   }
 
   #[test]
