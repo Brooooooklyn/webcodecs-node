@@ -1599,45 +1599,24 @@ test('ImageDecoder: a close() in the decode() task or a microtask leaves the GIF
   t.deepEqual(seen, expected)
 })
 
-test('ImageDecoder preferAnimation false returns single frame for animated GIF', async (t) => {
+// Chrome's option chooses between the tracks of a file. A GIF has one, whatever is preferred.
+test('ImageDecoder: preferAnimation changes nothing for a GIF', async (t) => {
   const data = readFileSync(join(__dirname, 'fixtures/animated.gif'))
-  const decoder = new ImageDecoder({
-    data,
-    type: 'image/gif',
-    preferAnimation: false,
-  })
-
-  // Decode first (and only) frame
-  const result = await decoder.decode()
-  t.true(result.complete)
-  t.truthy(result.image)
-  result.image.close()
-
-  // With preferAnimation: false, should only have 1 frame
-  const track = decoder.tracks.selectedTrack!
-  t.is(track.frameCount, 1)
-  t.false(track.animated)
-
-  decoder.close()
-})
-
-test('ImageDecoder preferAnimation true decodes all frames', async (t) => {
-  const data = readFileSync(join(__dirname, 'fixtures/animated.gif'))
-  const decoder = new ImageDecoder({
-    data,
-    type: 'image/gif',
-    preferAnimation: true,
-  })
-
-  // Wait for pre-parsing to complete
-  await decoder.tracks.ready
-
-  // With preferAnimation: true (or default), should decode all frames
-  const track = decoder.tracks.selectedTrack!
-  t.true(track.animated)
-  t.true(track.frameCount >= 1)
-
-  decoder.close()
+  const read = async (preferAnimation?: boolean) => {
+    const decoder = new ImageDecoder({ data, type: 'image/gif', preferAnimation })
+    await decoder.tracks.ready
+    const { animated, frameCount, repetitionCount } = decoder.tracks.selectedTrack!
+    const { image } = await decoder.decode({ frameIndex: frameCount - 1 })
+    const { timestamp } = image
+    image.close()
+    decoder.close()
+    return { animated, frameCount, repetitionCount, timestamp }
+  }
+  const expected = await read()
+  t.true(expected.animated)
+  t.true(expected.frameCount > 1)
+  t.deepEqual(await read(false), expected)
+  t.deepEqual(await read(true), expected)
 })
 
 test('ImageDecoder colorSpaceConversion default extracts color space metadata', async (t) => {

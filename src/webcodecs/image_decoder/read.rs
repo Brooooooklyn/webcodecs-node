@@ -117,7 +117,7 @@ pub(super) fn read_data(
   }
   guard.crc = crc;
   guard.webp = webp;
-  let (mut track, frames) = match read {
+  let (track, frames) = match read {
     Ok(read) => read,
     Err(Unread::Unchanged) => return Ok(()),
     Err(Unread::Lost) => {
@@ -145,10 +145,6 @@ pub(super) fn read_data(
       return Err(error);
     }
   };
-  // Chrome's PNG and WebP decoders do not know the option
-  if prefer_animation == Some(false) && !reads_every_chunk(codec_id) {
-    track = ImageTrackData::new(track.frame_count.min(1) as usize, None);
-  }
   if let Some(stored) = guard.tracks.inner.lock().tracks.get_mut(0) {
     *stored = track.clone();
   }

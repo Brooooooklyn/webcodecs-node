@@ -111,13 +111,13 @@ for (const [name, expected] of Object.entries(chrome)) {
     decoder.close()
   })
 
-  test(`${name}: preferAnimation false gives the first frame alone`, async (t) => {
-    const decoder = new ImageDecoder({ data: file(name), type, preferAnimation: false })
-    const { animated, frames } = await readAll(decoder)
-    t.false(animated)
-    t.is(frames.length, 1)
-    t.is(frames[0][3], expected.frames[0][3])
-    decoder.close()
+  // It chooses between the tracks of a file, and a JPEG XL has one
+  test(`${name}: preferAnimation changes nothing`, async (t) => {
+    for (const preferAnimation of [false, true]) {
+      const decoder = new ImageDecoder({ data: file(name), type, preferAnimation })
+      t.deepEqual(await readAll(decoder), expected)
+      decoder.close()
+    }
   })
 
   // On the FFmpeg archive of today, bytes after a codestream, or a box cut short after it, made
