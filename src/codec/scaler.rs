@@ -5,42 +5,13 @@
 use crate::ffi::{
   AVColorSpace, AVPixelFormat, SwsContext,
   swscale::{
-    SWS_CS_BT2020, SWS_CS_FCC, SWS_CS_ITU709, SWS_CS_SMPTE170M, SWS_CS_SMPTE240M, sws_freeContext,
-    sws_getCoefficients, sws_getContext, sws_scale, sws_setColorspaceDetails,
+    SWS_BILINEAR, SWS_CS_BT2020, SWS_CS_FCC, SWS_CS_ITU709, SWS_CS_SMPTE170M, SWS_CS_SMPTE240M,
+    sws_freeContext, sws_getCoefficients, sws_getContext, sws_scale, sws_setColorspaceDetails,
   },
 };
 use std::ptr::NonNull;
 
 use super::{CodecError, CodecResult, Frame};
-
-/// Scaling algorithm
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ScaleAlgorithm {
-  /// Fast bilinear (fastest, lower quality)
-  FastBilinear,
-  /// Bilinear (good balance)
-  #[default]
-  Bilinear,
-  /// Bicubic (higher quality, slower)
-  Bicubic,
-  /// Lanczos (highest quality, slowest)
-  Lanczos,
-  /// Point/nearest neighbor (fastest, blocky)
-  Point,
-}
-
-impl ScaleAlgorithm {
-  fn to_sws_flags(self) -> i32 {
-    use crate::ffi::swscale::*;
-    match self {
-      ScaleAlgorithm::FastBilinear => SWS_FAST_BILINEAR,
-      ScaleAlgorithm::Bilinear => SWS_BILINEAR,
-      ScaleAlgorithm::Bicubic => SWS_BICUBIC,
-      ScaleAlgorithm::Lanczos => SWS_LANCZOS,
-      ScaleAlgorithm::Point => SWS_POINT,
-    }
-  }
-}
 
 /// Safe wrapper around SwsContext for pixel format conversion and scaling
 pub struct Scaler {
@@ -111,7 +82,6 @@ impl Scaler {
     dst_width: u32,
     dst_height: u32,
     dst_format: AVPixelFormat,
-    algorithm: ScaleAlgorithm,
   ) -> CodecResult<Self> {
     // swscale asserts (aborting the process) on an invalid format; `None` is what
     // `Frame::format()` returns for a format AVPixelFormat does not list.
@@ -129,7 +99,7 @@ impl Scaler {
         dst_width as i32,
         dst_height as i32,
         dst_format.as_raw(),
-        algorithm.to_sws_flags(),
+        SWS_BILINEAR,
         std::ptr::null_mut(),
         std::ptr::null_mut(),
         std::ptr::null(),
@@ -159,15 +129,7 @@ impl Scaler {
     src_format: AVPixelFormat,
     dst_format: AVPixelFormat,
   ) -> CodecResult<Self> {
-    Self::new(
-      width,
-      height,
-      src_format,
-      width,
-      height,
-      dst_format,
-      ScaleAlgorithm::Bilinear,
-    )
+    Self::new(width, height, src_format, width, height, dst_format)
   }
 
   /// Convert with the YUV coefficients of `matrix` instead of BT.601. `src_full` and
@@ -319,40 +281,11 @@ impl Scaler {
   pub fn dst_format(&self) -> AVPixelFormat {
     self.dst_format
   }
-
-  /// Check if this is a format-only conversion (no scaling)
-  pub fn is_converter_only(&self) -> bool {
-    self.src_width == self.dst_width && self.src_height == self.dst_height
-  }
 }
 
 impl Drop for Scaler {
   fn drop(&mut self) {
     unsafe { sws_freeContext(self.ptr.as_ptr()) }
-  }
-}
-
-// SwsContext is thread-safe for reading, but we don't share mutable access
-unsafe impl Send for Scaler {}
-
-impl std::fmt::Debug for Scaler {
-  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    f.debug_struct("Scaler")
-      .field(
-        "src",
-        &format!(
-          "{}x{} {:?}",
-          self.src_width, self.src_height, self.src_format
-        ),
-      )
-      .field(
-        "dst",
-        &format!(
-          "{}x{} {:?}",
-          self.dst_width, self.dst_height, self.dst_format
-        ),
-      )
-      .finish()
   }
 }
 
@@ -369,7 +302,6 @@ mod tests {
       1280,
       720,
       AVPixelFormat::Yuv420p,
-      ScaleAlgorithm::Bilinear,
     );
     assert!(scaler.is_ok());
   }
@@ -378,7 +310,6 @@ mod tests {
   fn test_converter_creation() {
     let converter = Scaler::new_converter(1920, 1080, AVPixelFormat::Rgba, AVPixelFormat::Yuv420p);
     assert!(converter.is_ok());
-    assert!(converter.unwrap().is_converter_only());
   }
 
   /// BT.709 limited-range tags [primaries, trc, matrix, range].

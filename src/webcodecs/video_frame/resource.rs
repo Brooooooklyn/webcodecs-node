@@ -3,7 +3,6 @@
 use std::sync::Arc;
 
 use napi::bindgen_prelude::*;
-use parking_lot::RwLock;
 
 use crate::codec::{Frame, Scaler};
 use crate::webcodecs::error::not_supported_error;
@@ -14,7 +13,7 @@ use super::VideoPixelFormat;
 #[derive(Clone)]
 pub(super) enum VideoFrameResource {
   Software {
-    frame: Arc<RwLock<Frame>>,
+    frame: Arc<Frame>,
     format: VideoPixelFormat,
   },
   Rgba16Float {
@@ -27,10 +26,7 @@ pub(super) enum VideoFrameResource {
 impl VideoFrameResource {
   pub(super) fn dimensions(&self) -> (u32, u32) {
     match self {
-      Self::Software { frame, .. } => {
-        let frame = frame.read();
-        (frame.width(), frame.height())
-      }
+      Self::Software { frame, .. } => (frame.width(), frame.height()),
       Self::Rgba16Float { width, height, .. } => (*width, *height),
     }
   }
@@ -42,7 +38,7 @@ impl VideoFrameResource {
     }
   }
 
-  pub(super) fn software(&self) -> Result<&Arc<RwLock<Frame>>> {
+  pub(super) fn software(&self) -> Result<&Arc<Frame>> {
     match self {
       Self::Software { frame, .. } => Ok(frame),
       Self::Rgba16Float { .. } => Err(not_supported_error(
@@ -54,28 +50,24 @@ impl VideoFrameResource {
   pub(super) fn discard_alpha(&self) -> Result<Self> {
     match self {
       Self::Software { frame, format } if format.has_alpha() => {
-        let source = frame.read();
         let target_format = format.without_alpha();
         let scaler = Scaler::new_converter(
-          source.width(),
-          source.height(),
+          frame.width(),
+          frame.height(),
           format.to_av_format(),
           target_format.to_av_format(),
         )
         .map_err(|e| {
-          Error::new(
-            Status::GenericFailure,
-            format!("Failed to create converter for alpha discard: {}", e),
-          )
+          Error::from_reason(format!(
+            "Failed to create converter for alpha discard: {}",
+            e
+          ))
         })?;
-        let converted = scaler.scale_alloc(&source).map_err(|e| {
-          Error::new(
-            Status::GenericFailure,
-            format!("Failed to convert frame for alpha discard: {}", e),
-          )
+        let converted = scaler.scale_alloc(frame).map_err(|e| {
+          Error::from_reason(format!("Failed to convert frame for alpha discard: {}", e))
         })?;
         Ok(Self::Software {
-          frame: converted.into_shared(),
+          frame: Arc::new(converted),
           format: target_format,
         })
       }

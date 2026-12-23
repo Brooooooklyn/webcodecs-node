@@ -5,16 +5,14 @@ use crate::codec::muxer::ContainerFormat;
 use crate::ffi::AVCodecID;
 use crate::webcodecs::bitstream::codec_string::codec_of;
 use crate::webcodecs::buffer_source::BufferSource;
+use crate::webcodecs::error::failed;
 use crate::webcodecs::hevc_sample_entry::HevcSampleEntry;
 use crate::webcodecs::video_frame::VideoColorSpaceInit;
-use crate::webcodecs::webidl::{Dictionary, FromDictionary, dictionary_arguments};
-use crate::webcodecs::webidl::{enforced_unsigned_long, string};
+use crate::webcodecs::webidl::{
+  Dictionary, FromDictionary, dictionary_arguments, enforced_unsigned_long, string,
+};
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
-
-pub fn failed(message: impl Into<String>) -> Error {
-  Error::new(Status::GenericFailure, message.into())
-}
 
 // ============================================================================
 // Dictionaries

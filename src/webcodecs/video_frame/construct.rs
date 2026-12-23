@@ -3,7 +3,6 @@
 use std::sync::Arc;
 
 use napi::bindgen_prelude::*;
-use parking_lot::RwLock;
 
 use crate::codec::Frame;
 use crate::webcodecs::buffer_source::{self, RawBufferSource};
@@ -139,12 +138,6 @@ impl VideoFrame {
     })?;
     data.read(|bytes| copy_planes(&mut frame, bytes, format, (width, height), &layout))?;
 
-    // Microseconds are the time base of every VideoFrame.
-    frame.set_pts(timestamp);
-    if let Some(duration) = init.duration {
-      frame.set_duration(duration);
-    }
-
     // https://w3c.github.io/webcodecs/#videoframe-pick-color-space
     let color_space = if init.color_space.is_some() {
       VideoColorSpace::from_init(init.color_space)
@@ -158,20 +151,19 @@ impl VideoFrame {
       transfer.detach(&env)?;
     }
 
-    Ok(Self::from_inner(VideoFrameInner {
+    let inner = VideoFrameInner {
       resource: VideoFrameResource::Software {
-        frame: frame.into_shared(),
+        frame: Arc::new(frame),
         format,
       },
-      timestamp_us: timestamp,
-      duration_us: init.duration,
       visible,
       display_width,
       display_height,
       rotation: parse_rotation(init.rotation.unwrap_or(0.0)),
       flip: init.flip.unwrap_or(false),
       color_space,
-    }))
+    };
+    Ok(Self::from_inner(timestamp, init.duration, inner))
   }
 
   /// `new VideoFrame(canvas, init)`, whose pixels canvas.data() returns as RGBA. As the
@@ -203,10 +195,10 @@ impl VideoFrame {
 
     let data: Function<(), Unknown> = canvas
       .get_named_property("data")
-      .map_err(|_| Error::new(Status::GenericFailure, "Failed to get Canvas.data method"))?;
+      .map_err(|_| Error::from_reason("Failed to get Canvas.data method"))?;
     let pixels = data
       .apply(canvas, ())
-      .map_err(|_| Error::new(Status::GenericFailure, "Canvas.data() call failed"))?;
+      .map_err(|_| Error::from_reason("Canvas.data() call failed"))?;
     let pixels = unsafe { buffer_source::inspect(env.raw(), pixels.raw())? }
       .ok_or_else(|| type_error("Canvas.data() did not return a buffer"))?;
     let expected = width as usize * height as usize * 4;
@@ -273,8 +265,6 @@ impl VideoFrame {
 
       Ok(VideoFrameInner {
         resource,
-        timestamp_us: init.timestamp.unwrap_or(source.timestamp_us),
-        duration_us: init.duration.or(source.duration_us),
         visible,
         display_width,
         display_height,
@@ -283,7 +273,11 @@ impl VideoFrame {
         color_space: source.color_space.clone(),
       })
     })?;
-    Ok(Self::from_inner(inner))
+    Ok(Self::from_inner(
+      init.timestamp.unwrap_or(source.timestamp_us),
+      init.duration.or(source.duration_us),
+      inner,
+    ))
   }
 
   /// A frame from a decoder, with the colour space of `frame`. `format` must describe the memory of
@@ -297,53 +291,40 @@ impl VideoFrame {
     flip: bool,
   ) -> Self {
     let color_space = color_space_from_frame(&frame);
-    let frame = frame.into_shared();
-    Self::from_inner(VideoFrameInner {
+    let inner = VideoFrameInner {
       rotation: parse_rotation(rotation),
       flip,
-      ..VideoFrameInner::of_frame(frame, format, timestamp_us, duration_us, color_space)
-    })
+      ..VideoFrameInner::of_frame(Arc::new(frame), format, color_space)
+    };
+    Self::from_inner(timestamp_us, duration_us, inner)
   }
 
   /// Like `from_decoded`, for a frame that others have too (the cache of ImageDecoder). Without
   /// `has_color_space` its colour space is unknown.
-  pub(crate) fn from_internal_arc_with_color_space(
-    frame: Arc<RwLock<Frame>>,
+  pub(crate) fn from_shared(
+    frame: Arc<Frame>,
     format: VideoPixelFormat,
     timestamp_us: i64,
     duration_us: Option<i64>,
     has_color_space: bool,
   ) -> Self {
     let color_space = if has_color_space {
-      color_space_from_frame(&frame.read())
+      color_space_from_frame(&frame)
     } else {
       VideoColorSpace::default()
     };
-    Self::from_inner(VideoFrameInner::of_frame(
-      frame,
-      format,
-      timestamp_us,
-      duration_us,
-      color_space,
-    ))
+    let inner = VideoFrameInner::of_frame(frame, format, color_space);
+    Self::from_inner(timestamp_us, duration_us, inner)
   }
 }
 
 impl VideoFrameInner {
   /// All of `frame`, upright and in its own size.
-  fn of_frame(
-    frame: Arc<RwLock<Frame>>,
-    format: VideoPixelFormat,
-    timestamp_us: i64,
-    duration_us: Option<i64>,
-    color_space: VideoColorSpace,
-  ) -> Self {
+  fn of_frame(frame: Arc<Frame>, format: VideoPixelFormat, color_space: VideoColorSpace) -> Self {
     let resource = VideoFrameResource::Software { frame, format };
     let (width, height) = resource.dimensions();
     Self {
       resource,
-      timestamp_us,
-      duration_us,
       visible: Rect::of_size((width, height)),
       display_width: width,
       display_height: height,
@@ -396,12 +377,9 @@ fn copy_planes(
     let row_bytes = row_bytes(format, width, index as u32) as usize;
     let rows = row_count(format, height, index as u32) as usize;
     let linesize = frame.linesize(index) as usize;
-    let plane = frame.plane_data_mut(index).ok_or_else(|| {
-      Error::new(
-        Status::GenericFailure,
-        format!("Failed to get plane {index}"),
-      )
-    })?;
+    let plane = frame
+      .plane_data_mut(index)
+      .ok_or_else(|| Error::from_reason(format!("Failed to get plane {index}")))?;
     for row in 0..rows {
       let source = *offset as usize + row * *stride as usize;
       plane[row * linesize..][..row_bytes].copy_from_slice(&data[source..][..row_bytes]);

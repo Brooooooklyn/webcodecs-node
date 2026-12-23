@@ -1,6 +1,7 @@
 //! Ties the encoder session to the process-wide limits on hardware encoders.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::codec::encoder::{
   EncoderBackend, EncoderCandidate, HardwareGate, HardwarePermit, HardwarePlan,
@@ -10,7 +11,6 @@ use crate::codec::{CodecError, HwDeviceContext};
 use crate::ffi::AVHWDeviceType;
 use crate::ffi::error::AVERROR_ENOSYS;
 use crate::webcodecs::HardwareAcceleration;
-use crate::webcodecs::codec_pressure;
 use crate::webcodecs::hw_fallback::{self, HardwareState};
 
 /// The hardware encoders of the platform, best first.
@@ -98,8 +98,8 @@ impl HardwareGate for ProcessGate {
       tracing::debug!(target: "webcodecs", ?state, present, "Not using {}", encoder.name);
       return None;
     }
-    if codec_pressure::gauge().try_acquire_hw_encoder() {
-      return Some(Box::new(HardwareSlot));
+    if let Some(slot) = HardwareSlot::acquire() {
+      return Some(Box::new(slot));
     }
     if self.preferred {
       tracing::warn!(
@@ -134,12 +134,39 @@ impl HardwareGate for ProcessGate {
   }
 }
 
-/// One slot of the pressure gauge.
+/// How many hardware encoders the process runs at once. VideoToolbox has a strict, undocumented
+/// limit of 1 to 8 sessions and fails beyond it. Elsewhere the limit only decides about a warning,
+/// because hardware is only used by those who prefer it.
+const HARDWARE_SLOTS: u32 = if cfg!(target_os = "macos") { 2 } else { 4 };
+
+static SLOTS_IN_USE: AtomicU32 = AtomicU32::new(0);
+
+/// One of the `HARDWARE_SLOTS`, taken until it is dropped
 struct HardwareSlot;
+
+impl HardwareSlot {
+  fn acquire() -> Option<Self> {
+    let next = |in_use| (in_use < HARDWARE_SLOTS).then_some(in_use + 1);
+    let in_use = SLOTS_IN_USE
+      .fetch_update(Ordering::SeqCst, Ordering::SeqCst, next)
+      .ok()?;
+    tracing::debug!(
+      target: "webcodecs",
+      "Acquired hardware encoder slot ({}/{HARDWARE_SLOTS})",
+      in_use + 1
+    );
+    Some(Self)
+  }
+}
 
 impl Drop for HardwareSlot {
   fn drop(&mut self) {
-    codec_pressure::gauge().release_hw_encoder();
+    let in_use = SLOTS_IN_USE.fetch_sub(1, Ordering::SeqCst);
+    tracing::debug!(
+      target: "webcodecs",
+      "Released hardware encoder slot ({}/{HARDWARE_SLOTS})",
+      in_use - 1
+    );
   }
 }
 
@@ -225,7 +252,7 @@ mod tests {
     // Without a preference, no slot means no hardware. A dropped permit frees its slot.
     let optional = gate(false, true);
     let mut permits: Vec<_> = std::iter::from_fn(|| optional.admit(&encoder)).collect();
-    assert!(!permits.is_empty());
+    assert_eq!(permits.len(), HARDWARE_SLOTS as usize);
     let preferred = gate(true, true).admit(&encoder);
     assert!(preferred.is_some());
     // That one had no slot, so dropping it frees none.

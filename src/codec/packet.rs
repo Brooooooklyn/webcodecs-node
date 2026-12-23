@@ -25,6 +25,34 @@ pub struct Packet {
   ptr: NonNull<AVPacket>,
 }
 
+/// The data of an encoded chunk
+pub enum EncodedData {
+  /// From an encoder or a demuxer, with side data that a decoder or a muxer may want
+  Packet(Packet),
+  Bytes(Vec<u8>),
+}
+
+impl EncodedData {
+  pub fn as_slice(&self) -> &[u8] {
+    match self {
+      Self::Packet(packet) => packet.as_slice(),
+      Self::Bytes(bytes) => bytes,
+    }
+  }
+
+  /// A packet of its own, which shares the data with the packet here
+  pub fn to_packet(&self) -> Result<Packet, CodecError> {
+    match self {
+      Self::Packet(packet) => packet.shallow_clone(),
+      Self::Bytes(bytes) => {
+        let mut packet = Packet::new()?;
+        packet.copy_data_from(bytes)?;
+        Ok(packet)
+      }
+    }
+  }
+}
+
 impl Packet {
   /// Allocate a new empty packet
   pub fn new() -> Result<Self, CodecError> {
@@ -32,14 +60,6 @@ impl Packet {
     NonNull::new(ptr)
       .map(|ptr| Self { ptr })
       .ok_or(CodecError::AllocationFailed("AVPacket"))
-  }
-
-  /// Create a Packet from a raw pointer (takes ownership)
-  ///
-  /// # Safety
-  /// The pointer must be a valid AVPacket allocated by FFmpeg
-  pub unsafe fn from_raw(ptr: *mut AVPacket) -> Option<Self> {
-    NonNull::new(ptr).map(|ptr| Self { ptr })
   }
 
   /// Get the raw pointer (for FFmpeg API calls)
@@ -52,14 +72,6 @@ impl Packet {
   #[inline]
   pub fn as_mut_ptr(&mut self) -> *mut AVPacket {
     self.ptr.as_ptr()
-  }
-
-  /// Consume the Packet and return the raw pointer
-  /// The caller is responsible for freeing the packet
-  pub fn into_raw(self) -> *mut AVPacket {
-    let ptr = self.ptr.as_ptr();
-    std::mem::forget(self);
-    ptr
   }
 
   // ========================================================================
@@ -176,30 +188,17 @@ impl Packet {
     (self.flags() & pkt_flag::KEY) != 0
   }
 
-  /// Check if packet is corrupted
-  #[inline]
-  pub fn is_corrupt(&self) -> bool {
-    (self.flags() & pkt_flag::CORRUPT) != 0
-  }
-
   // ========================================================================
   // Side Data
   // ========================================================================
 
-  /// Get Matroska BlockAdditional side data (used for VP9 alpha)
-  ///
-  /// Returns the alpha channel data if present, or None otherwise.
-  /// This is used for VP9 alpha encoded videos where the alpha channel
-  /// is stored separately in WebM BlockAdditions.
+  /// Matroska BlockAdditional side data: the alpha channel of a VP9 packet, which WebM stores apart
   pub fn get_matroska_blockadditional(&self) -> Option<&[u8]> {
     self.side_data(pkt_side_data_type::AV_PKT_DATA_MATROSKA_BLOCKADDITIONAL)
   }
 
-  /// Get NEW_EXTRADATA side data (mid-stream description change)
-  ///
-  /// Demuxed packets carry the new codec description here when the
-  /// bitstream parameter sets change between samples; muxers act on it to
-  /// update the track description.
+  /// The new codec description, when it changes in the middle of the stream. Demuxers put it here
+  /// and muxers write it.
   pub fn new_extradata(&self) -> Option<&[u8]> {
     self.side_data(pkt_side_data_type::AV_PKT_DATA_NEW_EXTRADATA)
   }
@@ -241,9 +240,7 @@ impl Packet {
     None
   }
 
-  /// Add Matroska BlockAdditional side data (used for VP9 alpha)
-  ///
-  /// This is used to attach alpha channel data to a packet for VP9 alpha.
+  /// See `get_matroska_blockadditional`
   pub fn add_matroska_blockadditional(&mut self, data: &[u8]) -> Result<(), CodecError> {
     self.set_side_data(
       pkt_side_data_type::AV_PKT_DATA_MATROSKA_BLOCKADDITIONAL,
@@ -277,25 +274,7 @@ impl Packet {
     unsafe { av_packet_unref(self.as_mut_ptr()) }
   }
 
-  /// Create a shallow clone that shares the data buffer via FFmpeg's AVBufferRef.
-  ///
-  /// This uses `av_packet_ref()` to create a new AVPacket struct that references
-  /// the same underlying data buffer with atomic reference counting.
-  ///
-  /// The new Packet can have its metadata freely modified (pts, dts, duration,
-  /// stream_index, flags) without affecting the original, while sharing the
-  /// actual encoded data (zero copy).
-  ///
-  /// # Thread Safety
-  /// FFmpeg's AVBufferRef uses atomic reference counting:
-  /// - Increment: `memory_order_relaxed` (safe for concurrent creation)
-  /// - Decrement: `memory_order_acq_rel` (ensures visibility before free)
-  ///
-  /// The buffer is freed only when all references are dropped.
-  ///
-  /// # Performance
-  /// This copies only ~100 bytes (AVPacket struct) vs potentially megabytes
-  /// for a deep copy of the packet data.
+  /// A packet with the same data, which is not copied. The other fields are its own.
   pub fn shallow_clone(&self) -> Result<Self, CodecError> {
     let new_packet = Self::new()?;
     let ret = unsafe { av_packet_ref(new_packet.ptr.as_ptr(), self.as_ptr()) };
@@ -368,32 +347,10 @@ impl Drop for Packet {
   }
 }
 
-// SAFETY: Packet can be safely sent between threads.
-//
-// Packet wraps *mut AVPacket with exclusive ownership (NonNull).
-// The underlying data buffer uses FFmpeg's AVBufferRef with atomic reference counting:
-// - Buffer refcount increment uses memory_order_relaxed
-// - Buffer refcount decrement uses memory_order_acq_rel
-// - Buffer is only freed when refcount reaches zero
-//
-// When a Packet is moved between threads:
-// 1. Ownership transfer is atomic (Rust's move semantics)
-// 2. If data is ref-counted (from encoder/demuxer), the buffer stays valid
-// 3. The AVPacket struct itself (~100 bytes) is copied, not the data
-//
-// This enables zero-copy packet sharing via shallow_clone() across threads.
+// SAFETY: a packet owns its AVPacket, which changes only through `&mut self`. Clones share the data,
+// whose references FFmpeg counts atomically.
 unsafe impl Send for Packet {}
-
-impl std::fmt::Debug for Packet {
-  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    f.debug_struct("Packet")
-      .field("size", &self.size())
-      .field("pts", &self.pts())
-      .field("dts", &self.dts())
-      .field("is_key", &self.is_key())
-      .finish()
-  }
-}
+unsafe impl Sync for Packet {}
 
 #[cfg(test)]
 mod tests {

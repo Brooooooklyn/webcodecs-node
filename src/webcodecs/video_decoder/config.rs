@@ -32,11 +32,7 @@ pub(crate) const DEVICES: &[AVHWDeviceType] = if cfg!(target_os = "macos") {
 /// Why the config is not a valid VideoDecoderConfig, for the TypeError configure() throws and
 /// isConfigSupported() rejects with. The checks, their order and the messages are Chrome's.
 pub(super) fn invalid_config(config: &VideoDecoderConfig) -> Option<String> {
-  if config
-    .codec
-    .as_deref()
-    .is_none_or(|codec| codec.trim().is_empty())
-  {
+  if config.codec.trim().is_empty() {
     return Some("Invalid codec; codec is required.".into());
   }
   match (config.coded_width, config.coded_height) {
@@ -117,7 +113,7 @@ pub(super) struct DecoderPlan {
 impl DecoderPlan {
   /// Resolves a valid config. The error is why no decoder supports it.
   pub(super) fn resolve(config: &VideoDecoderConfig) -> std::result::Result<Self, String> {
-    let codec_string = config.codec.as_deref().unwrap_or_default();
+    let codec_string = config.codec.as_str();
     let string = CodecString::parse(codec_string)
       .filter(has_decoder)
       .ok_or_else(|| format!("Unknown or ambiguous codec name: {codec_string}"))?;
@@ -170,7 +166,7 @@ impl DecoderPlan {
       low_delay: config.optimize_for_latency.unwrap_or(false),
       // Only for those who ask for it, like the hardware encoders that nobody has validated.
       hardware: match config.hardware_acceleration {
-        Some(HardwareAcceleration::PreferHardware) => DEVICES,
+        HardwareAcceleration::PreferHardware => DEVICES,
         _ => &[],
       },
       color: DeclaredColor {
@@ -178,8 +174,8 @@ impl DecoderPlan {
         codec_string: string.color(),
       },
       presentation: Presentation {
-        rotation: config.rotation.unwrap_or(0),
-        flip: config.flip.unwrap_or(false),
+        rotation: config.rotation,
+        flip: config.flip,
         display_aspect: config
           .display_aspect_width
           .zip(config.display_aspect_height),
@@ -236,7 +232,7 @@ mod tests {
 
   fn config(codec: &str) -> VideoDecoderConfig {
     VideoDecoderConfig {
-      codec: Some(codec.into()),
+      codec: codec.into(),
       ..Default::default()
     }
   }
@@ -309,13 +305,13 @@ mod tests {
       DecoderPlan::resolve(&h264).unwrap_err(),
       "Failed to parse avcC."
     );
-    h264.codec = Some("hvc1.1.6.L93.B0".into());
+    h264.codec = "hvc1.1.6.L93.B0".into();
     assert_eq!(
       DecoderPlan::resolve(&h264).unwrap_err(),
       "Failed to parse hvcC."
     );
     // No NAL units: whatever the description is, the chunks are passed on as they are.
-    h264.codec = Some("vp8".into());
+    h264.codec = "vp8".into();
     assert_eq!(
       DecoderPlan::resolve(&h264).unwrap().framing,
       NalFraming::AnnexB

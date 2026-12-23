@@ -3,21 +3,17 @@
 //! Provides hardware acceleration device management for VideoToolbox, CUDA, VAAPI, etc.
 
 use crate::ffi::{
-  self, AVBufferRef, AVHWDeviceType,
-  avutil::av_buffer_unref,
-  hwaccel::{av_hwdevice_ctx_create, av_hwdevice_get_type_name},
+  self, AVBufferRef, AVHWDeviceType, avutil::av_buffer_unref, hwaccel::av_hwdevice_ctx_create,
   log::QuietLog,
 };
-use std::ffi::CStr;
+use parking_lot::Mutex;
 use std::ptr::NonNull;
-use std::sync::{Mutex, PoisonError};
 
 use super::{CodecError, CodecResult};
 
 /// Safe wrapper around FFmpeg hardware device context
 pub struct HwDeviceContext {
   ptr: NonNull<AVBufferRef>,
-  device_type: AVHWDeviceType,
 }
 
 impl HwDeviceContext {
@@ -38,7 +34,7 @@ impl HwDeviceContext {
     ffi::check_error(ret)?;
 
     NonNull::new(device_ctx)
-      .map(|ptr| Self { ptr, device_type })
+      .map(|ptr| Self { ptr })
       .ok_or(CodecError::HardwareError(
         "Failed to create hardware device context".into(),
       ))
@@ -48,24 +44,6 @@ impl HwDeviceContext {
   #[inline]
   pub fn as_ptr(&self) -> *mut AVBufferRef {
     self.ptr.as_ptr()
-  }
-
-  /// Get the device type
-  #[inline]
-  pub fn device_type(&self) -> AVHWDeviceType {
-    self.device_type
-  }
-
-  /// Get device type name
-  pub fn device_name(&self) -> &'static str {
-    let name_ptr = unsafe { av_hwdevice_get_type_name(self.device_type.as_raw()) };
-    if name_ptr.is_null() {
-      "unknown"
-    } else {
-      unsafe { CStr::from_ptr(name_ptr) }
-        .to_str()
-        .unwrap_or("unknown")
-    }
   }
 
   /// Whether a device of this type opens now. One that did not open before counts as missing until
@@ -92,11 +70,7 @@ impl HwDeviceContext {
 
 /// Look for missing hardware devices again the next time they are asked for.
 pub fn forget_missing_devices() {
-  KNOWN_DEVICES
-    .0
-    .lock()
-    .unwrap_or_else(PoisonError::into_inner)
-    .retain(|(_, present)| *present);
+  KNOWN_DEVICES.0.lock().retain(|(_, present)| *present);
 }
 
 /// Which devices this process has looked for, and whether they opened. Looking takes a driver
@@ -109,7 +83,7 @@ impl KnownDevices {
   /// `opens` runs when nothing is known, and with `again` also for a device that opened before.
   fn check(&self, device_type: AVHWDeviceType, again: bool, opens: impl FnOnce() -> bool) -> bool {
     // Held while looking, so that two threads do not start the same driver at once.
-    let mut known = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut known = self.0.lock();
     match known.iter().find(|(known, _)| *known == device_type) {
       Some((_, true)) if again => opens(),
       Some((_, present)) => *present,
@@ -128,19 +102,6 @@ impl Drop for HwDeviceContext {
       let mut ptr = self.ptr.as_ptr();
       av_buffer_unref(&mut ptr);
     }
-  }
-}
-
-// Hardware device contexts can be shared across threads
-unsafe impl Send for HwDeviceContext {}
-unsafe impl Sync for HwDeviceContext {}
-
-impl std::fmt::Debug for HwDeviceContext {
-  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    f.debug_struct("HwDeviceContext")
-      .field("type", &self.device_type)
-      .field("name", &self.device_name())
-      .finish()
   }
 }
 
@@ -177,11 +138,7 @@ mod tests {
   #[test]
   #[cfg(target_os = "macos")]
   fn test_videotoolbox() {
-    let result = HwDeviceContext::new(AVHWDeviceType::Videotoolbox);
-    // VideoToolbox should be available on macOS
-    assert!(result.is_ok(), "VideoToolbox should be available on macOS");
-    if let Ok(ctx) = result {
-      assert_eq!(ctx.device_name(), "videotoolbox");
-    }
+    // Every Mac has it.
+    HwDeviceContext::new(AVHWDeviceType::Videotoolbox).unwrap();
   }
 }

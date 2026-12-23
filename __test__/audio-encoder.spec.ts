@@ -746,17 +746,6 @@ test('AudioEncoder: ondequeue fires when queue decreases', async (t) => {
   encoder.close()
 })
 
-test('AudioEncoder: ondequeue can be set to null', (t) => {
-  const { encoder } = createTestEncoder()
-
-  encoder.ondequeue = () => {}
-  t.notThrows(() => {
-    encoder.ondequeue = null
-  })
-
-  encoder.close()
-})
-
 // ============================================================================
 // Format-Specific Tests
 // ============================================================================

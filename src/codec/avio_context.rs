@@ -172,9 +172,6 @@ impl Drop for CustomIOContext {
   }
 }
 
-// SAFETY: the context and its target are owned, and only used through `self`
-unsafe impl Send for CustomIOContext {}
-
 /// Make `ctx` open no file or URL by itself, whatever the media names.
 ///
 /// The one thing it may open is its own output, for reading: the MP4 muxer

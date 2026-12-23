@@ -265,8 +265,7 @@ pub(crate) fn parse_with(data: &[u8], memo: &mut CrcMemo) -> PngParse {
         match seq {
           Some(s) if s.checked_add(1) == Some(number) => seq = Some(number),
           // Skia counted the frame; decoding it fails, and nothing after it is read
-          Some(_) => return fail_current(Some(layout.clone()), current),
-          None => return fail_current(Some(layout.clone()), current),
+          _ => return fail_current(Some(layout.clone()), current),
         }
       }
       b"IDAT" => {

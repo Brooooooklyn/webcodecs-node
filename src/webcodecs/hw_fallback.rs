@@ -12,7 +12,7 @@
 //! The state can be reset via `reset_hardware_fallback_state()` for testing
 //! or error recovery scenarios.
 
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use parking_lot::Mutex;
 use std::time::{Duration, Instant};
 
 use napi_derive::napi;
@@ -44,10 +44,6 @@ struct Record {
 struct Records(Vec<Record>);
 
 static RECORDS: Mutex<Records> = Mutex::new(Records(Vec::new()));
-
-fn records() -> MutexGuard<'static, Records> {
-  RECORDS.lock().unwrap_or_else(PoisonError::into_inner)
-}
 
 impl Records {
   fn of(&mut self, encoder: &'static str) -> &mut Record {
@@ -102,28 +98,28 @@ impl Record {
 /// - Manual reset by users
 #[napi(catch_unwind)]
 pub fn reset_hardware_fallback_state() {
-  records().0.clear();
+  RECORDS.lock().0.clear();
   forget_missing_devices();
 }
 
 /// Whether the FFmpeg encoder with this name is worth a try.
 pub fn state(encoder: &'static str) -> HardwareState {
-  records().of(encoder).state(Instant::now())
+  RECORDS.lock().of(encoder).state(Instant::now())
 }
 
 /// The encoder opened and then failed before its first packet.
 pub fn record_failure(encoder: &'static str) {
-  records().of(encoder).failed(Instant::now());
+  RECORDS.lock().of(encoder).failed(Instant::now());
 }
 
 /// The encoder returned its first packet.
 pub fn record_success(encoder: &'static str) {
-  records().of(encoder).succeeded();
+  RECORDS.lock().of(encoder).succeeded();
 }
 
 /// The machine has no such encoder.
 pub fn record_missing(encoder: &'static str) {
-  records().of(encoder).missing = true;
+  RECORDS.lock().of(encoder).missing = true;
 }
 
 #[cfg(test)]

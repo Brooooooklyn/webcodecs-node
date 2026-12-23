@@ -13,7 +13,7 @@ use std::fmt::Display;
 const MAX_PIXELS: i64 = 1 << 28;
 
 fn decode_failed(error: impl Display) -> Error {
-  Error::new(Status::GenericFailure, format!("Decode failed: {error}"))
+  Error::from_reason(format!("Decode failed: {error}"))
 }
 
 /// Decode a still image (a PNG or a WebP of one frame) with FFmpeg, on this thread. Any error,
@@ -23,12 +23,8 @@ pub(super) fn decode_still(codec_id: AVCodecID, data: &[u8]) -> Result<Frame> {
   let mut context = CodecContext::new_decoder(codec_id).map_err(decode_failed)?;
   context
     .configure_decoder(&DecoderConfig {
-      codec_id,
       thread_count: 1,
-      extradata: None,
-      low_latency: false,
-      width: None,
-      height: None,
+      ..Default::default()
     })
     .map_err(decode_failed)?;
   if codec_id == AVCodecID::Png {
@@ -50,10 +46,7 @@ fn set_option(context: &mut CodecContext, name: &CStr, value: i64) -> Result<()>
   // SAFETY: the context is a valid AVCodecContext, and the name a C string
   let set = unsafe { av_opt_set_int(context.as_mut_ptr().cast(), name.as_ptr(), value, 0) };
   if set < 0 {
-    return Err(Error::new(
-      Status::GenericFailure,
-      "Failed to configure decoder",
-    ));
+    return Err(Error::from_reason("Failed to configure decoder"));
   }
   Ok(())
 }
@@ -63,36 +56,21 @@ pub(super) fn create_image_decoder(
   codec_id: AVCodecID,
   extradata: Option<Vec<u8>>,
 ) -> Result<CodecContext> {
-  let mut context = CodecContext::new_decoder(codec_id).map_err(|e| {
-    Error::new(
-      Status::GenericFailure,
-      format!("Failed to create decoder: {}", e),
-    )
-  })?;
+  let mut context = CodecContext::new_decoder(codec_id)
+    .map_err(|e| Error::from_reason(format!("Failed to create decoder: {}", e)))?;
 
   context
     .configure_decoder(&DecoderConfig {
-      codec_id,
-      thread_count: 0,
       extradata,
       low_latency: true,
-      width: None,
-      height: None,
+      ..Default::default()
     })
-    .map_err(|e| {
-      Error::new(
-        Status::GenericFailure,
-        format!("Failed to configure decoder: {}", e),
-      )
-    })?;
+    .map_err(|e| Error::from_reason(format!("Failed to configure decoder: {}", e)))?;
   // dav1d takes the size of a frame header, which can be larger than the sequence header allows
   set_option(&mut context, c"max_pixels", MAX_PIXELS)?;
-  context.open().map_err(|e| {
-    Error::new(
-      Status::GenericFailure,
-      format!("Failed to open decoder: {}", e),
-    )
-  })?;
+  context
+    .open()
+    .map_err(|e| Error::from_reason(format!("Failed to open decoder: {}", e)))?;
   Ok(context)
 }
 

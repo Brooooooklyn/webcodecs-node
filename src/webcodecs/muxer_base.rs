@@ -11,12 +11,13 @@ use crate::codec::{CodecError, Packet};
 use crate::ffi::pkt_flag;
 use crate::webcodecs::encoded_audio_chunk::EncodedAudioChunk;
 use crate::webcodecs::encoded_video_chunk::{EncodedVideoChunk, EncodedVideoChunkType};
+use crate::webcodecs::error::{codec_error, failed};
 use crate::webcodecs::muxer_config::{
   AudioTrackConfig, EncodedAudioChunkMetadataJs, EncodedVideoChunkMetadataJs, MuxerOptions,
-  VideoTrackConfig, audio_codec_id, check_audio_config, failed, video_codec_id,
+  VideoTrackConfig, audio_codec_id, check_audio_config, video_codec_id,
 };
 use crate::webcodecs::muxer_track::{
-  AudioTrack, Ready, Stream, Target, Track, TrackKind, VideoTrack, codec_error,
+  AudioTrack, Ready, Stream, Target, Track, TrackKind, VideoTrack,
 };
 use napi::bindgen_prelude::*;
 use std::borrow::Cow;
@@ -168,16 +169,11 @@ impl MuxerInner {
     if self.video.is_none() {
       return Err(failed("No video track added"));
     }
-    let timestamp = chunk.timestamp()?;
+    let timestamp = chunk.timestamp();
     let times = ChunkTimes {
       pts: timestamp,
-      // Chunks from an encoder or a demuxer know when they are decoded. The time
-      // is relative to the encoder's own presentation time.
-      dts: match (chunk.dts()?, chunk.original_pts()?) {
-        (Some(dts), Some(pts)) => Some(dts.saturating_add(timestamp.saturating_sub(pts))),
-        (dts, _) => dts,
-      },
-      duration: chunk.duration()?.unwrap_or(0),
+      dts: chunk.inner.dts_us,
+      duration: chunk.duration().unwrap_or(0),
     };
     let alpha = metadata
       .and_then(|metadata| metadata.alpha_side_data.as_deref())
@@ -187,7 +183,7 @@ impl MuxerInner {
         "An MP4 file cannot hold alphaSideData. Use WebM or MKV instead",
       ));
     }
-    let mut packet = chunk.get_packet_for_muxing()?;
+    let mut packet = chunk.inner.data.to_packet().map_err(codec_error)?;
     if packet.is_empty() {
       return self.skip_empty(TrackKind::Video, timestamp);
     }
@@ -196,7 +192,7 @@ impl MuxerInner {
         .add_matroska_blockadditional(&block_additional(alpha))
         .map_err(codec_error)?;
     }
-    if chunk.chunk_type()? == EncodedVideoChunkType::Key {
+    if chunk.chunk_type() == EncodedVideoChunkType::Key {
       packet.set_flags(packet.flags() | pkt_flag::KEY);
     }
     self.check_wait(TrackKind::Video, timestamp)?;
@@ -221,13 +217,13 @@ impl MuxerInner {
     if self.audio.is_none() {
       return Err(failed("No audio track added"));
     }
-    let timestamp = chunk.timestamp()?;
+    let timestamp = chunk.timestamp();
     let times = ChunkTimes {
       pts: timestamp,
       dts: None,
-      duration: chunk.duration()?.unwrap_or(0),
+      duration: chunk.duration().unwrap_or(0),
     };
-    let mut packet = chunk.get_packet_for_muxing()?;
+    let mut packet = chunk.inner.data.to_packet().map_err(codec_error)?;
     if packet.is_empty() {
       return self.skip_empty(TrackKind::Audio, timestamp);
     }
@@ -241,7 +237,7 @@ impl MuxerInner {
       .as_mut()
       .ok_or_else(|| failed("No audio track added"))?;
     let config = metadata.and_then(|metadata| metadata.decoder_config.as_ref());
-    let step = audio.step(self.target, packet, times, chunk.delay()?, config)?;
+    let step = audio.step(self.target, packet, times, chunk.inner.delay_us, config)?;
     let ready = audio.take(step, &mut self.muxer);
     self.write(ready)
   }

@@ -840,6 +840,19 @@ test('VideoEncoder: re-registering the same callback is a no-op', async (t) => {
 })
 
 for (const Codec of [VideoEncoder, VideoDecoder, AudioEncoder, AudioDecoder]) {
+  test(`${Codec.name}: ondequeue returns the function that was set, and null without one`, (t) => {
+    const codec = new Codec({ output: () => {}, error: () => {} })
+    t.is(codec.ondequeue, null)
+    for (const none of [null, undefined]) {
+      const callback = () => {}
+      codec.ondequeue = callback
+      t.is(codec.ondequeue, callback)
+      codec.ondequeue = none
+      t.is(codec.ondequeue, null)
+    }
+    codec.close()
+  })
+
   test(`${Codec.name}: the listener options are a dictionary or the capture flag`, (t) => {
     const codec = new Codec({ output: () => {}, error: () => {} })
     let calls = 0

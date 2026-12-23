@@ -29,28 +29,16 @@ const MIN_HEVC_DIMENSION: u32 = 16;
 /// Why the config is invalid, as opposed to not supported. The order of the checks is
 /// Chrome's.
 pub(super) fn type_error(config: &VideoEncoderConfig) -> Option<&'static str> {
-  if config
-    .codec
-    .as_ref()
-    .is_none_or(|codec| codec.trim().is_empty())
-  {
+  if config.codec.trim().is_empty() {
     return Some("codec is required");
   }
-  match config.width {
-    None => return Some("width is required"),
-    Some(0) => return Some("width must be greater than 0"),
-    Some(_) => {}
+  if config.width == 0 {
+    return Some("width must be greater than 0");
   }
-  match config.height {
-    None => return Some("height is required"),
-    Some(0) => return Some("height must be greater than 0"),
-    Some(_) => {}
+  if config.height == 0 {
+    return Some("height must be greater than 0");
   }
-  // An integer in WebIDL, so a fraction below 1 is 0.
-  if config
-    .bitrate
-    .is_some_and(|bitrate| bitrate.is_nan() || bitrate < 1.0)
-  {
+  if config.bitrate == Some(0) {
     return Some("bitrate must be greater than 0");
   }
   // The output decoderConfig copies the display size to displayAspectWidth and
@@ -67,10 +55,10 @@ pub(super) fn type_error(config: &VideoEncoderConfig) -> Option<&'static str> {
 
 /// Resolve a config without type errors, or say why it is not supported.
 pub(super) fn resolve(config: &VideoEncoderConfig) -> Result<ResolvedConfig, String> {
-  let codec_string = config.codec.as_deref().unwrap_or_default();
+  let codec_string = config.codec.as_str();
   let selection = CodecSelection::parse(codec_string)
     .ok_or_else(|| format!("Unsupported codec: {codec_string}"))?;
-  let (width, height) = (config.width.unwrap_or(0), config.height.unwrap_or(0));
+  let (width, height) = (config.width, config.height);
 
   let frame_rate = match config.framerate {
     Some(value) => {
@@ -105,10 +93,10 @@ pub(super) fn resolve(config: &VideoEncoderConfig) -> Result<ResolvedConfig, Str
     height,
     bit_depth: selection.bit_depth,
     chroma: selection.chroma,
-    alpha: config.alpha == Some(AlphaOption::Keep),
+    alpha: config.alpha == AlphaOption::Keep,
     frame_rate,
     rate_control: RateControl::Quantizer,
-    realtime: config.latency_mode == Some(LatencyMode::Realtime),
+    realtime: config.latency_mode == LatencyMode::Realtime,
     temporal_layers,
     content: match config.content_hint.as_deref() {
       Some("detail" | "text") => ContentHint::Screen,
@@ -119,7 +107,7 @@ pub(super) fn resolve(config: &VideoEncoderConfig) -> Result<ResolvedConfig, Str
   };
   settings.rate_control = rate_control(config, &settings);
 
-  let preference = config.hardware_acceleration.unwrap_or_default();
+  let preference = config.hardware_acceleration;
   if let Some(problem) = size_problem(&settings).or_else(|| alpha_problem(&settings, preference)) {
     return Err(problem);
   }
@@ -144,15 +132,14 @@ pub(super) fn resolve(config: &VideoEncoderConfig) -> Result<ResolvedConfig, Str
 
 fn rate_control(config: &VideoEncoderConfig, settings: &VideoEncoderSettings) -> RateControl {
   let rate = match config.bitrate {
-    // The conversion saturates.
-    Some(bitrate) => bitrate as u32,
+    Some(bitrate) => u32::try_from(bitrate).unwrap_or(u32::MAX),
     None => VideoEncoderSettings::default_bitrate(
       settings.width,
       settings.height,
       settings.frame_rate_or_default(),
     ),
   };
-  match config.bitrate_mode.unwrap_or_default() {
+  match config.bitrate_mode {
     VideoEncoderBitrateMode::Constant => RateControl::Constant(rate),
     VideoEncoderBitrateMode::Variable => RateControl::Variable(rate),
     VideoEncoderBitrateMode::Quantizer => RateControl::Quantizer,
@@ -233,17 +220,17 @@ mod tests {
 
   fn config(codec: &str, width: u32, height: u32) -> VideoEncoderConfig {
     VideoEncoderConfig {
-      codec: Some(codec.into()),
-      width: Some(width),
-      height: Some(height),
+      codec: codec.into(),
+      width,
+      height,
       display_width: None,
       display_height: None,
       bitrate: None,
       framerate: None,
-      hardware_acceleration: Some(HardwareAcceleration::PreferSoftware),
-      latency_mode: None,
-      bitrate_mode: None,
-      alpha: None,
+      hardware_acceleration: HardwareAcceleration::PreferSoftware,
+      latency_mode: LatencyMode::default(),
+      bitrate_mode: VideoEncoderBitrateMode::default(),
+      alpha: AlphaOption::default(),
       scalability_mode: None,
       content_hint: None,
       avc: None,
@@ -277,16 +264,13 @@ mod tests {
       change(&mut config);
       type_error(&config).unwrap()
     };
-    assert_eq!(error(|c| c.codec = None), "codec is required");
-    assert_eq!(error(|c| c.codec = Some(" ".into())), "codec is required");
-    assert_eq!(error(|c| c.width = None), "width is required");
-    assert_eq!(error(|c| c.width = Some(0)), "width must be greater than 0");
-    assert_eq!(error(|c| c.height = None), "height is required");
-    for bitrate in [0.0, 0.5, -1.0, f64::NAN] {
-      let mut config = valid.clone();
-      config.bitrate = Some(bitrate);
-      assert_eq!(type_error(&config), Some("bitrate must be greater than 0"));
-    }
+    assert_eq!(error(|c| c.codec = " ".into()), "codec is required");
+    assert_eq!(error(|c| c.width = 0), "width must be greater than 0");
+    assert_eq!(error(|c| c.height = 0), "height must be greater than 0");
+    assert_eq!(
+      error(|c| c.bitrate = Some(0)),
+      "bitrate must be greater than 0"
+    );
     let pair = "Invalid display size; both height and width must be set together.";
     assert_eq!(error(|c| c.display_width = Some(0)), pair);
     assert_eq!(error(|c| c.display_height = Some(5)), pair);
@@ -337,7 +321,7 @@ mod tests {
     ] {
       for mode in [LatencyMode::Quality, LatencyMode::Realtime] {
         let mut config = config(codec, size, size);
-        config.latency_mode = Some(mode);
+        config.latency_mode = mode;
         // rav1e needs 16 pixels.
         let expected = codec != "av1" || size >= 16 || !av1_is_encoded_by_rav1e();
         assert_eq!(is_supported(&config), expected, "{codec} {size}");
@@ -371,7 +355,7 @@ mod tests {
     for codec in ["hvc1.1.6.L93.B0", "avc1.42001F"] {
       let mut fast = config(codec, 1280, 720);
       fast.framerate = Some(60.0);
-      fast.bitrate = Some(40e6);
+      fast.bitrate = Some(40_000_000);
       assert!(is_supported(&fast), "{codec}");
     }
   }
@@ -389,7 +373,7 @@ mod tests {
       ("av01.0.04M.08", false),
     ] {
       let mut config = config(codec, 64, 64);
-      config.alpha = Some(AlphaOption::Keep);
+      config.alpha = AlphaOption::Keep;
       assert_eq!(is_supported(&config), supported, "{codec}");
     }
   }
@@ -397,7 +381,7 @@ mod tests {
   #[test]
   fn extreme_frame_rates_and_bit_rates_encode() {
     for codec in ["vp8", "vp9", "av1", "h264", "hevc"] {
-      for (framerate, bitrate) in [(0.0001, 1.0), (0.5, 1e6), (240.0, 1.0), (1e6, 1e15)] {
+      for (framerate, bitrate) in [(0.0001, 1), (0.5, 1_000_000), (240.0, 1), (1e6, 1 << 50)] {
         for mode in [
           VideoEncoderBitrateMode::Constant,
           VideoEncoderBitrateMode::Variable,
@@ -405,7 +389,7 @@ mod tests {
           let mut config = config(codec, 64, 64);
           config.framerate = Some(framerate);
           config.bitrate = Some(bitrate);
-          config.bitrate_mode = Some(mode);
+          config.bitrate_mode = mode;
           assert!(is_supported(&config));
         }
       }

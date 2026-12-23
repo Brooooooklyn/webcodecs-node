@@ -6,7 +6,8 @@ use super::hooks::before_frame;
 use super::state::ImageDecoderInner;
 use crate::webcodecs::animation::{FrameLink, Rect};
 use napi::bindgen_prelude::Error;
-use std::sync::{Arc, Mutex, MutexGuard};
+use parking_lot::{Mutex, MutexGuard};
+use std::sync::Arc;
 
 /// What a read of the data found. Nothing of it is decoded, and a reset() keeps it, as Chrome's
 /// reset() keeps the decoder.
@@ -85,7 +86,7 @@ impl<'a> Work<'a> {
   /// The decoder, unless a close() or a reset() came: it has dropped the frames, and what this
   /// work decodes is not kept
   pub(super) fn decoder(&self) -> Option<MutexGuard<'a, ImageDecoderInner>> {
-    let guard = self.inner.lock().ok()?;
+    let guard = self.inner.lock();
     (!guard.closed && guard.cache_epoch == self.epoch).then_some(guard)
   }
 
@@ -320,9 +321,10 @@ mod tests {
   use crate::ffi::{AVCodecID, AVPixelFormat};
   use crate::webcodecs::VideoPixelFormat;
   use crate::webcodecs::animation::{Dispose, Rect, SkiaFrames};
+  use parking_lot::Mutex;
   use std::cell::RefCell;
+  use std::sync::Arc;
   use std::sync::atomic::{AtomicUsize, Ordering};
-  use std::sync::{Arc, Mutex};
 
   type Decoder = Arc<Mutex<ImageDecoderInner>>;
 
@@ -381,7 +383,7 @@ mod tests {
   }
 
   fn work(inner: &Decoder) -> Work<'_> {
-    let guard = inner.lock().unwrap();
+    let guard = inner.lock();
     Work {
       inner,
       epoch: guard.cache_epoch,
@@ -394,15 +396,15 @@ mod tests {
 
   /// The first row of the first plane, the time and the duration of frame `i`
   fn frame_of(inner: &Decoder, i: usize) -> (Vec<u8>, i64, Option<i64>) {
-    let kept = inner.lock().unwrap().frames.get(i);
+    let kept = inner.lock().frames.get(i);
     let frame = kept.unwrap_or_else(|| {
-      let image = inner.lock().unwrap().image.clone().unwrap();
+      let image = inner.lock().image.clone().unwrap();
       match image.frames.decode(&work(inner), i) {
         Outcome::Frame(frame) => frame,
         _ => panic!("no frame {i}"),
       }
     });
-    let pixels = frame.frame.read();
+    let pixels = &frame.frame;
     (
       pixels.plane_data(0).unwrap()[..pixels.width() as usize].to_vec(),
       pixels.pts(),
@@ -420,7 +422,7 @@ mod tests {
           with_frame_hook(|| read_data(&inner, FrameCall::Probe, !open, false), |_| {});
         assert_eq!((reason(result).as_str(), decoded), ("ok", 0));
         assert_eq!(track_of(&inner), track, "{codec_id:?} open {open}");
-        assert!(inner.lock().unwrap().frames.indexes().is_empty());
+        assert!(inner.lock().frames.indexes().is_empty());
         // and a reset() keeps it
         reset(&inner);
         assert_eq!(track_of(&inner), track, "{codec_id:?} open {open}");
@@ -437,7 +439,7 @@ mod tests {
       // with room for every frame, and for none
       for budget in [usize::MAX, 0] {
         let inner = read_decoder(data, codec_id);
-        inner.lock().unwrap().frames.budget = budget;
+        inner.lock().frames.budget = budget;
         let in_order = || (0..count).map(|i| frame_of(&inner, i)).collect::<Vec<_>>();
         let (frames, decoded) = with_frame_hook(in_order, |_| {});
         // (a still image has a decoder of its own)
@@ -447,7 +449,7 @@ mod tests {
           assert!((1..count).all(|i| expected[i].1 >= expected[i - 1].1));
         } else {
           assert_eq!(frames, expected, "{codec_id:?}");
-          assert!(inner.lock().unwrap().frames.indexes().len() <= 1);
+          assert!(inner.lock().frames.indexes().len() <= 1);
         }
         for i in (0..count).rev().chain([0, count - 1, count / 2, 0]) {
           assert_eq!(frame_of(&inner, i), expected[i], "{codec_id:?} frame {i}");
@@ -482,7 +484,7 @@ mod tests {
         );
         assert_eq!(frames, 2, "{codec_id:?}");
         {
-          let guard = inner.lock().unwrap();
+          let guard = inner.lock();
           assert!(guard.frames.indexes().is_empty() && guard.session.is_none());
         }
         if close_it {
@@ -511,7 +513,7 @@ mod tests {
   /// A decoder whose data does not matter
   fn any_decoder(budget: usize) -> Decoder {
     let inner = decoder(TRUNCATED_JPEG, AVCodecID::Gif, "");
-    inner.lock().unwrap().frames.budget = budget;
+    inner.lock().frames.budget = budget;
     inner
   }
 
@@ -528,7 +530,7 @@ mod tests {
   }
 
   fn pixels_of(frame: &DecodedFrame) -> Vec<u32> {
-    let frame = frame.frame.read();
+    let frame = &frame.frame;
     let row = frame.width() as usize * 4;
     let rows = frame
       .plane_data(0)
@@ -595,12 +597,12 @@ mod tests {
         parts.push(paint);
       }
       let links = skia.into_links();
-      let bytes = frame_with(side, &canvas).frame.read().byte_size().max(4096);
+      let bytes = frame_with(side, &canvas).frame.byte_size().max(4096);
       for room in [0, 1, 3, count] {
         let inner = any_decoder(room * bytes);
         let drawn = AtomicUsize::new(0);
         let get = |i: usize| {
-          let kept = inner.lock().unwrap().frames.get(i);
+          let kept = inner.lock().frames.get(i);
           let frame = kept.unwrap_or_else(|| {
             let draw = |i: usize, base: Option<Base>| {
               drawn.fetch_add(1, Ordering::Relaxed);
@@ -622,7 +624,7 @@ mod tests {
             }
           });
           assert_eq!(pixels_of(&frame), shown[i], "round {round} frame {i}");
-          let kept = inner.lock().unwrap().frames.indexes().len();
+          let kept = inner.lock().frames.indexes().len();
           assert!(kept <= room.max(2), "{kept} frames kept, room for {room}");
         };
         (0..count).for_each(get);
@@ -657,11 +659,11 @@ mod tests {
       let Outcome::Frame(frame) = decode_drawn(&work(&inner), 9, &links, bytes, draw) else {
         panic!("no frame");
       };
-      assert_eq!(frame.frame.read().plane_data(0).unwrap()[0], 10);
+      assert_eq!(frame.frame.plane_data(0).unwrap()[0], 10);
       let mut buffers = buffers.into_inner();
       buffers.dedup();
       assert_eq!(buffers.len(), room);
-      let kept = inner.lock().unwrap().frames.indexes();
+      let kept = inner.lock().frames.indexes();
       assert!(kept.into_iter().eq(10 - room..10));
     }
   }
@@ -686,7 +688,7 @@ mod tests {
       };
       match decode_drawn(&work(&inner), i, &links, 64, draw) {
         Outcome::Failed(mut failed) => {
-          inner.lock().unwrap().failed_frames.extend(&failed);
+          inner.lock().failed_frames.extend(&failed);
           failed.sort();
           failed
         }
@@ -724,7 +726,7 @@ mod tests {
       }
       let wanted = wanted(16, 256);
       let mark = if wanted { "" } else { "-" };
-      self.log.lock().unwrap().push(format!("{index}{mark}"));
+      self.log.lock().push(format!("{index}{mark}"));
       wanted.then(|| Outcome::Frame(frame_with(16, &[0; 256])))
     }
   }
@@ -737,7 +739,7 @@ mod tests {
     let log = Arc::new(Mutex::new(Vec::new()));
     let decode = |i: usize, takes_more_data: bool, short: usize| {
       let open = || {
-        log.lock().unwrap().push("open".to_string());
+        log.lock().push("open".to_string());
         Ok(Box::new(LogReader {
           log: log.clone(),
           takes_more_data,
@@ -745,7 +747,7 @@ mod tests {
         }) as Box<dyn FrameReader>)
       };
       let outcome = decode_in_order(&work(&inner), i, |i| i % 10 == 0, open);
-      let log = std::mem::take(&mut *log.lock().unwrap()).join(" ");
+      let log = std::mem::take(&mut *log.lock()).join(" ");
       let end = match outcome {
         Outcome::Frame(_) => "",
         Outcome::Pending => " pending",
@@ -761,7 +763,7 @@ mod tests {
     assert_eq!(decode(12, true, 99), "open 10 11 12");
     assert_eq!(decode(20, true, 99), "open 20");
     // the last one ends the reader
-    let has_session = || inner.lock().unwrap().session.is_some();
+    let has_session = || inner.lock().session.is_some();
     assert!(has_session());
     assert_eq!(decode(21, true, 99), "21");
     assert!(!has_session());
@@ -769,7 +771,7 @@ mod tests {
     assert_eq!(decode(9, true, 99), "open 0- 1- 2- 3- 4- 5- 6- 7 8 9");
     assert_eq!(decode(10, true, 99), "10");
     // more data
-    let more = || Arc::make_mut(&mut inner.lock().unwrap().data).push(0);
+    let more = || Arc::make_mut(&mut inner.lock().data).push(0);
     more();
     assert_eq!(decode(11, true, 99), "11");
     assert_eq!(decode(3, false, 99), "open 0- 1 2 3");
@@ -778,7 +780,7 @@ mod tests {
     // a reader that waits for a frame, and one that has to start again
     let restart = || {
       reset(&inner);
-      inner.lock().unwrap().frames.budget = budget;
+      inner.lock().frames.budget = budget;
     };
     restart();
     assert_eq!(decode(3, true, 2), "open 0- 1 pending");

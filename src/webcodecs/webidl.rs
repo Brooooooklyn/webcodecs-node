@@ -10,9 +10,9 @@ use std::collections::HashMap;
 use napi::bindgen_prelude::*;
 
 use super::error::{
-  dom_exception_for_rejection, take_pending_exception, throw_as_native_error, type_error,
+  dom_exception_for_rejection, native_type_error, take_pending_exception, throw_as_native_error,
+  type_error,
 };
-use super::promise_reject::reject_with_type_error;
 
 /// A dictionary argument or member. Chrome reads the members once each and in alphabetical order,
 /// so do the same: getters can tell.
@@ -226,13 +226,22 @@ pub(crate) fn promise<'env, T: ToNapiValue>(
   let rejection = match take_pending_exception(env)? {
     Some(exception) => exception,
     None => match error.reason.strip_prefix("TypeError:") {
-      Some(message) => return reject_with_type_error(env, message.trim_start()),
+      Some(message) => native_type_error(env, message.trim_start())?,
       // Page code can break the global DOMException; that still rejects, never throws.
       None => dom_exception_for_rejection(env, error)?,
     },
   };
   let promise = PromiseRaw::<Unknown>::reject(env, rejection)?;
   Ok(PromiseRaw::new(env.raw(), promise.raw()))
+}
+
+/// Sets a member of a dictionary for JS, which is left out when it has no value.
+pub(crate) fn set_member<T: ToNapiValue>(
+  dictionary: &mut Object,
+  name: &str,
+  value: Option<T>,
+) -> Result<()> {
+  value.map_or(Ok(()), |value| dictionary.set(name, value))
 }
 
 /// `T?`: null is a value of its own.
@@ -496,12 +505,11 @@ fn iterator_symbol<'env>(env: napi::sys::napi_env) -> Result<Unknown<'env>> {
       capture_iterator_symbol(&Env::from_raw(env))?;
       ITERATOR_SYMBOLS
         .with(|symbols| symbols.borrow().get(&key).copied())
-        .ok_or_else(|| Error::new(Status::GenericFailure, "Symbol.iterator missing"))?
+        .ok_or_else(|| Error::from_reason("Symbol.iterator missing"))?
     }
   };
   if reference.is_null() {
-    return Err(Error::new(
-      Status::GenericFailure,
+    return Err(Error::from_reason(
       "Symbol.iterator was not a symbol when the module loaded",
     ));
   }

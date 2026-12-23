@@ -33,12 +33,8 @@ impl EnvWorker {
       let _ended = ended;
       run();
     });
-    let thread = thread.map_err(|error| {
-      Error::new(
-        Status::GenericFailure,
-        format!("Failed to start the {name} thread: {error}"),
-      )
-    })?;
+    let thread = thread
+      .map_err(|error| Error::from_reason(format!("Failed to start the {name} thread: {error}")))?;
     Ok(Self {
       thread,
       running,

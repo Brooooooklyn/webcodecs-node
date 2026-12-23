@@ -85,7 +85,6 @@ impl AudioDecoderSettings {
 }
 
 /// Decoded samples and the time of the first one, in microseconds
-#[derive(Debug)]
 pub struct DecodedAudio {
   pub frame: Frame,
   pub timestamp: i64,
@@ -329,10 +328,11 @@ const MAX_PADDING: usize = 256;
 #[cfg(test)]
 mod tests {
   use super::super::{
-    AacFormat, AudioEncoderCodec, AudioEncoderSession, AudioEncoderSettings, EncodedData,
-    OpusApplication, OpusEncoderSettings, OpusSignal,
+    AacFormat, AudioEncoderCodec, AudioEncoderSession, AudioEncoderSettings, OpusApplication,
+    OpusEncoderSettings, OpusSignal,
   };
   use super::*;
+  use crate::codec::EncodedData;
   use crate::ffi::AVSampleFormat;
 
   #[test]

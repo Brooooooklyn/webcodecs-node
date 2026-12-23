@@ -6,13 +6,13 @@
 //! using FFmpeg for video encoding/decoding.
 
 // FFmpeg C bindings (hand-written, no bindgen)
-pub mod ffi;
+mod ffi;
 
 // Safe codec wrappers (RAII)
-pub mod codec;
+mod codec;
 
 // WebCodecs API surface (NAPI classes)
-pub mod webcodecs;
+mod webcodecs;
 
 use napi_derive::module_init;
 use std::ffi::CStr;
@@ -136,81 +136,6 @@ fn init() {
     .try_init();
 }
 
-// Re-export WebCodecs types at crate root
-pub use webcodecs::{
-  // Audio types
-  AudioData,
-  AudioDataCopyToOptions,
-  AudioDataInit,
-  AudioDecoder,
-  AudioDecoderConfig,
-  AudioDecoderConfigOutput,
-  AudioDecoderSupport,
-  AudioEncoder,
-  AudioEncoderConfig,
-  AudioEncoderEncodeOptions,
-  AudioEncoderSupport,
-  AudioSampleFormat,
-  // Video types
-  CodecState,
-  // Demuxer types
-  DemuxerAudioDecoderConfig,
-  DemuxerTrackInfo,
-  DemuxerVideoDecoderConfig,
-  EncodedAudioChunk,
-  EncodedAudioChunkInit,
-  EncodedAudioChunkMetadata,
-  EncodedAudioChunkType,
-  EncodedVideoChunk,
-  EncodedVideoChunkInit,
-  EncodedVideoChunkMetadata,
-  EncodedVideoChunkType,
-  HardwareAccelerator,
-  // Muxer types
-  MkvAudioTrackConfig,
-  MkvDemuxer,
-  MkvDemuxerInit,
-  MkvMuxer,
-  MkvMuxerOptions,
-  MkvVideoTrackConfig,
-  Mp4AudioTrackConfig,
-  Mp4Demuxer,
-  Mp4DemuxerInit,
-  Mp4Muxer,
-  Mp4MuxerOptions,
-  Mp4VideoTrackConfig,
-  VideoColorPrimaries,
-  VideoColorSpace,
-  VideoColorSpaceInit,
-  VideoDecoder,
-  VideoDecoderConfig,
-  VideoDecoderConfigOutput,
-  VideoDecoderSupport,
-  VideoEncoder,
-  VideoEncoderConfig,
-  VideoEncoderEncodeOptions,
-  VideoEncoderSupport,
-  VideoFrame,
-  VideoFrameCopyToOptions,
-  VideoFrameInit,
-  VideoFrameRect,
-  VideoMatrixCoefficients,
-  VideoPixelFormat,
-  VideoTransferCharacteristics,
-  WebMAudioTrackConfig,
-  WebMDemuxer,
-  WebMDemuxerInit,
-  WebMMuxer,
-  WebMMuxerOptions,
-  WebMVideoTrackConfig,
-  // Hardware acceleration utilities
-  get_available_hardware_accelerators,
-  get_hardware_accelerators,
-  get_preferred_hardware_accelerator,
-  is_hardware_accelerator_available,
-  reset_hardware_fallback_state,
-};
-
 #[cfg(test)]
 mod tests {
   use std::sync::{Arc, Mutex};
@@ -300,7 +225,10 @@ mod tests {
     let (version, _) = version.split_once('"').unwrap();
     let class = "webcodecs_node::webcodecs::video_frame::VideoFrame";
     let expected = type_tag_from_ident(&format!("webcodecs-node@{version}::{class}"));
-    assert_eq!(tag::<VideoFrame>(), (expected.lower, expected.upper));
+    assert_eq!(
+      tag::<webcodecs::VideoFrame>(),
+      (expected.lower, expected.upper)
+    );
   }
 
   /// The functions of a source file that JS calls and that do not catch panics

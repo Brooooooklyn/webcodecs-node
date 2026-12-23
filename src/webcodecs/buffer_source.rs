@@ -23,7 +23,7 @@ use std::ptr;
 use napi::bindgen_prelude::*;
 use napi::{check_status, sys};
 
-use super::error::type_error;
+use super::error::{throw_type_error, type_error};
 use super::webidl::sequence;
 use crate::codec::packet::MAX_DATA_SIZE;
 
@@ -148,10 +148,8 @@ impl RawBufferSource {
     Ok(())
   }
 
-  /// Writes through a native temporary for shared memory, then uses the
-  /// engine to copy it back. Ordinary buffers keep their direct slice path.
-  /// Shared destinations must instead be completed with `write_from_slice`
-  /// after the caller has released its locks.
+  /// Lets `write` edit the first `len` bytes in place, which only an ordinary
+  /// buffer allows.
   pub(crate) fn write_with(
     &self,
     len: usize,
@@ -159,8 +157,7 @@ impl RawBufferSource {
   ) -> Result<()> {
     assert!(len <= self.len);
     if self.shared {
-      return Err(Error::new(
-        Status::GenericFailure,
+      return Err(Error::from_reason(
         "shared destinations require a deferred write",
       ));
     }
@@ -176,15 +173,18 @@ impl RawBufferSource {
   /// Lets `write` fill the first `len` bytes of the destination, of which it
   /// writes exactly `ranges`. For shared memory it fills a native temporary,
   /// and the engine then copies `ranges` and nothing between them: a worker may
-  /// be writing there. `write` must release its locks before it returns.
-  pub(crate) fn write_ranges(
+  /// be writing there.
+  pub(crate) fn write_ranges<R: IntoIterator<Item = Range<usize>>>(
     &self,
     len: usize,
-    ranges: impl FnOnce() -> Vec<Range<usize>>,
+    ranges: impl FnOnce() -> R,
     write: impl FnOnce(&mut [u8]) -> Result<()>,
   ) -> Result<()> {
-    if !self.shared || len == 0 {
+    if !self.shared {
       return self.write_with(len, write);
+    }
+    if len == 0 {
+      return write(&mut []);
     }
     assert!(len <= self.len);
     let mut data = ptr::null_mut();
@@ -260,12 +260,7 @@ fn create_uint8_view(
   let constructor_ref = TYPED_ARRAY_INTRINSICS
     .with(|intrinsics| intrinsics.borrow().get(&(env as usize)).copied())
     .map(|intrinsics| intrinsics.constructor)
-    .ok_or_else(|| {
-      Error::new(
-        Status::GenericFailure,
-        "Uint8Array constructor intrinsic is unavailable",
-      )
-    })?;
+    .ok_or_else(|| Error::from_reason("Uint8Array constructor intrinsic is unavailable"))?;
   let mut constructor = ptr::null_mut();
   check_status!(unsafe { sys::napi_get_reference_value(env, constructor_ref, &mut constructor) })?;
   let mut offset = ptr::null_mut();
@@ -312,8 +307,7 @@ pub(crate) fn capture_typed_array_set(env: &Env) -> Result<()> {
   let mut value_type = 0;
   check_status!(unsafe { sys::napi_typeof(raw_env, function, &mut value_type) })?;
   if value_type != sys::ValueType::napi_function {
-    return Err(Error::new(
-      Status::GenericFailure,
+    return Err(Error::from_reason(
       "Uint8Array.prototype.set is not a function",
     ));
   }
@@ -359,12 +353,7 @@ fn typed_array_set(
   let function = TYPED_ARRAY_INTRINSICS
     .with(|intrinsics| intrinsics.borrow().get(&(env as usize)).copied())
     .map(|intrinsics| intrinsics.set)
-    .ok_or_else(|| {
-      Error::new(
-        Status::GenericFailure,
-        "TypedArray.set intrinsic is unavailable",
-      )
-    })?;
+    .ok_or_else(|| Error::from_reason("TypedArray.set intrinsic is unavailable"))?;
   let mut function_value = ptr::null_mut();
   check_status!(unsafe { sys::napi_get_reference_value(env, function, &mut function_value) })?;
   let mut result = ptr::null_mut();
@@ -443,7 +432,7 @@ pub(crate) unsafe fn inspect(
       )
     })?;
     let Some(element_size) = typed_array_element_size(kind) else {
-      return Err(throw_type_error(env, UNSUPPORTED_TYPED_ARRAY));
+      return throw_type_error(&Env::from_raw(env), UNSUPPORTED_TYPED_ARRAY);
     };
     let len = length
       .checked_mul(element_size)
@@ -535,11 +524,6 @@ fn is_detached_array_buffer(env: sys::napi_env, value: sys::napi_value) -> Resul
 pub(crate) const NOT_A_BUFFER_SOURCE: &str =
   "must be an ArrayBuffer, SharedArrayBuffer, TypedArray or DataView";
 
-fn throw_type_error(env: sys::napi_env, message: &str) -> Error {
-  let _ = Env::from_raw(env).throw_type_error(message, None);
-  Error::new(Status::InvalidArg, message)
-}
-
 /// A `BufferSource` member. Only a handle: the getters of later members can change its bytes, so
 /// `Dictionary` members are read first and copied after, as Chrome does it.
 pub(crate) struct BufferSource<'env>(Unknown<'env>);
@@ -594,11 +578,25 @@ pub(crate) fn copy_to_destination(
 ) -> Result<RawBufferSource> {
   match unsafe { inspect(env, destination.raw())? } {
     Some(raw) => Ok(raw),
-    None => Err(throw_type_error(
-      env,
-      &format!("destination {}", NOT_A_BUFFER_SOURCE),
-    )),
+    None => throw_type_error(
+      &Env::from_raw(env),
+      &format!("destination {NOT_A_BUFFER_SOURCE}"),
+    ),
   }
+}
+
+/// `copyTo()` of an encoded chunk
+pub(crate) fn copy_chunk_to(env: sys::napi_env, destination: &Unknown, data: &[u8]) -> Result<()> {
+  let destination = copy_to_destination(env, destination)?;
+  if destination.len() < data.len() {
+    let message = format!(
+      "destination is too small: need {} bytes, got {}",
+      data.len(),
+      destination.len()
+    );
+    return throw_type_error(&Env::from_raw(env), &message);
+  }
+  destination.write_from_slice(data)
 }
 
 /// Like [`inspect`], but accepts only a `Uint8Array` (this includes Node.js

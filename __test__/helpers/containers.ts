@@ -44,7 +44,7 @@ export function chunkData(chunk: EncodedVideoChunk | EncodedAudioChunk): Uint8Ar
 
 // ISO base media files
 
-export interface Box {
+interface Box {
   type: string
   /** Offset of the size field */
   start: number
@@ -143,7 +143,7 @@ export interface MatroskaTrack {
   extra?: Uint8Array[]
 }
 
-export interface MatroskaCluster {
+interface MatroskaCluster {
   time: number | bigint
   blocks: { track: number; time?: number; data: Uint8Array }[]
 }

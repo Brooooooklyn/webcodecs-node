@@ -3,24 +3,23 @@
 //! Provides encoding and decoding functionality with RAII cleanup.
 
 use crate::ffi::{
-  self, AVCodec, AVCodecContext, AVCodecID, AVFrame, AVHWDeviceType, AVPixelFormat, AVRational,
+  self, AVCodec, AVCodecContext, AVCodecID, AVFrame, AVHWDeviceType, AVPixelFormat,
   accessors::{
     ffctx_get_extradata, ffctx_get_extradata_size, ffctx_get_frame_size, ffctx_get_has_b_frames,
-    ffctx_get_height, ffctx_get_opaque, ffctx_get_pix_fmt, ffctx_get_sample_rate,
-    ffctx_get_time_base, ffctx_get_width, ffctx_set_get_buffer, ffctx_set_has_b_frames,
-    ffctx_set_height, ffctx_set_hw_device_ctx, ffctx_set_hw_frames_ctx, ffctx_set_pix_fmt,
-    ffctx_set_thread_count, ffctx_set_thread_type, ffctx_set_width, ffframe_get_opaque,
+    ffctx_get_opaque, ffctx_set_get_buffer, ffctx_set_has_b_frames, ffctx_set_height,
+    ffctx_set_hw_device_ctx, ffctx_set_hw_frames_ctx, ffctx_set_pix_fmt, ffctx_set_thread_count,
+    ffctx_set_thread_type, ffctx_set_width, ffframe_get_opaque,
   },
   avcodec::{
     avcodec_alloc_context3, avcodec_default_get_buffer2, avcodec_find_decoder,
-    avcodec_find_decoder_by_name, avcodec_find_encoder, avcodec_find_encoder_by_name,
-    avcodec_flush_buffers, avcodec_free_context, avcodec_open2, avcodec_receive_frame,
-    avcodec_receive_packet, avcodec_send_frame, avcodec_send_packet,
+    avcodec_find_decoder_by_name, avcodec_find_encoder_by_name, avcodec_flush_buffers,
+    avcodec_free_context, avcodec_open2, avcodec_receive_frame, avcodec_receive_packet,
+    avcodec_send_frame, avcodec_send_packet,
   },
   avutil::{av_opt_set_int, opt_flag},
   error::{AVERROR_EAGAIN, AVERROR_EOF, AVERROR_OPTION_NOT_FOUND},
 };
-use std::ffi::{CString, c_int};
+use std::ffi::{CString, c_char, c_int};
 use std::ptr::NonNull;
 
 use parking_lot::Mutex;
@@ -30,21 +29,12 @@ use super::{
   CodecError, CodecResult, DecoderConfig, Frame, HwDeviceContext, HwFrameContext, Packet,
 };
 
-/// Type of codec (encoder or decoder)
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CodecType {
-  Encoder,
-  Decoder,
-}
-
-/// Result of a receive operation indicating the actual state
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ReceiveResult<T> {
-  /// Successfully received data
-  Ok(T),
-  /// Decoder needs more input (EAGAIN)
+/// What `avcodec_receive_frame` gave
+enum Received {
+  Frame(Frame),
+  /// The decoder needs more input first (EAGAIN).
   NeedMoreInput,
-  /// End of stream reached (EOF)
+  /// The decoder is drained (EOF).
   EndOfStream,
 }
 
@@ -70,50 +60,31 @@ pub struct CodecContext {
   /// Boxed, because `ptr` points to it.
   started_pictures: Option<Box<StartedPictures>>,
   codec: *const AVCodec,
-  codec_type: CodecType,
-  hw_device: Option<HwDeviceContext>,
-  hw_frames: Option<HwFrameContext>,
 }
 
 impl CodecContext {
-  // ========================================================================
-  // Encoder Creation
-  // ========================================================================
-
-  /// Create a new encoder context for the given codec ID
-  pub fn new_encoder(codec_id: AVCodecID) -> CodecResult<Self> {
-    let codec = unsafe { avcodec_find_encoder(codec_id.as_raw()) };
-    if codec.is_null() {
-      return Err(CodecError::EncoderNotFound(codec_id));
-    }
-    Self::from_codec(codec, CodecType::Encoder)
-  }
-
-  /// Create a new encoder context by codec name (e.g., "libx264", "h264_videotoolbox")
+  /// An encoder by FFmpeg's name, for example "libx264" or "h264_videotoolbox"
   pub fn new_encoder_by_name(name: &str) -> CodecResult<Self> {
-    let c_name =
-      CString::new(name).map_err(|_| CodecError::InvalidConfig("Invalid codec name".into()))?;
-    let codec = unsafe { avcodec_find_encoder_by_name(c_name.as_ptr()) };
-    if codec.is_null() {
-      return Err(CodecError::CodecNotFound(name.to_string()));
-    }
-    Self::from_codec(codec, CodecType::Encoder)
+    Self::new_by_name(name, avcodec_find_encoder_by_name)
   }
 
-  /// Create a new decoder context by codec name (e.g., "libopus")
+  /// A decoder by FFmpeg's name, for example "libopus"
   pub fn new_decoder_by_name(name: &str) -> CodecResult<Self> {
-    let c_name =
-      CString::new(name).map_err(|_| CodecError::InvalidConfig("Invalid codec name".into()))?;
-    let codec = unsafe { ffi::avcodec::avcodec_find_decoder_by_name(c_name.as_ptr()) };
-    if codec.is_null() {
-      return Err(CodecError::CodecNotFound(name.to_string()));
-    }
-    Self::from_codec(codec, CodecType::Decoder)
+    Self::new_by_name(name, avcodec_find_decoder_by_name)
   }
 
-  // ========================================================================
-  // Decoder Creation
-  // ========================================================================
+  fn new_by_name(
+    name: &str,
+    find: unsafe extern "C" fn(*const c_char) -> *const AVCodec,
+  ) -> CodecResult<Self> {
+    let not_found = || CodecError::CodecNotFound(name.to_string());
+    let c_name = CString::new(name).map_err(|_| not_found())?;
+    let codec = unsafe { find(c_name.as_ptr()) };
+    if codec.is_null() {
+      return Err(not_found());
+    }
+    Self::from_codec(codec)
+  }
 
   /// A software decoder for the given codec. AV1 uses libdav1d when it is linked: it is faster
   /// than libaom, and it has a one-in, one-out mode. FFmpeg's own `av1` decoder needs hardware.
@@ -128,12 +99,12 @@ impl CodecContext {
     if codec.is_null() {
       return Err(CodecError::DecoderNotFound(codec_id));
     }
-    Self::from_codec(codec, CodecType::Decoder)
+    Self::from_codec(codec)
   }
 
   /// The format of the frames that FFmpeg's native decoder gives on a device of the type. `None`
   /// when this build cannot decode the codec there.
-  pub fn hw_decoder_format(codec_id: AVCodecID, hw: AVHWDeviceType) -> Option<std::ffi::c_int> {
+  pub fn hw_decoder_format(codec_id: AVCodecID, hw: AVHWDeviceType) -> Option<c_int> {
     let codec = native_decoder(codec_id);
     let format = unsafe { ffi::accessors::ff_codec_get_hw_pix_fmt(codec, hw.as_raw()) };
     (format != AVPixelFormat::None.as_raw()).then_some(format)
@@ -151,22 +122,19 @@ impl CodecContext {
       return Err(CodecError::HardwareError(format!("No {hw:?} device")));
     }
     let device = HwDeviceContext::new(hw)?;
-    let mut ctx = Self::from_codec(native_decoder(codec_id), CodecType::Decoder)?;
-    ctx.set_hw_device(device);
+    let mut ctx = Self::from_codec(native_decoder(codec_id))?;
+    ctx.set_hw_device(&device);
     unsafe { ffi::accessors::ffctx_set_hw_get_format(ctx.as_mut_ptr(), pix_fmt) };
     Ok(ctx)
   }
 
-  fn from_codec(codec: *const AVCodec, codec_type: CodecType) -> CodecResult<Self> {
+  fn from_codec(codec: *const AVCodec) -> CodecResult<Self> {
     let ptr = unsafe { avcodec_alloc_context3(codec) };
     NonNull::new(ptr)
       .map(|ptr| Self {
         ptr,
         started_pictures: None,
         codec,
-        codec_type,
-        hw_device: None,
-        hw_frames: None,
       })
       .ok_or(CodecError::AllocationFailed("AVCodecContext"))
   }
@@ -175,91 +143,52 @@ impl CodecContext {
   // Configuration
   // ========================================================================
 
-  /// Configure the decoder with the given settings
+  /// Call it before `open()`.
   pub fn configure_decoder(&mut self, config: &DecoderConfig) -> CodecResult<()> {
-    if self.codec_type != CodecType::Decoder {
-      return Err(CodecError::InvalidState("Not a decoder context".into()));
+    use ffi::accessors::{
+      codec_flag, codec_flag2, ffctx_set_extradata, ffctx_set_flags, ffctx_set_flags2,
+    };
+    // OUTPUT_CORRUPT and SHOW_ALL: every chunk gives its frame, also one that FFmpeg thinks is
+    // damaged or that comes before a recovery point.
+    //
+    // COPY_OPAQUE propagates packet opaque to output frames so callers can recover exact
+    // chunk identity through B-frame reordering. All software decoders honor
+    // it via ff_get_buffer — including hwaccel users like VideoToolbox,
+    // whose frames are stamped before the hwaccel fills them. libdav1d does
+    // it itself. Decoders that set frame props another way (cuvid,
+    // mediacodec) may not, so callers must keep a pts-based fallback.
+    let mut flags = codec_flag::OUTPUT_CORRUPT | codec_flag::COPY_OPAQUE;
+    if config.low_latency {
+      flags |= codec_flag::LOW_DELAY;
     }
+    tracing::debug!(
+      target: "webcodecs",
+      "configure_decoder: thread_count={}, low_latency={}",
+      config.thread_count,
+      config.low_latency
+    );
 
+    let ctx = self.ptr.as_ptr();
     unsafe {
-      let ctx = self.ptr.as_ptr();
-
-      // Threading configuration
-      // For hardware decoders, thread_count=1 is passed to disable frame threading
-      // which can cause race conditions during flush with hardware acceleration.
-      // For software decoders, thread_count=0 (auto-detect) is used for performance.
-      tracing::debug!(target: "webcodecs", "configure_decoder: thread_count={}", config.thread_count);
-      if config.thread_count > 0 {
-        ffctx_set_thread_count(ctx, config.thread_count as i32);
-        // When single-threaded (thread_count=1), also disable threading mode
-        // thread_type=0 means no threading (FF_THREAD_NONE)
-        if config.thread_count == 1 {
-          tracing::debug!(target: "webcodecs", "configure_decoder: setting thread_type=0 for single-threaded mode");
-          ffctx_set_thread_type(ctx, 0);
-        }
-      } else {
-        // Auto-detect thread count for software decoders
-        tracing::debug!(target: "webcodecs", "configure_decoder: using auto-detect thread_count=0");
-        ffctx_set_thread_count(ctx, 0);
+      ffctx_set_thread_count(ctx, config.thread_count as c_int);
+      if config.thread_count == 1 {
+        ffctx_set_thread_type(ctx, 0);
       }
+      ffctx_set_flags(ctx, flags);
+      ffctx_set_flags2(ctx, codec_flag2::SHOW_ALL);
 
-      // Set decoder flags
-      let mut flags = 0;
-
-      // Low-latency mode (for optimizeForLatency in WebCodecs)
-      // Forces low delay output to reduce buffering
-      if config.low_latency {
-        flags |= ffi::accessors::codec_flag::LOW_DELAY;
+      // Hardware decoders may need the size and the extradata before the first packet.
+      if let Some(width) = config.width {
+        ffctx_set_width(ctx, width as c_int);
       }
-
-      // Output even potentially corrupted frames
-      // This ensures we get all frames even if the decoder thinks some are invalid
-      // Important for B-frame content where frame ordering can be complex
-      flags |= ffi::accessors::codec_flag::OUTPUT_CORRUPT;
-
-      // Propagate packet opaque to output frames so callers can recover exact
-      // chunk identity through B-frame reordering. All software decoders honor
-      // it via ff_get_buffer — including hwaccel users like VideoToolbox,
-      // whose frames are stamped before the hwaccel fills them. libdav1d does
-      // it itself. Decoders that set frame props another way (cuvid,
-      // mediacodec) may not, so callers must keep a pts-based fallback.
-      flags |= ffi::accessors::codec_flag::COPY_OPAQUE;
-
-      if flags != 0 {
-        ffi::accessors::ffctx_set_flags(ctx, flags);
+      if let Some(height) = config.height {
+        ffctx_set_height(ctx, height as c_int);
       }
-
-      // Set flags2: SHOW_ALL ensures all frames are output including B-frames
-      // that might otherwise be held back due to recovery state
-      let flags2 = ffi::accessors::codec_flag2::SHOW_ALL;
-      ffi::accessors::ffctx_set_flags2(ctx, flags2);
-
-      // Set width/height if provided (may be required for hardware decoding)
-      // These values help the decoder allocate proper output buffers.
-      if let Some(w) = config.width {
-        ffctx_set_width(ctx, w as i32);
-      }
-      if let Some(h) = config.height {
-        ffctx_set_height(ctx, h as i32);
-      }
-
-      // Set extradata if provided (e.g., SPS/PPS for H.264, VPS/SPS/PPS for HEVC)
-      // This is critical for hardware decoding - without extradata, the decoder
-      // cannot determine stream parameters and may fail to produce output.
-      if let Some(ref extradata) = config.extradata
-        && !extradata.is_empty()
-      {
+      if let Some(extradata) = &config.extradata {
         let size = data_size(extradata.len())?;
-        let ret = ffi::accessors::ffctx_set_extradata(ctx, extradata.as_ptr(), size);
-        if ret < 0 {
-          return Err(CodecError::HardwareError(format!(
-            "Failed to set extradata: {}",
-            ffi::FFmpegError::from_code(ret)
-          )));
-        }
+        ffi::check_error(ffctx_set_extradata(ctx, extradata.as_ptr(), size))?;
       }
     }
-
     Ok(())
   }
 
@@ -317,31 +246,19 @@ impl CodecContext {
     Ok(())
   }
 
-  /// Set hardware device context for hardware-accelerated encoding/decoding
-  pub fn set_hw_device(&mut self, hw_device: HwDeviceContext) {
-    unsafe {
-      ffctx_set_hw_device_ctx(self.ptr.as_ptr(), hw_device.as_ptr());
-    }
-    self.hw_device = Some(hw_device);
+  /// The device to encode or decode on. FFmpeg takes a reference to it.
+  pub fn set_hw_device(&mut self, hw_device: &HwDeviceContext) {
+    unsafe { ffctx_set_hw_device_ctx(self.ptr.as_ptr(), hw_device.as_ptr()) }
   }
 
-  /// Set hardware frames context for hardware-accelerated encoding
-  ///
-  /// This must be called BEFORE opening the encoder when using hardware frames.
-  /// The hw_frames_ctx tells the encoder that input frames will be GPU-resident
-  /// and belong to this specific hardware frames pool.
-  ///
-  /// This also updates the encoder's pixel format to match the hardware format,
-  /// which is required by FFmpeg for hardware encoding with hw_frames_ctx.
-  pub fn set_hw_frames(&mut self, hw_frames: HwFrameContext) {
+  /// Makes an encoder take surfaces of the pool, to which FFmpeg takes a reference, instead of
+  /// frames in memory. Call it before `open()`.
+  pub fn set_hw_frames(&mut self, hw_frames: &HwFrameContext) {
     unsafe {
-      // Set the encoder's pix_fmt to the hardware format
-      // FFmpeg requires ctx->pix_fmt to match hw_frames_ctx->format
-      ffctx_set_pix_fmt(self.ptr.as_ptr(), hw_frames.hw_format().as_raw());
-      // Attach the hardware frames context
+      // FFmpeg wants the format of the pool here too.
+      ffctx_set_pix_fmt(self.ptr.as_ptr(), HwFrameContext::FORMAT.as_raw());
       ffctx_set_hw_frames_ctx(self.ptr.as_ptr(), hw_frames.as_ptr());
     }
-    self.hw_frames = Some(hw_frames);
   }
 
   /// Open the codec (must be called after configuration)
@@ -405,11 +322,6 @@ impl CodecContext {
     Ok(packets)
   }
 
-  /// Flush the encoder (call with None frame, then drain all packets)
-  pub fn flush_encoder(&mut self) -> CodecResult<Vec<Packet>> {
-    self.encode(None)
-  }
-
   // ========================================================================
   // Decoding
   // ========================================================================
@@ -433,35 +345,27 @@ impl CodecContext {
     Ok(true)
   }
 
-  /// Receive a decoded frame from the decoder with detailed status
-  ///
-  /// Returns ReceiveResult indicating success, need for more input, or end of stream
-  pub fn receive_frame_with_status(&mut self) -> CodecResult<ReceiveResult<Frame>> {
+  fn receive(&mut self) -> CodecResult<Received> {
     let mut frame = Frame::new()?;
     let ret = unsafe { avcodec_receive_frame(self.ptr.as_ptr(), frame.as_mut_ptr()) };
-
-    if ret == AVERROR_EAGAIN {
-      return Ok(ReceiveResult::NeedMoreInput);
-    }
-    if ret == AVERROR_EOF {
-      return Ok(ReceiveResult::EndOfStream);
-    }
-    ffi::check_error(ret)?;
+    match ret {
+      AVERROR_EAGAIN => return Ok(Received::NeedMoreInput),
+      AVERROR_EOF => return Ok(Received::EndOfStream),
+      _ => ffi::check_error(ret)?,
+    };
     tracing::debug!(
-      "receive_frame_with_status: got frame! pts={}, format={:?}",
+      "receive: got frame! pts={}, format={:?}",
       frame.pts(),
       frame.format()
     );
-    Ok(ReceiveResult::Ok(frame))
+    Ok(Received::Frame(frame))
   }
 
-  /// Receive a decoded frame from the decoder
-  ///
-  /// Returns Ok(Some(frame)) if a frame is available, Ok(None) if more input needed or EOF
+  /// A decoded frame, `None` when the decoder needs more input first or is drained
   pub fn receive_frame(&mut self) -> CodecResult<Option<Frame>> {
-    match self.receive_frame_with_status()? {
-      ReceiveResult::Ok(frame) => Ok(Some(frame)),
-      ReceiveResult::NeedMoreInput | ReceiveResult::EndOfStream => Ok(None),
+    match self.receive()? {
+      Received::Frame(frame) => Ok(Some(frame)),
+      Received::NeedMoreInput | Received::EndOfStream => Ok(None),
     }
   }
 
@@ -499,15 +403,7 @@ impl CodecContext {
     Ok(())
   }
 
-  /// Flush the decoder
-  ///
-  /// Sends NULL packet to enter drain mode and receives all remaining frames.
-  /// For decoders with B-frames, this ensures all reordered frames are output.
-  ///
-  /// FFmpeg drain protocol:
-  /// 1. Send NULL packet with avcodec_send_packet(ctx, NULL) to enter drain mode
-  /// 2. Keep calling avcodec_receive_frame() until AVERROR_EOF
-  /// 3. AVERROR_EOF is the ONLY reliable signal that draining is complete
+  /// The frames that the decoder holds back, which ends the stream
   pub fn flush_decoder(&mut self) -> CodecResult<Vec<Frame>> {
     let mut frames = Vec::new();
     self.drain_into(&mut frames)?;
@@ -516,59 +412,35 @@ impl CodecContext {
 
   /// Like `flush_decoder`, appending to `frames`, which keeps those that came out before an error.
   pub fn drain_into(&mut self, frames: &mut Vec<Frame>) -> CodecResult<()> {
-    tracing::debug!(target: "webcodecs", "flush_decoder: starting flush");
-
-    // First, drain any already-decoded frames that are buffered
     self.receive_available(frames)?;
+    // Without a packet the decoder starts to drain.
+    let accepted = self.send_packet(None)?;
+    tracing::debug!("drain_into: sent NULL packet, accepted={accepted}");
 
-    // Send NULL packet to enter drain mode.
-    // One NULL packet is sufficient - FFmpeg docs state that after sending NULL,
-    // we should keep calling receive_frame() until AVERROR_EOF.
-    let send_result = self.send_packet(None)?;
-    tracing::debug!("flush_decoder: sent NULL packet, accepted={}", send_result);
-
-    // Drain all remaining frames until we get EOF.
-    // CRITICAL: Only exit on AVERROR_EOF, not on EAGAIN.
-    // For B-frame content, the decoder buffers frames for reordering and only
-    // outputs them all when it receives the drain signal (NULL packet).
-    //
-    // Safety: Track consecutive EAGAINs without progress to prevent infinite loops
-    // from buggy decoders. Normal decoders should never return EAGAIN during drain.
-    let mut consecutive_eagain = 0;
+    // Only EOF ends it. FFmpeg does not document EAGAIN here, so go on after one, but not for
+    // ever with a decoder that gives nothing else.
     const MAX_CONSECUTIVE_EAGAIN: u32 = 100;
-
+    let mut consecutive_eagain = 0;
     loop {
-      match self.receive_frame_with_status()? {
-        ReceiveResult::Ok(frame) => {
+      match self.receive()? {
+        Received::Frame(frame) => {
           frames.push(frame);
-          consecutive_eagain = 0; // Reset on progress
+          consecutive_eagain = 0;
         }
-        ReceiveResult::NeedMoreInput => {
+        Received::NeedMoreInput if consecutive_eagain < MAX_CONSECUTIVE_EAGAIN => {
           consecutive_eagain += 1;
-          if consecutive_eagain > MAX_CONSECUTIVE_EAGAIN {
-            // This should never happen with a well-behaved decoder.
-            // Log a warning and exit to prevent infinite loop.
-            tracing::warn!(
-              "flush_decoder: exceeded {} consecutive EAGAINs without progress, \
-               decoder may be misbehaving (frames_so_far={})",
-              MAX_CONSECUTIVE_EAGAIN,
-              frames.len()
-            );
-            break;
-          }
-          // EAGAIN during drain mode is unusual but can happen with some decoders.
-          // According to FFmpeg docs, we should continue calling receive_frame()
-          // until we get EOF. The decoder will eventually return EOF when done.
-          continue;
         }
-        ReceiveResult::EndOfStream => {
-          // True EOF - all frames have been output
+        Received::NeedMoreInput => {
+          tracing::warn!(
+            "The decoder does not finish: {MAX_CONSECUTIVE_EAGAIN} times EAGAIN after {} frames",
+            frames.len()
+          );
           break;
         }
+        Received::EndOfStream => break,
       }
     }
-
-    tracing::debug!("flush_decoder: returning {} frames", frames.len());
+    tracing::debug!("drain_into: {} frames", frames.len());
     Ok(())
   }
 
@@ -593,43 +465,8 @@ impl CodecContext {
     self.ptr.as_ptr()
   }
 
-  /// Get codec type
-  #[inline]
-  pub fn codec_type(&self) -> CodecType {
-    self.codec_type
-  }
-
-  /// Get configured width
-  pub fn width(&self) -> u32 {
-    unsafe { ffctx_get_width(self.as_ptr()) as u32 }
-  }
-
-  /// Get configured height
-  pub fn height(&self) -> u32 {
-    unsafe { ffctx_get_height(self.as_ptr()) as u32 }
-  }
-
-  /// Get configured pixel format
-  pub fn pixel_format(&self) -> AVPixelFormat {
-    let fmt = unsafe { ffctx_get_pix_fmt(self.as_ptr()) };
-    match fmt {
-      0 => AVPixelFormat::Yuv420p,
-      4 => AVPixelFormat::Yuv422p,
-      5 => AVPixelFormat::Yuv444p,
-      23 => AVPixelFormat::Nv12,
-      26 => AVPixelFormat::Rgba,
-      28 => AVPixelFormat::Bgra,
-      _ => AVPixelFormat::None,
-    }
-  }
-
-  /// Get configured sample rate (for audio)
-  pub fn sample_rate(&self) -> u32 {
-    unsafe { ffctx_get_sample_rate(self.as_ptr()) as u32 }
-  }
-
   /// The sample rates the codec says it takes; empty when it does not say
-  pub fn sample_rates(&self) -> &'static [std::ffi::c_int] {
+  pub fn sample_rates(&self) -> &'static [c_int] {
     let mut rates = std::ptr::null();
     // SAFETY: the codec and its list are static
     unsafe {
@@ -657,16 +494,6 @@ impl CodecContext {
       }
     }
   }
-
-  /// Get configured time base
-  pub fn time_base(&self) -> AVRational {
-    unsafe {
-      let mut num: i32 = 0;
-      let mut den: i32 = 0;
-      ffctx_get_time_base(self.as_ptr(), &mut num, &mut den);
-      AVRational::new(num, den)
-    }
-  }
 }
 
 impl Drop for CodecContext {
@@ -683,21 +510,6 @@ impl Drop for CodecContext {
 
 // CodecContext is NOT Sync - FFmpeg contexts are not thread-safe
 unsafe impl Send for CodecContext {}
-
-impl std::fmt::Debug for CodecContext {
-  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    f.debug_struct("CodecContext")
-      .field("type", &self.codec_type)
-      .field("width", &self.width())
-      .field("height", &self.height())
-      .field("pixel_format", &self.pixel_format())
-      .finish()
-  }
-}
-
-// ============================================================================
-// Helper Functions
-// ============================================================================
 
 /// FFmpeg's own decoder for a codec, the one its hardware acceleration plugs into. The registry
 /// lists libdav1d and libaom before `av1`, so that one has to be asked for by name.

@@ -113,12 +113,14 @@ impl Drop for VideoFrame {
   js_name = "registerVideoFrameCloseObserver",
   ts_args_type = "frame: VideoFrame, callback: () => void"
 )]
+// Only napi's registration refers to it, and `cargo test` builds leave that out.
+#[cfg_attr(test, allow(dead_code))]
 pub fn register_video_frame_close_observer(
   env: Env,
   frame: Instance<VideoFrame>,
   callback: FunctionRef<(), UnknownReturnValue>,
 ) -> Result<()> {
-  if frame.closed()? {
+  if frame.closed() {
     return throw_invalid_state_error(&env, "VideoFrame is closed");
   }
   let callback = callback.borrow_back(&env)?;
@@ -151,7 +153,7 @@ pub fn register_video_frame_close_observer(
   let holder = anchor.map(|anchor| anchor.holder);
   let reference = event_target::anchor_callback(&env, holder, id, callback.raw())?;
   // JS that ran while linking may have closed the frame.
-  if frame.closed()? {
+  if frame.closed() {
     event_target::release_callback(&env, holder, id, reference);
     return throw_invalid_state_error(&env, "VideoFrame is closed");
   }

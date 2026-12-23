@@ -352,7 +352,7 @@ impl<W: CodecWork> JsSide<W> {
   fn fail(&self, env: &Env, generation: u64, message: String) {
     // Visible even if the JS callback fails
     tracing::warn!(target: "webcodecs", codec = W::NAME, error = message, "Codec error reported");
-    let error = Error::new(Status::GenericFailure, message);
+    let error = Error::from_reason(message);
     // Runs page code if that replaced the global DOMException. It can call reset() or close().
     let error = error_as_dom_exception(env, error).map_err(|error| thrown_value(env, error));
     if self.queue.generation() != generation {

@@ -2,7 +2,6 @@
 
 use super::decode::{DecodeTurn, decode_frame, wait_for_turn};
 use super::failure::{abort_if_reset, apply_frame_failure, close_if_metadata_failed};
-use super::frame_cache::FrameCache;
 use super::init::{ImageDecodeOptions, ImageDecodeResult, ImageDecoderInit, parse_mime_type};
 use super::jpeg_stream::JpegChunkReader;
 use super::jpeg_tries::{JpegPost, queue_jpeg_post};
@@ -15,22 +14,17 @@ use super::read::{FrameCall, read_data};
 use super::state::{ImageDecoderInner, close_decoder, reset_or_closed};
 use super::stream::collect;
 use super::stream::{ChunkReader, StreamEnd, StreamHandle, end_with_frame_failure};
-use super::tracks::{
-  ImageTrackData, ImageTrackList, ImageTrackListInner, signal_tracks_ready, wait_for_flag,
-};
-use super::webp::WebpState;
+use super::tracks::{ImageTrackData, ImageTrackList, signal_tracks_ready, wait_for_flag};
 use crate::ffi::AVCodecID;
-use crate::webcodecs::apng::CrcMemo;
 use crate::webcodecs::buffer_source::{self, Uint8ArrayCopy};
-use crate::webcodecs::error::{invalid_state_error, throw_invalid_state_error};
+use crate::webcodecs::error::{invalid_state_error, throw_invalid_state_error, throw_type_error};
 use crate::webcodecs::webidl::{FromDictionary, check_new, promise, string};
 use futures::future::{Either, select};
 use napi::bindgen_prelude::*;
-use napi::tokio::sync::Notify;
 use napi_derive::napi;
-use std::collections::HashSet;
+use parking_lot::Mutex;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 
 pub(super) const COMPLETED_PROMISE: &str = "[[completed]]";
 
@@ -75,63 +69,19 @@ impl ImageDecoder {
     // Parse MIME type to codec ID - accept invalid types (will fail at decode time per W3C spec)
     let codec_id = parse_mime_type(&init.mime_type).ok();
 
-    // Create async signaling primitives
+    // Shared with the async tasks
+    let tracks = ImageTrackList::with_track(ImageTrackData::initial(codec_id));
     let complete = Arc::new(AtomicBool::new(false));
-    let ready = Arc::new(AtomicBool::new(false));
-    let ready_notify = Arc::new(Notify::new());
-
-    let track_list_inner = Arc::new(Mutex::new(ImageTrackListInner {
-      tracks: vec![ImageTrackData::initial(codec_id)],
-      selected_index: Some(0),
-    }));
-
-    let tracks = ImageTrackList {
-      inner: track_list_inner,
-      ready: ready.clone(),
-      failed: Arc::default(),
-      aborted: Arc::default(),
-      ready_notify: ready_notify.clone(),
-    };
-
-    // Create inner state first so we can share it with async tasks
     let inner = Arc::new(Mutex::new(ImageDecoderInner {
-      data: Arc::default(),
       mime_type: init.mime_type.clone(),
       codec_id,
       complete: complete.clone(),
-      all_data: false,
-      rgb_decode: false,
-      stream_bytes: 0,
-      stream_ended: false,
-      decode_posted_bytes: 0,
-      stream_reads: 0,
-      stream_closed: false,
-      jpeg_unposted: 0,
-      jpeg_drains: Vec::new(),
-      jpeg_items: None,
-      jpeg_requests: 0,
-      jpeg_fill: None,
-      frame_failed: None,
-      end_deferred: false,
-      image: None,
-      unread: None,
-      crc: CrcMemo::default(),
-      webp: WebpState::default(),
       tracks: tracks.clone(),
-      decode_notify: Arc::new(Notify::new()),
-      closed: false,
-      close_called: false,
-      frames: FrameCache::default(),
-      session: None,
-      failed_frames: HashSet::new(),
-      frames_failed: false,
-      next_decode: 0,
-      decode_turn: 0,
-      cache_epoch: 0,
       color_space_conversion: init.color_space_conversion,
       desired_width: init.desired_width,
       desired_height: init.desired_height,
       prefer_animation: init.prefer_animation,
+      ..Default::default()
     }));
 
     if let Some(raw) = unsafe { buffer_source::inspect(env.raw(), init.data.raw())? } {
@@ -142,18 +92,15 @@ impl ImageDecoder {
       // Like Chrome, empty (or detached) data is a TypeError, except for an
       // unsupported type: decode() rejects with NotSupportedError instead.
       if codec_id.is_some() && bytes.is_empty() {
-        env.throw_type_error("No image data provided", None)?;
-        return Err(Error::new(Status::InvalidArg, "No image data provided"));
+        return throw_type_error(env, "No image data provided");
       }
       if let Some(transfer) = init.transfer {
         transfer.detach(env)?;
       }
       {
-        let mut inner_guard = inner
-          .lock()
-          .map_err(|_| Error::new(Status::GenericFailure, "Lock poisoned"))?;
-        inner_guard.data = Arc::new(bytes);
-        inner_guard.all_data = true;
+        let mut inner = inner.lock();
+        inner.data = Arc::new(bytes);
+        inner.all_data = true;
       }
       complete.store(true, Ordering::Release);
 
@@ -251,10 +198,8 @@ impl ImageDecoder {
       // Like Chrome, never report a rejection of `completed` as unhandled.
       completed.catch(|_: CallbackContext<Unknown>| Ok(()))?;
 
-      let ready_flag = ready.clone();
-      let ready_notifier = ready_notify.clone();
       let ready_promise = env.spawn_future(async move {
-        wait_for_flag(&ready_flag, &ready_notifier).await;
+        wait_for_flag(&tracks.ready, &tracks.ready_notify).await;
         Ok(())
       })?;
 
@@ -282,12 +227,8 @@ impl ImageDecoder {
 
   /// Whether the data is fully buffered
   #[napi(catch_unwind, getter)]
-  pub fn complete(&self) -> Result<bool> {
-    let inner = self
-      .inner
-      .lock()
-      .map_err(|_| Error::new(Status::GenericFailure, "Lock poisoned"))?;
-    Ok(inner.complete.load(Ordering::Relaxed))
+  pub fn complete(&self) -> bool {
+    self.inner.lock().complete.load(Ordering::Relaxed)
   }
 
   /// Promise that resolves when data is fully loaded (per WebCodecs spec)
@@ -304,22 +245,14 @@ impl ImageDecoder {
 
   /// Get the MIME type
   #[napi(catch_unwind, getter, js_name = "type")]
-  pub fn get_type(&self) -> Result<String> {
-    let inner = self
-      .inner
-      .lock()
-      .map_err(|_| Error::new(Status::GenericFailure, "Lock poisoned"))?;
-    Ok(inner.mime_type.clone())
+  pub fn get_type(&self) -> String {
+    self.inner.lock().mime_type.clone()
   }
 
   /// Get the track list
   #[napi(catch_unwind, getter)]
-  pub fn tracks(&self) -> Result<ImageTrackList> {
-    let inner = self
-      .inner
-      .lock()
-      .map_err(|_| Error::new(Status::GenericFailure, "Lock poisoned"))?;
-    Ok(inner.tracks.clone())
+  pub fn tracks(&self) -> ImageTrackList {
+    self.inner.lock().tracks.clone()
   }
 
   /// Decode the image (or a specific frame)
@@ -361,14 +294,18 @@ impl ImageDecoder {
     // after (see `closed_error`), and one made before a reset() rejects (see `abort_if_reset`).
     // Like Chrome, the calls are handled in call order: what one finds can depend on the frames
     // that the ones before it failed.
-    let call = inner.lock().map_err(|_| ()).map(|mut guard| {
+    let call = {
+      let mut guard = inner.lock();
       // Like Chrome, a call made on a closed decoder rejects at once, after the calls that close()
       // rejected (see `ImageDecoder::close`). Not while calls made before it wait: this one then
       // waits for its turn. Those are calls made before a failure closed the decoder, which reject
       // on their turns (`closed_error`), and a call whose rejection is being made (page code can
       // run there, see the work's callback below).
       if guard.closed && !has_calls(id) {
-        return None;
+        drop(guard);
+        let error = decode_rejection(env, invalid_state_error("ImageDecoder is closed"));
+        settle_call(env, deferred, Err(error));
+        return Ok(promise);
       }
       let jpeg_request =
         frame_index == 0 && !guard.closed && guard.codec_id == Some(AVCodecID::Mjpeg);
@@ -385,24 +322,15 @@ impl ImageDecoder {
       // Every call takes a ticket, also one made on a closed decoder (see `DecodeTurn`)
       let ticket = guard.next_decode;
       guard.next_decode += 1;
-      Some((
+      (
         ticket,
         guard.closed,
         guard.cache_epoch,
         jpeg_request,
         post.then_some(guard.stream_reads),
-      ))
-    });
-    let Ok(call) = call else {
-      let error = Error::new(Status::GenericFailure, "Lock poisoned");
-      settle_call(env, deferred, Err(error_value(env, error)));
-      return Ok(promise);
+      )
     };
-    let Some((ticket, closed, epoch, jpeg_request, post)) = call else {
-      let error = decode_rejection(env, invalid_state_error("ImageDecoder is closed"));
-      settle_call(env, deferred, Err(error));
-      return Ok(promise);
-    };
+    let (ticket, closed, epoch, jpeg_request, post) = call;
     push_call(id, ticket, deferred);
     if let Some(reads) = post {
       let post = JpegPost {
@@ -439,12 +367,7 @@ impl ImageDecoder {
         ready?;
       }
 
-      let update_notify = {
-        let guard = inner
-          .lock()
-          .map_err(|_| Error::new(Status::GenericFailure, "Lock poisoned"))?;
-        guard.decode_notify.clone()
-      };
+      let update_notify = inner.lock().decode_notify.clone();
 
       // A streamed animated image can establish its tracks before the requested
       // frame has arrived. Keep the decode pending until a later incremental
@@ -457,10 +380,7 @@ impl ImageDecoder {
         // before the blocking cache check so notify_waiters() reaches every
         // concurrent decode, rather than relying on a single stored permit.
         notified.as_mut().enable();
-        let turn = inner
-          .lock()
-          .map_err(|_| Error::new(Status::GenericFailure, "Lock poisoned"))?
-          .decode_turn;
+        let turn = inner.lock().decode_turn;
         if turn == ticket {
           // Only on its turn: every result, this error too, gives the turn to the next call.
           abort_if_reset(&inner, epoch)?;
@@ -468,10 +388,7 @@ impl ImageDecoder {
           let result = spawn_blocking(move || decode_frame(&decode_inner, frame_index, epoch))
             .await
             .map_err(|join_error| {
-              Error::new(
-                Status::GenericFailure,
-                format!("Decode task failed: {}", join_error),
-              )
+              Error::from_reason(format!("Decode task failed: {}", join_error))
             })?;
           // A reset() that came while it ran: what it found is dropped.
           abort_if_reset(&inner, epoch)?;
@@ -487,11 +404,11 @@ impl ImageDecoder {
     // The decode() no longer waits (see `jpeg_requests`).
     let decode = async move {
       let result = decode.await;
-      if jpeg_request
-        && let Ok(mut guard) = request_inner.lock()
-        && guard.cache_epoch == epoch
-      {
-        guard.jpeg_requests = guard.jpeg_requests.saturating_sub(1);
+      if jpeg_request {
+        let mut guard = request_inner.lock();
+        if guard.cache_epoch == epoch {
+          guard.jpeg_requests = guard.jpeg_requests.saturating_sub(1);
+        }
       }
       result
     };
@@ -548,10 +465,7 @@ impl ImageDecoder {
   #[napi(catch_unwind)]
   pub fn reset(&self, env: Env) -> Result<()> {
     let (closed, made) = {
-      let mut inner = self
-        .inner
-        .lock()
-        .map_err(|_| Error::new(Status::GenericFailure, "Lock poisoned"))?;
+      let mut inner = self.inner.lock();
       if !inner.closed {
         inner.reset();
       }
@@ -577,12 +491,9 @@ impl ImageDecoder {
     // Like Chrome (ImageDecoderExternal::close), `completed` and then every decode() call not
     // settled yet reject now, in call order. Not when a failure closed the decoder first: those
     // calls reject with EncodingError on their turns (`closed_error`).
-    if close_decoder(&self.inner)? {
+    if close_decoder(&self.inner) {
       let (complete, made) = {
-        let inner = self
-          .inner
-          .lock()
-          .map_err(|_| Error::new(Status::GenericFailure, "Lock poisoned"))?;
+        let inner = self.inner.lock();
         (inner.complete.load(Ordering::Acquire), inner.next_decode)
       };
       if !complete {
@@ -599,12 +510,8 @@ impl ImageDecoder {
 
   /// Whether this ImageDecoder has been closed (W3C WebCodecs spec)
   #[napi(catch_unwind, getter)]
-  pub fn closed(&self) -> Result<bool> {
-    let inner = self
-      .inner
-      .lock()
-      .map_err(|_| Error::new(Status::GenericFailure, "Lock poisoned"))?;
-    Ok(inner.closed)
+  pub fn closed(&self) -> bool {
+    self.inner.lock().closed
   }
 
   /// Check if a MIME type is supported

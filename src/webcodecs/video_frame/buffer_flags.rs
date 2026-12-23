@@ -135,7 +135,7 @@ fn buffer_flag(
       capture_buffer_flag_getters(env)?;
       BUFFER_FLAG_GETTERS
         .get()
-        .ok_or_else(|| Error::new(Status::GenericFailure, "buffer flag getters missing"))?
+        .ok_or_else(|| Error::from_reason("buffer flag getters missing"))?
     }
   };
   let reference = pick(&getters);

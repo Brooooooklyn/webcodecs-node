@@ -23,7 +23,7 @@ import {
   type VideoFrameBufferInit,
 } from '../../index.js'
 
-export interface Encoded<Chunk, Metadata> {
+interface Encoded<Chunk, Metadata> {
   chunk: Chunk
   metadata?: Metadata
 }
@@ -50,7 +50,7 @@ function pattern(index: number, width: number, height: number, alpha: boolean): 
   return data
 }
 
-export interface VideoOptions {
+interface VideoOptions {
   timestamps?: number[]
   keyFrames?: number[]
   frame?: Partial<VideoFrameBufferInit>
@@ -165,7 +165,7 @@ export async function decodeAudio(config: AudioDecoderConfig, chunks: EncodedAud
 }
 
 /** The packets of an Ogg file with one stream. */
-export function oggPackets(file: Uint8Array): Uint8Array[] {
+function oggPackets(file: Uint8Array): Uint8Array[] {
   const view = new DataView(file.buffer, file.byteOffset, file.byteLength)
   const packets: Uint8Array[] = []
   let parts: Uint8Array[] = []

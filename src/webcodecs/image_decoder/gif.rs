@@ -89,7 +89,8 @@ mod tests {
   use super::super::state::ImageDecoderInner;
   use super::super::testing::{close, reason, reset, unread_decoder};
   use crate::ffi::AVCodecID;
-  use std::sync::{Arc, Mutex};
+  use parking_lot::Mutex;
+  use std::sync::Arc;
 
   /// gif(4, 2, PALETTE, [fullFrame({ codes: BAD_CODES })]) of image-decoder.spec.ts: its one frame
   /// fails, so every frame does
@@ -115,7 +116,7 @@ mod tests {
       reason(decode_frame(&inner, 0, 0)),
       "Failed to decode frame at index 0"
     );
-    let guard = inner.lock().unwrap();
+    let guard = inner.lock();
     assert!(guard.closed);
     assert!(guard.frames_failed);
   }
@@ -131,7 +132,7 @@ mod tests {
       "Failed to decode frame at index 0"
     );
     {
-      let guard = inner.lock().unwrap();
+      let guard = inner.lock();
       // Like Chrome, the reset() dropped what the call found: the decoder is still open
       assert!(!guard.closed);
       // and it stays failed, like Chrome's decoder
@@ -145,12 +146,12 @@ mod tests {
     // and closes the decoder on the JS thread
     let error = decode_frame(&inner, 1, 1).err().unwrap();
     assert_eq!(error.reason, "Failed to decode frame at index 1");
-    assert!(!inner.lock().unwrap().closed);
+    assert!(!inner.lock().closed);
     assert_eq!(
       apply_frame_failure(&inner, 1, 1, error).reason,
       "Failed to decode frame at index 1"
     );
-    assert!(inner.lock().unwrap().closed);
+    assert!(inner.lock().closed);
   }
 
   #[test]

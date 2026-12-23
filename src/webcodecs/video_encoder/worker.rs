@@ -3,7 +3,6 @@
 use std::sync::Arc;
 
 use napi::bindgen_prelude::FnArgs;
-use parking_lot::RwLock;
 
 use crate::codec::encoder::{EncodedPacket, EncoderSession, FrameParams};
 use crate::codec::{CodecResult, Frame, Sink};
@@ -20,7 +19,7 @@ use super::types::VideoEncoderEncodeOptions;
 pub(super) struct EncodeRequest {
   /// The samples, shared with the VideoFrame. Consuming the frame belongs to the queue, so a
   /// frame without readable samples fails there.
-  pub frame: napi::Result<Arc<RwLock<Frame>>>,
+  pub frame: napi::Result<Arc<Frame>>,
   /// RGBX or BGRX: the fourth byte of a pixel is not alpha
   pub is_padded_rgb: bool,
   /// Left, top, width and height of the picture inside the frame
@@ -177,8 +176,8 @@ impl Encoder {
 }
 
 /// A reference to the visible part of a frame.
-fn visible_part(frame: &RwLock<Frame>, rect: [u32; 4]) -> CodecResult<Frame> {
-  let mut frame = frame.read().shallow_clone()?;
+fn visible_part(frame: &Frame, rect: [u32; 4]) -> CodecResult<Frame> {
+  let mut frame = frame.shallow_clone()?;
   let [x, y, width, height] = rect;
   if [0, 0, frame.width(), frame.height()] != rect {
     frame.crop(x, y, width, height)?;

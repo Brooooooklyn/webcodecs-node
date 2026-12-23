@@ -8,7 +8,7 @@
 import type { VideoColorSpaceInit } from '../../standard.js'
 
 /** Colour tags with the ISO/IEC 23091-2 code points; undefined where the format has no such field. */
-export interface CodedColor {
+interface CodedColor {
   primaries?: number
   transfer?: number
   matrix?: number
@@ -220,7 +220,7 @@ export function parseHevc(data: Uint8Array): StreamParameters {
 /** Matrix code points for the color_space field of VP9. */
 const VP9_MATRIX = [undefined, 5, 1, 6, 7, 9, undefined, 0]
 
-export interface Vp9Frame extends StreamParameters {
+interface Vp9Frame extends StreamParameters {
   isKey: boolean
   baseQIndex: number
 }

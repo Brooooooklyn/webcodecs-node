@@ -6,7 +6,6 @@
 //! EventTarget semantics.
 
 use napi::Env;
-use napi::PropertyAttributes;
 use napi::bindgen_prelude::*;
 use napi::check_status;
 use napi::sys;
@@ -18,7 +17,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::after_task::after_task_with_napi;
-use super::error::new_event;
+use super::error::{new_event, take_pending_exception};
 use super::webidl::{Dictionary, FromDictionary, boolean, dictionary_arguments, is_dictionary};
 
 /// The one event that a codec fires itself
@@ -374,7 +373,7 @@ pub(crate) fn dispatch(
   // edge (unlike an opaque napi_ref) lets the whole codec/listener/event
   // cycle be collected once unreachable.
   if let Some(ref codec) = codec_obj {
-    let _ = define_sym_prop(env, event_obj.raw(), TARGET_SYM_DESC, codec.raw());
+    let _ = target_symbol(env).and_then(|key| define_value(env, event_obj.raw(), key, codec.raw()));
   }
 
   // The getters are real functions installed via Object.defineProperty —
@@ -447,6 +446,10 @@ pub(crate) fn dispatch(
   // extracted and retained), calls forward to the native method so the real
   // stop flag is set — matching DOM for an event dispatched natively later.
   let stop_immediate = Arc::new(AtomicBool::new(false));
+  let define_method = |name: &str, method| {
+    let name = env.create_string(name);
+    let _ = name.and_then(|name| define_value(env, event_obj.raw(), name.raw(), method));
+  };
   {
     let flag = stop_immediate.clone();
     let dispatching = in_dispatch.clone();
@@ -462,13 +465,8 @@ pub(crate) fn dispatch(
         let this = ctx.this::<Unknown>()?;
         call_event_proto_method(ctx.env, this.raw(), "stopImmediatePropagation")
       },
-    ) && let Ok(sip_prop) = Property::new()
-      .with_utf8_name("stopImmediatePropagation")
-      .and_then(|p| p.with_napi_value(env, wrapper))
-    {
-      let _ = event_obj.define_properties(&[sip_prop.with_property_attributes(
-        PropertyAttributes::Writable | PropertyAttributes::Configurable,
-      )]);
+    ) {
+      define_method("stopImmediatePropagation", wrapper.raw());
     }
   }
 
@@ -494,13 +492,8 @@ pub(crate) fn dispatch(
         path.set_element(0, codec)?;
         unsafe { Unknown::from_napi_value(ctx.env.raw(), path.raw()) }
       },
-    ) && let Ok(cp_prop) = Property::new()
-      .with_utf8_name("composedPath")
-      .and_then(|p| p.with_napi_value(env, wrapper))
-    {
-      let _ = event_obj.define_properties(&[cp_prop.with_property_attributes(
-        PropertyAttributes::Writable | PropertyAttributes::Configurable,
-      )]);
+    ) {
+      define_method("composedPath", wrapper.raw());
     }
   }
 
@@ -547,14 +540,8 @@ pub(crate) fn dispatch(
         // would poison every subsequent napi call. DOM reports listener
         // exceptions and continues dispatch, so clear it now and report each
         // one after dispatch completes.
-        let mut pending = false;
-        unsafe { sys::napi_is_exception_pending(env.raw(), &mut pending) };
-        if pending {
-          let mut exc = ptr::null_mut();
-          let status = unsafe { sys::napi_get_and_clear_last_exception(env.raw(), &mut exc) };
-          if status == sys::Status::napi_ok {
-            thrown.push(exc);
-          }
+        if let Ok(Some(exception)) = take_pending_exception(env) {
+          thrown.push(exception.raw());
         }
       }
     }
@@ -647,17 +634,10 @@ pub(crate) fn report_exception(env: &Env, exc: sys::napi_value) {
     // A failed queueMicrotask lookup or call can leave its own exception
     // pending. Clear and report it before the callback exception so both are
     // surfaced without poisoning the error gate.
-    let mut pending = false;
-    unsafe { sys::napi_is_exception_pending(env_raw, &mut pending) };
-    if pending {
-      let mut scheduling_exception = ptr::null_mut();
-      let retrieved =
-        unsafe { sys::napi_get_and_clear_last_exception(env_raw, &mut scheduling_exception) }
-          == sys::Status::napi_ok
-          && !scheduling_exception.is_null();
-      if retrieved && scheduling_exception != exc {
-        unsafe { sys::napi_fatal_exception(env_raw, scheduling_exception) };
-      }
+    if let Ok(Some(scheduling_exception)) = take_pending_exception(env)
+      && scheduling_exception.raw() != exc
+    {
+      unsafe { sys::napi_fatal_exception(env_raw, scheduling_exception.raw()) };
     }
     unsafe { sys::napi_fatal_exception(env_raw, exc) };
   }
@@ -680,15 +660,15 @@ fn null_unknown(env: &Env) -> Result<Unknown<'static>> {
 /// symbol needs no captured handle — getters fetch it fresh per call.
 const TARGET_SYM_DESC: &str = "webcodecs.codecTarget";
 
-/// `Symbol.for(desc)` via raw N-API (Symbol is a function value, so typed
+/// `Symbol.for(TARGET_SYM_DESC)` via raw N-API (Symbol is a function value, so typed
 /// property reads reject it).
-fn symbol_for(env: &Env, desc: &str) -> Result<sys::napi_value> {
+fn target_symbol(env: &Env) -> Result<sys::napi_value> {
   let env_raw = env.raw();
   unsafe {
     let global = env.get_global()?.raw();
     let sym_ctor = get_named_raw(env_raw, global, "Symbol")?;
     let sym_for = get_named_raw(env_raw, sym_ctor, "for")?;
-    let key = env.create_string(desc)?.raw();
+    let key = env.create_string(TARGET_SYM_DESC)?.raw();
     let mut sym = ptr::null_mut();
     check_status!(sys::napi_call_function(
       env_raw,
@@ -706,7 +686,7 @@ fn symbol_for(env: &Env, desc: &str) -> Result<sys::napi_value> {
 /// as a plain JS value so the edge is visible to the garbage collector.
 fn sym_prop(env: &Env, this: sys::napi_value) -> Result<Unknown<'static>> {
   let env_raw = env.raw();
-  let sym = symbol_for(env, TARGET_SYM_DESC)?;
+  let sym = target_symbol(env)?;
   let mut v = ptr::null_mut();
   check_status!(unsafe { sys::napi_get_property(env_raw, this, sym, &mut v) })?;
   Ok(as_static(unsafe { Unknown::from_napi_value(env_raw, v)? }))
@@ -737,19 +717,7 @@ pub(crate) fn anchor_callback(
   fn_raw: sys::napi_value,
 ) -> Result<usize> {
   if let Some(holder) = holder {
-    // Define (not set) the property: a define on our own ordinary object runs
-    // no JS, and nothing on Object.prototype can observe the callback.
-    let property = sys::napi_property_descriptor {
-      utf8name: ptr::null(),
-      name: anchor_key(env, id)?,
-      method: None,
-      getter: None,
-      setter: None,
-      value: fn_raw,
-      attributes: sys::PropertyAttributes::writable | sys::PropertyAttributes::configurable,
-      data: ptr::null_mut(),
-    };
-    check_status!(unsafe { sys::napi_define_properties(env.raw(), holder, 1, &property) })?;
+    define_value(env, holder, anchor_key(env, id)?, fn_raw)?;
   }
   let mut r = ptr::null_mut();
   check_status!(unsafe {
@@ -831,12 +799,7 @@ pub(crate) fn install_callback_anchor_store(env: &Env) {
   let key = env.raw() as usize;
   let Ok(store) = create_anchor_store(env) else {
     // No usable WeakMap. Clear whatever the attempt threw.
-    let mut pending = false;
-    unsafe { sys::napi_is_exception_pending(env.raw(), &mut pending) };
-    if pending {
-      let mut exc = ptr::null_mut();
-      unsafe { sys::napi_get_and_clear_last_exception(env.raw(), &mut exc) };
-    }
+    let _ = take_pending_exception(env);
     return;
   };
   // The env frees its own refs on teardown; the hook only forgets the
@@ -994,61 +957,25 @@ pub(crate) fn link_holder(env: &Env, owner: sys::napi_value, anchor: &Anchor) ->
   })
 }
 
-/// Install `value` as a non-enumerable own data prop keyed by
-/// `Symbol.for(desc)` on `obj`, via `Object.defineProperty`.
-fn define_sym_prop(
+/// Defines (not sets) an own property of `object` that is not enumerable. On an ordinary object this
+/// runs no JS, and nothing on Object.prototype can observe the value.
+fn define_value(
   env: &Env,
-  obj: sys::napi_value,
-  desc: &str,
+  object: sys::napi_value,
+  key: sys::napi_value,
   value: sys::napi_value,
 ) -> Result<()> {
-  let env_raw = env.raw();
-  unsafe {
-    let global = env.get_global()?.raw();
-    let object_ctor = get_named_raw(env_raw, global, "Object")?;
-    let define_property = get_named_raw(env_raw, object_ctor, "defineProperty")?;
-    let sym = symbol_for(env, desc)?;
-    let mut d = ptr::null_mut();
-    check_status!(sys::napi_create_object(env_raw, &mut d))?;
-    check_status!(sys::napi_set_named_property(
-      env_raw,
-      d,
-      c"value".as_ptr(),
-      value
-    ))?;
-    let mut t = ptr::null_mut();
-    let mut f = ptr::null_mut();
-    check_status!(sys::napi_get_boolean(env_raw, true, &mut t))?;
-    check_status!(sys::napi_get_boolean(env_raw, false, &mut f))?;
-    check_status!(sys::napi_set_named_property(
-      env_raw,
-      d,
-      c"writable".as_ptr(),
-      t
-    ))?;
-    check_status!(sys::napi_set_named_property(
-      env_raw,
-      d,
-      c"configurable".as_ptr(),
-      t
-    ))?;
-    check_status!(sys::napi_set_named_property(
-      env_raw,
-      d,
-      c"enumerable".as_ptr(),
-      f
-    ))?;
-    let mut out = ptr::null_mut();
-    check_status!(sys::napi_call_function(
-      env_raw,
-      object_ctor,
-      define_property,
-      3,
-      [obj, sym, d].as_ptr(),
-      &mut out,
-    ))?;
-    Ok(())
-  }
+  let property = sys::napi_property_descriptor {
+    utf8name: ptr::null(),
+    name: key,
+    method: None,
+    getter: None,
+    setter: None,
+    value,
+    attributes: sys::PropertyAttributes::writable | sys::PropertyAttributes::configurable,
+    data: ptr::null_mut(),
+  };
+  check_status!(unsafe { sys::napi_define_properties(env.raw(), object, 1, &property) })
 }
 
 fn is_nullish(env: sys::napi_env, v: sys::napi_value) -> bool {
@@ -1082,7 +1009,7 @@ fn forward_event_getter<'a>(env: &'a Env, this: Object<'a>, name: &str) -> Resul
       &mut desc,
     ))?;
     if is_nullish(env_raw, desc) {
-      return Err(Error::new(Status::GenericFailure, "no such Event getter"));
+      return Err(Error::from_reason("no such Event getter"));
     }
     let getter = get_named_raw(env_raw, desc, "get")?;
     let mut out = ptr::null_mut();

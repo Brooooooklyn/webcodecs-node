@@ -6,17 +6,19 @@
 
 use crate::codec::demuxer::{DemuxerContext, InputContainer, MediaType, StreamInfo};
 use crate::codec::io_buffer::{BufferInput, Cancellable, FileInput, InputStream};
-use crate::codec::{CodecError, Packet};
+use crate::codec::{CodecError, EncodedData, Packet};
 use crate::ffi::avutil::av_rescale_q;
 use crate::ffi::{AV_NOPTS_VALUE, AVRational};
 use crate::webcodecs::bitstream::change::LaterDescription;
 use crate::webcodecs::buffer_source;
 use crate::webcodecs::container_codec::{codec_string, description};
 use crate::webcodecs::encoded_audio_chunk::{
-  EncodedAudioChunk, EncodedAudioChunkInit, EncodedAudioChunkType,
+  EncodedAudioChunk, EncodedAudioChunkInner, EncodedAudioChunkType,
 };
-use crate::webcodecs::encoded_video_chunk::{EncodedVideoChunk, EncodedVideoChunkType};
-use crate::webcodecs::error::{throw_as_native_error, type_error};
+use crate::webcodecs::encoded_video_chunk::{
+  EncodedVideoChunk, EncodedVideoChunkInner, EncodedVideoChunkType,
+};
+use crate::webcodecs::error::{codec_error, failed, throw_as_native_error, type_error};
 use crate::webcodecs::video_frame::VideoColorSpaceInit;
 use crate::webcodecs::webidl::{Dictionary, FromDictionary, dictionary_arguments, nullable};
 use futures::FutureExt;
@@ -170,20 +172,7 @@ pub enum DemuxerChunk {
 
 impl ToNapiValue for DemuxerChunk {
   unsafe fn to_napi_value(env: napi::sys::napi_env, val: Self) -> Result<napi::sys::napi_value> {
-    use napi::sys;
-
-    // Create empty object
-    let mut raw_obj: sys::napi_value = std::ptr::null_mut();
-    let status = unsafe { sys::napi_create_object(env, &mut raw_obj) };
-    if status != sys::Status::napi_ok {
-      return Err(Error::new(
-        Status::GenericFailure,
-        "Failed to create object",
-      ));
-    }
-
-    let mut obj = unsafe { Object::from_napi_value(env, raw_obj)? };
-
+    let mut obj = Object::new(&Env::from_raw(env))?;
     match val {
       Self::Video(chunk) => {
         obj.set("chunkType", "video")?;
@@ -195,7 +184,7 @@ impl ToNapiValue for DemuxerChunk {
       }
     }
 
-    unsafe { Object::to_napi_value(env, obj) }
+    Ok(obj.raw())
   }
 }
 
@@ -384,7 +373,7 @@ impl Source {
       }
       _ => timestamp,
     };
-    self.demuxer.seek(stream_index, timestamp, true)
+    self.demuxer.seek(stream_index, timestamp)
   }
 }
 
@@ -830,10 +819,6 @@ impl DemuxerInner {
 /// What the output callbacks still work on
 type PendingOutputs = FuturesUnordered<BoxFuture<'static, Result<()>>>;
 
-fn failed(message: impl Into<String>) -> Error {
-  Error::new(Status::GenericFailure, message.into())
-}
-
 /// Call an output callback and wait until it returns. Returns what it still works on, if anything.
 fn deliver<T>(
   kind: &'static str,
@@ -882,7 +867,7 @@ pub async fn run_blocking<T: Send + 'static>(
 ) -> Result<T> {
   tokio::task::spawn_blocking(task)
     .await
-    .map_err(|e| Error::new(Status::GenericFailure, format!("Task error: {}", e)))?
+    .map_err(|e| Error::from_reason(format!("Task error: {}", e)))?
 }
 
 /// The members of a demuxer class. The classes differ in their name, their
@@ -950,26 +935,26 @@ macro_rules! demuxer_members {
 
       /// Get all tracks
       #[napi(catch_unwind, getter)]
-      pub fn tracks(&self) -> Result<Vec<DemuxerTrackInfo>> {
-        Ok(self.inner.tracks())
+      pub fn tracks(&self) -> Vec<DemuxerTrackInfo> {
+        self.inner.tracks()
       }
 
       /// Get container duration in microseconds
       #[napi(catch_unwind, getter)]
-      pub fn duration(&self) -> Result<Option<i64>> {
-        Ok(self.inner.duration())
+      pub fn duration(&self) -> Option<i64> {
+        self.inner.duration()
       }
 
       /// Get video decoder configuration for the selected video track
       #[napi(catch_unwind, getter)]
-      pub fn video_decoder_config(&self) -> Result<Option<DemuxerVideoDecoderConfig>> {
-        Ok(self.inner.video_decoder_config())
+      pub fn video_decoder_config(&self) -> Option<DemuxerVideoDecoderConfig> {
+        self.inner.video_decoder_config()
       }
 
       /// Get audio decoder configuration for the selected audio track
       #[napi(catch_unwind, getter)]
-      pub fn audio_decoder_config(&self) -> Result<Option<DemuxerAudioDecoderConfig>> {
-        Ok(self.inner.audio_decoder_config())
+      pub fn audio_decoder_config(&self) -> Option<DemuxerAudioDecoderConfig> {
+        self.inner.audio_decoder_config()
       }
 
       /// Select a video track by index
@@ -1039,9 +1024,8 @@ macro_rules! demuxer_members {
 
       /// Close the demuxer and release resources
       #[napi(catch_unwind)]
-      pub fn close(&self) -> Result<()> {
+      pub fn close(&self) {
         self.inner.close();
-        Ok(())
       }
 
       /// The state: `"unloaded"`, `"ready"`, `"demuxing"`, `"ended"`, `"failed"` or `"closed"`
@@ -1049,8 +1033,8 @@ macro_rules! demuxer_members {
       /// After an error of FFmpeg it is `"failed"`: `demux()`, `demuxAsync()`, `seek()` and the
       /// async iterator report that error again, and only `close()` is of use.
       #[napi(catch_unwind, getter)]
-      pub fn state(&self) -> Result<String> {
-        Ok(self.inner.state_string().to_string())
+      pub fn state(&self) -> String {
+        self.inner.state_string().to_string()
       }
     }
   };
@@ -1099,7 +1083,6 @@ fn track_info(stream: &StreamInfo) -> DemuxerTrackInfo {
 /// decoder may start at any of them, and also those with the first description,
 /// since a seek goes back to them.
 fn fit_decoder_config(packet: &mut Packet, change: &LaterDescription) -> Result<()> {
-  let codec_error = |error: CodecError| failed(error.to_string());
   let data = change.fit(packet.as_slice(), packet.is_key());
   if let Some(data) = data.map_err(failed)? {
     *packet = packet.with_data(&data).map_err(codec_error)?;
@@ -1121,17 +1104,24 @@ fn video_chunk(packet: Packet, time_base: (i32, i32)) -> EncodedVideoChunk {
   };
   let dts = packet.dts();
   let dts_us = (dts != AV_NOPTS_VALUE).then(|| to_microseconds(dts, time_base));
-  let timestamp = packet_timestamp(&packet, time_base);
-  let duration = packet_duration(&packet, time_base);
-  EncodedVideoChunk::from_demux_packet(packet, chunk_type, timestamp, dts_us, duration)
+  EncodedVideoChunk::from(EncodedVideoChunkInner {
+    chunk_type,
+    timestamp_us: packet_timestamp(&packet, time_base),
+    duration_us: packet_duration(&packet, time_base),
+    dts_us,
+    data: EncodedData::Packet(packet),
+  })
 }
 
 fn audio_chunk(packet: Packet, stream: &StreamInfo) -> EncodedAudioChunk {
-  EncodedAudioChunk::from_init(EncodedAudioChunkInit {
+  let timestamp = packet_timestamp(&packet, stream.time_base);
+  EncodedAudioChunk::from(EncodedAudioChunkInner {
     chunk_type: EncodedAudioChunkType::Key,
-    timestamp: packet_timestamp(&packet, stream.time_base).saturating_add(priming_rounding(stream)),
-    duration: packet_duration(&packet, stream.time_base),
-    data: Either::B(packet),
+    timestamp_us: timestamp.saturating_add(priming_rounding(stream)),
+    duration_us: packet_duration(&packet, stream.time_base),
+    // Containers take the delay off.
+    delay_us: Some(0),
+    data: EncodedData::Packet(packet),
   })
 }
 

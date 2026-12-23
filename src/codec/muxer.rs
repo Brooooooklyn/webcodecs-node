@@ -447,9 +447,6 @@ impl Drop for MuxerContext {
   }
 }
 
-// SAFETY: MuxerContext owns all its resources and can be safely sent between threads
-unsafe impl Send for MuxerContext {}
-
 #[cfg(test)]
 mod tests {
   use super::*;

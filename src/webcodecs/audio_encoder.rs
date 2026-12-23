@@ -11,7 +11,7 @@ use crate::webcodecs::audio_config::{ConfigError, fill_encoder_defaults, resolve
 use crate::webcodecs::codec_core::{Codec, CodecWork, unsupported};
 use crate::webcodecs::codec_object::CodecInit;
 use crate::webcodecs::codec_queue::Output;
-use crate::webcodecs::error::{throw_type_error_unit, type_error};
+use crate::webcodecs::error::{throw_type_error, type_error};
 use crate::webcodecs::event_target::{AddEventListenerOptions, EventListenerOptions};
 use crate::webcodecs::webidl::{FromDictionary, Instance, check_new, promise};
 use crate::webcodecs::{
@@ -20,6 +20,7 @@ use crate::webcodecs::{
 use napi::bindgen_prelude::*;
 use napi::threadsafe_function::UnknownReturnValue;
 use napi_derive::napi;
+use std::sync::Arc;
 
 /// Output callback metadata for audio
 #[napi(object)]
@@ -43,9 +44,9 @@ pub struct AudioDecoderConfigOutput {
 
 /// Encode options for audio
 #[napi(object)]
-#[derive(Debug, Clone, Default)]
+#[expect(dead_code, reason = "only a type for index.d.ts")]
 pub struct AudioEncoderEncodeOptions {
-  // Currently no options defined in WebCodecs spec for audio
+  // The specification defines none
 }
 
 /// A resolved `configure()` call
@@ -65,7 +66,7 @@ struct EncoderWork {
 
 fn output(encoded: EncodedAudio, decoder_config: Option<AudioDecoderConfigOutput>) -> Output {
   let bytes = encoded.data.as_slice().len();
-  let chunk = EncodedAudioChunk::from_encoded(encoded);
+  let chunk = EncodedAudioChunk::from(encoded);
   let metadata = EncodedAudioChunkMetadata { decoder_config };
   Output::new(bytes, FnArgs::from((chunk, metadata)))
 }
@@ -74,7 +75,7 @@ impl CodecWork for EncoderWork {
   const NAME: &'static str = "AudioEncoder";
   type Config = Configuration;
   /// The samples and their timestamp
-  type Input = (Frame, i64);
+  type Input = (Arc<Frame>, i64);
 
   fn configure(
     &mut self,
@@ -102,7 +103,7 @@ impl CodecWork for EncoderWork {
 
   fn process(
     &mut self,
-    (frame, timestamp): (Frame, i64),
+    (frame, timestamp): (Arc<Frame>, i64),
     outputs: &mut dyn Sink<Output>,
   ) -> std::result::Result<(), String> {
     let session = self.session.as_mut().ok_or("No encoder")?;
@@ -223,12 +224,12 @@ impl AudioEncoder {
     // https://w3c.github.io/webcodecs/#dom-audioencoder-configure
     let settings = match resolve_encoder(&config) {
       Ok(settings) => Ok(settings),
-      Err(ConfigError::Invalid(message)) => return throw_type_error_unit(&env, &message),
+      Err(ConfigError::Invalid(message)) => return throw_type_error(&env, &message),
       Err(ConfigError::Unsupported(message)) => Err(message),
     };
     self.codec.check_open(&env, "configure")?;
     let configuration = settings.map(|settings| Configuration {
-      codec: config.codec.unwrap_or_default(),
+      codec: config.codec,
       settings,
     });
     self.codec.configure(&env, configuration)
@@ -242,20 +243,11 @@ impl AudioEncoder {
     #[napi(ts_arg_type = "AudioData")] data: Instance<AudioData>,
   ) -> Result<()> {
     // W3C spec: throw TypeError if AudioData is closed
-    if data.closed()? {
-      return throw_type_error_unit(&env, "Cannot encode a closed AudioData");
-    }
+    let Some(frame) = data.frame() else {
+      return throw_type_error(&env, "Cannot encode a closed AudioData");
+    };
     self.codec.check_configured(&env, "encode")?;
-    // Shares the samples with the AudioData; the worker only reads them
-    let frame = data
-      .with_frame(|frame| frame.shallow_clone())?
-      .map_err(|error| {
-        Error::new(
-          Status::GenericFailure,
-          format!("Failed to reference frame: {error}"),
-        )
-      })?;
-    self.codec.process(&env, (frame, data.timestamp()?))
+    self.codec.process(&env, (frame, data.timestamp()))
   }
 
   /// Flush the encoder
@@ -341,17 +333,16 @@ impl AudioEncoder {
     event_type: String,
     callback: FunctionRef<Unknown<'static>, UnknownReturnValue>,
     options: EventListenerOptions,
-  ) -> Result<()> {
+  ) {
     self
       .codec
       .remove_event_listener(&env, &event_type, &callback, options);
-    Ok(())
   }
 
   /// Dispatch an event to all registered listeners
   #[napi(catch_unwind)]
-  pub fn dispatch_event(&self, env: Env, event_type: String) -> Result<bool> {
+  pub fn dispatch_event(&self, env: Env, event_type: String) -> bool {
     self.codec.dispatch_event(&env, &event_type);
-    Ok(true) // Event was not cancelled
+    true // Event was not cancelled
   }
 }

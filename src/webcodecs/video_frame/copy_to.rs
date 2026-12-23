@@ -176,7 +176,7 @@ fn copy_rect_to_rgb_in_bands(
     for handle in handles {
       let band = handle
         .join()
-        .unwrap_or_else(|_| Err(Error::new(Status::GenericFailure, "copy thread panicked")));
+        .unwrap_or_else(|_| Err(Error::from_reason("copy thread panicked")));
       if result.is_ok() {
         result = band;
       }
@@ -298,8 +298,6 @@ impl VideoFrame {
 
     let ranges = || layout_ranges(format, rect.width, rect.height, &layout);
     destination.write_ranges(size, ranges, |dest| {
-      // Hold the frame's read lock for the duration of the copy
-      let frame = frame.read();
       let Some(target) = target_color else {
         return copy_cropped_data(&frame, format, rect, dest, &layout);
       };
@@ -334,14 +332,11 @@ fn copy_cropped_data(
 ) -> Result<()> {
   // The planes are read with `format`'s geometry, so it must be the frame's real layout.
   if !format_describes_frame(format, frame) {
-    return Err(Error::new(
-      Status::GenericFailure,
-      format!(
-        "VideoFrame format {:?} does not match its pixel data (FFmpeg pixel format {})",
-        format,
-        frame.format_raw()
-      ),
-    ));
+    return Err(Error::from_reason(format!(
+      "VideoFrame format {:?} does not match its pixel data (FFmpeg pixel format {})",
+      format,
+      frame.format_raw()
+    )));
   }
   for (plane_idx, plane) in (0u32..).zip(layout) {
     let (plane_h_factor, plane_v_factor, plane_sample_bytes) = plane_sample(format, plane_idx);
@@ -359,10 +354,10 @@ fn copy_cropped_data(
     let src_stride = frame.linesize(plane_idx as usize) as isize;
 
     if src_data.is_null() {
-      return Err(Error::new(
-        Status::GenericFailure,
-        format!("Plane {} data is null", plane_idx),
-      ));
+      return Err(Error::from_reason(format!(
+        "Plane {} data is null",
+        plane_idx
+      )));
     }
 
     // Every row read must stay inside the plane: FFmpeg allocates `height` rows
@@ -372,10 +367,10 @@ fn copy_cropped_data(
     if plane_src_y as u64 + plane_height as u64 > plane_rows
       || src_row_start + row_bytes > src_stride.unsigned_abs()
     {
-      return Err(Error::new(
-        Status::GenericFailure,
-        format!("Copy region is outside plane {} of the frame", plane_idx),
-      ));
+      return Err(Error::from_reason(format!(
+        "Copy region is outside plane {} of the frame",
+        plane_idx
+      )));
     }
     // Callers size `dest` from the same layout. Check anyway: `dest` can be JS memory.
     if plane_height > 0
@@ -385,13 +380,10 @@ fn copy_cropped_data(
         .and_then(|v| v.checked_add(row_bytes))
         .is_none_or(|end| end > dest.len())
     {
-      return Err(Error::new(
-        Status::GenericFailure,
-        format!(
-          "Copy region does not fit the destination for plane {}",
-          plane_idx
-        ),
-      ));
+      return Err(Error::from_reason(format!(
+        "Copy region does not fit the destination for plane {}",
+        plane_idx
+      )));
     }
 
     // Copy row by row

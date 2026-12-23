@@ -4,8 +4,9 @@ use super::jpeg_stream::JpegItem;
 use super::state::ImageDecoderInner;
 use crate::webcodecs::error::{abort_error, invalid_state_error};
 use napi::bindgen_prelude::*;
+use parking_lot::Mutex;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
 
 /// Like Chrome, a reset() made after a decode() call rejects it with AbortError, in every format.
 /// The reset() rejects it at once (`ImageDecoder::reset`); its work ends here, on the call's turn,
@@ -13,9 +14,7 @@ use std::sync::{Arc, Mutex};
 /// reset() do not wait for its result. A close() also moves `cache_epoch`; the work then gets the
 /// error of a closed decoder (`closed_error`).
 pub(super) fn abort_if_reset(inner: &Arc<Mutex<ImageDecoderInner>>, epoch: u64) -> Result<()> {
-  let guard = inner
-    .lock()
-    .map_err(|_| Error::new(Status::GenericFailure, "Lock poisoned"))?;
+  let guard = inner.lock();
   if !guard.closed && guard.cache_epoch != epoch {
     return Err(abort_error("Aborted by reset."));
   }
@@ -60,9 +59,7 @@ pub(super) fn decode_failure(
   frame_index: usize,
   error: Error,
 ) -> Error {
-  let Ok(mut guard) = inner.lock() else {
-    return error;
-  };
+  let mut guard = inner.lock();
   if !guard.closed {
     if guard.frame_failed.is_some() {
       return frame_failure(frame_index);
@@ -99,10 +96,7 @@ pub(super) fn fail_webp_decoder(
 
 /// The EncodingError of a decode() whose frame failed
 pub(super) fn frame_failure(frame_index: usize) -> Error {
-  Error::new(
-    Status::GenericFailure,
-    format!("Failed to decode frame at index {frame_index}"),
-  )
+  Error::from_reason(format!("Failed to decode frame at index {frame_index}"))
 }
 
 /// On the JS thread, as a decode() made when `cache_epoch` was `epoch` rejects with `error`: a
@@ -121,9 +115,7 @@ pub(super) fn apply_frame_failure(
   if error.reason != frame_failure(frame_index).reason {
     return error;
   }
-  let Ok(mut guard) = inner.lock() else {
-    return error;
-  };
+  let mut guard = inner.lock();
   if !guard.closed {
     if guard.cache_epoch != epoch {
       return abort_error("Aborted by reset.");
@@ -150,9 +142,7 @@ pub(super) fn apply_frame_failure(
 /// the decode(), the try fails at once and the failure is now this epoch's. Returns whether it
 /// did.
 pub(super) fn take_frame_failure(inner: &Arc<Mutex<ImageDecoderInner>>, epoch: u64) -> bool {
-  let Ok(mut guard) = inner.lock() else {
-    return false;
-  };
+  let mut guard = inner.lock();
   if guard.closed || guard.cache_epoch != epoch || guard.frame_failed.is_none() {
     return false;
   }
@@ -168,25 +158,21 @@ pub(super) fn frame_failure_pending(inner: &ImageDecoderInner) -> bool {
 
 /// Whether the decoder closed on a failure, not on a close()
 pub(super) fn closed_on_failure(inner: &Arc<Mutex<ImageDecoderInner>>) -> bool {
-  inner
-    .lock()
-    .is_ok_and(|guard| guard.closed && guard.failed())
+  let guard = inner.lock();
+  guard.closed && guard.failed()
 }
 
 /// Whether the decoder closed on a metadata or frame failure
 pub(super) fn closed_on_frame_failure(inner: &Arc<Mutex<ImageDecoderInner>>) -> bool {
-  inner
-    .lock()
-    .is_ok_and(|guard| guard.closed_on_frame_failure())
+  inner.lock().closed_on_frame_failure()
 }
 
 /// Reject the metadata. The caller then closes the decoder with `close_if_metadata_failed`.
 /// `at_end`: the data ends before the header does. Chrome finds that only once all the data is
 /// in, so the data is complete and `completed` resolves.
 pub(super) fn reject_metadata(inner: &Arc<Mutex<ImageDecoderInner>>, at_end: bool) -> Error {
-  if let Ok(guard) = inner.lock()
-    && !guard.closed
-  {
+  let guard = inner.lock();
+  if !guard.closed {
     guard.tracks.failed.store(true, Ordering::Release);
     if at_end {
       guard.complete.store(true, Ordering::Release);
@@ -199,9 +185,7 @@ pub(super) fn reject_metadata(inner: &Arc<Mutex<ImageDecoderInner>>, at_end: boo
 /// still pending reject (see `closed_error`). Like Chrome (ImageDecoderExternal::OnMetadata),
 /// whatever reset() came since. Returns whether it was rejected.
 pub(super) fn close_if_metadata_failed(inner: &Arc<Mutex<ImageDecoderInner>>) -> bool {
-  let Ok(mut guard) = inner.lock() else {
-    return false;
-  };
+  let mut guard = inner.lock();
   let failed = guard.tracks.failed.load(Ordering::Acquire);
   if failed && !guard.closed {
     guard.close();
@@ -211,5 +195,5 @@ pub(super) fn close_if_metadata_failed(inner: &Arc<Mutex<ImageDecoderInner>>) ->
 
 /// Whether a frame failed (see `ImageDecoderInner::frame_failed`)
 pub(super) fn frame_failed(inner: &Arc<Mutex<ImageDecoderInner>>) -> bool {
-  inner.lock().is_ok_and(|guard| guard.frame_failed.is_some())
+  inner.lock().frame_failed.is_some()
 }

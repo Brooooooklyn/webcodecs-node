@@ -15,8 +15,7 @@ mod worker;
 
 use crate::webcodecs::codec_core::Codec;
 use crate::webcodecs::codec_object::CodecInit;
-use crate::webcodecs::encoded_video_chunk::InternalSlice;
-use crate::webcodecs::error::{throw_data_error, throw_type_error_unit, type_error};
+use crate::webcodecs::error::{throw_data_error, throw_type_error, type_error};
 use crate::webcodecs::event_target::{AddEventListenerOptions, EventListenerOptions};
 use crate::webcodecs::webidl::{FromDictionary, Instance, check_new, promise};
 use crate::webcodecs::{CodecState, EncodedVideoChunk, EncodedVideoChunkType, VideoDecoderConfig};
@@ -143,7 +142,7 @@ impl VideoDecoder {
   pub fn configure(&self, env: Env, config: VideoDecoderConfig) -> Result<()> {
     // https://w3c.github.io/webcodecs/#dom-videodecoder-configure
     if let Some(message) = invalid_config(&config) {
-      return throw_type_error_unit(&env, &message);
+      return throw_type_error(&env, &message);
     }
     self.codec.check_open(&env, "configure")?;
     let plan = DecoderPlan::resolve(&config);
@@ -172,8 +171,7 @@ impl VideoDecoder {
 
   /// Why the first chunk after configure() or flush() cannot be the first.
   fn key_chunk_error(&self, chunk: &EncodedVideoChunk) -> Option<String> {
-    let guard = chunk.inner.read().ok()?;
-    let chunk = guard.as_ref()?;
+    let chunk = &chunk.inner;
     if chunk.chunk_type != EncodedVideoChunkType::Key {
       return Some(REQUIRED.into());
     }
@@ -222,7 +220,7 @@ impl VideoDecoder {
         let supported = match DecoderPlan::resolve(&config) {
           Ok(plan) => spawn_blocking(move || DecoderSession::open(plan).is_ok())
             .await
-            .map_err(|error| Error::new(Status::GenericFailure, error.to_string()))?,
+            .map_err(|error| Error::from_reason(error.to_string()))?,
           Err(_) => false,
         };
         Ok(VideoDecoderSupport { supported, config })
@@ -262,17 +260,16 @@ impl VideoDecoder {
     event_type: String,
     callback: FunctionRef<Unknown<'static>, UnknownReturnValue>,
     options: EventListenerOptions,
-  ) -> Result<()> {
+  ) {
     self
       .codec
       .remove_event_listener(&env, &event_type, &callback, options);
-    Ok(())
   }
 
   /// Dispatch an event to all registered listeners
   #[napi(catch_unwind)]
-  pub fn dispatch_event(&self, env: Env, event_type: String) -> Result<bool> {
+  pub fn dispatch_event(&self, env: Env, event_type: String) -> bool {
     self.codec.dispatch_event(&env, &event_type);
-    Ok(true) // Event was not cancelled
+    true // Event was not cancelled
   }
 }

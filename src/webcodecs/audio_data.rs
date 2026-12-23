@@ -6,15 +6,15 @@
 use crate::codec::Frame;
 use crate::ffi::AVSampleFormat;
 use crate::webcodecs::buffer_source::{self, BufferSource, RawBufferSource, TransferList};
-use crate::webcodecs::error::{invalid_state_error, native_range_error, throw_invalid_state_error};
+use crate::webcodecs::error::{native_range_error, throw_invalid_state_error, throw_type_error};
 use crate::webcodecs::webidl::{
   Dictionary, FromDictionary, check_new, dictionary_arguments, enforced_long_long,
   enforced_unsigned_long, enumeration, float,
 };
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
-use parking_lot::RwLock as ParkingLotRwLock;
-use std::sync::{Arc, Mutex};
+use parking_lot::Mutex;
+use std::sync::Arc;
 
 /// Audio sample format (WebCodecs spec)
 #[napi(string_enum)]
@@ -48,7 +48,7 @@ pub enum AudioSampleFormat {
 
 impl AudioSampleFormat {
   /// Convert from FFmpeg sample format
-  pub fn from_av_format(format: AVSampleFormat) -> Option<Self> {
+  pub(crate) fn from_av_format(format: AVSampleFormat) -> Option<Self> {
     match format {
       AVSampleFormat::U8 => Some(AudioSampleFormat::U8),
       AVSampleFormat::S16 => Some(AudioSampleFormat::S16),
@@ -63,7 +63,7 @@ impl AudioSampleFormat {
   }
 
   /// Convert to FFmpeg sample format
-  pub fn to_av_format(&self) -> AVSampleFormat {
+  pub(crate) fn to_av_format(self) -> AVSampleFormat {
     match self {
       AudioSampleFormat::U8 => AVSampleFormat::U8,
       AudioSampleFormat::S16 => AVSampleFormat::S16,
@@ -77,7 +77,7 @@ impl AudioSampleFormat {
   }
 
   /// Get bytes per sample
-  pub fn bytes_per_sample(&self) -> usize {
+  pub(crate) fn bytes_per_sample(&self) -> usize {
     match self {
       AudioSampleFormat::U8 | AudioSampleFormat::U8Planar => 1,
       AudioSampleFormat::S16 | AudioSampleFormat::S16Planar => 2,
@@ -89,7 +89,7 @@ impl AudioSampleFormat {
   }
 
   /// Check if this is a planar format
-  pub fn is_planar(&self) -> bool {
+  pub(crate) fn is_planar(&self) -> bool {
     matches!(
       self,
       AudioSampleFormat::U8Planar
@@ -177,17 +177,23 @@ struct CopyPlan {
   element_count: usize,
 }
 
+impl CopyPlan {
+  fn byte_size(&self) -> usize {
+    self.element_count * self.dest_format.bytes_per_sample()
+  }
+}
+
 /// Compute Copy Element Count per W3C WebCodecs spec: planeIndex is bounded
 /// by the *destination* format's planarity (interleaved dests have exactly
 /// one plane, planar dests one per channel); frameOffset >= numberOfFrames
 /// and oversized frameCount are RangeErrors.
 fn compute_copy_plan(
   env: &Env,
-  inner: &AudioDataInner,
+  format: AudioSampleFormat,
   frame: &Frame,
   options: &AudioDataCopyToOptions,
 ) -> Result<CopyPlan> {
-  let dest_format = options.format.unwrap_or(inner.format);
+  let dest_format = options.format.unwrap_or(format);
   let channels = frame.channels();
 
   let num_planes = if dest_format.is_planar() { channels } else { 1 };
@@ -198,7 +204,7 @@ fn compute_copy_plan(
         "planeIndex {} is out of bounds (numberOfPlanes is {})",
         options.plane_index, num_planes
       ),
-    )?);
+    ));
   }
 
   let frame_count = frame.nb_samples();
@@ -210,7 +216,7 @@ fn compute_copy_plan(
         "frameOffset {} is out of bounds (numberOfFrames is {})",
         frame_offset, frame_count
       ),
-    )?);
+    ));
   }
   let mut copy_frames = frame_count - frame_offset;
   if let Some(frame_count_opt) = options.frame_count {
@@ -221,7 +227,7 @@ fn compute_copy_plan(
           "frameCount {} exceeds the {} frames available after frameOffset",
           frame_count_opt, copy_frames
         ),
-      )?);
+      ));
     }
     copy_frames = frame_count_opt;
   }
@@ -315,21 +321,14 @@ pub struct AudioDataCopyToOptions {
   pub format: Option<AudioSampleFormat>,
 }
 
-/// Internal state for AudioData
-struct AudioDataInner {
-  /// Shared reference to the frame data (via Arc for Rust-level sharing)
-  frame: Arc<ParkingLotRwLock<Frame>>,
-  format: AudioSampleFormat,
-  timestamp_us: i64,
-  closed: bool,
-}
-
 /// AudioData - represents uncompressed audio data
 ///
 /// This is a WebCodecs-compliant AudioData implementation backed by FFmpeg.
 #[napi]
 pub struct AudioData {
-  inner: Arc<Mutex<Option<AudioDataInner>>>,
+  /// The samples, which clones share. `None` once closed.
+  frame: Mutex<Option<Arc<Frame>>>,
+  format: AudioSampleFormat,
   /// Timestamp is preserved after close per W3C spec
   timestamp_us: i64,
 }
@@ -344,165 +343,68 @@ impl AudioData {
     // The frame keeps the rate as an integer: a rate that is negative, not a
     // number or below 1 would be stored as 0
     if !(1.0..=i32::MAX as f64).contains(&init.sample_rate) {
-      env.throw_type_error("sampleRate must be greater than 0", None)?;
-      return Err(Error::new(
-        Status::InvalidArg,
-        "sampleRate must be greater than 0",
-      ));
+      return throw_type_error(&env, "sampleRate must be greater than 0");
     }
     if init.number_of_frames == 0 {
-      env.throw_type_error("numberOfFrames must be greater than 0", None)?;
-      return Err(Error::new(
-        Status::InvalidArg,
-        "numberOfFrames must be greater than 0",
-      ));
+      return throw_type_error(&env, "numberOfFrames must be greater than 0");
     }
     if init.number_of_channels == 0 {
-      env.throw_type_error("numberOfChannels must be greater than 0", None)?;
-      return Err(Error::new(
-        Status::InvalidArg,
-        "numberOfChannels must be greater than 0",
-      ));
+      return throw_type_error(&env, "numberOfChannels must be greater than 0");
     }
 
-    // Validate buffer size
-    let expected_size =
-      Self::calculate_buffer_size(init.format, init.number_of_frames, init.number_of_channels);
-    if init.data.len() < expected_size {
-      env.throw_type_error(
-        &format!(
-          "data buffer too small: need {} bytes, got {}",
-          expected_size,
-          init.data.len()
-        ),
-        None,
-      )?;
-      return Err(Error::new(
-        Status::InvalidArg,
-        format!(
-          "data buffer too small: need {} bytes, got {}",
-          expected_size,
-          init.data.len()
-        ),
-      ));
+    let channels = init.number_of_channels as usize;
+    let channel_size = init.number_of_frames as usize * init.format.bytes_per_sample();
+    let size = channel_size * channels;
+    if init.data.len() < size {
+      let message = format!(
+        "data buffer too small: need {size} bytes, got {}",
+        init.data.len()
+      );
+      return throw_type_error(&env, &message);
     }
 
-    let av_format = init.format.to_av_format();
-    // Convert sample_rate from f64 to u32 for FFmpeg (internally uses integer)
-    let sample_rate_u32 = init.sample_rate as u32;
-
-    // Create internal frame
     let mut frame = Frame::new_audio(
       init.number_of_frames,
       init.number_of_channels,
-      sample_rate_u32,
-      av_format,
+      init.sample_rate as u32,
+      init.format.to_av_format(),
     )
-    .map_err(|e| {
-      Error::new(
-        Status::GenericFailure,
-        format!("Failed to create frame: {}", e),
-      )
-    })?;
+    .map_err(|e| Error::from_reason(format!("Failed to create frame: {}", e)))?;
 
-    // Copy data into the frame
+    // One channel after the other, or all of them in one plane
+    let plane_size = if init.format.is_planar() {
+      channel_size
+    } else {
+      size
+    };
     init.data.read(|data| {
-      Self::copy_data_to_frame(
-        &mut frame,
-        data,
-        init.format,
-        init.number_of_frames,
-        init.number_of_channels,
-      )
+      for (plane, samples) in data[..size].chunks_exact(plane_size).enumerate() {
+        if let Some(target) = frame.audio_channel_data_mut(plane) {
+          target.copy_from_slice(samples);
+        }
+      }
+      Ok(())
     })?;
-
-    // Set timestamps
-    frame.set_pts(init.timestamp);
 
     if let Some(transfer) = init.transfer {
       transfer.detach(&env)?;
     }
 
-    let inner = AudioDataInner {
-      frame: frame.into_shared(),
-      format: init.format,
-      timestamp_us: init.timestamp,
-      closed: false,
-    };
-
     Ok(Self {
-      inner: Arc::new(Mutex::new(Some(inner))),
+      frame: Mutex::new(Some(Arc::new(frame))),
+      format: init.format,
       timestamp_us: init.timestamp,
     })
   }
 
   /// Create an AudioData from an internal Frame (for decoder output)
-  pub fn from_internal(frame: Frame, timestamp_us: i64) -> Self {
-    let av_format = frame.sample_format();
-    let format = AudioSampleFormat::from_av_format(av_format).unwrap_or(AudioSampleFormat::F32);
-
-    let inner = AudioDataInner {
-      frame: frame.into_shared(),
-      format,
-      timestamp_us,
-      closed: false,
-    };
-
+  pub(crate) fn from_internal(frame: Frame, timestamp_us: i64) -> Self {
+    let format = AudioSampleFormat::from_av_format(frame.sample_format());
     Self {
-      inner: Arc::new(Mutex::new(Some(inner))),
+      format: format.unwrap_or(AudioSampleFormat::F32),
+      frame: Mutex::new(Some(Arc::new(frame))),
       timestamp_us,
     }
-  }
-
-  /// Calculate required buffer size for audio data
-  fn calculate_buffer_size(format: AudioSampleFormat, num_frames: u32, channels: u32) -> usize {
-    let bytes_per_sample = format.bytes_per_sample();
-    num_frames as usize * channels as usize * bytes_per_sample
-  }
-
-  /// Copy data into frame
-  fn copy_data_to_frame(
-    frame: &mut Frame,
-    data: &[u8],
-    format: AudioSampleFormat,
-    num_frames: u32,
-    channels: u32,
-  ) -> Result<()> {
-    let bytes_per_sample = format.bytes_per_sample();
-    let is_planar = format.is_planar();
-
-    if is_planar {
-      // Planar: data is organized as [ch0_samples][ch1_samples]...
-      let plane_size = num_frames as usize * bytes_per_sample;
-      for ch in 0..channels as usize {
-        let src_offset = ch * plane_size;
-        if src_offset + plane_size > data.len() {
-          return Err(Error::new(
-            Status::InvalidArg,
-            "Data buffer too small for planar format",
-          ));
-        }
-
-        if let Some(dest) = frame.audio_channel_data_mut(ch) {
-          dest[..plane_size].copy_from_slice(&data[src_offset..src_offset + plane_size]);
-        }
-      }
-    } else {
-      // Interleaved: all samples are in one buffer
-      let total_size = num_frames as usize * channels as usize * bytes_per_sample;
-      if data.len() < total_size {
-        return Err(Error::new(
-          Status::InvalidArg,
-          "Data buffer too small for interleaved format",
-        ));
-      }
-
-      if let Some(dest) = frame.audio_channel_data_mut(0) {
-        dest[..total_size].copy_from_slice(&data[..total_size]);
-      }
-    }
-
-    Ok(())
   }
 
   // ========================================================================
@@ -511,101 +413,55 @@ impl AudioData {
 
   /// Get sample format
   #[napi(catch_unwind, getter)]
-  pub fn format(&self) -> Result<Option<AudioSampleFormat>> {
-    let inner = self
-      .inner
-      .lock()
-      .map_err(|_| Error::new(Status::GenericFailure, "Lock poisoned"))?;
-
-    Ok(inner.as_ref().map(|i| i.format))
+  pub fn format(&self) -> Option<AudioSampleFormat> {
+    self.frame().map(|_| self.format)
   }
 
   /// Get sample rate in Hz (W3C spec uses float)
   /// Returns 0 after close per W3C spec
   #[napi(catch_unwind, getter)]
-  pub fn sample_rate(&self) -> Result<f64> {
-    let inner = self
-      .inner
-      .lock()
-      .map_err(|_| Error::new(Status::GenericFailure, "Lock poisoned"))?;
-
-    match &*inner {
-      Some(i) => Ok(i.frame.read().sample_rate() as f64),
-      None => Ok(0.0), // Return 0 after close per W3C spec
-    }
+  pub fn sample_rate(&self) -> f64 {
+    self
+      .frame()
+      .map_or(0.0, |frame| f64::from(frame.sample_rate()))
   }
 
   /// Get number of frames (samples per channel)
   /// Returns 0 after close per W3C spec
   #[napi(catch_unwind, getter)]
-  pub fn number_of_frames(&self) -> Result<u32> {
-    let inner = self
-      .inner
-      .lock()
-      .map_err(|_| Error::new(Status::GenericFailure, "Lock poisoned"))?;
-
-    match &*inner {
-      Some(i) => Ok(i.frame.read().nb_samples()),
-      None => Ok(0), // Return 0 after close per W3C spec
-    }
+  pub fn number_of_frames(&self) -> u32 {
+    self.frame().map_or(0, |frame| frame.nb_samples())
   }
 
   /// Get number of channels
   /// Returns 0 after close per W3C spec
   #[napi(catch_unwind, getter)]
-  pub fn number_of_channels(&self) -> Result<u32> {
-    let inner = self
-      .inner
-      .lock()
-      .map_err(|_| Error::new(Status::GenericFailure, "Lock poisoned"))?;
-
-    match &*inner {
-      Some(i) => Ok(i.frame.read().channels()),
-      None => Ok(0), // Return 0 after close per W3C spec
-    }
+  pub fn number_of_channels(&self) -> u32 {
+    self.frame().map_or(0, |frame| frame.channels())
   }
 
   /// Get duration in microseconds
   /// Returns 0 after close per W3C spec
   #[napi(catch_unwind, getter)]
-  pub fn duration(&self) -> Result<i64> {
-    let inner = self
-      .inner
-      .lock()
-      .map_err(|_| Error::new(Status::GenericFailure, "Lock poisoned"))?;
-
-    match &*inner {
-      Some(i) => {
-        let frame_guard = i.frame.read();
-        let frames = frame_guard.nb_samples() as i64;
-        let sample_rate = frame_guard.sample_rate() as i64;
-        if sample_rate > 0 {
-          Ok((frames * 1_000_000) / sample_rate)
-        } else {
-          Ok(0)
-        }
-      }
-      None => Ok(0), // Return 0 after close per W3C spec
-    }
+  pub fn duration(&self) -> i64 {
+    let duration = self.frame().and_then(|frame| {
+      let microseconds = i64::from(frame.nb_samples()) * 1_000_000;
+      microseconds.checked_div(i64::from(frame.sample_rate()))
+    });
+    duration.unwrap_or(0)
   }
 
   /// Get timestamp in microseconds
   /// Timestamp is preserved after close per W3C spec
   #[napi(catch_unwind, getter)]
-  pub fn timestamp(&self) -> Result<i64> {
-    // Timestamp is preserved after close per W3C spec
-    Ok(self.timestamp_us)
+  pub fn timestamp(&self) -> i64 {
+    self.timestamp_us
   }
 
   /// Get whether this AudioData has been closed (W3C WebCodecs spec)
   #[napi(catch_unwind, getter)]
-  pub fn closed(&self) -> Result<bool> {
-    let inner = self
-      .inner
-      .lock()
-      .map_err(|_| Error::new(Status::GenericFailure, "Lock poisoned"))?;
-
-    Ok(inner.is_none())
+  pub fn closed(&self) -> bool {
+    self.frame().is_none()
   }
 
   /// Get the number of planes in this AudioData (W3C WebCodecs spec)
@@ -613,21 +469,12 @@ impl AudioData {
   /// For planar formats: numberOfChannels
   #[napi(catch_unwind, getter)]
   pub fn number_of_planes(&self, env: Env) -> Result<u32> {
-    let inner = self
-      .inner
-      .lock()
-      .map_err(|_| Error::new(Status::GenericFailure, "Lock poisoned"))?;
-
-    match &*inner {
-      Some(i) => {
-        if i.format.is_planar() {
-          Ok(i.frame.read().channels())
-        } else {
-          Ok(1)
-        }
-      }
-      None => throw_invalid_state_error(&env, "AudioData is closed"),
-    }
+    let frame = self.open_frame(&env)?;
+    Ok(if self.format.is_planar() {
+      frame.channels()
+    } else {
+      1
+    })
   }
 
   // ========================================================================
@@ -638,26 +485,9 @@ impl AudioData {
   /// Note: options is REQUIRED per spec
   #[napi(catch_unwind)]
   pub fn allocation_size(&self, env: Env, options: AudioDataCopyToOptions) -> Result<u32> {
-    let inner = self
-      .inner
-      .lock()
-      .map_err(|_| Error::new(Status::GenericFailure, "Lock poisoned"))?;
-
-    let inner = match inner.as_ref() {
-      Some(i) => i,
-      None => return throw_invalid_state_error(&env, "AudioData is closed"),
-    };
-
-    // Acquire read lock on the shared frame
-    let frame_guard = inner.frame.read();
-
-    // Compute Copy Element Count: validates planeIndex against the
-    // destination layout, frameOffset/frameCount against the frame's
-    // numberOfFrames (throws RangeError per W3C spec)
-    let plan = compute_copy_plan(&env, inner, &frame_guard, &options)?;
-
-    let byte_size = plan.element_count * plan.dest_format.bytes_per_sample();
-    u32::try_from(byte_size).map_err(|_| {
+    let frame = self.open_frame(&env)?;
+    let plan = compute_copy_plan(&env, self.format, &frame, &options)?;
+    u32::try_from(plan.byte_size()).map_err(|_| {
       Error::new(
         Status::InvalidArg,
         "RangeError: allocation size does not fit in u32",
@@ -678,58 +508,33 @@ impl AudioData {
     destination: Unknown,
     options: AudioDataCopyToOptions,
   ) -> Result<()> {
-    let inner_guard = self
-      .inner
-      .lock()
-      .map_err(|_| Error::new(Status::GenericFailure, "Lock poisoned"))?;
-
-    let inner = match inner_guard.as_ref() {
-      Some(i) => i,
-      None => return throw_invalid_state_error(&env, "AudioData is closed"),
-    };
-
-    // Acquire read lock on the shared frame
-    let frame_guard = inner.frame.read();
-
-    // Compute Copy Element Count: validates planeIndex against the
-    // destination layout, frameOffset/frameCount against the frame's
-    // numberOfFrames (throws RangeError per W3C spec)
-    let plan = compute_copy_plan(&env, inner, &frame_guard, &options)?;
+    let frame = self.open_frame(&env)?;
+    let src_format = self.format;
+    let plan = compute_copy_plan(&env, src_format, &frame, &options)?;
 
     let dest_format = plan.dest_format;
     let plane_index = options.plane_index as usize;
     let frame_offset = options.frame_offset.unwrap_or(0) as usize;
     let num_frames = plan.copy_frames;
-    let channels = frame_guard.channels() as usize;
+    let channels = frame.channels() as usize;
 
-    // Locate the destination with engine calls: its own buffer/byteOffset/
-    // byteLength properties may lie, and reading them would run JS while the
-    // locks above are held.
     let destination = buffer_source::copy_to_destination(env.raw(), &destination)?;
     // The destination must hold element_count samples in the destination
     // format — not the source format's byte size (RangeError per W3C spec)
-    let copy_size = plan.element_count * dest_format.bytes_per_sample();
+    let copy_size = plan.byte_size();
     if destination.len() < copy_size {
-      env.throw_range_error(
-        &format!(
-          "destination buffer too small: need {} bytes, got {}",
-          copy_size,
-          destination.len()
-        ),
-        None,
-      )?;
-      return Err(Error::new(
-        Status::InvalidArg,
-        "Destination buffer too small",
-      ));
+      let message = format!(
+        "destination buffer too small: need {copy_size} bytes, got {}",
+        destination.len()
+      );
+      return Err(native_range_error(&env, &message));
     }
 
     let write_samples = |dest: &mut [u8]| {
-      let src_format = inner.format;
       let plane = |channel: usize| {
-        frame_guard
+        frame
           .audio_channel_data(if src_format.is_planar() { channel } else { 0 })
-          .ok_or_else(|| Error::new(Status::GenericFailure, "missing audio channel data"))
+          .ok_or_else(|| Error::from_reason("missing audio channel data"))
       };
       // Distance between two samples of a channel, and the first one's index
       let position = |format: AudioSampleFormat, channel| {
@@ -771,131 +576,37 @@ impl AudioData {
       }
       Ok(())
     };
-    if destination.is_shared() {
-      let mut native = vec![0; copy_size];
-      let result = write_samples(&mut native);
-      // Shared writes can call a captured pre-import function. Never run it
-      // while the codec or frame guards are held.
-      drop(frame_guard);
-      drop(inner_guard);
-      if result.is_ok() {
-        destination.write_from_slice(&native)?;
-      }
-      result
-    } else {
-      destination.write_with(copy_size, write_samples)
-    }
+    destination.write_ranges(copy_size, || std::iter::once(0..copy_size), write_samples)
   }
 
   /// Create a copy of this AudioData
   #[napi(catch_unwind, js_name = "clone")]
   pub fn clone_audio_data(&self, env: Env) -> Result<AudioData> {
-    let inner = self
-      .inner
-      .lock()
-      .map_err(|_| Error::new(Status::GenericFailure, "Lock poisoned"))?;
-
-    let inner = match inner.as_ref() {
-      Some(i) => i,
-      None => return throw_invalid_state_error(&env, "AudioData is closed"),
-    };
-
-    // Clone the Arc to share the underlying frame data (no pixel copy)
-    let cloned_frame = inner.frame.clone();
-
     Ok(AudioData {
-      inner: Arc::new(Mutex::new(Some(AudioDataInner {
-        frame: cloned_frame,
-        format: inner.format,
-        timestamp_us: inner.timestamp_us,
-        closed: false,
-      }))),
+      frame: Mutex::new(Some(self.open_frame(&env)?)),
+      format: self.format,
       timestamp_us: self.timestamp_us,
     })
   }
 
   /// Close and release resources
   #[napi(catch_unwind)]
-  pub fn close(&self) -> Result<()> {
-    let mut inner = self
-      .inner
-      .lock()
-      .map_err(|_| Error::new(Status::GenericFailure, "Lock poisoned"))?;
-
-    *inner = None;
-    Ok(())
+  pub fn close(&self) {
+    *self.frame.lock() = None;
   }
 
   // ========================================================================
-  // Internal methods for codec integration
+  // Internal helpers
   // ========================================================================
 
-  /// Access the internal frame for encoding
-  pub fn with_frame<F, R>(&self, f: F) -> Result<R>
-  where
-    F: FnOnce(&Frame) -> R,
-  {
-    let inner = self
-      .inner
-      .lock()
-      .map_err(|_| Error::new(Status::GenericFailure, "Lock poisoned"))?;
-
-    match &*inner {
-      Some(i) if !i.closed => {
-        let frame_guard = i.frame.read();
-        Ok(f(&frame_guard))
-      }
-      Some(_) => Err(invalid_state_error("AudioData is closed")),
-      None => Err(invalid_state_error("AudioData is closed")),
-    }
+  /// The samples, shared and not copied. `None` once closed.
+  pub(crate) fn frame(&self) -> Option<Arc<Frame>> {
+    self.frame.lock().clone()
   }
 
-  /// Get raw sample data for encoding (copies to interleaved format)
-  pub fn get_data_vec(&self) -> Result<Vec<u8>> {
-    let inner = self
-      .inner
-      .lock()
-      .map_err(|_| Error::new(Status::GenericFailure, "Lock poisoned"))?;
-
-    let inner = inner
-      .as_ref()
-      .ok_or_else(|| invalid_state_error("AudioData is closed"))?;
-
-    // Acquire read lock on the shared frame
-    let frame_guard = inner.frame.read();
-
-    let num_frames = frame_guard.nb_samples() as usize;
-    let channels = frame_guard.channels() as usize;
-    let bytes_per_sample = inner.format.bytes_per_sample();
-    let total_size = num_frames * channels * bytes_per_sample;
-
-    let mut buffer = vec![0u8; total_size];
-    frame_guard.copy_audio_to_buffer(&mut buffer).map_err(|e| {
-      Error::new(
-        Status::GenericFailure,
-        format!("Failed to copy audio: {}", e),
-      )
-    })?;
-
-    Ok(buffer)
-  }
-}
-
-impl std::fmt::Debug for AudioData {
-  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    if let Ok(inner) = self.inner.lock()
-      && let Some(ref i) = *inner
-    {
-      let frame_guard = i.frame.read();
-      return f
-        .debug_struct("AudioData")
-        .field("format", &i.format)
-        .field("sample_rate", &frame_guard.sample_rate())
-        .field("number_of_frames", &frame_guard.nb_samples())
-        .field("number_of_channels", &frame_guard.channels())
-        .field("timestamp", &i.timestamp_us)
-        .finish();
-    }
-    f.debug_struct("AudioData").field("closed", &true).finish()
+  fn open_frame(&self, env: &Env) -> Result<Arc<Frame>> {
+    self
+      .frame()
+      .map_or_else(|| throw_invalid_state_error(env, "AudioData is closed"), Ok)
   }
 }

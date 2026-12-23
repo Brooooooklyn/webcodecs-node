@@ -7,8 +7,9 @@ use crate::webcodecs::after_task::after_task;
 use crate::webcodecs::buffer_source::Uint8ArrayCopy;
 use napi::bindgen_prelude::*;
 use napi::tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use parking_lot::Mutex;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Weak};
 
 /// What the JS thread sends the collector of a JPEG stream, in the order it saw it
 pub(super) enum JpegItem {
@@ -70,14 +71,25 @@ pub(super) struct JpegRefs {
   pub(super) thread: std::thread::ThreadId,
 }
 
+impl JpegRefs {
+  /// To drop them once the lock is free
+  fn take(
+    &mut self,
+  ) -> (
+    Option<JpegReadFn>,
+    Option<JpegCancelFn>,
+    Option<JpegReactions>,
+  ) {
+    (self.read.take(), self.cancel.take(), self.reactions.take())
+  }
+}
+
 impl Drop for JpegRefs {
   fn drop(&mut self) {
     // Only the JS thread holds the last of these with references in it (see above). Should it
     // ever be another thread, they leak rather than call napi there: the env frees them.
     if std::thread::current().id() != self.thread {
-      std::mem::forget(self.read.take());
-      std::mem::forget(self.cancel.take());
-      std::mem::forget(self.reactions.take());
+      std::mem::forget(self.take());
     }
   }
 }
@@ -86,11 +98,8 @@ impl Drop for JpegChunkReader {
   fn drop(&mut self) {
     // The collector is done. On the JS thread (the collector was never started), let go of the
     // references now; else the collector's callback does, on the JS thread.
-    if self
-      .refs
-      .lock()
-      .is_ok_and(|refs| refs.thread == std::thread::current().id())
-    {
+    let thread = self.refs.lock().thread;
+    if thread == std::thread::current().id() {
       release_jpeg_refs(&self.refs);
     }
   }
@@ -99,10 +108,7 @@ impl Drop for JpegChunkReader {
 /// On the JS thread: let go of a JPEG stream's read() and reactions (see `JpegRefs`). They are
 /// taken out under the lock and dropped after it.
 pub(super) fn release_jpeg_refs(refs: &Mutex<JpegRefs>) {
-  let taken = refs
-    .lock()
-    .ok()
-    .map(|mut refs| (refs.read.take(), refs.cancel.take(), refs.reactions.take()));
+  let taken = refs.lock().take();
   drop(taken);
 }
 
@@ -171,13 +177,7 @@ pub(super) unsafe extern "C" fn release_jpeg_streams(env: *mut std::ffi::c_void)
     .flatten()
     .filter_map(|refs| refs.upgrade())
   {
-    let Some((read, cancel, reactions)) = refs
-      .lock()
-      .ok()
-      .map(|mut refs| (refs.read.take(), refs.cancel.take(), refs.reactions.take()))
-    else {
-      continue;
-    };
+    let (read, cancel, reactions) = refs.lock().take();
     let (on_value, on_error) = reactions.unzip();
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(read)));
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(cancel)));
@@ -212,9 +212,7 @@ impl JpegChunkReader {
     }));
     watch_jpeg_refs(env, &refs);
     let (sender, items) = unbounded_channel();
-    if let Ok(mut guard) = inner.lock() {
-      guard.jpeg_items = Some(sender.downgrade());
-    }
+    inner.lock().jpeg_items = Some(sender.downgrade());
     let js = Arc::new(JpegStream {
       refs: refs.clone(),
       items: sender,
@@ -256,9 +254,7 @@ impl JpegStream {
   pub(super) fn read_next(self: &Arc<Self>, env: &Env) {
     // Not under the lock: read() runs the stream's pull()
     let read = {
-      let Ok(refs) = self.refs.lock() else {
-        return;
-      };
+      let refs = self.refs.lock();
       match refs.read.as_ref() {
         Some(read) => read.borrow_back(env),
         // nothing reads on (see `JpegRefs`)
@@ -278,7 +274,7 @@ impl JpegStream {
   /// Chrome, which tries again once its last try is back (ImageDecoderExternal::OnDecodeReady),
   /// a decode() that waits tries the data so far.
   pub(super) fn check_idle(&self) {
-    let Some(read) = self.idle_check.lock().ok().and_then(|mut read| read.take()) else {
+    let Some(read) = self.idle_check.lock().take() else {
       return;
     };
     if read
@@ -288,10 +284,8 @@ impl JpegStream {
     {
       return;
     }
-    if let Some(inner) = self.inner.upgrade()
-      && let Ok(mut guard) = inner.lock()
-    {
-      post_jpeg_decode(&mut guard);
+    if let Some(inner) = self.inner.upgrade() {
+      post_jpeg_decode(&mut inner.lock());
     }
   }
 
@@ -300,9 +294,8 @@ impl JpegStream {
   pub(super) fn settle(&self, read: &JpegRead, result: Result<Option<Uint8ArrayCopy>>) -> bool {
     let idle = read.0.swap(READ_SETTLED, Ordering::AcqRel) == READ_IDLE;
     let mut arrival = None;
-    if let Some(inner) = self.inner.upgrade()
-      && let Ok(mut guard) = inner.lock()
-    {
+    if let Some(inner) = self.inner.upgrade() {
+      let mut guard = inner.lock();
       guard.stream_reads += 1;
       match &result {
         Ok(Some(chunk)) => {
@@ -341,10 +334,7 @@ impl JpegStream {
     self: &Arc<Self>,
     env: &'env Env,
   ) -> Result<Option<JpegReactionFns<'env>>> {
-    let mut refs = self
-      .refs
-      .lock()
-      .map_err(|_| Error::new(Status::GenericFailure, "Lock poisoned"))?;
+    let mut refs = self.refs.lock();
     if refs.read.is_none() {
       return Ok(None);
     }
@@ -369,7 +359,7 @@ impl JpegStream {
         }
         if js.settle(
           &read,
-          chunk.map_err(|error| Error::new(Status::GenericFailure, error.reason.clone())),
+          chunk.map_err(|error| Error::from_reason(error.reason.clone())),
         ) {
           js.read_next(ctx.env);
         } else {
@@ -386,7 +376,7 @@ impl JpegStream {
           |_| "ReadableStream read error".to_owned(),
           rejection_message,
         );
-        js.settle(&read, Err(Error::new(Status::GenericFailure, message)));
+        js.settle(&read, Err(Error::from_reason(message)));
         js.drop_reactions();
         Ok(())
       })?;
@@ -403,7 +393,7 @@ impl JpegStream {
 
   /// The read that waits, for its reaction
   pub(super) fn take_waiting(&self) -> Option<Arc<JpegRead>> {
-    self.waiting.lock().ok().and_then(|mut read| read.take())
+    self.waiting.lock().take()
   }
 
   /// On the JS thread, when nothing reads on: let go of read() and the reactions, which hold this
@@ -425,9 +415,7 @@ pub(super) fn start_jpeg_read(
   js: Arc<JpegStream>,
   read: Arc<JpegRead>,
 ) {
-  if let Ok(mut waiting) = js.waiting.lock() {
-    *waiting = Some(read.clone());
-  }
+  *js.waiting.lock() = Some(read.clone());
   let handlers = promise.and_then(|promise| match js.reactions(env)? {
     Some((on_value, on_error)) => then_both(promise, on_value, on_error),
     // The collector is done: nothing takes the result, but a rejection is still handled.
@@ -444,7 +432,7 @@ pub(super) fn start_jpeg_read(
       error.reason.clone()
     };
     js.take_waiting();
-    js.settle(&read, Err(Error::new(Status::GenericFailure, reason)));
+    js.settle(&read, Err(Error::from_reason(reason)));
     js.drop_reactions();
     return;
   }
@@ -452,11 +440,7 @@ pub(super) fn start_jpeg_read(
   // stream has settled the read by then. One check at most is pending, for the last read: a source
   // that enqueues at once settles many reads in one task. It runs in the loop's check phase
   // (`after_task`), out of reach of fake timers; where that is not there, from setImmediate.
-  let pending = js
-    .idle_check
-    .lock()
-    .is_ok_and(|mut last| last.replace(read).is_some());
-  if pending {
+  if js.idle_check.lock().replace(read).is_some() {
     return;
   }
   let stream = Arc::downgrade(&js);
@@ -510,10 +494,8 @@ pub(super) type ThenFn<'env> =
 pub(super) fn watch_stream_close(env: &Env, reader: Object, inner: &Arc<Mutex<ImageDecoderInner>>) {
   let mark = |inner: Weak<Mutex<ImageDecoderInner>>| {
     move |_: FunctionCallContext| {
-      if let Some(inner) = inner.upgrade()
-        && let Ok(mut guard) = inner.lock()
-      {
-        guard.stream_closed = true;
+      if let Some(inner) = inner.upgrade() {
+        inner.lock().stream_closed = true;
       }
       Ok(())
     }

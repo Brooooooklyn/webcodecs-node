@@ -358,8 +358,7 @@ mod tests {
   use crate::codec::encoder::open_encoder::vp9_max_quantizer;
   use crate::codec::encoder::settings::{RateControl, test_settings};
   use crate::ffi::{
-    AVColorPrimaries, AVColorRange, AVColorSpace, AVColorTransferCharacteristic, AVPictureType,
-    AVRational,
+    AVColorPrimaries, AVColorRange, AVColorSpace, AVColorTransferCharacteristic, AVRational,
   };
 
   const CODECS: [VideoCodec; 5] = [
@@ -895,7 +894,7 @@ mod tests {
       ..at(0)
     };
     open.prepare(&mut uploaded, &params, &settings).unwrap();
-    assert_eq!(uploaded.pict_type(), AVPictureType::I);
+    assert!(uploaded.forces_key_frame());
     assert_eq!(uploaded.color_primaries(), color.primaries);
     assert_eq!(uploaded.color_trc(), color.transfer);
     assert_eq!(uploaded.colorspace(), color.matrix);

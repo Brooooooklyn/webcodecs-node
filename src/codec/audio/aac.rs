@@ -1,10 +1,23 @@
 //! AAC-LC framing: ADTS headers
 
-/// Sampling frequency table of MPEG-4 audio, in index order
-const SAMPLE_RATES: [u32; 13] = [
-  96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025, 8_000,
-  7_350,
-];
+/// The number of a sample rate in MPEG-4 audio, if it has one
+pub fn sample_rate_index(sample_rate: u32) -> Option<u8> {
+  const SAMPLE_RATES: [u32; 13] = [
+    96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025, 8_000,
+    7_350,
+  ];
+  let index = SAMPLE_RATES.iter().position(|&rate| rate == sample_rate)?;
+  Some(index as u8)
+}
+
+/// The number of the default channel order for this many channels, if there is one
+pub fn channel_configuration(channels: u32) -> Option<u8> {
+  match channels {
+    1..=6 => Some(channels as u8),
+    8 => Some(7),
+    _ => None,
+  }
+}
 
 const ADTS_HEADER_SIZE: usize = 7;
 
@@ -18,15 +31,9 @@ pub struct AdtsHeader {
 impl AdtsHeader {
   /// None for a stream an ADTS header cannot describe
   pub fn new(sample_rate: u32, channels: u32) -> Option<Self> {
-    let sample_rate_index = SAMPLE_RATES.iter().position(|&rate| rate == sample_rate)? as u8;
-    let channel_configuration = match channels {
-      1..=6 => channels as u8,
-      8 => 7,
-      _ => return None,
-    };
     Some(Self {
-      sample_rate_index,
-      channel_configuration,
+      sample_rate_index: sample_rate_index(sample_rate)?,
+      channel_configuration: channel_configuration(channels)?,
     })
   }
 

@@ -3,7 +3,7 @@
 //! The level in a codec string limits the size of the pictures, as in Chrome. It does not limit
 //! the bit rate or the frame rate: a stream that needs a higher level for them declares that one.
 
-use super::settings::{LevelVariant, RateControl, VideoCodec, VideoEncoderSettings};
+use super::settings::{LevelVariant, VideoCodec, VideoEncoderSettings};
 
 /// Sizes are in macroblocks for H.264 and in luma samples for HEVC.
 struct Level {
@@ -98,10 +98,7 @@ impl Level {
   fn fits(&self, settings: &VideoEncoderSettings, frame_rate: f64) -> bool {
     let (width, height) = size(settings);
     let per_second = f64::from(width) * f64::from(height) * frame_rate;
-    let bit_rate = match settings.rate_control {
-      RateControl::Constant(rate) | RateControl::Variable(rate) => f64::from(rate),
-      RateControl::Quantizer => 0.0,
-    };
+    let bit_rate = settings.rate_control.bit_rate().map_or(0.0, f64::from);
     let high = settings.level_variant == LevelVariant::HevcHighTier;
     let profile_factor = match (settings.codec, settings.profile) {
       (VideoCodec::H264, 100) => 1.25,
@@ -177,6 +174,7 @@ pub fn hevc_fastest(settings: &VideoEncoderSettings) -> f64 {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::codec::encoder::settings::RateControl;
   use crate::codec::encoder::settings::test_settings;
 
   fn settings(codec: VideoCodec, level: u8, width: u32, height: u32) -> VideoEncoderSettings {

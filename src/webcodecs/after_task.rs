@@ -19,8 +19,8 @@
 //! much as napi-sys looks up Node-API. On Windows only the exe is searched (napi-sys also tries a
 //! node DLL): where Node lives in a DLL, nothing is found. Where they are missing (Deno has no
 //! uv_check_init), where the runtime is not Node (Bun exports these libuv names, but as stubs that
-//! abort with "unsupported uv function"), and on WASI, a Node-API threadsafe function queues the
-//! work on the JS thread instead. Only where that is unavailable too does `after_task` return
+//! abort with "unsupported uv function"), a Node-API threadsafe function queues the work on the JS
+//! thread instead. Only where that is unavailable too does `after_task` return
 //! false and leave scheduling to the caller.
 //!
 //! Teardown: an async env cleanup hook closes both handles and frees them once libuv is done with
@@ -37,12 +37,7 @@ pub(crate) type Work = Box<dyn FnOnce()>;
 /// module docs). Returns false, and drops `work`, where the host has no such scheduler: the caller
 /// then schedules the work itself. `work` may be dropped at env teardown without running.
 pub(crate) fn after_task(env: &Env, work: Work) -> bool {
-  #[cfg(not(target_family = "wasm"))]
-  let work = match uv::after_task(env, work) {
-    Ok(()) => return true,
-    Err(work) => work,
-  };
-  tsfn::after_task(env, work)
+  uv::after_task(env, work).map_or_else(|work| tsfn::after_task(env, work), |()| true)
 }
 
 /// Run work that may call JS or Node-API after the current task and its microtasks. This always
@@ -52,7 +47,6 @@ pub(crate) fn after_task_with_napi(env: &Env, work: Work) -> bool {
   tsfn::after_task_with_napi(env, work)
 }
 
-#[cfg(not(target_family = "wasm"))]
 mod uv {
   use std::alloc::{Layout, alloc_zeroed, dealloc};
   use std::cell::{Cell, RefCell};

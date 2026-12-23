@@ -10,9 +10,6 @@ unsafe extern "C" {
   // Codec Discovery
   // ========================================================================
 
-  /// Find an encoder by codec ID
-  pub fn avcodec_find_encoder(id: c_int) -> *const AVCodec;
-
   /// Find an encoder by name (e.g., "libx264", "h264_videotoolbox")
   pub fn avcodec_find_encoder_by_name(name: *const c_char) -> *const AVCodec;
 
@@ -38,10 +35,6 @@ unsafe extern "C" {
     codec: *const AVCodec,
     options: *mut *mut AVDictionary,
   ) -> c_int;
-
-  /// Close a given AVCodecContext and free all data associated with it
-  /// (but not the AVCodecContext itself)
-  pub fn avcodec_close(avctx: *mut AVCodecContext) -> c_int;
 
   // ========================================================================
   // Encoding (send frame, receive packet)
@@ -142,12 +135,6 @@ unsafe extern "C" {
   /// Allocate new buffer for the packet with size bytes
   pub fn av_new_packet(pkt: *mut AVPacket, size: c_int) -> c_int;
 
-  /// Reduce packet size, correctly zeroing padding
-  pub fn av_shrink_packet(pkt: *mut AVPacket, size: c_int);
-
-  /// Increase packet size, correctly zeroing padding
-  pub fn av_grow_packet(pkt: *mut AVPacket, grow_by: c_int) -> c_int;
-
   /// Get side data from a packet
   ///
   /// # Arguments
@@ -170,49 +157,9 @@ unsafe extern "C" {
   /// # Returns
   /// Pointer to newly allocated side data, or NULL on failure
   pub fn av_packet_new_side_data(pkt: *mut AVPacket, type_: c_int, size: usize) -> *mut u8;
-
-  // ========================================================================
-  // Codec Parameters
-  // ========================================================================
-
-  /// Get the name of a codec
-  pub fn avcodec_get_name(id: c_int) -> *const c_char;
-
-  // ========================================================================
-  // Threading
-  // ========================================================================
-
-  /// Get the type of threading used by the codec
-  pub fn avcodec_get_type(codec_id: c_int) -> c_int;
 }
 
 unsafe extern "C" {
   /// Of libx265 itself, as its wrapper does not tell it
   pub static x265_version_str: *const c_char;
-}
-
-// ============================================================================
-// Helper Functions
-// ============================================================================
-
-/// Find encoder by AVCodecID enum
-pub fn find_encoder(codec_id: AVCodecID) -> *const AVCodec {
-  unsafe { avcodec_find_encoder(codec_id.as_raw()) }
-}
-
-/// Find decoder by AVCodecID enum
-pub fn find_decoder(codec_id: AVCodecID) -> *const AVCodec {
-  unsafe { avcodec_find_decoder(codec_id.as_raw()) }
-}
-
-/// Find encoder by name (safe wrapper)
-pub fn find_encoder_by_name(name: &str) -> *const AVCodec {
-  let c_name = std::ffi::CString::new(name).unwrap();
-  unsafe { avcodec_find_encoder_by_name(c_name.as_ptr()) }
-}
-
-/// Find decoder by name (safe wrapper)
-pub fn find_decoder_by_name(name: &str) -> *const AVCodec {
-  let c_name = std::ffi::CString::new(name).unwrap();
-  unsafe { avcodec_find_decoder_by_name(c_name.as_ptr()) }
 }

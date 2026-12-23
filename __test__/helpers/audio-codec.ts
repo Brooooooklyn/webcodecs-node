@@ -12,7 +12,7 @@ import {
   type EncodedAudioChunkMetadata,
 } from '../../index.js'
 
-export type Signal = (frame: number, channel: number) => number
+type Signal = (frame: number, channel: number) => number
 
 /** A different tone in every channel */
 export const tones =
@@ -44,7 +44,7 @@ export function audioData(
   return new AudioData({ format: 'f32', sampleRate, numberOfFrames: frames, numberOfChannels, timestamp, data })
 }
 
-export interface Encoded {
+interface Encoded {
   chunks: EncodedAudioChunk[]
   /** The metadata of every chunk */
   metadata: Array<EncodedAudioChunkMetadata | undefined>
@@ -95,7 +95,7 @@ export async function encodeAll(
   return { chunks, metadata, decoderConfig: metadata[0]?.decoderConfig as unknown as AudioDecoderConfig }
 }
 
-export interface Decoded {
+interface Decoded {
   /** Timestamp and length of every output */
   outputs: Array<{ timestamp: number; frames: number; duration: number }>
   format: string

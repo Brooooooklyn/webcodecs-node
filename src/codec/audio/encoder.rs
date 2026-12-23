@@ -6,7 +6,9 @@ use super::aac::AdtsHeader;
 use super::options::{OptionValue, has_option, set_option};
 use super::{SAMPLE_RATES, layout, opus, samples_to_us};
 use crate::codec::resampler::{AudioSpec, Resampler};
-use crate::codec::{AudioSampleBuffer, CodecContext, CodecError, CodecResult, Frame, Packet, Sink};
+use crate::codec::{
+  AudioSampleBuffer, CodecContext, CodecError, CodecResult, EncodedData, Frame, Packet, Sink,
+};
 use crate::ffi::{
   AVSampleFormat,
   accessors::{
@@ -349,7 +351,7 @@ impl AudioEncoderSettings {
 
 /// The start of a FLAC file: the magic and the only metadata block, STREAMINFO,
 /// which is all FFmpeg gives
-fn flac_stream_header(stream_info: &[u8]) -> Vec<u8> {
+pub fn flac_stream_header(stream_info: &[u8]) -> Vec<u8> {
   const LAST_BLOCK: u8 = 0x80;
   let mut header = b"fLaC".to_vec();
   header.extend_from_slice(&[LAST_BLOCK, 0, 0, stream_info.len() as u8]);
@@ -394,7 +396,6 @@ impl OpenEncoder {
 }
 
 /// One encoded chunk
-#[derive(Debug)]
 pub struct EncodedAudio {
   pub data: EncodedData,
   /// Microseconds
@@ -404,12 +405,6 @@ pub struct EncodedAudio {
   /// Microseconds by which the sound comes later than `timestamp`, out of a decoder that discards
   /// nothing
   pub delay: i64,
-}
-
-#[derive(Debug)]
-pub enum EncodedData {
-  Packet(Packet),
-  Bytes(Vec<u8>),
 }
 
 /// Turns frames of any format, rate, channel count and length into chunks
@@ -571,7 +566,7 @@ impl AudioEncoderSession {
       self.encode_frame(frame, output)?;
     }
     if let Some(mut encoder) = self.encoder.take() {
-      let packets = encoder.context.flush_encoder()?;
+      let packets = encoder.context.encode(None)?;
       self.emit(packets, encoder.delay(), encoder.frame_size, output)?;
     }
     self.encoded_samples = 0;
@@ -806,15 +801,6 @@ impl Packager {
       }
     }
     Ok(())
-  }
-}
-
-impl EncodedData {
-  pub fn as_slice(&self) -> &[u8] {
-    match self {
-      Self::Packet(packet) => packet.as_slice(),
-      Self::Bytes(bytes) => bytes,
-    }
   }
 }
 

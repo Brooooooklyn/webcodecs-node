@@ -1,18 +1,25 @@
 /**
- * Thin C accessor library for FFmpeg opaque structs
- *
- * Since we use opaque struct definitions in Rust (to avoid version-specific layouts),
- * we need C functions to access struct fields. This is compiled via the `cc` crate.
+ * Access to the fields of FFmpeg's structs, which are opaque to Rust so that it does not repeat
+ * their layout, and code that is easier in C. build.rs compiles it.
  */
 
+#include <math.h>
+#include <stdint.h>
+#include <string.h>
+
 #include <libavcodec/avcodec.h>
+#include <libavformat/avformat.h>
+#include <libavutil/channel_layout.h>
+#include <libavutil/csp.h>
+#include <libavutil/error.h>
 #include <libavutil/frame.h>
 #include <libavutil/hwcontext.h>
 #include <libavutil/imgutils.h>
+#include <libavutil/mem.h>
 #include <libavutil/opt.h>
-#include <libavutil/channel_layout.h>
+#include <libavutil/pixdesc.h>
 #include <libavutil/samplefmt.h>
-#include <libavformat/avformat.h>
+#include <libswscale/swscale.h>
 
 #if LIBAVCODEC_VERSION_MAJOR != 63 || LIBAVUTIL_VERSION_MAJOR != 61 || LIBAVFORMAT_VERSION_MAJOR != 63
 #error "Unsupported FFmpeg headers: webcodecs-node is pinned to FFmpeg 9.x (libavcodec 63, libavutil 61, libavformat 63)"
@@ -28,14 +35,6 @@ void ffctx_set_width(AVCodecContext* ctx, int width) {
 
 void ffctx_set_height(AVCodecContext* ctx, int height) {
     ctx->height = height;
-}
-
-void ffctx_set_coded_width(AVCodecContext* ctx, int width) {
-    ctx->coded_width = width;
-}
-
-void ffctx_set_coded_height(AVCodecContext* ctx, int height) {
-    ctx->coded_height = height;
 }
 
 void ffctx_set_pix_fmt(AVCodecContext* ctx, int pix_fmt) {
@@ -54,28 +53,8 @@ void ffctx_set_rc_buffer_size(AVCodecContext* ctx, int rc_buffer_size) {
     ctx->rc_buffer_size = rc_buffer_size;
 }
 
-void ffctx_set_qmin(AVCodecContext* ctx, int qmin) {
-    ctx->qmin = qmin;
-}
-
 void ffctx_set_qmax(AVCodecContext* ctx, int qmax) {
     ctx->qmax = qmax;
-}
-
-int ffctx_get_qmin(const AVCodecContext* ctx) {
-    return ctx->qmin;
-}
-
-int ffctx_get_qmax(const AVCodecContext* ctx) {
-    return ctx->qmax;
-}
-
-void ffctx_set_gop_size(AVCodecContext* ctx, int gop_size) {
-    ctx->gop_size = gop_size;
-}
-
-void ffctx_set_max_b_frames(AVCodecContext* ctx, int max_b_frames) {
-    ctx->max_b_frames = max_b_frames;
 }
 
 void ffctx_set_has_b_frames(AVCodecContext* ctx, int has_b_frames) {
@@ -96,11 +75,6 @@ void ffctx_set_framerate(AVCodecContext* ctx, int num, int den) {
     ctx->framerate.den = den;
 }
 
-void ffctx_set_sample_aspect_ratio(AVCodecContext* ctx, int num, int den) {
-    ctx->sample_aspect_ratio.num = num;
-    ctx->sample_aspect_ratio.den = den;
-}
-
 void ffctx_set_thread_count(AVCodecContext* ctx, int thread_count) {
     ctx->thread_count = thread_count;
 }
@@ -109,40 +83,12 @@ void ffctx_set_thread_type(AVCodecContext* ctx, int thread_type) {
     ctx->thread_type = thread_type;
 }
 
-void ffctx_set_color_primaries(AVCodecContext* ctx, int color_primaries) {
-    ctx->color_primaries = color_primaries;
-}
-
-void ffctx_set_color_trc(AVCodecContext* ctx, int color_trc) {
-    ctx->color_trc = color_trc;
-}
-
-void ffctx_set_colorspace(AVCodecContext* ctx, int colorspace) {
-    ctx->colorspace = colorspace;
-}
-
-void ffctx_set_color_range(AVCodecContext* ctx, int color_range) {
-    ctx->color_range = color_range;
-}
-
-int ffctx_get_flags(const AVCodecContext* ctx) {
-    return ctx->flags;
-}
-
 void ffctx_set_flags(AVCodecContext* ctx, int flags) {
     ctx->flags = flags;
 }
 
 void ffctx_set_flags2(AVCodecContext* ctx, int flags2) {
     ctx->flags2 = flags2;
-}
-
-void ffctx_set_profile(AVCodecContext* ctx, int profile) {
-    ctx->profile = profile;
-}
-
-void ffctx_set_level(AVCodecContext* ctx, int level) {
-    ctx->level = level;
 }
 
 void ffctx_set_hw_device_ctx(AVCodecContext* ctx, AVBufferRef* hw_device_ctx) {
@@ -167,56 +113,6 @@ void ffctx_set_hw_frames_ctx(AVCodecContext* ctx, AVBufferRef* hw_frames_ctx) {
  * AVCodecContext Getters
  * ============================================================================ */
 
-int ffctx_get_width(const AVCodecContext* ctx) {
-    return ctx->width;
-}
-
-int ffctx_get_height(const AVCodecContext* ctx) {
-    return ctx->height;
-}
-
-int ffctx_get_coded_width(const AVCodecContext* ctx) {
-    return ctx->coded_width;
-}
-
-int ffctx_get_coded_height(const AVCodecContext* ctx) {
-    return ctx->coded_height;
-}
-
-int ffctx_get_pix_fmt(const AVCodecContext* ctx) {
-    return ctx->pix_fmt;
-}
-
-int64_t ffctx_get_bit_rate(const AVCodecContext* ctx) {
-    return ctx->bit_rate;
-}
-
-int ffctx_get_gop_size(const AVCodecContext* ctx) {
-    return ctx->gop_size;
-}
-
-int ffctx_get_max_b_frames(const AVCodecContext* ctx) {
-    return ctx->max_b_frames;
-}
-
-void ffctx_get_time_base(const AVCodecContext* ctx, int* num, int* den) {
-    *num = ctx->time_base.num;
-    *den = ctx->time_base.den;
-}
-
-void ffctx_get_framerate(const AVCodecContext* ctx, int* num, int* den) {
-    *num = ctx->framerate.num;
-    *den = ctx->framerate.den;
-}
-
-int ffctx_get_profile(const AVCodecContext* ctx) {
-    return ctx->profile;
-}
-
-int ffctx_get_level(const AVCodecContext* ctx) {
-    return ctx->level;
-}
-
 const uint8_t* ffctx_get_extradata(const AVCodecContext* ctx) {
     return ctx->extradata;
 }
@@ -225,38 +121,24 @@ int ffctx_get_extradata_size(const AVCodecContext* ctx) {
     return ctx->extradata_size;
 }
 
-/**
- * Set extradata on a codec context.
- * This allocates new memory with av_malloc and copies the data.
- * Any existing extradata is freed first.
- *
- * @param ctx The codec context
- * @param data Pointer to the extradata to copy
- * @param size Size of the extradata in bytes
- * @return 0 on success, negative error code on failure
- */
-int ffctx_set_extradata(AVCodecContext* ctx, const uint8_t* data, int size) {
-    // Free existing extradata if any
-    if (ctx->extradata) {
-        av_freep(&ctx->extradata);
-        ctx->extradata_size = 0;
-    }
-
+/** Replace extradata with a copy of `data`, with the padding that FFmpeg requires. */
+static int ff_set_extradata(uint8_t** extradata, int* extradata_size, const uint8_t* data, int size) {
+    av_freep(extradata);
+    *extradata_size = 0;
     if (!data || size <= 0) {
-        return 0;  // Nothing to set
+        return 0;
     }
-
-    // Allocate new extradata with padding (FFmpeg requires AV_INPUT_BUFFER_PADDING_SIZE)
-    ctx->extradata = av_mallocz(size + AV_INPUT_BUFFER_PADDING_SIZE);
-    if (!ctx->extradata) {
+    *extradata = av_mallocz(size + AV_INPUT_BUFFER_PADDING_SIZE);
+    if (!*extradata) {
         return AVERROR(ENOMEM);
     }
-
-    // Copy the data
-    memcpy(ctx->extradata, data, size);
-    ctx->extradata_size = size;
-
+    memcpy(*extradata, data, size);
+    *extradata_size = size;
     return 0;
+}
+
+int ffctx_set_extradata(AVCodecContext* ctx, const uint8_t* data, int size) {
+    return ff_set_extradata(&ctx->extradata, &ctx->extradata_size, data, size);
 }
 
 /* ============================================================================
@@ -291,28 +173,6 @@ void ffframe_set_duration(AVFrame* frame, int64_t duration) {
     frame->duration = duration;
 }
 
-void ffframe_set_pkt_dts(AVFrame* frame, int64_t pkt_dts) {
-    frame->pkt_dts = pkt_dts;
-}
-
-void ffframe_set_time_base(AVFrame* frame, int num, int den) {
-    frame->time_base.num = num;
-    frame->time_base.den = den;
-}
-
-void ffframe_set_key_frame(AVFrame* frame, int key_frame) {
-    // FFmpeg 7.0+ removed key_frame field, use flags instead
-#if LIBAVUTIL_VERSION_MAJOR >= 59
-    if (key_frame) {
-        frame->flags |= AV_FRAME_FLAG_KEY;
-    } else {
-        frame->flags &= ~AV_FRAME_FLAG_KEY;
-    }
-#else
-    frame->key_frame = key_frame;
-#endif
-}
-
 void ffframe_set_pict_type(AVFrame* frame, int pict_type) {
     frame->pict_type = pict_type;
 }
@@ -331,11 +191,6 @@ void ffframe_set_colorspace(AVFrame* frame, int colorspace) {
 
 void ffframe_set_color_range(AVFrame* frame, int color_range) {
     frame->color_range = color_range;
-}
-
-void ffframe_set_sample_aspect_ratio(AVFrame* frame, int num, int den) {
-    frame->sample_aspect_ratio.num = num;
-    frame->sample_aspect_ratio.den = den;
 }
 
 void ffframe_set_quality(AVFrame* frame, int quality) {
@@ -366,24 +221,6 @@ int64_t ffframe_get_duration(const AVFrame* frame) {
     return frame->duration;
 }
 
-int64_t ffframe_get_pkt_dts(const AVFrame* frame) {
-    return frame->pkt_dts;
-}
-
-void ffframe_get_time_base(const AVFrame* frame, int* num, int* den) {
-    *num = frame->time_base.num;
-    *den = frame->time_base.den;
-}
-
-int ffframe_get_key_frame(const AVFrame* frame) {
-    // FFmpeg 7.0+ removed key_frame field, use flags instead
-#if LIBAVUTIL_VERSION_MAJOR >= 59
-    return (frame->flags & AV_FRAME_FLAG_KEY) != 0;
-#else
-    return frame->key_frame;
-#endif
-}
-
 int ffframe_get_pict_type(const AVFrame* frame) {
     return frame->pict_type;
 }
@@ -404,22 +241,11 @@ int ffframe_get_color_range(const AVFrame* frame) {
     return frame->color_range;
 }
 
-int ffframe_get_quality(const AVFrame* frame) {
-    return frame->quality;
-}
-
 /* ============================================================================
  * AVFrame Data Access
  * ============================================================================ */
 
 uint8_t* ffframe_data(AVFrame* frame, int plane) {
-    if (plane < 0 || plane >= AV_NUM_DATA_POINTERS) {
-        return NULL;
-    }
-    return frame->data[plane];
-}
-
-const uint8_t* ffframe_data_const(const AVFrame* frame, int plane) {
     if (plane < 0 || plane >= AV_NUM_DATA_POINTERS) {
         return NULL;
     }
@@ -437,27 +263,11 @@ int ffframe_linesize(const AVFrame* frame, int plane) {
     return frame->linesize[plane];
 }
 
-void ffframe_set_data(AVFrame* frame, int plane, uint8_t* data) {
-    if (plane >= 0 && plane < AV_NUM_DATA_POINTERS) {
-        frame->data[plane] = data;
-    }
-}
-
-void ffframe_set_linesize(AVFrame* frame, int plane, int linesize) {
-    if (plane >= 0 && plane < AV_NUM_DATA_POINTERS) {
-        frame->linesize[plane] = linesize;
-    }
-}
-
 /* ============================================================================
  * AVPacket Getters
  * ============================================================================ */
 
 const uint8_t* ffpkt_data(const AVPacket* pkt) {
-    return pkt->data;
-}
-
-uint8_t* ffpkt_data_mut(AVPacket* pkt) {
     return pkt->data;
 }
 
@@ -485,10 +295,6 @@ int ffpkt_stream_index(const AVPacket* pkt) {
     return pkt->stream_index;
 }
 
-int64_t ffpkt_pos(const AVPacket* pkt) {
-    return pkt->pos;
-}
-
 /* ============================================================================
  * AVPacket Setters
  * ============================================================================ */
@@ -499,10 +305,6 @@ void ffpkt_set_pts(AVPacket* pkt, int64_t pts) {
 
 void ffpkt_set_dts(AVPacket* pkt, int64_t dts) {
     pkt->dts = dts;
-}
-
-void* ffpkt_get_opaque(const AVPacket* pkt) {
-    return pkt ? pkt->opaque : NULL;
 }
 
 void ffpkt_set_opaque(AVPacket* pkt, void* opaque) {
@@ -525,10 +327,6 @@ void ffpkt_set_stream_index(AVPacket* pkt, int stream_index) {
  * Hardware Frames Context Accessors
  * ============================================================================ */
 
-AVHWFramesContext* ffhwframes_get_ctx(AVBufferRef* ref) {
-    return (AVHWFramesContext*)ref->data;
-}
-
 void ffhwframes_set_format(AVBufferRef* ref, int format) {
     AVHWFramesContext* ctx = (AVHWFramesContext*)ref->data;
     ctx->format = format;
@@ -549,31 +347,6 @@ void ffhwframes_set_height(AVBufferRef* ref, int height) {
     ctx->height = height;
 }
 
-void ffhwframes_set_initial_pool_size(AVBufferRef* ref, int initial_pool_size) {
-    AVHWFramesContext* ctx = (AVHWFramesContext*)ref->data;
-    ctx->initial_pool_size = initial_pool_size;
-}
-
-int ffhwframes_get_format(AVBufferRef* ref) {
-    AVHWFramesContext* ctx = (AVHWFramesContext*)ref->data;
-    return ctx->format;
-}
-
-int ffhwframes_get_sw_format(AVBufferRef* ref) {
-    AVHWFramesContext* ctx = (AVHWFramesContext*)ref->data;
-    return ctx->sw_format;
-}
-
-int ffhwframes_get_width(AVBufferRef* ref) {
-    AVHWFramesContext* ctx = (AVHWFramesContext*)ref->data;
-    return ctx->width;
-}
-
-int ffhwframes_get_height(AVBufferRef* ref) {
-    AVHWFramesContext* ctx = (AVHWFramesContext*)ref->data;
-    return ctx->height;
-}
-
 /* ============================================================================
  * Audio-specific AVCodecContext Setters
  * ============================================================================ */
@@ -587,85 +360,16 @@ void ffctx_set_sample_fmt(AVCodecContext* ctx, int sample_fmt) {
 }
 
 void ffctx_set_channels(AVCodecContext* ctx, int channels) {
-#if LIBAVCODEC_VERSION_MAJOR >= 60
-    // FFmpeg 6.0+ uses ch_layout
     av_channel_layout_default(&ctx->ch_layout, channels);
-#elif LIBAVCODEC_VERSION_MAJOR >= 59 && LIBAVCODEC_VERSION_MINOR >= 24
-    // FFmpeg 5.1+ - has both but channels is deprecated
-    av_channel_layout_default(&ctx->ch_layout, channels);
-#else
-    // Older FFmpeg
-    ctx->channels = channels;
-    ctx->channel_layout = av_get_default_channel_layout(channels);
-#endif
 }
 
 void ffctx_set_channel_layout(AVCodecContext* ctx, uint64_t channel_layout) {
-#if LIBAVCODEC_VERSION_MAJOR >= 60
-    // FFmpeg 6.0+ uses ch_layout
     av_channel_layout_from_mask(&ctx->ch_layout, channel_layout);
-#elif LIBAVCODEC_VERSION_MAJOR >= 59 && LIBAVCODEC_VERSION_MINOR >= 24
-    // FFmpeg 5.1+
-    av_channel_layout_from_mask(&ctx->ch_layout, channel_layout);
-#else
-    // Older FFmpeg
-    ctx->channel_layout = channel_layout;
-    ctx->channels = av_get_channel_layout_nb_channels(channel_layout);
-#endif
-}
-
-void ffctx_set_frame_size(AVCodecContext* ctx, int frame_size) {
-    ctx->frame_size = frame_size;
 }
 
 /* ============================================================================
  * Audio-specific AVCodecContext Getters
  * ============================================================================ */
-
-int ffctx_get_sample_rate(const AVCodecContext* ctx) {
-    return ctx->sample_rate;
-}
-
-int ffctx_get_sample_fmt(const AVCodecContext* ctx) {
-    return ctx->sample_fmt;
-}
-
-int ffctx_get_channels(const AVCodecContext* ctx) {
-#if LIBAVCODEC_VERSION_MAJOR >= 60
-    return ctx->ch_layout.nb_channels;
-#elif LIBAVCODEC_VERSION_MAJOR >= 59 && LIBAVCODEC_VERSION_MINOR >= 24
-    return ctx->ch_layout.nb_channels;
-#else
-    return ctx->channels;
-#endif
-}
-
-uint64_t ffctx_get_channel_layout(const AVCodecContext* ctx) {
-#if LIBAVCODEC_VERSION_MAJOR >= 60
-    // FFmpeg 6.0+ - extract mask from ch_layout
-    if (ctx->ch_layout.order == AV_CHANNEL_ORDER_NATIVE) {
-        return ctx->ch_layout.u.mask;
-    }
-    // For other orders, construct a default layout and return its mask
-    AVChannelLayout default_layout = {0};
-    av_channel_layout_default(&default_layout, ctx->ch_layout.nb_channels);
-    uint64_t mask = default_layout.u.mask;
-    av_channel_layout_uninit(&default_layout);
-    return mask;
-#elif LIBAVCODEC_VERSION_MAJOR >= 59 && LIBAVCODEC_VERSION_MINOR >= 24
-    // FFmpeg 5.1+
-    if (ctx->ch_layout.order == AV_CHANNEL_ORDER_NATIVE) {
-        return ctx->ch_layout.u.mask;
-    }
-    AVChannelLayout default_layout = {0};
-    av_channel_layout_default(&default_layout, ctx->ch_layout.nb_channels);
-    uint64_t mask = default_layout.u.mask;
-    av_channel_layout_uninit(&default_layout);
-    return mask;
-#else
-    return ctx->channel_layout;
-#endif
-}
 
 int ffctx_get_frame_size(const AVCodecContext* ctx) {
     return ctx->frame_size;
@@ -688,31 +392,11 @@ void ffframe_set_sample_rate(AVFrame* frame, int sample_rate) {
 }
 
 void ffframe_set_channels(AVFrame* frame, int channels) {
-#if LIBAVUTIL_VERSION_MAJOR >= 58
-    // FFmpeg 6.0+ uses ch_layout
     av_channel_layout_default(&frame->ch_layout, channels);
-#elif LIBAVUTIL_VERSION_MAJOR >= 57 && LIBAVUTIL_VERSION_MINOR >= 24
-    // FFmpeg 5.1+
-    av_channel_layout_default(&frame->ch_layout, channels);
-#else
-    // Older FFmpeg
-    frame->channels = channels;
-    frame->channel_layout = av_get_default_channel_layout(channels);
-#endif
 }
 
 void ffframe_set_channel_layout(AVFrame* frame, uint64_t channel_layout) {
-#if LIBAVUTIL_VERSION_MAJOR >= 58
-    // FFmpeg 6.0+ uses ch_layout
     av_channel_layout_from_mask(&frame->ch_layout, channel_layout);
-#elif LIBAVUTIL_VERSION_MAJOR >= 57 && LIBAVUTIL_VERSION_MINOR >= 24
-    // FFmpeg 5.1+
-    av_channel_layout_from_mask(&frame->ch_layout, channel_layout);
-#else
-    // Older FFmpeg
-    frame->channel_layout = channel_layout;
-    frame->channels = av_get_channel_layout_nb_channels(channel_layout);
-#endif
 }
 
 /* ============================================================================
@@ -728,53 +412,12 @@ int ffframe_get_sample_rate(const AVFrame* frame) {
 }
 
 int ffframe_get_channels(const AVFrame* frame) {
-#if LIBAVUTIL_VERSION_MAJOR >= 58
     return frame->ch_layout.nb_channels;
-#elif LIBAVUTIL_VERSION_MAJOR >= 57 && LIBAVUTIL_VERSION_MINOR >= 24
-    return frame->ch_layout.nb_channels;
-#else
-    return frame->channels;
-#endif
-}
-
-uint64_t ffframe_get_channel_layout(const AVFrame* frame) {
-#if LIBAVUTIL_VERSION_MAJOR >= 58
-    // FFmpeg 6.0+ - extract mask from ch_layout
-    if (frame->ch_layout.order == AV_CHANNEL_ORDER_NATIVE) {
-        return frame->ch_layout.u.mask;
-    }
-    // For other orders, construct a default layout and return its mask
-    AVChannelLayout default_layout = {0};
-    av_channel_layout_default(&default_layout, frame->ch_layout.nb_channels);
-    uint64_t mask = default_layout.u.mask;
-    av_channel_layout_uninit(&default_layout);
-    return mask;
-#elif LIBAVUTIL_VERSION_MAJOR >= 57 && LIBAVUTIL_VERSION_MINOR >= 24
-    // FFmpeg 5.1+
-    if (frame->ch_layout.order == AV_CHANNEL_ORDER_NATIVE) {
-        return frame->ch_layout.u.mask;
-    }
-    AVChannelLayout default_layout = {0};
-    av_channel_layout_default(&default_layout, frame->ch_layout.nb_channels);
-    uint64_t mask = default_layout.u.mask;
-    av_channel_layout_uninit(&default_layout);
-    return mask;
-#else
-    return frame->channel_layout;
-#endif
 }
 
 /* ============================================================================
  * Audio Frame Data Access (extended_data for planar audio)
  * ============================================================================ */
-
-uint8_t** ffframe_get_extended_data(AVFrame* frame) {
-    return frame->extended_data;
-}
-
-const uint8_t* const* ffframe_get_extended_data_const(const AVFrame* frame) {
-    return (const uint8_t* const*)frame->extended_data;
-}
 
 uint8_t* ffframe_extended_data_plane(AVFrame* frame, int plane) {
     if (frame->extended_data == NULL) {
@@ -783,45 +426,12 @@ uint8_t* ffframe_extended_data_plane(AVFrame* frame, int plane) {
     return frame->extended_data[plane];
 }
 
-void ffframe_set_extended_data(AVFrame* frame, uint8_t** extended_data) {
-    frame->extended_data = extended_data;
-}
-
 /* ============================================================================
  * Audio Utility Functions
  * ============================================================================ */
 
-int ff_get_bytes_per_sample(int sample_fmt) {
-    return av_get_bytes_per_sample(sample_fmt);
-}
-
-int ff_sample_fmt_is_planar(int sample_fmt) {
-    return av_sample_fmt_is_planar(sample_fmt);
-}
-
 int ff_get_audio_buffer_size(int channels, int nb_samples, int sample_fmt, int align) {
     return av_samples_get_buffer_size(NULL, channels, nb_samples, sample_fmt, align);
-}
-
-int ff_samples_fill_arrays(uint8_t** audio_data, int* linesize,
-                           const uint8_t* buf, int channels,
-                           int nb_samples, int sample_fmt, int align) {
-    return av_samples_fill_arrays(audio_data, linesize, buf, channels,
-                                  nb_samples, sample_fmt, align);
-}
-
-/* ============================================================================
- * Utility Functions
- * ============================================================================ */
-
-int ff_get_buffer_size(int pix_fmt, int width, int height, int align) {
-    return av_image_get_buffer_size(pix_fmt, width, height, align);
-}
-
-int ff_image_fill_arrays(uint8_t* dst_data[4], int dst_linesize[4],
-                         const uint8_t* src, int pix_fmt,
-                         int width, int height, int align) {
-    return av_image_fill_arrays(dst_data, dst_linesize, src, pix_fmt, width, height, align);
 }
 
 /* ============================================================================
@@ -851,28 +461,12 @@ int64_t fffmt_get_duration(const AVFormatContext* ctx) {
     return ctx->duration;
 }
 
-int64_t fffmt_get_bit_rate(const AVFormatContext* ctx) {
-    return ctx->bit_rate;
-}
-
-const AVOutputFormat* fffmt_get_oformat(const AVFormatContext* ctx) {
-    return ctx->oformat;
-}
-
-const AVInputFormat* fffmt_get_iformat(const AVFormatContext* ctx) {
-    return ctx->iformat;
-}
-
 void fffmt_set_io_callbacks(AVFormatContext* ctx,
                             int (*io_open)(AVFormatContext*, AVIOContext**, const char*, int,
                                            AVDictionary**),
                             int (*io_close2)(AVFormatContext*, AVIOContext*)) {
     ctx->io_open = io_open;
     ctx->io_close2 = io_close2;
-}
-
-int fffmt_get_oformat_flags(const AVFormatContext* ctx) {
-    return ctx->oformat ? ctx->oformat->flags : 0;
 }
 
 /* ============================================================================
@@ -884,10 +478,6 @@ int ffstream_get_index(const AVStream* stream) {
 }
 
 AVCodecParameters* ffstream_get_codecpar(AVStream* stream) {
-    return stream->codecpar;
-}
-
-const AVCodecParameters* ffstream_get_codecpar_const(const AVStream* stream) {
     return stream->codecpar;
 }
 
@@ -918,14 +508,6 @@ int64_t ffstream_get_duration(const AVStream* stream) {
     return stream->duration;
 }
 
-int64_t ffstream_get_nb_frames(const AVStream* stream) {
-    return stream->nb_frames;
-}
-
-int64_t ffstream_get_start_time(const AVStream* stream) {
-    return stream->start_time;
-}
-
 /* ============================================================================
  * AVCodecParameters Accessors
  * ============================================================================ */
@@ -946,10 +528,6 @@ void ffcodecpar_set_codec_id(AVCodecParameters* par, int codec_id) {
     par->codec_id = codec_id;
 }
 
-unsigned int ffcodecpar_get_codec_tag(const AVCodecParameters* par) {
-    return par->codec_tag;
-}
-
 void ffcodecpar_set_codec_tag(AVCodecParameters* par, unsigned int codec_tag) {
     par->codec_tag = codec_tag;
 }
@@ -960,14 +538,6 @@ int ffcodecpar_get_format(const AVCodecParameters* par) {
 
 void ffcodecpar_set_format(AVCodecParameters* par, int format) {
     par->format = format;
-}
-
-int64_t ffcodecpar_get_bit_rate(const AVCodecParameters* par) {
-    return par->bit_rate;
-}
-
-void ffcodecpar_set_bit_rate(AVCodecParameters* par, int64_t bit_rate) {
-    par->bit_rate = bit_rate;
 }
 
 int ffcodecpar_get_width(const AVCodecParameters* par) {
@@ -995,28 +565,11 @@ void ffcodecpar_set_sample_rate(AVCodecParameters* par, int sample_rate) {
 }
 
 int ffcodecpar_get_channels(const AVCodecParameters* par) {
-#if LIBAVCODEC_VERSION_MAJOR >= 60
     return par->ch_layout.nb_channels;
-#elif LIBAVCODEC_VERSION_MAJOR >= 59 && LIBAVCODEC_VERSION_MINOR >= 24
-    return par->ch_layout.nb_channels;
-#else
-    return par->channels;
-#endif
 }
 
 void ffcodecpar_set_channels(AVCodecParameters* par, int channels) {
-#if LIBAVCODEC_VERSION_MAJOR >= 60
     av_channel_layout_default(&par->ch_layout, channels);
-#elif LIBAVCODEC_VERSION_MAJOR >= 59 && LIBAVCODEC_VERSION_MINOR >= 24
-    av_channel_layout_default(&par->ch_layout, channels);
-#else
-    par->channels = channels;
-    par->channel_layout = av_get_default_channel_layout(channels);
-#endif
-}
-
-int ffcodecpar_get_frame_size(const AVCodecParameters* par) {
-    return par->frame_size;
 }
 
 void ffcodecpar_set_frame_size(AVCodecParameters* par, int frame_size) {
@@ -1044,23 +597,7 @@ int ffcodecpar_get_extradata_size(const AVCodecParameters* par) {
 }
 
 int ffcodecpar_set_extradata(AVCodecParameters* par, const uint8_t* data, int size) {
-    // Free existing extradata
-    av_freep(&par->extradata);
-    par->extradata_size = 0;
-
-    if (data == NULL || size <= 0) {
-        return 0;
-    }
-
-    // Allocate new extradata with padding
-    par->extradata = av_mallocz(size + AV_INPUT_BUFFER_PADDING_SIZE);
-    if (par->extradata == NULL) {
-        return AVERROR(ENOMEM);
-    }
-
-    memcpy(par->extradata, data, size);
-    par->extradata_size = size;
-    return 0;
+    return ff_set_extradata(&par->extradata, &par->extradata_size, data, size);
 }
 
 int ffcodecpar_get_color_primaries(const AVCodecParameters* par) {
@@ -1095,16 +632,6 @@ void ffcodecpar_set_color_range(AVCodecParameters* par, int color_range) {
     par->color_range = color_range;
 }
 
-void ffcodecpar_get_sample_aspect_ratio(const AVCodecParameters* par, int* num, int* den) {
-    *num = par->sample_aspect_ratio.num;
-    *den = par->sample_aspect_ratio.den;
-}
-
-void ffcodecpar_set_sample_aspect_ratio(AVCodecParameters* par, int num, int den) {
-    par->sample_aspect_ratio.num = num;
-    par->sample_aspect_ratio.den = den;
-}
-
 int ffcodecpar_get_profile(const AVCodecParameters* par) {
     return par->profile;
 }
@@ -1131,16 +658,6 @@ int fffio_get_error(const AVIOContext* ctx) {
 
 void* fffio_get_opaque(AVIOContext* ctx) {
     return ctx ? ctx->opaque : NULL;
-}
-
-void fffio_set_opaque(AVIOContext* ctx, void* opaque) {
-    if (ctx) {
-        ctx->opaque = opaque;
-    }
-}
-
-int fffio_get_seekable(AVIOContext* ctx) {
-    return ctx ? ctx->seekable : 0;
 }
 
 void fffio_set_seekable(AVIOContext* ctx, int seekable) {
@@ -1186,9 +703,6 @@ static enum AVPixelFormat ff_get_format_hw(AVCodecContext *ctx, const enum AVPix
  *
  * WARNING: This function uses ctx->opaque to store the hardware pixel format, so a hardware decoder
  * cannot have ffctx_set_get_buffer too.
- *
- * @param ctx The codec context
- * @param hw_pix_fmt The hardware pixel format (e.g., AV_PIX_FMT_VIDEOTOOLBOX)
  */
 void ffctx_set_hw_get_format(AVCodecContext* ctx, int hw_pix_fmt) {
     ctx->opaque = (void*)(intptr_t)hw_pix_fmt;
@@ -1237,38 +751,7 @@ int ffframe_attach_alpha(AVFrame* frame, const AVFrame* alpha, int format) {
  * AVCodecHWConfig Accessors
  * ============================================================================ */
 
-/**
- * Get the pixel format from a codec hardware config.
- * Returns the hardware pixel format (e.g., AV_PIX_FMT_VIDEOTOOLBOX).
- */
-int ffhwconfig_get_pix_fmt(const AVCodecHWConfig* config) {
-    return config ? config->pix_fmt : AV_PIX_FMT_NONE;
-}
-
-/**
- * Get the methods bitmask from a codec hardware config.
- * Check against AV_CODEC_HW_CONFIG_METHOD_* constants.
- */
-int ffhwconfig_get_methods(const AVCodecHWConfig* config) {
-    return config ? config->methods : 0;
-}
-
-/**
- * Get the device type from a codec hardware config.
- * Returns the AVHWDeviceType (e.g., AV_HWDEVICE_TYPE_VIDEOTOOLBOX).
- */
-int ffhwconfig_get_device_type(const AVCodecHWConfig* config) {
-    return config ? config->device_type : 0;
-}
-
-/**
- * Check if codec supports hardware decoding with a specific device type.
- * Returns the pixel format if supported, or AV_PIX_FMT_NONE if not.
- *
- * @param codec The codec to check
- * @param device_type The hardware device type to look for
- * @return The hardware pixel format, or AV_PIX_FMT_NONE if not supported
- */
+/** The pixel format in which `codec` decodes on a device of this type, or AV_PIX_FMT_NONE. */
 int ff_codec_get_hw_pix_fmt(const AVCodec* codec, int device_type) {
     if (!codec) {
         return AV_PIX_FMT_NONE;
@@ -1296,14 +779,6 @@ int ff_codec_get_hw_pix_fmt(const AVCodec* codec, int device_type) {
  * sRGB encode. Only the copy rect is touched; output goes straight to the caller.
  * Pixels with alpha below 255 follow Chrome's premultiplied round trip (rc_alpha_run).
  * ============================================================================ */
-#include <math.h>
-#include <stdint.h>
-#include <string.h>
-#include <libavutil/csp.h>
-#include <libavutil/error.h>
-#include <libavutil/mem.h>
-#include <libavutil/pixdesc.h>
-#include <libswscale/swscale.h>
 
 enum { RC_CURVE_SRGB, RC_CURVE_LINEAR, RC_CURVE_G22, RC_CURVE_G28, RC_CURVE_PQ, RC_CURVE_HLG };
 enum { RC_IDENTITY, RC_LUT8, RC_MATRIX, RC_PQ, RC_HLG };
@@ -1331,7 +806,7 @@ static const int32_t kRcYuv[6][6] = {
   {16320, 32, 120, 11, 37, 94},     // V2020
 };
 
-// AGTM RWTMO control points for frames without HDR metadata (x, log2 gain, slope), SPEC.md §5
+// AGTM RWTMO control points for frames without HDR metadata (x, log2 gain, slope)
 static const double kRcTm[8][3] = {
   {1.0, -1.0, 0.0},
   {1.2392578125, -1.0712890625, -0.439697265625},
@@ -1364,6 +839,16 @@ static double rc_curve_dec(int curve, double v) {
   }
 }
 
+static void rc_inv3(const double a[9], double o[9]) {
+  double det = a[0] * (a[4] * a[8] - a[5] * a[7]) - a[1] * (a[3] * a[8] - a[5] * a[6]) +
+               a[2] * (a[3] * a[7] - a[4] * a[6]);
+  o[0] = (a[4] * a[8] - a[5] * a[7]) / det; o[1] = (a[2] * a[7] - a[1] * a[8]) / det;
+  o[2] = (a[1] * a[5] - a[2] * a[4]) / det; o[3] = (a[5] * a[6] - a[3] * a[8]) / det;
+  o[4] = (a[0] * a[8] - a[2] * a[6]) / det; o[5] = (a[2] * a[3] - a[0] * a[5]) / det;
+  o[6] = (a[3] * a[7] - a[4] * a[6]) / det; o[7] = (a[1] * a[6] - a[0] * a[7]) / det;
+  o[8] = (a[0] * a[4] - a[1] * a[3]) / det;
+}
+
 // RGB -> XYZ for D65 primaries; returns 0 when the primaries are unknown or not D65.
 static int rc_npm(enum AVColorPrimaries p, double o[9]) {
   const AVColorPrimariesDesc *d = av_csp_primaries_desc_from_id(p);
@@ -1375,28 +860,12 @@ static int rc_npm(enum AVColorPrimaries p, double o[9]) {
     double x = av_q2d(c[i]->x), y = av_q2d(c[i]->y);
     P[i] = x / y; P[3 + i] = 1.0; P[6 + i] = (1 - x - y) / y;
   }
-  double det = P[0] * (P[4] * P[8] - P[5] * P[7]) - P[1] * (P[3] * P[8] - P[5] * P[6]) +
-               P[2] * (P[3] * P[7] - P[4] * P[6]);
-  inv[0] = (P[4] * P[8] - P[5] * P[7]) / det; inv[1] = (P[2] * P[7] - P[1] * P[8]) / det;
-  inv[2] = (P[1] * P[5] - P[2] * P[4]) / det; inv[3] = (P[5] * P[6] - P[3] * P[8]) / det;
-  inv[4] = (P[0] * P[8] - P[2] * P[6]) / det; inv[5] = (P[2] * P[3] - P[0] * P[5]) / det;
-  inv[6] = (P[3] * P[7] - P[4] * P[6]) / det; inv[7] = (P[1] * P[6] - P[0] * P[7]) / det;
-  inv[8] = (P[0] * P[4] - P[1] * P[3]) / det;
+  rc_inv3(P, inv);
   for (int i = 0; i < 3; i++) {
     double s = inv[i * 3] * W[0] + inv[i * 3 + 1] * W[1] + inv[i * 3 + 2] * W[2];
     for (int r = 0; r < 3; r++) o[r * 3 + i] = P[r * 3 + i] * s;
   }
   return 1;
-}
-
-static void rc_inv3(const double a[9], double o[9]) {
-  double det = a[0] * (a[4] * a[8] - a[5] * a[7]) - a[1] * (a[3] * a[8] - a[5] * a[6]) +
-               a[2] * (a[3] * a[7] - a[4] * a[6]);
-  o[0] = (a[4] * a[8] - a[5] * a[7]) / det; o[1] = (a[2] * a[7] - a[1] * a[8]) / det;
-  o[2] = (a[1] * a[5] - a[2] * a[4]) / det; o[3] = (a[5] * a[6] - a[3] * a[8]) / det;
-  o[4] = (a[0] * a[8] - a[2] * a[6]) / det; o[5] = (a[2] * a[3] - a[0] * a[5]) / det;
-  o[6] = (a[3] * a[7] - a[4] * a[6]) / det; o[7] = (a[1] * a[6] - a[0] * a[7]) / det;
-  o[8] = (a[0] * a[4] - a[1] * a[3]) / det;
 }
 
 // out = inv(npm(dst)) * npm(src), as float
@@ -1420,7 +889,7 @@ static inline uint8_t rc_enc(const RcState *t, float l) {
   return (uint8_t)(t->enc[i].k + (l >= t->enc[i].t));
 }
 
-// SPEC.md §2: tags -> class. Returns the YUV table index for YUV sources.
+// Colour tags -> class (RC_IDENTITY ...). Returns the YUV table index for YUV sources.
 static int rc_setup(RcState *t, int pri, int trc, int mat, int range, int target_p3) {
   int missing = pri == AVCOL_PRI_RESERVED0 || pri == AVCOL_PRI_UNSPECIFIED ||
                 pri == AVCOL_PRI_RESERVED || trc == AVCOL_TRC_RESERVED0 ||
@@ -1511,7 +980,7 @@ static av_always_inline void rc_color_row(const RcState *t, uint8_t *p, int n, i
       uint8_t B = rc_enc(t, a6 * r + a7 * g + a8 * b);
       p[ri] = R; p[1] = G; p[bi] = B;
     }
-  } else { // PQ / HLG: SPEC.md §5
+  } else { // PQ / HLG: tone map in BT.2020
     for (int i = 0; i < n; i++, p += 4) {
       float r = dec[p[ri]], g = dec[p[1]], b = dec[p[bi]];
       if (hlg) { // OOTF, gamma 1.2, Lw 1000, 1.0 = 203 nits
@@ -1530,7 +999,7 @@ static av_always_inline void rc_color_row(const RcState *t, uint8_t *p, int n, i
   }
 }
 
-/* Alpha path for copies that are not an identity copy (chrome_model.py chrome_pixel). Chrome
+/* Alpha path for copies that are not an identity copy. Chrome
  * draws the frame as a premultiplied 8-bit image, then Skia's float32 raster pipeline writes
  * the unpremultiplied copy:
  *   RC_PM_RGB  RGBA/BGRA source  c' = (c * a + 127) / 255   (SkSwizzler premultiply)
@@ -1738,8 +1207,8 @@ static av_always_inline void rc_rgb_row(const uint8_t *s, uint8_t *o, int n,
 }
 
 // Front end for one row: source -> 8-bit R'G'B'A in destination byte order.
-static av_always_inline int rc_front_row(const AVFrame *f, const AVPixFmtDescriptor *d, int x, int y, int n,
-                        const int32_t *k, uint8_t *o, int ri, int bi) {
+static av_always_inline void rc_front_row(const AVFrame *f, const AVPixFmtDescriptor *d, int x,
+                                          int y, int n, const int32_t *k, uint8_t *o, int ri, int bi) {
   if (d->flags & AV_PIX_FMT_FLAG_RGB) {
     const uint8_t *s = f->data[0] + (ptrdiff_t)y * f->linesize[0];
     int step = d->comp[0].step, sa = d->nb_components == 4 ? d->comp[3].offset : -1;
@@ -1753,7 +1222,7 @@ static av_always_inline int rc_front_row(const AVFrame *f, const AVPixFmtDescrip
       rc_rgb_row(s, o, n, 4, 0, 1, 2, 3, 2, 0); // RGBA -> BGRA
     else
       rc_rgb_row(s, o, n, step, sr, sg, sb, sa, ri, bi);
-    return 0;
+    return;
   }
   int hs = d->log2_chroma_w, vs = d->log2_chroma_h, depth = d->comp[0].depth;
   int cstep = d->comp[1].step / (depth > 8 ? 2 : 1), cy = y >> vs, cx = x >> hs;
@@ -1769,7 +1238,6 @@ static av_always_inline int rc_front_row(const AVFrame *f, const AVPixFmtDescrip
   else if (depth == 8) rc_yuv_row(p[0], p[1], p[2], a, o, n, xo, hs, cstep, 8, 0, k, ri, bi);
   else if (depth == 10 && hs == 1 && cstep == 1) rc_yuv_row(p[0], p[1], p[2], a, o, n, xo, 1, 1, 10, 0, k, ri, bi);
   else rc_yuv_row(p[0], p[1], p[2], a, o, n, xo, hs, cstep, depth, sh, k, ri, bi);
-  return 0;
 }
 
 // ri/bi are literals at both call sites so every row loop is specialised per byte order.

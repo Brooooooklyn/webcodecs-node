@@ -129,20 +129,20 @@ pub struct Bits(Vec<bool>);
 
 #[cfg(test)]
 impl Bits {
-  pub fn u(mut self, value: u32, count: u32) -> Self {
+  pub(crate) fn u(mut self, value: u32, count: u32) -> Self {
     self
       .0
       .extend((0..count).rev().map(|bit| value >> bit & 1 != 0));
     self
   }
 
-  pub fn ue(self, value: u32) -> Self {
+  pub(crate) fn ue(self, value: u32) -> Self {
     let bits = (value + 1).ilog2();
     self.u(0, bits).u(value + 1, bits + 1)
   }
 
   /// The NAL unit: `header`, then the bits with trailing bits and emulation prevention.
-  pub fn nal(self, header: &[u8]) -> Vec<u8> {
+  pub(crate) fn nal(self, header: &[u8]) -> Vec<u8> {
     let mut bits = self.u(1, 1).0;
     bits.resize(bits.len().next_multiple_of(8), false);
     let mut nal = header.to_vec();

@@ -9,7 +9,7 @@ import { VideoFrame } from '../../index.js'
 import type { VideoFrameBufferInit } from '../../standard.js'
 
 /** RGB color representation */
-export interface RGBColor {
+interface RGBColor {
   r: number // 0-255
   g: number // 0-255
   b: number // 0-255
@@ -35,7 +35,7 @@ export const TestColors = {
  * U  = -0.169 * R - 0.331 * G + 0.500 * B + 128
  * V  =  0.500 * R - 0.419 * G - 0.081 * B + 128
  */
-export function rgbToYuv(color: RGBColor): { y: number; u: number; v: number } {
+function rgbToYuv(color: RGBColor): { y: number; u: number; v: number } {
   const y = Math.round(0.299 * color.r + 0.587 * color.g + 0.114 * color.b)
   const u = Math.round(-0.169 * color.r - 0.331 * color.g + 0.5 * color.b + 128)
   const v = Math.round(0.5 * color.r - 0.419 * color.g - 0.081 * color.b + 128)
@@ -62,7 +62,7 @@ export function calculateI420Size(width: number, height: number): number {
  *
  * I420A layout: Y plane (w*h) + U plane (w/2 * h/2) + V plane (w/2 * h/2) + A plane (w*h)
  */
-export function calculateI420ASize(width: number, height: number): number {
+function calculateI420ASize(width: number, height: number): number {
   const ySize = width * height
   const uvSize = (width / 2) * (height / 2)
   const aSize = width * height
@@ -234,47 +234,6 @@ export function generateGradientI420Frame(
 }
 
 /**
- * Generate a checkerboard I420 frame
- *
- * Creates an alternating pattern, useful for detecting encoding artifacts.
- */
-export function generateCheckerboardI420Frame(
-  width: number,
-  height: number,
-  timestamp: number,
-  blockSize: number = 16,
-  duration?: number,
-): VideoFrame {
-  const bufferSize = calculateI420Size(width, height)
-  const buffer = new Uint8Array(bufferSize)
-
-  // Y plane - checkerboard pattern
-  for (let y = 0; y < height; y++) {
-    for (let x = 0; x < width; x++) {
-      const blockX = Math.floor(x / blockSize)
-      const blockY = Math.floor(y / blockSize)
-      const isWhite = (blockX + blockY) % 2 === 0
-      buffer[y * width + x] = isWhite ? 235 : 16
-    }
-  }
-
-  // U and V planes - neutral
-  const ySize = width * height
-  const uvSize = (width / 2) * (height / 2)
-  buffer.fill(128, ySize, ySize + uvSize * 2)
-
-  const init: VideoFrameBufferInit = {
-    format: 'I420',
-    codedWidth: width,
-    codedHeight: height,
-    timestamp,
-    duration,
-  }
-
-  return new VideoFrame(buffer, init)
-}
-
-/**
  * Generate a color bars I420 frame (SMPTE-like pattern)
  *
  * Creates vertical color bars useful for codec color fidelity testing.
@@ -344,45 +303,11 @@ export function generateColorBarsI420Frame(
 }
 
 /**
- * Generate a sequence of frames with incrementing timestamps
- *
- * Useful for testing multi-frame encoding scenarios.
+ * Generate gradient frames at about 30 frames a second
  */
-export function generateFrameSequence(
-  width: number,
-  height: number,
-  count: number,
-  frameDurationUs: number = 33333, // ~30fps
-  generator: 'solid' | 'gradient' | 'checkerboard' | 'colorbars' = 'gradient',
-): VideoFrame[] {
-  const frames: VideoFrame[] = []
-
-  for (let i = 0; i < count; i++) {
-    const timestamp = i * frameDurationUs
-    let frame: VideoFrame
-
-    switch (generator) {
-      case 'solid':
-        // Cycle through colors for variety
-        const colorKeys = Object.keys(TestColors) as (keyof typeof TestColors)[]
-        const color = TestColors[colorKeys[i % colorKeys.length]]
-        frame = generateSolidColorI420Frame(width, height, color, timestamp, frameDurationUs)
-        break
-      case 'gradient':
-        frame = generateGradientI420Frame(width, height, timestamp, frameDurationUs)
-        break
-      case 'checkerboard':
-        frame = generateCheckerboardI420Frame(width, height, timestamp, 16, frameDurationUs)
-        break
-      case 'colorbars':
-        frame = generateColorBarsI420Frame(width, height, timestamp, frameDurationUs)
-        break
-    }
-
-    frames.push(frame)
-  }
-
-  return frames
+export function generateFrameSequence(width: number, height: number, count: number): VideoFrame[] {
+  const duration = 33333
+  return Array.from({ length: count }, (_, i) => generateGradientI420Frame(width, height, i * duration, duration))
 }
 
 /**

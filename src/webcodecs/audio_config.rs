@@ -136,38 +136,24 @@ struct Format<'a> {
 }
 
 impl<'a> Format<'a> {
-  fn validate(
-    codec: Option<&'a str>,
-    sample_rate: Option<f64>,
-    channels: Option<u32>,
-  ) -> Result<Self, ConfigError> {
-    let codec_string = codec
-      .filter(|codec| !codec.trim().is_empty())
-      .ok_or_else(|| ConfigError::invalid("codec is required"))?;
-    let sample_rate = sample_rate.ok_or_else(|| ConfigError::invalid("sampleRate is required"))?;
-    if sample_rate > u32::MAX as f64 {
-      return Err(ConfigError::invalid(format!(
-        "sampleRate must be at most {}",
-        u32::MAX
-      )));
+  fn validate(codec: &'a str, sample_rate: u32, channels: u32) -> Result<Self, ConfigError> {
+    if codec.trim().is_empty() {
+      return Err(ConfigError::invalid("codec is required"));
     }
-    // NaN and rates below one hertz become 0
-    let sample_rate = sample_rate as u32;
     if sample_rate == 0 {
       return Err(ConfigError::invalid("sampleRate must be greater than 0"));
     }
-    match channels {
-      None => Err(ConfigError::invalid("numberOfChannels is required")),
-      Some(0) => Err(ConfigError::invalid(
+    if channels == 0 {
+      return Err(ConfigError::invalid(
         "numberOfChannels must be greater than 0",
-      )),
-      Some(channels) => Ok(Self {
-        codec_string,
-        codec: AudioCodec::parse(codec_string),
-        sample_rate,
-        channels,
-      }),
+      ));
     }
+    Ok(Self {
+      codec_string: codec,
+      codec: AudioCodec::parse(codec),
+      sample_rate,
+      channels,
+    })
   }
 
   /// Checks that are about support, not validity
@@ -198,7 +184,6 @@ impl<'a> Format<'a> {
 /// Fill in the defaults of the members that have one, so that a configuration
 /// echoed by `isConfigSupported()` says what an encoder would use
 pub fn fill_encoder_defaults(config: &mut AudioEncoderConfig) {
-  config.bitrate_mode.get_or_insert_default();
   if let Some(opus) = &mut config.opus {
     opus.format.get_or_insert_default();
     opus.signal.get_or_insert_default();
@@ -232,13 +217,9 @@ const FLAC_DEFAULT_LEVEL: u32 = 5;
 /// Settings for an encoder configuration. A combination that only the encoder
 /// itself can judge is found out by opening it.
 pub fn resolve_encoder(config: &AudioEncoderConfig) -> Result<AudioEncoderSettings, ConfigError> {
-  let format = Format::validate(
-    config.codec.as_deref(),
-    config.sample_rate,
-    config.number_of_channels,
-  )?;
+  let format = Format::validate(&config.codec, config.sample_rate, config.number_of_channels)?;
   let bitrate = config.bitrate.map(validate_bitrate).transpose()?;
-  let constant_bitrate = config.bitrate_mode == Some(BitrateMode::Constant);
+  let constant_bitrate = config.bitrate_mode == BitrateMode::Constant;
 
   // The dictionaries of other codecs are ignored
   let codec = match format.codec {
@@ -312,12 +293,11 @@ fn no_constant_bitrate(codec: &AudioEncoderCodec) -> ConfigError {
   ConfigError::unsupported(format!("bitrateMode must be 'variable' for {codec}"))
 }
 
-fn validate_bitrate(bitrate: f64) -> Result<u64, ConfigError> {
-  // NaN and fractions below one become 0
-  if (bitrate as u64) == 0 {
+fn validate_bitrate(bitrate: i64) -> Result<u64, ConfigError> {
+  if bitrate == 0 {
     return Err(ConfigError::invalid("bitrate must be greater than 0"));
   }
-  if bitrate > i32::MAX as f64 {
+  if bitrate > i64::from(i32::MAX) {
     return Err(ConfigError::invalid(format!(
       "bitrate must be at most {}",
       i32::MAX
@@ -438,11 +418,7 @@ pub fn resolve_decoder(config: &AudioDecoderConfig) -> Result<AudioDecoderSettin
 }
 
 fn decoder_settings(config: &AudioDecoderConfig) -> Result<AudioDecoderSettings, ConfigError> {
-  let format = Format::validate(
-    config.codec.as_deref(),
-    config.sample_rate,
-    config.number_of_channels,
-  )?;
+  let format = Format::validate(&config.codec, config.sample_rate, config.number_of_channels)?;
   let codec = format.supported_codec()?;
   if let AudioCodec::Aac { object_type } = codec
     && !object_type::is_decodable(object_type)
@@ -470,11 +446,11 @@ mod tests {
 
   fn encoder(codec: &str) -> AudioEncoderConfig {
     AudioEncoderConfig {
-      codec: Some(codec.into()),
-      sample_rate: Some(48_000.0),
-      number_of_channels: Some(2),
+      codec: codec.into(),
+      sample_rate: 48_000,
+      number_of_channels: 2,
       bitrate: None,
-      bitrate_mode: None,
+      bitrate_mode: BitrateMode::default(),
       opus: None,
       aac: None,
       flac: None,
@@ -483,9 +459,9 @@ mod tests {
 
   fn decoder(codec: &str, channels: u32, description: Option<&[u8]>) -> AudioDecoderConfig {
     AudioDecoderConfig {
-      codec: Some(codec.into()),
-      sample_rate: Some(48_000.0),
-      number_of_channels: Some(channels),
+      codec: codec.into(),
+      sample_rate: 48_000,
+      number_of_channels: channels,
       description: description.map(<[u8]>::to_vec),
     }
   }
@@ -531,23 +507,21 @@ mod tests {
 
   #[test]
   fn numbers_out_of_range() {
-    for sample_rate in [0.0, 0.5, -1.0, f64::NAN, f64::INFINITY, 1e10] {
+    let mut config = encoder("opus");
+    config.sample_rate = 0;
+    assert!(is_invalid(resolve_encoder(&config)));
+    for sample_rate in [1, 10_000_000] {
       let mut config = encoder("opus");
-      config.sample_rate = Some(sample_rate);
-      assert!(is_invalid(resolve_encoder(&config)), "{sample_rate}");
-    }
-    for sample_rate in [1.0, 1e7] {
-      let mut config = encoder("opus");
-      config.sample_rate = Some(sample_rate);
+      config.sample_rate = sample_rate;
       assert!(is_unsupported(resolve_encoder(&config)), "{sample_rate}");
     }
-    for bitrate in [0.0, -1.0, f64::NAN, 1.0, 6e9] {
+    for bitrate in [0, 1, 6_000_000_000] {
       let mut config = encoder("opus");
       config.bitrate = Some(bitrate);
       assert!(is_invalid(resolve_encoder(&config)), "{bitrate}");
     }
     let mut config = encoder("opus");
-    config.number_of_channels = Some(1024);
+    config.number_of_channels = 1024;
     assert!(is_unsupported(resolve_encoder(&config)));
   }
 
@@ -572,7 +546,7 @@ mod tests {
       assert!(is_invalid(resolve_encoder(&config)), "{config:?}");
       // Another codec does not look at them
       let other = AudioEncoderConfig {
-        codec: Some("mp4a.40.2".into()),
+        codec: "mp4a.40.2".into(),
         ..config
       };
       assert!(resolve_encoder(&other).is_ok());
@@ -627,7 +601,7 @@ mod tests {
       ("alac", false),
     ] {
       let mut config = encoder(codec);
-      config.bitrate_mode = Some(BitrateMode::Constant);
+      config.bitrate_mode = BitrateMode::Constant;
       let settings = resolve_encoder(&config);
       assert_eq!(settings.is_ok(), supported, "{codec}");
       assert_eq!(is_unsupported(settings), !supported, "{codec}");

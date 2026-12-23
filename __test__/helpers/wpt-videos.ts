@@ -105,7 +105,7 @@ const videos = {
 
 export type WptVideoName = keyof typeof videos
 
-export interface WptVideo {
+interface WptVideo {
   config: VideoDecoderConfig & { codedWidth: number; codedHeight: number }
   /** The bytes of the chunks */
   data: Uint8Array[]

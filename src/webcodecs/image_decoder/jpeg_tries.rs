@@ -1,10 +1,12 @@
 //! When a decode() of a JPEG on an open stream tries the data so far
 
+use super::failure::frame_failed;
 use super::jpeg_stream::JpegItem;
 use super::promises::clear_pending_exception;
 use super::state::ImageDecoderInner;
 use napi::bindgen_prelude::*;
-use std::sync::{Arc, Mutex};
+use parking_lot::Mutex;
+use std::sync::Arc;
 
 /// A JPEG decode() that waits tries the data so far (`StreamItem::Decode`), unless the stream
 /// ended or no byte came since the last try. Called on the JS thread, which sends the try to the
@@ -74,18 +76,14 @@ pub(super) fn queue_jpeg_post(env: &Env, inner: &Arc<Mutex<ImageDecoderInner>>, 
   if queued.is_err() {
     // No microtask: post now
     clear_pending_exception(env);
-    if let Ok(mut guard) = inner.lock() {
-      finish_jpeg_post(&mut guard, post);
-    }
+    finish_jpeg_post(&mut inner.lock(), post);
   }
 }
 
 /// One step of `queue_jpeg_post`. A reset() or a close() since the decode() drops the try, as
 /// Chrome's reset() aborts a decode it has not run yet.
 pub(super) fn jpeg_post_step(env: &Env, inner: &Arc<Mutex<ImageDecoderInner>>, post: JpegPost) {
-  let Ok(mut guard) = inner.lock() else {
-    return;
-  };
+  let mut guard = inner.lock();
   if guard.closed || guard.cache_epoch != post.epoch {
     return;
   }
@@ -152,9 +150,8 @@ pub(super) fn post_before_end(guard: &mut ImageDecoderInner) {
 /// `epoch`, still runs. Like Chrome, whose reset() sets the abort flag of the tries it posted
 /// (image_decoder_core.cc Decode), not after a reset(), also when the collector takes it late.
 pub(super) fn jpeg_try_wanted(inner: &Arc<Mutex<ImageDecoderInner>>, epoch: u64) -> bool {
-  inner.lock().is_ok_and(|guard| {
-    guard.cache_epoch == epoch && guard.jpeg_requests > 0 && !guard.closed && !guard.all_data
-  })
+  let guard = inner.lock();
+  guard.cache_epoch == epoch && guard.jpeg_requests > 0 && !guard.closed && !guard.all_data
 }
 
 /// Which wanted tries of a JPEG stream's data so far run (`StreamItem::Decode`,
@@ -182,8 +179,7 @@ impl JpegRetries {
 
   /// Whether a wanted try (`jpeg_try_wanted`) made when `cache_epoch` was `epoch` runs
   pub(super) fn run(&mut self, inner: &Arc<Mutex<ImageDecoderInner>>, epoch: u64) -> bool {
-    let failed = !inner.lock().is_ok_and(|guard| guard.frame_failed.is_none());
-    if !self.changed && self.last == Some(epoch) && !failed {
+    if !self.changed && self.last == Some(epoch) && !frame_failed(inner) {
       return false;
     }
     self.last = Some(epoch);
@@ -371,7 +367,7 @@ mod tests {
   #[test]
   fn the_end_read_right_after_a_first_chunk_lets_the_decode_after_that_chunk_post_first() {
     let inner = jpeg_decoder(TWELVE_BIT_JPEG);
-    let mut guard = inner.lock().unwrap();
+    let mut guard = inner.lock();
     // Two decode() calls whose try waits for the reads after a chunk that came first: one made
     // when the JS thread had handled 0 reads, one at 1
     guard.jpeg_requests = 2;
@@ -557,7 +553,7 @@ mod tests {
     assert!(retries.run(&inner, 1));
     assert!(!retries.run(&inner, 1));
     // And any try while a frame failure is recorded
-    inner.lock().unwrap().frame_failed = Some(1);
+    inner.lock().frame_failed = Some(1);
     assert!(retries.run(&inner, 1));
     assert!(retries.run(&inner, 1));
   }

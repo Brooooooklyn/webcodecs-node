@@ -26,7 +26,7 @@ tokio = { version = "1", features = ["sync", "rt-multi-thread"] }
 # Error handling
 thiserror = "2"
 
-# Better RwLock implementation (no poisoning, better perf)
+# Locks that a panic does not poison
 parking_lot = "0.13"
 
 # Logging
@@ -37,7 +37,6 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["s
 pixel-simd = { path = "crates/pixel-simd" }
 
 # Host functions (libuv) looked up at run time, as napi-sys looks up Node-API
-[target.'cfg(not(target_family = "wasm"))'.dependencies]
 libloading = "0.9"
 
 [dev-dependencies]

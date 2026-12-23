@@ -17,26 +17,22 @@ mod resource;
 mod rgba16_float;
 
 pub(crate) use buffer_flags::capture_buffer_flag_getters;
-pub use close_observers::register_video_frame_close_observer;
 pub(crate) use color_space::color_range;
 pub use color_space::{
   VideoColorPrimaries, VideoColorSpace, VideoColorSpaceInit, VideoMatrixCoefficients,
   VideoTransferCharacteristics,
 };
-pub use copy_to::VideoFrameCopyToOptions;
 pub(crate) use dom_rect::try_install_dom_rect_read_only_shape;
-pub use dom_rect::{DOMRectInit, DOMRectReadOnly, VideoFrameRect};
-pub use init::VideoFrameInit;
+pub use dom_rect::{DOMRectInit, DOMRectReadOnly};
 pub use layout::PlaneLayout;
 pub use pixel_format::VideoPixelFormat;
-pub use rgba16_float::{copy_video_frame_rgba16_float, create_video_frame_from_rgba16_float};
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
-use parking_lot::{Mutex, RwLock};
+use parking_lot::Mutex;
 
 use crate::codec::Frame;
 use crate::webcodecs::error::{invalid_state_error, throw_as_native_error};
@@ -57,8 +53,6 @@ pub struct VideoFrameMetadata {}
 #[derive(Clone)]
 struct VideoFrameInner {
   resource: VideoFrameResource,
-  timestamp_us: i64,
-  duration_us: Option<i64>,
   visible: Rect,
   /// Natural (unrotated) display size, like Chromium's natural_size().
   /// The displayWidth/displayHeight getters swap it for rotation 90/270.
@@ -98,11 +92,11 @@ pub struct VideoFrame {
 
 #[napi]
 impl VideoFrame {
-  fn from_inner(inner: VideoFrameInner) -> Self {
+  fn from_inner(timestamp_us: i64, duration_us: Option<i64>, inner: VideoFrameInner) -> Self {
     Self {
       observer_id: NEXT_FRAME_ID.fetch_add(1, Ordering::Relaxed),
-      timestamp_us: inner.timestamp_us,
-      duration_us: inner.duration_us,
+      timestamp_us,
+      duration_us,
       inner: Mutex::new(Some(inner)),
     }
   }
@@ -125,81 +119,81 @@ impl VideoFrame {
 
   /// Get the pixel format
   #[napi(catch_unwind, getter)]
-  pub fn format(&self) -> Result<Option<VideoPixelFormat>> {
-    Ok(self.if_open(|inner| inner.resource.format()).flatten())
+  pub fn format(&self) -> Option<VideoPixelFormat> {
+    self.if_open(|inner| inner.resource.format()).flatten()
   }
 
   /// Get the coded width in pixels (returns 0 when closed per W3C spec)
   #[napi(catch_unwind, getter)]
-  pub fn coded_width(&self) -> Result<u32> {
+  pub fn coded_width(&self) -> u32 {
     let size = self.if_open(|inner| inner.resource.dimensions());
-    Ok(size.map_or(0, |(width, _)| width))
+    size.map_or(0, |(width, _)| width)
   }
 
   /// Get the coded height in pixels (returns 0 when closed per W3C spec)
   #[napi(catch_unwind, getter)]
-  pub fn coded_height(&self) -> Result<u32> {
+  pub fn coded_height(&self) -> u32 {
     let size = self.if_open(|inner| inner.resource.dimensions());
-    Ok(size.map_or(0, |(_, height)| height))
+    size.map_or(0, |(_, height)| height)
   }
 
   /// Get the display width in pixels (returns 0 when closed per W3C spec)
   #[napi(catch_unwind, getter)]
-  pub fn display_width(&self) -> Result<u32> {
+  pub fn display_width(&self) -> u32 {
     let size = self.if_open(VideoFrameInner::rotated_display_size);
-    Ok(size.map_or(0, |(width, _)| width))
+    size.map_or(0, |(width, _)| width)
   }
 
   /// Get the display height in pixels (returns 0 when closed per W3C spec)
   #[napi(catch_unwind, getter)]
-  pub fn display_height(&self) -> Result<u32> {
+  pub fn display_height(&self) -> u32 {
     let size = self.if_open(VideoFrameInner::rotated_display_size);
-    Ok(size.map_or(0, |(_, height)| height))
+    size.map_or(0, |(_, height)| height)
   }
 
   /// Get the coded rect (the region containing valid pixel data)
   /// Returns DOMRectReadOnly per W3C WebCodecs spec
   /// Returns null after the resource is closed.
   #[napi(catch_unwind, getter)]
-  pub fn coded_rect(&self) -> Result<Option<DOMRectReadOnly>> {
-    Ok(self.if_open(|inner| Rect::of_size(inner.resource.dimensions()).into()))
+  pub fn coded_rect(&self) -> Option<DOMRectReadOnly> {
+    self.if_open(|inner| Rect::of_size(inner.resource.dimensions()).into())
   }
 
   /// Get the visible rect (the region of coded data that should be displayed)
   /// Returns DOMRectReadOnly per W3C WebCodecs spec
   /// Returns null after the resource is closed.
   #[napi(catch_unwind, getter)]
-  pub fn visible_rect(&self) -> Result<Option<DOMRectReadOnly>> {
-    Ok(self.if_open(|inner| inner.visible.into()))
+  pub fn visible_rect(&self) -> Option<DOMRectReadOnly> {
+    self.if_open(|inner| inner.visible.into())
   }
 
   /// Get the presentation timestamp in microseconds
   /// Per W3C spec: "The timestamp getter steps are to return [[timestamp]]"
   /// The timestamp is preserved even after close() - only resource reference is cleared
   #[napi(catch_unwind, getter)]
-  pub fn timestamp(&self) -> Result<i64> {
-    Ok(self.timestamp_us)
+  pub fn timestamp(&self) -> i64 {
+    self.timestamp_us
   }
 
   /// Get the duration in microseconds
   /// Per W3C spec: "The duration getter steps are to return [[duration]]"
   /// The duration is preserved even after close() - only resource reference is cleared
   #[napi(catch_unwind, getter)]
-  pub fn duration(&self) -> Result<Option<i64>> {
-    Ok(self.duration_us)
+  pub fn duration(&self) -> Option<i64> {
+    self.duration_us
   }
 
   /// Get the color space parameters
   #[napi(catch_unwind, getter)]
-  pub fn color_space(&self) -> Result<VideoColorSpace> {
+  pub fn color_space(&self) -> VideoColorSpace {
     let color_space = self.if_open(|inner| inner.color_space.clone());
-    Ok(color_space.unwrap_or_default())
+    color_space.unwrap_or_default()
   }
 
   /// Get whether this VideoFrame has been closed (W3C WebCodecs spec)
   #[napi(catch_unwind, getter)]
-  pub fn closed(&self) -> Result<bool> {
-    Ok(self.inner.lock().is_none())
+  pub fn closed(&self) -> bool {
+    self.inner.lock().is_none()
   }
 
   /// Get the number of planes in this VideoFrame (W3C WebCodecs spec)
@@ -218,15 +212,15 @@ impl VideoFrame {
   /// Get the rotation in degrees clockwise (0, 90, 180, 270) - W3C WebCodecs spec
   /// Returns 0 after close (Close VideoFrame resets [[rotation]]).
   #[napi(catch_unwind, getter)]
-  pub fn rotation(&self) -> Result<f64> {
-    Ok(self.if_open(|inner| inner.rotation).unwrap_or(0.0))
+  pub fn rotation(&self) -> f64 {
+    self.if_open(|inner| inner.rotation).unwrap_or(0.0)
   }
 
   /// Get whether horizontal flip is applied - W3C WebCodecs spec
   /// Returns false after close (Close VideoFrame resets [[flip]]).
   #[napi(catch_unwind, getter)]
-  pub fn flip(&self) -> Result<bool> {
-    Ok(self.if_open(|inner| inner.flip).unwrap_or(false))
+  pub fn flip(&self) -> bool {
+    self.if_open(|inner| inner.flip).unwrap_or(false)
   }
 
   /// Get the metadata associated with this VideoFrame - W3C WebCodecs spec
@@ -282,7 +276,7 @@ impl VideoFrame {
   pub fn clone_frame(&self, env: Env) -> Result<VideoFrame> {
     let inner = self.with_inner(|inner| Ok(inner.clone()));
     inner
-      .map(Self::from_inner)
+      .map(|inner| Self::from_inner(self.timestamp_us, self.duration_us, inner))
       .map_err(|error| throw_as_native_error(&env, error))
   }
 
@@ -303,11 +297,8 @@ impl VideoFrame {
   // Internal helpers (crate-visible only)
   // ========================================================================
 
-  /// Get a clone of the Arc<RwLock<Frame>> for sharing with other components.
-  ///
-  /// This is the preferred way to pass frame data to encoders/other consumers
-  /// that need to share the frame without deep copying.
-  pub(crate) fn frame_arc(&self) -> Result<Arc<RwLock<Frame>>> {
+  /// The samples, shared and not copied
+  pub(crate) fn frame_arc(&self) -> Result<Arc<Frame>> {
     self.with_inner(|inner| Ok(inner.resource.software()?.clone()))
   }
 
@@ -330,12 +321,9 @@ impl VideoFrame {
       return Ok(());
     };
     if !is_display_size_within_limits(width, height) {
-      return Err(Error::new(
-        Status::GenericFailure,
-        format!(
-          "Display size {width}x{height} for display aspect {aspect_width}:{aspect_height} exceeds implementation limit"
-        ),
-      ));
+      return Err(Error::from_reason(format!(
+        "Display size {width}x{height} for display aspect {aspect_width}:{aspect_height} exceeds implementation limit"
+      )));
     }
     inner.display_width = width as u32;
     inner.display_height = height as u32;

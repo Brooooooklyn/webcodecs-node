@@ -8,8 +8,9 @@ use crate::webcodecs::webidl::illegal_constructor;
 use napi::bindgen_prelude::*;
 use napi::tokio::sync::Notify;
 use napi_derive::napi;
+use parking_lot::Mutex;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 
 /// Internal track data (shared between ImageTrack instances)
 #[derive(Debug, Clone)]
@@ -53,7 +54,7 @@ impl ImageTrackData {
 }
 
 /// Internal state for ImageTrackList (shared with ImageTrack instances)
-#[derive(Debug)]
+#[derive(Default)]
 pub(super) struct ImageTrackListInner {
   pub(super) tracks: Vec<ImageTrackData>,
   pub(super) selected_index: Option<usize>,
@@ -77,86 +78,49 @@ impl ImageTrack {
 
   /// Whether this track is animated
   #[napi(catch_unwind, getter)]
-  pub fn animated(&self) -> Result<bool> {
-    let inner = self
-      .track_list_inner
-      .lock()
-      .map_err(|_| Error::new(Status::GenericFailure, "Lock poisoned"))?;
-    Ok(
-      inner
-        .tracks
-        .get(self.index)
-        .map(|t| t.animated)
-        .unwrap_or(false),
-    )
+  pub fn animated(&self) -> bool {
+    self.read(|track| track.animated)
   }
 
   /// Number of frames in this track
   #[napi(catch_unwind, getter)]
-  pub fn frame_count(&self) -> Result<u32> {
-    let inner = self
-      .track_list_inner
-      .lock()
-      .map_err(|_| Error::new(Status::GenericFailure, "Lock poisoned"))?;
-    Ok(
-      inner
-        .tracks
-        .get(self.index)
-        .map(|t| t.frame_count)
-        .unwrap_or(0),
-    )
+  pub fn frame_count(&self) -> u32 {
+    self.read(|track| track.frame_count)
   }
 
   /// Number of times the animation repeats (Infinity for infinite)
   #[napi(catch_unwind, getter)]
-  pub fn repetition_count(&self) -> Result<f64> {
-    let inner = self
-      .track_list_inner
-      .lock()
-      .map_err(|_| Error::new(Status::GenericFailure, "Lock poisoned"))?;
-    Ok(
-      inner
-        .tracks
-        .get(self.index)
-        .map(|t| t.repetition_count)
-        .unwrap_or(0.0),
-    )
+  pub fn repetition_count(&self) -> f64 {
+    self.read(|track| track.repetition_count)
   }
 
   /// Whether this track is currently selected (W3C spec - writable)
   #[napi(catch_unwind, getter)]
-  pub fn selected(&self) -> Result<bool> {
-    let inner = self
-      .track_list_inner
-      .lock()
-      .map_err(|_| Error::new(Status::GenericFailure, "Lock poisoned"))?;
-    Ok(inner.selected_index == Some(self.index))
+  pub fn selected(&self) -> bool {
+    self.track_list_inner.lock().selected_index == Some(self.index)
   }
 
   /// Set whether this track is selected (W3C spec - writable)
   /// Setting to true deselects all other tracks
   #[napi(catch_unwind, setter)]
-  pub fn set_selected(&self, value: bool) -> Result<()> {
-    let mut inner = self
-      .track_list_inner
-      .lock()
-      .map_err(|_| Error::new(Status::GenericFailure, "Lock poisoned"))?;
-
+  pub fn set_selected(&self, value: bool) {
+    let mut inner = self.track_list_inner.lock();
     if value {
-      // Select this track (deselects others implicitly)
       inner.selected_index = Some(self.index);
-    } else {
-      // Only deselect if this track is currently selected
-      if inner.selected_index == Some(self.index) {
-        inner.selected_index = None;
-      }
+    } else if inner.selected_index == Some(self.index) {
+      inner.selected_index = None;
     }
-    Ok(())
+  }
+
+  fn read<T: Default>(&self, read: impl FnOnce(&ImageTrackData) -> T) -> T {
+    let inner = self.track_list_inner.lock();
+    inner.tracks.get(self.index).map(read).unwrap_or_default()
   }
 }
 
 /// Image track list (W3C spec)
 #[napi]
+#[derive(Clone, Default)]
 pub struct ImageTrackList {
   pub(super) inner: Arc<Mutex<ImageTrackListInner>>,
   /// Whether track metadata is ready (established)
@@ -169,18 +133,6 @@ pub struct ImageTrackList {
   pub(super) ready_notify: Arc<Notify>,
 }
 
-impl Clone for ImageTrackList {
-  fn clone(&self) -> Self {
-    ImageTrackList {
-      inner: self.inner.clone(),
-      ready: self.ready.clone(),
-      failed: self.failed.clone(),
-      aborted: self.aborted.clone(),
-      ready_notify: self.ready_notify.clone(),
-    }
-  }
-}
-
 #[napi]
 impl ImageTrackList {
   #[napi(catch_unwind, constructor, skip_typescript)]
@@ -190,39 +142,21 @@ impl ImageTrackList {
 
   /// Get the number of tracks
   #[napi(catch_unwind, getter)]
-  pub fn length(&self) -> Result<u32> {
-    let inner = self
-      .inner
-      .lock()
-      .map_err(|_| Error::new(Status::GenericFailure, "Lock poisoned"))?;
-    Ok(inner.tracks.len() as u32)
+  pub fn length(&self) -> u32 {
+    self.inner.lock().tracks.len() as u32
   }
 
   /// Get the currently selected track (if any)
   #[napi(catch_unwind, getter)]
-  pub fn selected_track(&self) -> Result<Option<ImageTrack>> {
-    let inner = self
-      .inner
-      .lock()
-      .map_err(|_| Error::new(Status::GenericFailure, "Lock poisoned"))?;
-
-    match inner.selected_index {
-      Some(idx) if idx < inner.tracks.len() => Ok(Some(ImageTrack {
-        track_list_inner: self.inner.clone(),
-        index: idx,
-      })),
-      _ => Ok(None),
-    }
+  pub fn selected_track(&self) -> Option<ImageTrack> {
+    let selected = self.inner.lock().selected_index;
+    selected.and_then(|index| self.track(index))
   }
 
   /// Get the selected track index (W3C spec: returns -1 if no track selected)
   #[napi(catch_unwind, getter)]
-  pub fn selected_index(&self) -> Result<i32> {
-    let inner = self
-      .inner
-      .lock()
-      .map_err(|_| Error::new(Status::GenericFailure, "Lock poisoned"))?;
-    Ok(inner.selected_index.map(|i| i as i32).unwrap_or(-1))
+  pub fn selected_index(&self) -> i32 {
+    self.inner.lock().selected_index.map_or(-1, |i| i as i32)
   }
 
   /// Promise that resolves when track metadata is available (W3C spec)
@@ -253,20 +187,26 @@ impl ImageTrackList {
 
   /// Get track at specified index (W3C spec)
   #[napi(catch_unwind)]
-  pub fn item(&self, index: u32) -> Result<Option<ImageTrack>> {
-    let inner = self
-      .inner
-      .lock()
-      .map_err(|_| Error::new(Status::GenericFailure, "Lock poisoned"))?;
+  pub fn item(&self, index: u32) -> Option<ImageTrack> {
+    self.track(index as usize)
+  }
 
-    if (index as usize) < inner.tracks.len() {
-      Ok(Some(ImageTrack {
-        track_list_inner: self.inner.clone(),
-        index: index as usize,
-      }))
-    } else {
-      Ok(None)
+  /// The list of an image, whose one track is selected
+  pub(super) fn with_track(track: ImageTrackData) -> Self {
+    Self {
+      inner: Arc::new(Mutex::new(ImageTrackListInner {
+        tracks: vec![track],
+        selected_index: Some(0),
+      })),
+      ..Self::default()
     }
+  }
+
+  fn track(&self, index: usize) -> Option<ImageTrack> {
+    (index < self.inner.lock().tracks.len()).then(|| ImageTrack {
+      track_list_inner: self.inner.clone(),
+      index,
+    })
   }
 }
 
@@ -285,14 +225,13 @@ pub(super) async fn wait_for_flag(flag: &AtomicBool, notify: &Notify) {
 }
 
 pub(super) fn signal_tracks_ready(inner: &Arc<Mutex<ImageDecoderInner>>) {
-  if let Ok(inner) = inner.lock() {
-    inner.tracks.ready.store(true, Ordering::Release);
-    // notify_waiters wakes listeners that are already registered, while
-    // notify_one stores a permit for the narrow interval between the atomic
-    // recheck and the first poll of a Notified future.
-    inner.tracks.ready_notify.notify_waiters();
-    inner.tracks.ready_notify.notify_one();
-    // The decode() calls that wait for data or a frame look again
-    inner.decode_notify.notify_waiters();
-  }
+  let inner = inner.lock();
+  inner.tracks.ready.store(true, Ordering::Release);
+  // notify_waiters wakes listeners that are already registered, while
+  // notify_one stores a permit for the narrow interval between the atomic
+  // recheck and the first poll of a Notified future.
+  inner.tracks.ready_notify.notify_waiters();
+  inner.tracks.ready_notify.notify_one();
+  // The decode() calls that wait for data or a frame look again
+  inner.decode_notify.notify_waiters();
 }

@@ -5,6 +5,7 @@
 //! differs per codec. WebCodecs wants an RFC 6381 string and the description
 //! that the codec's registration defines.
 
+use crate::codec::audio::flac_stream_header;
 use crate::codec::demuxer::{StreamColor, StreamInfo};
 use crate::ffi::accessors::ffpixfmt_describe;
 use crate::ffi::{
@@ -24,10 +25,6 @@ use crate::webcodecs::video_frame::{
 
 /// Length of the FLAC STREAMINFO block, which is FFmpeg's FLAC extradata.
 pub(crate) const FLAC_STREAMINFO_LEN: usize = 34;
-
-/// What precedes STREAMINFO in a FLAC stream: the marker, then the header of a
-/// metadata block that is the last one, of type 0 and 34 bytes long.
-const FLAC_HEADER: [u8; 8] = [b'f', b'L', b'a', b'C', 0x80, 0, 0, 34];
 
 // ============================================================================
 // Codec strings
@@ -232,7 +229,7 @@ pub fn description(stream: &StreamInfo) -> Option<Vec<u8>> {
     }
     // WebM and Matroska have codec features here, of which WebCodecs knows nothing
     AVCodecID::Vp8 | AVCodecID::Vp9 => None,
-    AVCodecID::Flac if data.len() == FLAC_STREAMINFO_LEN => Some([&FLAC_HEADER, data].concat()),
+    AVCodecID::Flac if data.len() == FLAC_STREAMINFO_LEN => Some(flac_stream_header(data)),
     _ => Some(data.to_vec()),
   }
 }
@@ -310,7 +307,6 @@ mod tests {
       pixel_format: Some(AVPixelFormat::Yuv420p),
       sample_rate: None,
       channels: None,
-      sample_format: None,
       priming: 0,
       time_base: (1, 1000),
       duration: None,

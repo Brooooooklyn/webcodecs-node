@@ -65,6 +65,8 @@ fn name_of(device: AVHWDeviceType) -> Option<&'static str> {
 /// "available" means that the device opens. Some of them are only reported:
 /// VideoEncoder and VideoDecoder do not use "dxva2", "vdpau" and "vulkan".
 #[napi(catch_unwind)]
+// Only napi's registration refers to it, and `cargo test` builds leave that out.
+#[cfg_attr(test, allow(dead_code))]
 pub fn get_hardware_accelerators() -> Vec<HardwareAccelerator> {
   ACCELERATORS
     .iter()
@@ -78,6 +80,7 @@ pub fn get_hardware_accelerators() -> Vec<HardwareAccelerator> {
 
 /// Get available hardware accelerators (only those that can be used)
 #[napi(catch_unwind)]
+#[cfg_attr(test, allow(dead_code))]
 pub fn get_available_hardware_accelerators() -> Vec<String> {
   get_hardware_accelerators()
     .into_iter()
@@ -88,6 +91,7 @@ pub fn get_available_hardware_accelerators() -> Vec<String> {
 
 /// Check if a specific hardware accelerator is available
 #[napi(catch_unwind)]
+#[cfg_attr(test, allow(dead_code))]
 pub fn is_hardware_accelerator_available(name: String) -> bool {
   let name = match name.as_str() {
     "nvenc" => "cuda",
@@ -106,6 +110,7 @@ pub fn is_hardware_accelerator_available(name: String) -> bool {
 /// decoders start with Direct3D and encoders with the interface of the GPU's
 /// vendor.
 #[napi(catch_unwind)]
+#[cfg_attr(test, allow(dead_code))]
 pub fn get_preferred_hardware_accelerator() -> Option<String> {
   devices_in_use()
     .find(|device| HwDeviceContext::is_available(*device))

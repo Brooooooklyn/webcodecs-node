@@ -18,7 +18,7 @@ pub use backend::{EncoderBackend, EncoderCandidate};
 pub use level::fits_size;
 pub use session::{
   EncodedPacket, EncoderPlan, EncoderSession, HardwareGate, HardwarePermit, HardwarePlan,
-  SessionError, StreamInfo,
+  SessionError,
 };
 pub use settings::{
   Chroma, ColorTags, ContentHint, FrameParams, LevelVariant, RateControl, VideoCodec,

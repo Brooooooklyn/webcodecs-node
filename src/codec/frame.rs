@@ -4,60 +4,25 @@
 
 use crate::ffi::{
   self, AVColorPrimaries, AVColorRange, AVColorSpace, AVColorTransferCharacteristic, AVFrame,
-  AVPictureType, AVPixelFormat, AVSampleFormat,
+  AVPixelFormat, AVSampleFormat,
   accessors::{
-    ff_get_audio_buffer_size,
-    ffframe_add_full_roi,
-    ffframe_attach_alpha,
-    ffframe_data,
-    ffframe_extended_data_plane,
-    ffframe_get_channel_layout,
-    ffframe_get_channels,
-    ffframe_get_color_primaries,
-    ffframe_get_color_range,
-    ffframe_get_color_trc,
-    ffframe_get_colorspace,
-    ffframe_get_duration,
-    ffframe_get_format,
-    ffframe_get_height,
-    ffframe_get_key_frame,
-    // Audio accessors
-    ffframe_get_nb_samples,
-    ffframe_get_opaque,
-    ffframe_get_pict_type,
-    ffframe_get_pts,
-    ffframe_get_quality,
-    ffframe_get_sample_rate,
-    ffframe_get_width,
-    ffframe_linesize,
-    ffframe_set_channel_layout,
-    ffframe_set_channels,
-    ffframe_set_color_primaries,
-    ffframe_set_color_range,
-    ffframe_set_color_trc,
-    ffframe_set_colorspace,
-    ffframe_set_crop,
-    ffframe_set_duration,
-    ffframe_set_format,
-    ffframe_set_height,
-    ffframe_set_nb_samples,
-    ffframe_set_opaque,
-    ffframe_set_pict_type,
-    ffframe_set_pts,
-    ffframe_set_quality,
-    ffframe_set_sample_rate,
-    ffframe_set_width,
-    ffpixfmt_describe,
+    ff_get_audio_buffer_size, ffframe_add_full_roi, ffframe_attach_alpha, ffframe_data,
+    ffframe_extended_data_plane, ffframe_get_channels, ffframe_get_color_primaries,
+    ffframe_get_color_range, ffframe_get_color_trc, ffframe_get_colorspace, ffframe_get_duration,
+    ffframe_get_format, ffframe_get_height, ffframe_get_nb_samples, ffframe_get_opaque,
+    ffframe_get_pts, ffframe_get_sample_rate, ffframe_get_width, ffframe_linesize,
+    ffframe_set_channel_layout, ffframe_set_channels, ffframe_set_color_primaries,
+    ffframe_set_color_range, ffframe_set_color_trc, ffframe_set_colorspace, ffframe_set_crop,
+    ffframe_set_duration, ffframe_set_format, ffframe_set_height, ffframe_set_nb_samples,
+    ffframe_set_pict_type, ffframe_set_pts, ffframe_set_quality, ffframe_set_sample_rate,
+    ffframe_set_width, ffpixfmt_describe,
   },
   avutil::{
     av_frame_alloc, av_frame_apply_cropping, av_frame_copy, av_frame_copy_props, av_frame_free,
-    av_frame_get_buffer, av_frame_make_writable, av_frame_ref, av_frame_unref,
-    av_image_copy_to_buffer, av_image_get_linesize,
+    av_frame_get_buffer, av_frame_make_writable, av_frame_ref, av_image_get_linesize,
   },
 };
-use parking_lot::RwLock;
 use std::ptr::NonNull;
-use std::sync::Arc;
 
 use super::CodecError;
 
@@ -77,12 +42,22 @@ impl Frame {
 
   /// Allocate a frame with buffer for the given video format and dimensions
   pub fn new_video(width: u32, height: u32, format: AVPixelFormat) -> Result<Self, CodecError> {
+    Self::new_video_raw(width, height, format.as_raw())
+  }
+
+  /// A frame in the format that FFmpeg calls `name`, also one that `AVPixelFormat` does not list
+  #[cfg(test)]
+  pub fn new_video_named(width: u32, height: u32, name: &str) -> Self {
+    Self::new_video_raw(width, height, ffi::avutil::pix_fmt_named(name)).unwrap()
+  }
+
+  fn new_video_raw(width: u32, height: u32, format: i32) -> Result<Self, CodecError> {
     let mut frame = Self::new()?;
 
     unsafe {
       ffframe_set_width(frame.as_mut_ptr(), width as i32);
       ffframe_set_height(frame.as_mut_ptr(), height as i32);
-      ffframe_set_format(frame.as_mut_ptr(), format.as_raw());
+      ffframe_set_format(frame.as_mut_ptr(), format);
     }
 
     // Allocate buffer with 32-byte alignment for SIMD
@@ -115,14 +90,6 @@ impl Frame {
     Ok(frame)
   }
 
-  /// Create a Frame from a raw pointer (takes ownership)
-  ///
-  /// # Safety
-  /// The pointer must be a valid AVFrame allocated by FFmpeg
-  pub unsafe fn from_raw(ptr: *mut AVFrame) -> Option<Self> {
-    NonNull::new(ptr).map(|ptr| Self { ptr })
-  }
-
   /// Get the raw pointer (for FFmpeg API calls)
   #[inline]
   pub fn as_ptr(&self) -> *const AVFrame {
@@ -133,14 +100,6 @@ impl Frame {
   #[inline]
   pub fn as_mut_ptr(&mut self) -> *mut AVFrame {
     self.ptr.as_ptr()
-  }
-
-  /// Consume the Frame and return the raw pointer
-  /// The caller is responsible for freeing the frame
-  pub fn into_raw(self) -> *mut AVFrame {
-    let ptr = self.ptr.as_ptr();
-    std::mem::forget(self);
-    ptr
   }
 
   // ========================================================================
@@ -159,19 +118,9 @@ impl Frame {
     unsafe { ffframe_get_height(self.as_ptr()) as u32 }
   }
 
-  /// Set frame dimensions
-  pub fn set_dimensions(&mut self, width: u32, height: u32) {
-    unsafe {
-      ffframe_set_width(self.as_mut_ptr(), width as i32);
-      ffframe_set_height(self.as_mut_ptr(), height as i32);
-    }
-  }
-
   /// Get pixel format
   pub fn format(&self) -> AVPixelFormat {
-    let fmt = unsafe { ffframe_get_format(self.as_ptr()) };
-    // Use centralized conversion that includes hardware formats
-    AVPixelFormat::from_raw(fmt)
+    AVPixelFormat::from_raw(self.format_raw())
   }
 
   /// Get the raw FFmpeg pixel format value, including formats `AVPixelFormat` does not list
@@ -223,52 +172,26 @@ impl Frame {
   }
 
   /// Set the opaque user data (see [`Frame::opaque`])
-  #[inline]
+  #[cfg(test)]
   pub fn set_opaque(&mut self, opaque: usize) {
-    unsafe { ffframe_set_opaque(self.as_mut_ptr(), opaque as *mut std::ffi::c_void) }
+    unsafe {
+      ffi::accessors::ffframe_set_opaque(self.as_mut_ptr(), opaque as *mut std::ffi::c_void)
+    }
   }
 
   // ========================================================================
   // Frame Type
   // ========================================================================
 
-  /// Check if this is a key frame
-  #[inline]
-  pub fn is_key_frame(&self) -> bool {
-    unsafe { ffframe_get_key_frame(self.as_ptr()) != 0 }
+  /// Ask an encoder to code this as a key frame, or let it choose.
+  pub fn force_key_frame(&mut self, force: bool) {
+    // AV_PICTURE_TYPE_I or AV_PICTURE_TYPE_NONE
+    unsafe { ffframe_set_pict_type(self.as_mut_ptr(), i32::from(force)) }
   }
 
-  /// Get picture type (I, P, B, etc.)
-  pub fn pict_type(&self) -> AVPictureType {
-    let t = unsafe { ffframe_get_pict_type(self.as_ptr()) };
-    match t {
-      1 => AVPictureType::I,
-      2 => AVPictureType::P,
-      3 => AVPictureType::B,
-      _ => AVPictureType::None,
-    }
-  }
-
-  /// Set picture type (I, P, B, etc.) - used to force keyframes
-  pub fn set_pict_type(&mut self, pict_type: AVPictureType) {
-    let t = match pict_type {
-      AVPictureType::None => 0,
-      AVPictureType::I => 1,
-      AVPictureType::P => 2,
-      AVPictureType::B => 3,
-      AVPictureType::S => 4,
-      AVPictureType::Si => 5,
-      AVPictureType::Sp => 6,
-      AVPictureType::Bi => 7,
-    };
-    unsafe { ffframe_set_pict_type(self.as_mut_ptr(), t) }
-  }
-
-  /// Get quality (for per-frame QP control during encoding)
-  /// The value is encoder-specific and typically multiplied by FF_QP2LAMBDA.
-  #[inline]
-  pub fn quality(&self) -> i32 {
-    unsafe { ffframe_get_quality(self.as_ptr()) }
+  #[cfg(test)]
+  pub fn forces_key_frame(&self) -> bool {
+    unsafe { ffi::accessors::ffframe_get_pict_type(self.as_ptr()) == 1 }
   }
 
   /// Set quality for per-frame QP control during encoding.
@@ -294,7 +217,7 @@ impl Frame {
 
   /// Set color primaries
   pub fn set_color_primaries(&mut self, primaries: AVColorPrimaries) {
-    unsafe { ffframe_set_color_primaries(self.as_mut_ptr(), primaries as i32) }
+    unsafe { ffframe_set_color_primaries(self.as_mut_ptr(), primaries.as_raw()) }
   }
 
   /// Get color transfer characteristic
@@ -304,7 +227,7 @@ impl Frame {
 
   /// Set color transfer characteristic
   pub fn set_color_trc(&mut self, trc: AVColorTransferCharacteristic) {
-    unsafe { ffframe_set_color_trc(self.as_mut_ptr(), trc as i32) }
+    unsafe { ffframe_set_color_trc(self.as_mut_ptr(), trc.as_raw()) }
   }
 
   /// Get color space (matrix coefficients)
@@ -314,22 +237,17 @@ impl Frame {
 
   /// Set color space
   pub fn set_colorspace(&mut self, colorspace: AVColorSpace) {
-    unsafe { ffframe_set_colorspace(self.as_mut_ptr(), colorspace as i32) }
+    unsafe { ffframe_set_colorspace(self.as_mut_ptr(), colorspace.as_raw()) }
   }
 
   /// Get color range
   pub fn color_range(&self) -> AVColorRange {
-    let r = unsafe { ffframe_get_color_range(self.as_ptr()) };
-    match r {
-      1 => AVColorRange::Mpeg,
-      2 => AVColorRange::Jpeg,
-      _ => AVColorRange::Unspecified,
-    }
+    AVColorRange::from_raw(unsafe { ffframe_get_color_range(self.as_ptr()) })
   }
 
   /// Set color range
   pub fn set_color_range(&mut self, range: AVColorRange) {
-    unsafe { ffframe_set_color_range(self.as_mut_ptr(), range as i32) }
+    unsafe { ffframe_set_color_range(self.as_mut_ptr(), range.as_raw()) }
   }
 
   // ========================================================================
@@ -354,12 +272,6 @@ impl Frame {
     unsafe { ffframe_get_sample_rate(self.as_ptr()) as u32 }
   }
 
-  /// Set audio sample rate
-  #[inline]
-  pub fn set_sample_rate(&mut self, sample_rate: u32) {
-    unsafe { ffframe_set_sample_rate(self.as_mut_ptr(), sample_rate as i32) }
-  }
-
   /// Get number of audio channels
   #[inline]
   pub fn channels(&self) -> u32 {
@@ -372,12 +284,6 @@ impl Frame {
     unsafe { ffframe_set_channels(self.as_mut_ptr(), channels as i32) }
   }
 
-  /// Get audio channel layout mask
-  #[inline]
-  pub fn channel_layout(&self) -> u64 {
-    unsafe { ffframe_get_channel_layout(self.as_ptr()) }
-  }
-
   /// Set audio channel layout mask
   #[inline]
   pub fn set_channel_layout(&mut self, layout: u64) {
@@ -386,39 +292,13 @@ impl Frame {
 
   /// Get audio sample format
   pub fn sample_format(&self) -> AVSampleFormat {
-    let fmt = unsafe { ffframe_get_format(self.as_ptr()) };
-    match fmt {
-      0 => AVSampleFormat::U8,
-      1 => AVSampleFormat::S16,
-      2 => AVSampleFormat::S32,
-      3 => AVSampleFormat::Flt,
-      4 => AVSampleFormat::Dbl,
-      5 => AVSampleFormat::U8p,
-      6 => AVSampleFormat::S16p,
-      7 => AVSampleFormat::S32p,
-      8 => AVSampleFormat::Fltp,
-      9 => AVSampleFormat::Dblp,
-      10 => AVSampleFormat::S64,
-      11 => AVSampleFormat::S64p,
-      _ => AVSampleFormat::None,
-    }
-  }
-
-  /// Set audio sample format
-  pub fn set_sample_format(&mut self, format: AVSampleFormat) {
-    unsafe { ffframe_set_format(self.as_mut_ptr(), format.as_raw()) }
+    AVSampleFormat::from_raw(self.format_raw())
   }
 
   /// Check if this is an audio frame (has samples but no dimensions)
   #[inline]
   pub fn is_audio(&self) -> bool {
     self.nb_samples() > 0 && self.width() == 0 && self.height() == 0
-  }
-
-  /// Check if this is a video frame (has dimensions)
-  #[inline]
-  pub fn is_video(&self) -> bool {
-    self.width() > 0 && self.height() > 0
   }
 
   /// Get the buffer size needed for audio data
@@ -509,11 +389,12 @@ impl Frame {
   }
 
   /// Copy the planes into `buffer`, one after the other and without padding. Returns their size.
+  #[cfg(test)]
   pub fn copy_to_buffer(&self, buffer: &mut [u8]) -> Result<usize, CodecError> {
     let data = [0, 1, 2, 3].map(|plane| self.data(plane));
     let linesize = [0, 1, 2, 3].map(|plane| self.linesize(plane));
     let written = unsafe {
-      av_image_copy_to_buffer(
+      ffi::avutil::av_image_copy_to_buffer(
         buffer.as_mut_ptr(),
         i32::try_from(buffer.len()).unwrap_or(i32::MAX),
         data.as_ptr(),
@@ -545,156 +426,42 @@ impl Frame {
     unsafe { ffframe_extended_data_plane(self.as_mut_ptr(), channel as i32) }
   }
 
-  /// Get audio channel data as a slice (for planar formats)
-  ///
-  /// Returns None if the channel doesn't exist or has no data
+  /// The samples of one channel, or for an interleaved format of all of them in channel 0. `None`
+  /// when there is no such channel.
   pub fn audio_channel_data(&self, channel: usize) -> Option<&[u8]> {
-    if !self.is_audio() {
-      return None;
-    }
-
-    let format = self.sample_format();
-    let channels = self.channels() as usize;
-    let nb_samples = self.nb_samples() as usize;
-
-    // For planar formats, each channel has separate data
-    // For interleaved formats, all data is in channel 0
-    if format.is_planar() {
-      if channel >= channels {
-        return None;
-      }
-    } else if channel != 0 {
-      return None;
-    }
-
-    let ptr = self.audio_data(channel);
-    if ptr.is_null() {
-      return None;
-    }
-
-    let bytes_per_sample = format.bytes_per_sample();
-    let size = if format.is_planar() {
-      nb_samples * bytes_per_sample
-    } else {
-      nb_samples * bytes_per_sample * channels
-    };
-
-    Some(unsafe { std::slice::from_raw_parts(ptr, size) })
+    let size = self.audio_channel_size(channel)?;
+    let data = self.audio_data(channel);
+    // SAFETY: the buffers of a frame hold all of its samples.
+    (!data.is_null()).then(|| unsafe { std::slice::from_raw_parts(data, size) })
   }
 
-  /// Get mutable audio channel data as a slice
+  /// Like `audio_channel_data`, to write
   pub fn audio_channel_data_mut(&mut self, channel: usize) -> Option<&mut [u8]> {
-    if !self.is_audio() {
-      return None;
-    }
-
-    let format = self.sample_format();
-    let channels = self.channels() as usize;
-    let nb_samples = self.nb_samples() as usize;
-
-    if format.is_planar() {
-      if channel >= channels {
-        return None;
-      }
-    } else if channel != 0 {
-      return None;
-    }
-
-    let ptr = self.audio_data_mut(channel);
-    if ptr.is_null() {
-      return None;
-    }
-
-    let bytes_per_sample = format.bytes_per_sample();
-    let size = if format.is_planar() {
-      nb_samples * bytes_per_sample
-    } else {
-      nb_samples * bytes_per_sample * channels
-    };
-
-    Some(unsafe { std::slice::from_raw_parts_mut(ptr, size) })
+    let size = self.audio_channel_size(channel)?;
+    let data = self.audio_data_mut(channel);
+    // SAFETY: the buffers of a frame hold all of its samples.
+    (!data.is_null()).then(|| unsafe { std::slice::from_raw_parts_mut(data, size) })
   }
 
-  /// Copy audio data to a contiguous interleaved buffer
-  ///
-  /// Converts planar data to interleaved format if necessary
-  pub fn copy_audio_to_buffer(&self, buffer: &mut [u8]) -> Result<usize, CodecError> {
+  /// How many bytes `audio_channel_data` gives
+  fn audio_channel_size(&self, channel: usize) -> Option<usize> {
     if !self.is_audio() {
-      return Err(CodecError::InvalidConfig("Not an audio frame".into()));
+      return None;
     }
-
     let format = self.sample_format();
     let channels = self.channels() as usize;
-    let nb_samples = self.nb_samples() as usize;
-    let bytes_per_sample = format.bytes_per_sample();
-    let total_size = nb_samples * channels * bytes_per_sample;
-
-    if buffer.len() < total_size {
-      return Err(CodecError::InvalidConfig("Buffer too small".into()));
-    }
-
-    if format.is_planar() {
-      // Convert planar to interleaved
-      for sample in 0..nb_samples {
-        for ch in 0..channels {
-          let src_offset = sample * bytes_per_sample;
-          let dst_offset = (sample * channels + ch) * bytes_per_sample;
-
-          if let Some(ch_data) = self.audio_channel_data(ch) {
-            buffer[dst_offset..dst_offset + bytes_per_sample]
-              .copy_from_slice(&ch_data[src_offset..src_offset + bytes_per_sample]);
-          }
-        }
-      }
+    let (planes, channels_per_plane) = if format.is_planar() {
+      (channels, 1)
     } else {
-      // Already interleaved, just copy
-      if let Some(data) = self.audio_channel_data(0) {
-        buffer[..total_size].copy_from_slice(&data[..total_size]);
-      }
-    }
-
-    Ok(total_size)
+      (1, channels)
+    };
+    let size = self.nb_samples() as usize * format.bytes_per_sample() * channels_per_plane;
+    (channel < planes).then_some(size)
   }
 
   // ========================================================================
   // Lifecycle
   // ========================================================================
-
-  /// Unreference the frame data (but keep the frame structure)
-  pub fn unref(&mut self) {
-    unsafe { av_frame_unref(self.as_mut_ptr()) }
-  }
-
-  /// Deep clone frame data (clones all pixel/audio data, not just reference).
-  ///
-  /// Use this when you need an independent clone that can be mutated
-  /// without affecting the original frame. This is more expensive than
-  /// Arc-based sharing but provides complete isolation.
-  pub fn deep_clone(&self) -> Result<Self, CodecError> {
-    // Create a new frame with the same dimensions/format
-    let mut new_frame = if self.is_video() {
-      Frame::new_video(self.width(), self.height(), self.format())?
-    } else if self.is_audio() {
-      Frame::new_audio(
-        self.nb_samples(),
-        self.channels(),
-        self.sample_rate(),
-        self.sample_format(),
-      )?
-    } else {
-      return Err(CodecError::InvalidConfig("Frame has no data".into()));
-    };
-
-    // Copy frame data (pixel/audio samples)
-    let ret = unsafe { av_frame_copy(new_frame.as_mut_ptr(), self.as_ptr()) };
-    ffi::check_error(ret)?;
-
-    // Copy frame properties (pts, duration, color info, etc.)
-    let ret = unsafe { av_frame_copy_props(new_frame.as_mut_ptr(), self.as_ptr()) };
-    ffi::check_error(ret)?;
-
-    Ok(new_frame)
-  }
 
   /// Give the frame buffers of its own, copying them when they are shared (a decoder may keep
   /// a reference to the frames it outputs), so that its pixels can be edited in place.
@@ -811,15 +578,6 @@ impl Frame {
     ffi::check_error(unsafe { ffframe_add_full_roi(self.as_mut_ptr(), num, den) })?;
     Ok(())
   }
-
-  /// Wrap this frame in Arc<RwLock<>> for shared access.
-  ///
-  /// This is the preferred way to share a frame between multiple owners.
-  /// Use RwLock::read() for concurrent read access, RwLock::write() for
-  /// exclusive mutable access.
-  pub fn into_shared(self) -> Arc<RwLock<Self>> {
-    Arc::new(RwLock::new(self))
-  }
 }
 
 impl Drop for Frame {
@@ -837,18 +595,6 @@ unsafe impl Send for Frame {}
 // Multiple threads can read frame data concurrently (but not write)
 // Note: FFmpeg contexts are NOT Sync, but frame data is
 unsafe impl Sync for Frame {}
-
-impl std::fmt::Debug for Frame {
-  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    f.debug_struct("Frame")
-      .field("width", &self.width())
-      .field("height", &self.height())
-      .field("format", &self.format())
-      .field("pts", &self.pts())
-      .field("key_frame", &self.is_key_frame())
-      .finish()
-  }
-}
 
 #[cfg(test)]
 mod tests {
@@ -876,11 +622,6 @@ mod tests {
 
   #[test]
   fn planes_have_the_size_that_ffmpeg_gives_them() {
-    use crate::ffi::avutil::{av_get_pix_fmt, av_image_get_buffer_size};
-    let of_name = |name: &str| {
-      let name = std::ffi::CString::new(name).unwrap();
-      unsafe { av_get_pix_fmt(name.as_ptr()) }
-    };
     for (name, planes) in [
       ("yuv420p", 3),
       ("yuv422p", 3),
@@ -919,16 +660,8 @@ mod tests {
       ("yuyv422", 1),
       ("rgba64be", 1),
     ] {
-      let format = of_name(name);
-      assert_ne!(format, -1, "{name}");
       for (width, height) in [(1, 1), (17, 9), (64, 48)] {
-        let mut frame = Frame::new().unwrap();
-        unsafe {
-          ffframe_set_width(frame.as_mut_ptr(), width);
-          ffframe_set_height(frame.as_mut_ptr(), height);
-          ffframe_set_format(frame.as_mut_ptr(), format);
-          assert_eq!(av_frame_get_buffer(frame.as_mut_ptr(), 32), 0, "{name}");
-        }
+        let mut frame = Frame::new_video_named(width, height, name);
         let mut packed = Vec::new();
         for plane in 0..planes {
           let stride = frame.linesize(plane) as usize;
@@ -942,7 +675,9 @@ mod tests {
         }
         assert!(frame.plane_data(planes).is_none(), "{name}");
         // What FFmpeg finds in the planes is what was put there
-        let size = unsafe { av_image_get_buffer_size(format, width, height, 1) };
+        let (width, height) = (width as i32, height as i32);
+        let size =
+          unsafe { ffi::avutil::av_image_get_buffer_size(frame.format_raw(), width, height, 1) };
         let mut copy = vec![0; size as usize];
         assert_eq!(frame.copy_to_buffer(&mut copy).unwrap(), size as usize);
         assert_eq!(copy, packed, "{name} {width}x{height}");

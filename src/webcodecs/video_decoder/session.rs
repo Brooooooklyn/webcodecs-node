@@ -6,10 +6,11 @@
 //! decoder that turns out not to work with the next one and in the end with software.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
 use crate::codec::{
-  CodecContext, CodecError, CodecResult, DecoderConfig, Frame, Packet, Sink, download_hw_frame,
+  CodecContext, CodecError, CodecResult, DecoderConfig, EncodedData, Frame, Packet, Sink,
+  download_hw_frame,
 };
 use crate::ffi::log::QuietLog;
 use crate::ffi::{AV_NOPTS_VALUE, AVCodecID, AVHWDeviceType};
@@ -19,15 +20,13 @@ use crate::webcodecs::bitstream::{
   av1, display_event_count, h264_in_band_sps, has_several_frames, hevc,
 };
 use crate::webcodecs::decoded_frame::{DecodedSource, decoded_frame_format, separate_chroma};
-use crate::webcodecs::encoded_video_chunk::InternalSlice;
 use crate::webcodecs::{EncodedVideoChunkInner, EncodedVideoChunkType, VideoFrame};
-use napi::bindgen_prelude::Either;
 
 use super::color::complete_color;
 use super::config::DecoderPlan;
 
 /// The data of an EncodedVideoChunk, shared with JS.
-pub(super) type SharedChunk = Arc<RwLock<Option<EncodedVideoChunkInner>>>;
+pub(super) type SharedChunk = Arc<EncodedVideoChunkInner>;
 
 /// Chunks a hardware decoder may take without giving a frame before it is replaced, beyond those that
 /// an H.264 stream makes it hold back. HEVC streams hold back 4 to 8 frames in normal use.
@@ -96,7 +95,6 @@ fn open_context(
     )
   };
   context.configure_decoder(&DecoderConfig {
-    codec_id: plan.codec,
     thread_count: threads,
     extradata: plan.description.clone(),
     low_latency: plan.low_delay,
@@ -229,7 +227,7 @@ impl PendingChunks {
 /// second VP8/VP9 stream in the BlockAdditional with id 1 (WebM "Alpha Channel" guideline).
 fn alpha_data(chunk: &EncodedVideoChunkInner) -> Option<&[u8]> {
   const ALPHA_BLOCK_ID: u64 = 1;
-  let Either::B(packet) = &chunk.data else {
+  let EncodedData::Packet(packet) = &chunk.data else {
     return None;
   };
   let (id, data) = packet
@@ -438,8 +436,6 @@ impl DecoderSession {
   }
 
   fn decode_chunk(&mut self, chunk: &SharedChunk, out: &mut dyn Sink<VideoFrame>) -> DecodeResult {
-    let chunk = chunk.read().map_err(|_| "Lock poisoned")?;
-    let chunk = chunk.as_ref().ok_or("Chunk is closed")?;
     let data = chunk.data.as_slice();
     if data.is_empty() {
       return Err("Cannot decode empty frame data".into());
@@ -719,7 +715,7 @@ mod tests {
   use super::*;
   use crate::ffi::AVPixelFormat;
   use crate::webcodecs::bitstream::NalFraming;
-  use crate::webcodecs::{HardwareAcceleration, VideoDecoderConfig, VideoPixelFormat};
+  use crate::webcodecs::{VideoDecoderConfig, VideoPixelFormat};
 
   const H264: &[u8] = include_bytes!("../../../__test__/fixtures/wpt/h264.annexb");
 
@@ -746,8 +742,8 @@ mod tests {
       .iter()
       .enumerate()
       .map(|(i, data)| {
-        Arc::new(RwLock::new(Some(EncodedVideoChunkInner {
-          data: Either::A(data.to_vec()),
+        Arc::new(EncodedVideoChunkInner {
+          data: EncodedData::Bytes(data.to_vec()),
           chunk_type: if i == 0 {
             EncodedVideoChunkType::Key
           } else {
@@ -756,15 +752,14 @@ mod tests {
           timestamp_us: i as i64 * 1000,
           duration_us: Some(1000),
           dts_us: None,
-          original_pts: None,
-        })))
+        })
       })
       .collect()
   }
 
   fn plan(low_delay: bool) -> DecoderPlan {
     let config = VideoDecoderConfig {
-      codec: Some("avc1.64000b".into()),
+      codec: "avc1.64000b".into(),
       optimize_for_latency: Some(low_delay),
       ..Default::default()
     };
@@ -772,10 +767,7 @@ mod tests {
   }
 
   fn timestamps(frames: &[VideoFrame]) -> Vec<i64> {
-    frames
-      .iter()
-      .map(|frame| frame.timestamp().unwrap())
-      .collect()
+    frames.iter().map(|frame| frame.timestamp()).collect()
   }
 
   fn expected(count: i64) -> Vec<i64> {
@@ -827,7 +819,7 @@ mod tests {
       let mut frames = Vec::new();
       session.decode(chunk, &mut frames).unwrap();
       assert_eq!(timestamps(&frames), [i as i64 * 1000]);
-      assert_eq!(frames[0].duration().unwrap(), Some(1000));
+      assert_eq!(frames[0].duration(), Some(1000));
     }
   }
 
@@ -874,7 +866,6 @@ mod tests {
     let mut context = CodecContext::new_decoder(AVCodecID::H264).unwrap();
     context
       .configure_decoder(&DecoderConfig {
-        codec_id: AVCodecID::H264,
         thread_count: 1,
         ..Default::default()
       })
@@ -1005,8 +996,8 @@ mod tests {
       ("vp8", cfg!(target_os = "linux")),
     ] {
       let plan = DecoderPlan::resolve(&VideoDecoderConfig {
-        codec: Some(codec.into()),
-        hardware_acceleration: Some(HardwareAcceleration::PreferHardware),
+        codec: codec.into(),
+        hardware_acceleration: crate::webcodecs::HardwareAcceleration::PreferHardware,
         ..Default::default()
       })
       .unwrap();
@@ -1029,7 +1020,7 @@ mod tests {
 
   fn vp9_plan() -> DecoderPlan {
     DecoderPlan::resolve(&VideoDecoderConfig {
-      codec: Some("vp09.00.10.08".into()),
+      codec: "vp09.00.10.08".into(),
       ..Default::default()
     })
     .unwrap()
@@ -1055,7 +1046,7 @@ mod tests {
     picture.set_pts(70);
     let mut frames = Vec::new();
     session.finish_frames(vec![picture], &mut frames).unwrap();
-    assert_eq!(frames[0].format().unwrap(), Some(VideoPixelFormat::I420A));
+    assert_eq!(frames[0].format(), Some(VideoPixelFormat::I420A));
     assert_eq!(timestamps(&frames), [70]);
   }
 

@@ -18,6 +18,8 @@ use super::{VideoColorSpace, VideoFrame, VideoFrameInner, VideoPixelFormat};
   js_name = "createVideoFrameFromRGBA16Float",
   ts_args_type = "data: Uint16Array, init: Omit<VideoFrameBufferInit, 'format' | 'layout' | 'transfer'> & {rotation?: number; flip?: boolean; alpha?: 'keep' | 'discard'}"
 )]
+// Only napi's registration refers to it, and `cargo test` builds leave that out.
+#[cfg_attr(test, allow(dead_code))]
 pub fn create_video_frame_from_rgba16_float(
   env: Env,
   data: Unknown,
@@ -46,6 +48,7 @@ pub fn create_video_frame_from_rgba16_float(
   js_name = "copyVideoFrameRGBA16Float",
   ts_args_type = "frame: VideoFrame"
 )]
+#[cfg_attr(test, allow(dead_code))]
 pub fn copy_video_frame_rgba16_float(env: Env, frame: Instance<VideoFrame>) -> Result<Uint16Array> {
   frame
     .copy_rgba16_float()
@@ -97,17 +100,16 @@ impl VideoFrame {
       Some(color) => VideoColorSpace::from_init(Some(color)),
       None => VideoColorSpace::srgb(),
     };
-    Ok(Self::from_inner(VideoFrameInner {
+    let inner = VideoFrameInner {
       resource,
-      timestamp_us: timestamp,
-      duration_us: init.duration,
       visible,
       display_width,
       display_height,
       rotation: parse_rotation(init.rotation.unwrap_or(0.)),
       flip: init.flip.unwrap_or(false),
       color_space,
-    }))
+    };
+    Ok(Self::from_inner(timestamp, init.duration, inner))
   }
 
   /// Native consumer interop; returns an independent copy without changing public copyTo.

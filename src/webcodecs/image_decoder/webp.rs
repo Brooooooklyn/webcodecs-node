@@ -237,7 +237,6 @@ impl WebpAnimation {
     }
     let mut frame = self.compose(i, base, &picture)?;
     frame.set_pts(self.timestamps[i]);
-    frame.set_duration(0);
     tag_rgb(&mut frame);
     let duration = i64::from(info.duration) * 1000;
     let format = bgra_format(self.links[i].has_alpha);
@@ -270,8 +269,9 @@ mod tests {
   use super::super::testing::{decode_elsewhere, reason, track_of, unread_decoder};
   use super::webp_is_simple_lossy;
   use crate::ffi::AVCodecID;
+  use parking_lot::Mutex;
+  use std::sync::Arc;
   use std::sync::atomic::Ordering;
-  use std::sync::{Arc, Mutex};
 
   #[test]
   fn finds_simple_lossy_webps_like_blink() {
@@ -318,7 +318,7 @@ mod tests {
         assert_eq!(track_of(&inner), (false, 1, 0.0), "{label}");
         // the rest, then the end of the stream
         {
-          let mut guard = inner.lock().unwrap();
+          let mut guard = inner.lock();
           guard.data = Arc::new(data.to_vec());
           guard.all_data = true;
         }
@@ -332,13 +332,9 @@ mod tests {
           "ok",
           "{label}"
         );
-        inner
-          .lock()
-          .unwrap()
-          .complete
-          .store(true, Ordering::Release);
+        inner.lock().complete.store(true, Ordering::Release);
         assert_eq!(decode_elsewhere(&inner, 0), "frame", "{label}");
-        assert!(!inner.lock().unwrap().closed, "{label}");
+        assert!(!inner.lock().closed, "{label}");
       }
     }
   }
@@ -354,7 +350,7 @@ mod tests {
           "Failed to decode frame at index 0",
           "{label}"
         );
-        let guard = inner.lock().unwrap();
+        let guard = inner.lock();
         assert!(guard.closed && guard.frames_failed, "{label}");
       }
     }

@@ -204,42 +204,6 @@ export async function testUnconfiguredCodec(
 }
 
 /**
- * Creates a detached ArrayBuffer for testing detached buffer handling.
- * Uses MessageChannel to detach the buffer.
- */
-export function makeDetachedArrayBuffer(): ArrayBufferLike {
-  const buffer = new ArrayBuffer(10)
-  // Transfer the buffer to detach it - this is Node.js specific
-  // In Node.js 22+, we can use structuredClone with transfer
-  try {
-    // Try using structuredClone with transfer (Node.js 17+)
-    structuredClone(buffer, { transfer: [buffer] })
-  } catch {
-    // Fallback: manually detach by resizing to 0 (Node.js 20+)
-    try {
-      ;(buffer as ArrayBuffer & { resize: (n: number) => void }).resize(0)
-    } catch {
-      // If neither works, just return an empty ArrayBuffer view
-      // The test may need to be skipped on older Node.js versions
-    }
-  }
-  return buffer
-}
-
-/**
- * Checks if a VideoFrame is closed by examining its properties.
- */
-export function isFrameClosed(frame: VideoFrame): boolean {
-  return (
-    frame.format === null &&
-    frame.codedWidth === 0 &&
-    frame.codedHeight === 0 &&
-    frame.displayWidth === 0 &&
-    frame.displayHeight === 0
-  )
-}
-
-/**
  * Creates audio data for testing - generates a sine wave.
  */
 export function makeAudioData(
@@ -316,49 +280,6 @@ function generateColorSpaceCombinationsHelper(
 }
 
 /**
- * Sample format test values for AudioData conversion tests.
- */
-export const TEST_VALUES = {
-  u8: [0, 255, 191, 64, 128, 256],
-  s16: [-32768, 32767, 16383, -16384, 0, 65536],
-  s32: [-2147483648, 2147483647, 1073741823, -1073741824, 0, 4294967296],
-  f32: [-1.0, 1.0, 0.5, -0.5, 0, 16777216],
-}
-
-/**
- * Maps sample format string to TypedArray constructor.
- */
-export function typeToArrayType(
-  type: 'u8' | 's16' | 's32' | 'f32',
-): Uint8ArrayConstructor | Int16ArrayConstructor | Int32ArrayConstructor | Float32ArrayConstructor {
-  switch (type) {
-    case 'u8':
-      return Uint8Array
-    case 's16':
-      return Int16Array
-    case 's32':
-      return Int32Array
-    case 'f32':
-      return Float32Array
-    default:
-      throw new Error(`Unexpected type: ${type as string}`)
-  }
-}
-
-/**
- * Infers sample format type from TypedArray instance.
- */
-export function arrayTypeToType(
-  array: Uint8Array | Int16Array | Int32Array | Float32Array,
-): 'u8' | 's16' | 's32' | 'f32' {
-  if (array instanceof Uint8Array) return 'u8'
-  if (array instanceof Int16Array) return 's16'
-  if (array instanceof Int32Array) return 's32'
-  if (array instanceof Float32Array) return 'f32'
-  throw new Error('Unexpected array type')
-}
-
-/**
  * Delay utility for async tests.
  */
 export function delay(ms: number): Promise<void> {
@@ -403,22 +324,4 @@ export async function waitFor(
     }
     await delay(intervalMs)
   }
-}
-
-/**
- * Check if an error is of a specific DOMException type.
- *
- * Handles both paths of error return:
- * 1. Native DOMException (from flush() early state check) - check `.name`
- * 2. Standard Error with prefixed message (from worker thread) - check `.message`
- *
- * This aligns with W3C WPT which checks `error.name` for DOMException type.
- */
-export function isErrorOfType(error: Error, expectedType: string): boolean {
-  // Check DOMException.name first (native errors from flush() early check)
-  if (error instanceof DOMException && error.name === expectedType) {
-    return true
-  }
-  // Check message content (errors from worker thread have "ErrorType: message" format)
-  return error.message.includes(expectedType)
 }
