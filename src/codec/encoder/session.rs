@@ -2,19 +2,19 @@
 
 use std::sync::Arc;
 
-use crate::codec::scaler::ScaleAlgorithm;
 use crate::codec::{
   CodecContext, CodecError, CodecResult, Frame, HwDeviceContext, HwFrameConfig, HwFrameContext,
-  Packet, Scaler,
+  Packet,
 };
 use crate::ffi::accessors::{
   ffctx_set_framerate, ffctx_set_height, ffctx_set_pix_fmt, ffctx_set_qmax, ffctx_set_time_base,
   ffctx_set_width,
 };
-use crate::ffi::{AVColorRange, AVHWDeviceType, AVPictureType, AVPixelFormat, AVRational};
+use crate::ffi::{AVHWDeviceType, AVPictureType, AVPixelFormat, AVRational};
 
 use super::backend::{EncoderBackend, EncoderCandidate, FrameQuantizer, TemporalLayers};
 use super::options::{self, DEFAULT_Q_INDEX, DEFAULT_QP, ROI_BASE_QP};
+use super::picture::{PictureConverter, is_rgb};
 use super::settings::{ColorTags, FrameParams, RateControl, VideoCodec, VideoEncoderSettings};
 use super::timeline::Timeline;
 
@@ -103,7 +103,7 @@ pub struct EncoderSession {
   plan: EncoderPlan,
   open: Option<OpenEncoder>,
   timeline: Timeline,
-  scaler: Option<ColorScaler>,
+  converter: PictureConverter,
   /// The hardware of this plan has failed; stay with software.
   hardware_failed: bool,
 }
@@ -115,7 +115,7 @@ impl EncoderSession {
       plan,
       open: None,
       timeline: Timeline::default(),
-      scaler: None,
+      converter: PictureConverter::default(),
       hardware_failed: false,
     }
   }
@@ -180,13 +180,9 @@ impl EncoderSession {
     Ok(())
   }
 
-  /// Name of the open encoder.
-  pub fn encoder_name(&self) -> Option<&'static str> {
-    self.open.as_ref().map(|open| open.encoder.name)
-  }
-
-  /// Drain and close the encoder.
-  fn finish(&mut self, out: &mut Vec<EncodedPacket>) -> Result<(), SessionError> {
+  /// End the stream: bring out every packet and close the encoder, so that the next frame starts
+  /// a new stream with a key frame.
+  pub fn finish(&mut self, out: &mut Vec<EncodedPacket>) -> Result<(), SessionError> {
     let result = self.drain(out);
     self.recover(result, out)?;
     self.close();
@@ -221,15 +217,11 @@ impl EncoderSession {
     let slot = self
       .timeline
       .push(params.timestamp, params.duration, settings.frame_rate);
-    let mut input = convert(
-      &mut self.scaler,
-      frame,
-      &params,
-      settings,
-      open.input_format,
-    )
-    .and_then(|input| open.upload(input))
-    .map_err(|error| open.encoder.failed(error))?;
+    let mut input = self
+      .converter
+      .convert(frame, params.color, settings, open.input_format)
+      .and_then(|input| open.upload(input))
+      .map_err(|error| open.encoder.failed(error))?;
     input.set_pts(slot.position);
     input.set_duration(slot.duration);
     open.send(input, &params, settings, &mut self.timeline, out)
@@ -299,11 +291,9 @@ impl EncoderSession {
           open.permit = Some(permit);
           return Ok(open);
         }
-        // Hardware is a preference, not a demand, and nothing is lost yet.
-        Err(error) => {
-          hardware.gate.failed();
-          tracing::info!(target: "webcodecs", "Using software: {error}");
-        }
+        // Hardware is a preference, not a demand, and nothing is lost yet. The gate does not
+        // hear of it: a refusal is often about the configuration, not the hardware.
+        Err(error) => tracing::info!(target: "webcodecs", "Using software: {error}"),
       }
     }
     OpenEncoder::open(self.plan.software, &self.plan.settings, format, color)
@@ -393,7 +383,7 @@ impl OpenEncoder {
     let input_format = if nv12 { AVPixelFormat::Nv12 } else { planar };
 
     let mut context = CodecContext::new_encoder_by_name(encoder.name)?;
-    let rate = settings.frame_rate_or_default();
+    let rate = settings.encoder_frame_rate();
     unsafe {
       let ctx = context.as_mut_ptr();
       ffctx_set_width(ctx, settings.width as i32);
@@ -433,7 +423,7 @@ impl OpenEncoder {
   }
 
   fn set_rate(&mut self, settings: &VideoEncoderSettings) -> Result<(), SessionError> {
-    let rate = settings.frame_rate_or_default();
+    let rate = settings.encoder_frame_rate();
     unsafe { ffctx_set_framerate(self.context.as_mut_ptr(), rate.num, rate.den) };
     options::apply(
       &mut self.context,
@@ -645,65 +635,6 @@ fn vp9_quantizer_for_q_index(q_index: i32) -> i32 {
   }
 }
 
-fn is_rgb(format: AVPixelFormat) -> bool {
-  use AVPixelFormat::{
-    Abgr, Argb, Bgr24, Bgra, Gbrp, Gbrp10le, Gbrp12le, Rgb24, Rgb48be, Rgba, Rgba64be,
-  };
-  matches!(
-    format,
-    Rgba | Bgra | Argb | Abgr | Rgb24 | Bgr24 | Rgb48be | Rgba64be | Gbrp | Gbrp10le | Gbrp12le
-  )
-}
-
-/// A scaler and the colours it was set up for.
-struct ColorScaler {
-  scaler: Scaler,
-  color: ColorTags,
-}
-
-/// A reference to `frame` in the size and format the encoder takes, converted only if needed.
-fn convert(
-  cache: &mut Option<ColorScaler>,
-  frame: &Frame,
-  params: &FrameParams,
-  settings: &VideoEncoderSettings,
-  format: AVPixelFormat,
-) -> CodecResult<Frame> {
-  let from = (frame.format(), frame.width(), frame.height());
-  let to = (format, settings.width, settings.height);
-  if from == to {
-    return frame.shallow_clone();
-  }
-  let fits = |cached: &ColorScaler| {
-    let scaler = &cached.scaler;
-    from == (scaler.src_format(), scaler.src_width(), scaler.src_height())
-      && to == (scaler.dst_format(), scaler.dst_width(), scaler.dst_height())
-      && cached.color == params.color
-  };
-  if !cache.as_ref().is_some_and(fits) {
-    *cache = None;
-    let mut scaler = Scaler::new(
-      from.1,
-      from.2,
-      from.0,
-      to.1,
-      to.2,
-      to.0,
-      ScaleAlgorithm::Bilinear,
-    )?;
-    let full = params.color.range == AVColorRange::Jpeg;
-    scaler.set_color(params.color.matrix, full || is_rgb(from.0), full)?;
-    *cache = Some(ColorScaler {
-      scaler,
-      color: params.color,
-    });
-  }
-  match cache {
-    Some(cached) => cached.scaler.scale_alloc(frame),
-    None => frame.shallow_clone(),
-  }
-}
-
 /// Give a hardware encoder its device and, where possible, a pool of device frames to upload
 /// into. Without the pool only encoders that read NV12 from memory work.
 fn attach_device(
@@ -741,7 +672,7 @@ mod tests {
 
   use super::*;
   use crate::codec::encoder::settings::test_settings;
-  use crate::ffi::{AVColorPrimaries, AVColorSpace, AVColorTransferCharacteristic};
+  use crate::ffi::{AVColorPrimaries, AVColorRange, AVColorSpace, AVColorTransferCharacteristic};
 
   const CODECS: [VideoCodec; 5] = [
     VideoCodec::H264,
@@ -1049,7 +980,8 @@ mod tests {
     assert_eq!(timestamps(&out), [0, 1, 2, 3, 4]);
     assert_eq!(keys(&out), [0, 2]);
     assert_eq!(out[3].duration, Some(1_003));
-    assert_eq!(session.encoder_name(), Some("libx264"));
+    let name = session.open.as_ref().map(|open| open.encoder.name);
+    assert_eq!(name, Some("libx264"));
     assert_eq!((count(&gate.permits), count(&gate.failed)), (0, 1));
 
     // The next frames go to the software encoder at once.
@@ -1096,8 +1028,7 @@ mod tests {
       let mut session = EncoderSession::new(plan);
       let out = encode_all(&mut session, 0..2);
       assert_eq!(timestamps(&out), [0, 1]);
-      assert_eq!(count(&gate.failed), usize::from(!closed));
-      assert_eq!(count(&gate.permits), 0);
+      assert_eq!((count(&gate.permits), count(&gate.failed)), (0, 0));
     }
   }
 }

@@ -74,9 +74,24 @@ pub enum LevelVariant {
 
 const DEFAULT_FRAME_RATE: AVRational = AVRational::new(30, 1);
 
+/// Rate control buffers hold two seconds, so a longer frame has no larger budget, and libvpx
+/// refuses frames of an hour.
+pub const LONGEST_FRAME_SECONDS: i32 = 10;
+
 impl VideoEncoderSettings {
   pub fn frame_rate_or_default(&self) -> AVRational {
     self.frame_rate.unwrap_or(DEFAULT_FRAME_RATE)
+  }
+
+  /// The frame rate an encoder is told.
+  pub fn encoder_frame_rate(&self) -> AVRational {
+    let rate = self.frame_rate_or_default();
+    let slowest = AVRational::new(1, LONGEST_FRAME_SECONDS);
+    if rate.as_f64() < slowest.as_f64() {
+      slowest
+    } else {
+      rate
+    }
   }
 
   /// The planar format the encoder works in.
@@ -113,11 +128,7 @@ impl VideoEncoderSettings {
 
   /// Hardware encoders are only used for what all of them do the same way.
   pub fn fits_hardware(&self) -> bool {
-    let depth = match self.codec {
-      VideoCodec::Hevc | VideoCodec::Av1 => self.bit_depth <= 10,
-      VideoCodec::H264 | VideoCodec::Vp8 | VideoCodec::Vp9 => self.bit_depth == 8,
-    };
-    depth
+    self.bit_depth == 8
       && self.chroma == Chroma::Yuv420
       && !self.alpha
       && self.temporal_layers == 1

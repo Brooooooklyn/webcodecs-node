@@ -9,6 +9,8 @@ use std::collections::VecDeque;
 
 use crate::ffi::{AV_NOPTS_VALUE, AVRational};
 
+use super::settings::LONGEST_FRAME_SECONDS;
+
 /// Without a duration and a frame rate, the gap to the previous timestamp is the best guess,
 /// within 24 and 60 frames per second.
 const GUESSED_DURATION: std::ops::RangeInclusive<i64> = 16_667..=41_667;
@@ -78,7 +80,7 @@ impl Timeline {
         gap.clamp(*GUESSED_DURATION.start(), *GUESSED_DURATION.end())
       }
     }
-    .max(1);
+    .clamp(1, i64::from(LONGEST_FRAME_SECONDS) * 1_000_000);
     self.previous_timestamp = Some(timestamp);
     let slot = Slot {
       position: self.next_position,
@@ -170,6 +172,7 @@ mod tests {
     assert_eq!(timeline.push(30_500, None, None).duration, 30_000);
     assert_eq!(timeline.push(9_000_000, None, None).duration, 41_667);
     assert_eq!(timeline.push(-5, None, None).duration, 16_667);
+    assert_eq!(timeline.push(0, Some(i64::MAX), None).duration, 10_000_000);
   }
 
   #[test]

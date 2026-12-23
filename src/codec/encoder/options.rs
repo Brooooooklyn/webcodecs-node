@@ -42,8 +42,9 @@ pub const DEFAULT_QP: u8 = 23;
 /// The same on the 0 to 255 scale of VP9 and AV1.
 pub const DEFAULT_Q_INDEX: u8 = 92;
 
-/// Bit rates are plain ints in most encoders, and some multiply them by the 2x peak rate.
-const MAX_BITRATE: u32 = i32::MAX as u32 / 2;
+/// Encoders count in kbit/s, where less than one means no rate control or an error. The upper
+/// end is a plain int in most of them, and has to hold the 2x peak rate.
+const BITRATES: std::ops::RangeInclusive<u32> = 1000..=i32::MAX as u32 / 2;
 
 /// All options for opening `encoder` with `settings` for frames with the colour `color`.
 pub fn options(
@@ -106,7 +107,7 @@ pub fn rate_options(settings: &VideoEncoderSettings) -> Vec<EncoderOption> {
 fn rate(options: &mut Options, settings: &VideoEncoderSettings) {
   match settings.rate_control {
     RateControl::Constant(rate) => {
-      let rate = rate.min(MAX_BITRATE);
+      let rate = rate.clamp(*BITRATES.start(), *BITRATES.end());
       options
         .set("b", rate)
         .set("minrate", rate)
@@ -115,7 +116,7 @@ fn rate(options: &mut Options, settings: &VideoEncoderSettings) {
         .set("rc_init_occupancy", u64::from(rate) * 6 / 10);
     }
     RateControl::Variable(rate) => {
-      let rate = rate.min(MAX_BITRATE);
+      let rate = rate.clamp(*BITRATES.start(), *BITRATES.end());
       options
         .set("b", rate)
         .set("minrate", 0)
@@ -316,6 +317,8 @@ fn vpx8(
     .set("cpu-used", -6)
     .set("threads", settings.thread_count(cores))
     .set("lag-in-frames", 0)
+    // Of no use without lag, and refused together with an alpha plane.
+    .set("auto-alt-ref", 0)
     .set("static-thresh", if screen { 100 } else { 1 })
     .set("max-intra-rate", 600);
   if screen {
@@ -550,7 +553,6 @@ fn hardware_profile(
     (VideoCodec::H264, 66) => "constrained_baseline",
     (VideoCodec::H264, 77) => "main",
     (VideoCodec::H264, _) => "high",
-    (VideoCodec::Hevc, _) if settings.bit_depth == 10 => "main10",
     (VideoCodec::Hevc, _) => "main",
     (VideoCodec::Vp8 | VideoCodec::Vp9 | VideoCodec::Av1, _) => return,
   };

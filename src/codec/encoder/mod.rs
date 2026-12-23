@@ -6,6 +6,7 @@
 
 mod backend;
 mod options;
+mod picture;
 mod session;
 mod settings;
 mod timeline;
@@ -19,3 +20,6 @@ pub use settings::{
   Chroma, ColorTags, ContentHint, FrameParams, LevelVariant, RateControl, VideoCodec,
   VideoEncoderSettings,
 };
+
+#[cfg(test)]
+pub use settings::test_settings;
