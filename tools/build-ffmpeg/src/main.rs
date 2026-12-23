@@ -2472,9 +2472,10 @@ Cflags: -I${{includedir}}
 
   /// Check prerequisites
   fn check_prerequisites(&self) -> io::Result<()> {
+    let builds_dav1d = self.needs_dependency("libdav1d.a");
     let mut tools = vec!["git", "make", "cmake", "nasm"];
-    if self.needs_dependency("libdav1d.a") {
-      tools.push("meson");
+    if builds_dav1d {
+      tools.extend(["meson", "ninja"]);
     }
 
     for tool in &tools {
@@ -2500,6 +2501,12 @@ Cflags: -I${{includedir}}
           ));
         }
       }
+    }
+
+    // Now, and not after the codecs that are built before dav1d
+    if builds_dav1d && self.use_zig {
+      let output = Command::new("meson").arg("--version").output()?;
+      dav1d::check_meson_version(&String::from_utf8_lossy(&output.stdout))?;
     }
 
     Ok(())
