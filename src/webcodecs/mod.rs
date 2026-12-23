@@ -19,7 +19,6 @@ mod buffer_source;
 mod chrome_cases;
 mod codec_core;
 mod codec_object;
-mod codec_pressure;
 mod codec_queue;
 mod container_codec;
 mod decoded_frame;
