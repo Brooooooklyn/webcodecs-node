@@ -5,10 +5,10 @@
 
 use crate::codec::Packet;
 use crate::ffi::{AVRational, avutil::av_rescale_q};
-use crate::webcodecs::buffer_source::{self, BufferSourceMember};
+use crate::webcodecs::buffer_source::{self, BufferSourceMember, TransferList};
 use crate::webcodecs::error::{
   enforce_range_long_long, enforce_range_unsigned_long_long_optional,
-  enforce_range_unsigned_long_value, get_number_member, to_unsigned_long,
+  enforce_range_unsigned_long_value, get_number_member, throw_as_native_error, to_unsigned_long,
 };
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
@@ -138,10 +138,16 @@ impl FromNapiValue for EncodedVideoChunkInit {
       enforce_range_unsigned_long_long_optional(&env_wrapper, duration_f64, "duration")?
         .map(|v| v.min(i64::MAX as u64) as i64);
 
+    let transfer =
+      TransferList::read(&obj).map_err(|error| throw_as_native_error(&env_wrapper, error))?;
     // Validate data - required field, any BufferSource. Per W3C spec the chunk
     // owns a copy of the bytes. The view is located with engine calls, not its
-    // (overridable) buffer/byteOffset/byteLength properties.
+    // (overridable) buffer/byteOffset/byteLength properties. Read last, so that
+    // no getter can change the bytes after they are copied.
     let data = buffer_source::copy_required_data(env, &obj)?;
+    if let Some(transfer) = transfer {
+      transfer.detach(&env_wrapper)?;
+    }
 
     Ok(EncodedVideoChunkInit {
       chunk_type,
@@ -369,7 +375,7 @@ impl EncodedVideoChunk {
 
   /// Copy the encoded data to a BufferSource
   /// W3C spec: throws TypeError if destination is too small
-  #[napi(ts_args_type = "destination: BufferSource")]
+  #[napi(ts_args_type = "destination: AllowSharedBufferSource")]
   pub fn copy_to(&self, env: Env, destination: Unknown) -> Result<()> {
     let destination = buffer_source::copy_to_destination(env.raw(), &destination)?;
     let shared_data = self.with_inner(|inner| {
@@ -1653,11 +1659,19 @@ impl FromNapiValue for VideoDecoderConfig {
     let rotation = rotation.map(to_unsigned_long);
     let flip: Option<bool> = obj.get("flip")?;
 
-    // A value that is not a BufferSource (null included) is ignored, as before.
     let (description, description_detached) = match buffer_source::copy_member(env, &description)? {
       BufferSourceMember::Copied(bytes) => (Some(bytes), false),
       BufferSourceMember::Detached => (None, true),
-      BufferSourceMember::Absent | BufferSourceMember::NotBufferSource => (None, false),
+      BufferSourceMember::Absent => (None, false),
+      BufferSourceMember::NotBufferSource => {
+        return Ok(VideoDecoderConfig {
+          conversion_error: Some(format!(
+            "description {}",
+            buffer_source::NOT_A_BUFFER_SOURCE
+          )),
+          ..Default::default()
+        });
+      }
     };
 
     Ok(VideoDecoderConfig {

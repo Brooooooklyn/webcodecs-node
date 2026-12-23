@@ -17,10 +17,13 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::ops::Range;
 use std::ptr;
 
 use napi::bindgen_prelude::*;
 use napi::{check_status, sys};
+
+use super::video_frame::{webidl_member, webidl_sequence};
 
 /// What kind of `BufferSource` a value is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,25 +65,36 @@ impl RawBufferSource {
     self.shared
   }
 
-  /// Copies the bytes into native memory.
-  pub(crate) fn to_vec(&self) -> Result<Vec<u8>> {
-    if self.len == 0 || self.data.is_null() {
-      return Ok(Vec::new());
-    }
-    if self.shared {
-      return self.shared_to_vec();
-    }
-    let mut out = Vec::with_capacity(self.len);
-    // SAFETY: the engine reported `len` readable bytes at `data`, and no JS
-    // has run since. A non-shared buffer cannot be accessed by a worker.
-    unsafe {
-      ptr::copy_nonoverlapping(self.data, out.as_mut_ptr(), self.len);
-      out.set_len(self.len);
-    }
-    Ok(out)
+  /// The ArrayBuffer or SharedArrayBuffer that holds the bytes.
+  pub(crate) fn buffer(&self) -> sys::napi_value {
+    self.buffer
   }
 
-  fn shared_to_vec(&self) -> Result<Vec<u8>> {
+  /// Whether the ArrayBuffer is detached. A SharedArrayBuffer cannot be.
+  pub(crate) fn is_detached(&self) -> Result<bool> {
+    is_detached_array_buffer(self.env, self.buffer)
+  }
+
+  /// Copies the bytes into native memory.
+  pub(crate) fn to_vec(&self) -> Result<Vec<u8>> {
+    self.read(|bytes| Ok(bytes.to_vec()))
+  }
+
+  /// Calls `read` with the bytes: in place for an ordinary buffer, a copy for
+  /// shared memory. `read` must not run JS.
+  pub(crate) fn read<T>(&self, read: impl FnOnce(&[u8]) -> Result<T>) -> Result<T> {
+    if self.len == 0 || self.data.is_null() {
+      return read(&[]);
+    }
+    if self.shared {
+      return self.read_shared(read);
+    }
+    // SAFETY: the engine reported `len` readable bytes at `data`. No worker can
+    // access an ordinary buffer, and no JS runs until `read` returns.
+    read(unsafe { std::slice::from_raw_parts(self.data, self.len) })
+  }
+
+  fn read_shared<T>(&self, read: impl FnOnce(&[u8]) -> Result<T>) -> Result<T> {
     let source = create_uint8_view(self.env, self.buffer, self.byte_offset, self.len)?;
     let mut native_buffer = ptr::null_mut();
     check_status!(unsafe {
@@ -102,14 +116,9 @@ impl RawBufferSource {
         "Shared buffer copy destination was detached",
       ));
     }
-    let mut out = Vec::with_capacity(len);
     // SAFETY: this is the ordinary ArrayBuffer created above, `len` is its
-    // engine-reported size, and no JS runs before the native copy finishes.
-    unsafe {
-      ptr::copy_nonoverlapping(data.cast::<u8>(), out.as_mut_ptr(), len);
-      out.set_len(len);
-    }
-    Ok(out)
+    // engine-reported size, and no JS runs until `read` returns.
+    read(unsafe { std::slice::from_raw_parts(data.cast::<u8>(), len) })
   }
 
   /// Copies native bytes into the destination without writing past them.
@@ -160,6 +169,88 @@ impl RawBufferSource {
     // closure returns. The slice covers only the established copy boundary.
     let destination = unsafe { std::slice::from_raw_parts_mut(self.data, len) };
     write(destination)
+  }
+
+  /// Lets `write` fill the first `len` bytes of the destination, of which it
+  /// writes exactly `ranges`. For shared memory it fills a native temporary,
+  /// and the engine then copies `ranges` and nothing between them: a worker may
+  /// be writing there. `write` must release its locks before it returns.
+  pub(crate) fn write_ranges(
+    &self,
+    len: usize,
+    ranges: impl FnOnce() -> Vec<Range<usize>>,
+    write: impl FnOnce(&mut [u8]) -> Result<()>,
+  ) -> Result<()> {
+    if !self.shared || len == 0 {
+      return self.write_with(len, write);
+    }
+    assert!(len <= self.len);
+    let mut data = ptr::null_mut();
+    let mut temporary = ptr::null_mut();
+    check_status!(unsafe {
+      sys::napi_create_arraybuffer(self.env, len, &mut data, &mut temporary)
+    })?;
+    // SAFETY: a new ArrayBuffer holds `len` zeroed bytes, and no JS runs until
+    // `write` returns.
+    write(unsafe { std::slice::from_raw_parts_mut(data.cast::<u8>(), len) })?;
+    for range in ranges() {
+      let source = create_uint8_view(self.env, temporary, range.start, range.len())?;
+      let offset = self.byte_offset + range.start;
+      let target = create_uint8_view(self.env, self.buffer, offset, range.len())?;
+      typed_array_set(self.env, target, source)?;
+    }
+    Ok(())
+  }
+}
+
+/// The `transfer` member of an init dictionary: ArrayBuffers that the object
+/// takes over. The object always copies its data, but the buffers are detached
+/// as the spec asks, so that code does not rely on them staying usable.
+///
+/// Holds handles of the native call that read it.
+pub(crate) struct TransferList(Vec<sys::napi_value>);
+
+impl TransferList {
+  /// Reads `transfer` from an init dictionary. An error is a pending exception
+  /// or starts with "TypeError:".
+  pub(crate) fn read(init: &Object) -> Result<Option<Self>> {
+    let Some(value) = webidl_member(init, "transfer")? else {
+      return Ok(None);
+    };
+    let buffers = webidl_sequence(value, "transfer", |entry| {
+      if entry.is_arraybuffer()? {
+        Ok(entry.raw())
+      } else {
+        Err(Error::new(
+          Status::InvalidArg,
+          "TypeError: transfer: The provided value is not of type 'ArrayBuffer'.",
+        ))
+      }
+    })?;
+    Ok(Some(Self(buffers)))
+  }
+
+  /// Detaches every buffer, or throws a DataCloneError and detaches none: for a
+  /// duplicate, a detached buffer, or one that Node.js does not let go of, such
+  /// as the pool that small `Buffer`s share. Node-API can detach that pool, so
+  /// this asks `structuredClone`, which knows better.
+  ///
+  /// Runs JS. Call it last, once the data is copied and nothing else can fail.
+  pub(crate) fn detach(self, env: &Env) -> Result<()> {
+    if self.0.is_empty() {
+      return Ok(());
+    }
+    let mut list = env.create_array(self.0.len() as u32)?;
+    for (index, buffer) in self.0.iter().enumerate() {
+      list.set(index as u32, unsafe {
+        Unknown::from_raw_unchecked(env.raw(), *buffer)
+      })?;
+    }
+    let mut options = Object::new(env)?;
+    options.set("transfer", list)?;
+    let clone: Function<FnArgs<((), Object)>, Unknown> =
+      env.get_global()?.get_named_property("structuredClone")?;
+    clone.call(((), options).into()).map(drop)
   }
 }
 
@@ -502,7 +593,7 @@ pub(crate) fn copy_member(env: sys::napi_env, value: &Unknown) -> Result<BufferS
   let Some(raw) = (unsafe { inspect(env, value.raw())? }) else {
     return Ok(BufferSourceMember::NotBufferSource);
   };
-  if is_detached_array_buffer(env, raw.buffer)? {
+  if raw.is_detached()? {
     return Ok(BufferSourceMember::Detached);
   }
   Ok(BufferSourceMember::Copied(raw.to_vec()?))

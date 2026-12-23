@@ -509,7 +509,7 @@ export declare class EncodedVideoChunk {
    * Copy the encoded data to a BufferSource
    * W3C spec: throws TypeError if destination is too small
    */
-  copyTo(destination: BufferSource): void
+  copyTo(destination: AllowSharedBufferSource): void
 }
 
 /**
@@ -1087,7 +1087,7 @@ export declare class VideoFrame {
    * 2. `new VideoFrame(source, init?)` - from another VideoFrame with optional VideoFrameInit
    * 3. `new VideoFrame(canvas, init)` - from @napi-rs/canvas Canvas (requires timestamp in init)
    */
-  constructor(source: VideoFrame | Uint8Array | CanvasLike, init?: VideoFrameBufferInit | VideoFrameInit)
+  constructor(source: VideoFrame | AllowSharedBufferSource | CanvasLike, init?: VideoFrameBufferInit | VideoFrameInit)
   /** Get the pixel format */
   get format(): VideoPixelFormat | null
   /** Get the coded width in pixels (returns 0 when closed per W3C spec) */
@@ -1153,13 +1153,16 @@ export declare class VideoFrame {
   /** Calculate the allocation size needed for copyTo */
   allocationSize(options?: VideoFrameCopyToOptions | undefined | null): number
   /**
-   * Copy frame data to a Uint8Array
+   * Copy frame data to an ArrayBuffer, SharedArrayBuffer, TypedArray or DataView
    *
    * Returns a Promise that resolves with an array of PlaneLayout objects.
    * Options can specify target format and rect for cropped copy.
    * Like Chrome, the bytes are written before this call returns.
    */
-  copyTo(destination: Uint8Array, options?: VideoFrameCopyToOptions | undefined | null): Promise<PlaneLayout[]>
+  copyTo(
+    destination: AllowSharedBufferSource,
+    options?: VideoFrameCopyToOptions | undefined | null,
+  ): Promise<PlaneLayout[]>
   /**
    * Clone this VideoFrame
    *

@@ -7,8 +7,9 @@ use crate::codec::{Frame, Scaler};
 use crate::ffi::{
   AVColorPrimaries, AVColorRange, AVColorSpace, AVColorTransferCharacteristic, AVPixelFormat,
 };
+use crate::webcodecs::buffer_source::{self, RawBufferSource, TransferList};
 use crate::webcodecs::error::{
-  dom_exception_for_rejection, enforce_range_long_long, enforce_range_long_long_optional,
+  dom_exception_for_rejection, enforce_range_long_long_optional,
   enforce_range_unsigned_long_long_optional, invalid_state_error, not_supported_error,
   take_pending_exception, throw_as_native_error, throw_invalid_state_error,
   throw_not_supported_error, type_error,
@@ -20,6 +21,7 @@ use napi_derive::napi;
 use parking_lot::RwLock;
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -985,136 +987,11 @@ impl DOMRectReadOnly {
 #[derive(Debug, Clone, Default)]
 pub struct VideoFrameMetadata {}
 
-/// Options for creating a VideoFrame from buffer data (VideoFrameBufferInit per spec)
-pub struct VideoFrameBufferInit {
-  /// Pixel format (required)
-  pub format: VideoPixelFormat,
-  /// Coded width in pixels (required)
-  pub coded_width: u32,
-  /// Coded height in pixels (required)
-  pub coded_height: u32,
-  /// Timestamp in microseconds (required)
-  pub timestamp: i64,
-  /// Duration in microseconds (optional)
-  /// Note: W3C spec uses unsigned long long, but JS number can represent up to 2^53 safely
-  pub duration: Option<i64>,
-  /// Layout for input planes (optional, default is tightly-packed)
-  pub layout: Option<Vec<PlaneLayout>>,
-  /// Visible rect within coded size (optional, default is full coded size at 0,0)
-  pub visible_rect: Option<DOMRectInit>,
-  /// Rotation in degrees clockwise (0, 90, 180, 270) - default 0
-  pub rotation: Option<f64>,
-  /// Horizontal flip - default false
-  pub flip: Option<bool>,
-  /// Display width (defaults to visible width or coded_width)
-  pub display_width: Option<u32>,
-  /// Display height (defaults to visible height or coded_height)
-  pub display_height: Option<u32>,
-  /// Color space parameters (uses init object)
-  pub color_space: Option<VideoColorSpaceInit>,
-  /// Metadata associated with the frame
-  pub metadata: Option<VideoFrameMetadata>,
-  /// ArrayBuffers to transfer (W3C spec - ignored in Node.js, we always copy)
-  pub transfer: Option<Vec<Uint8Array>>,
-}
-
 /// Helper to throw TypeError and return an error
 fn throw_type_error(env: napi::sys::napi_env, message: &str) -> Error {
   let env_wrapper = Env::from_raw(env);
   let _ = env_wrapper.throw_type_error(message, None);
   Error::new(Status::InvalidArg, message)
-}
-
-impl FromNapiValue for VideoFrameBufferInit {
-  unsafe fn from_napi_value(
-    env: napi::sys::napi_env,
-    value: napi::sys::napi_value,
-  ) -> Result<Self> {
-    let obj = unsafe { Object::from_napi_value(env, value)? };
-
-    // Parse format string and validate - required field
-    let format_str: Option<String> = obj.get("format")?;
-    let format = match format_str {
-      Some(s) => match s.as_str() {
-        "I420" => VideoPixelFormat::I420,
-        "I420A" => VideoPixelFormat::I420A,
-        "I422" => VideoPixelFormat::I422,
-        "I422A" => VideoPixelFormat::I422A,
-        "I444" => VideoPixelFormat::I444,
-        "I444A" => VideoPixelFormat::I444A,
-        "I420P10" => VideoPixelFormat::I420P10,
-        "I420AP10" => VideoPixelFormat::I420AP10,
-        "I422P10" => VideoPixelFormat::I422P10,
-        "I422AP10" => VideoPixelFormat::I422AP10,
-        "I444P10" => VideoPixelFormat::I444P10,
-        "I444AP10" => VideoPixelFormat::I444AP10,
-        "I420P12" => VideoPixelFormat::I420P12,
-        "I422P12" => VideoPixelFormat::I422P12,
-        "I444P12" => VideoPixelFormat::I444P12,
-        "NV12" => VideoPixelFormat::NV12,
-        "NV21" => VideoPixelFormat::NV21,
-        "RGBA" => VideoPixelFormat::RGBA,
-        "RGBX" => VideoPixelFormat::RGBX,
-        "BGRA" => VideoPixelFormat::BGRA,
-        "BGRX" => VideoPixelFormat::BGRX,
-        _ => return Err(throw_type_error(env, &format!("Invalid format: {}", s))),
-      },
-      None => return Err(throw_type_error(env, "format is required")),
-    };
-
-    // codedWidth - required
-    let coded_width: u32 = match obj.get("codedWidth")? {
-      Some(w) => w,
-      None => return Err(throw_type_error(env, "codedWidth is required")),
-    };
-
-    // codedHeight - required
-    let coded_height: u32 = match obj.get("codedHeight")? {
-      Some(h) => h,
-      None => return Err(throw_type_error(env, "codedHeight is required")),
-    };
-
-    // timestamp - required per WebIDL [EnforceRange] long long
-    // Accept f64 and manually convert per WebIDL spec to handle floating-point values
-    let env_wrapper = Env::from_raw(env);
-    let timestamp_f64: Option<f64> = obj.get("timestamp")?;
-    let timestamp = match timestamp_f64 {
-      Some(ts) => enforce_range_long_long(&env_wrapper, ts, "timestamp")?,
-      None => return Err(throw_type_error(env, "timestamp is required")),
-    };
-
-    // Duration is optional per WebIDL [EnforceRange] unsigned long long
-    let duration_f64: Option<f64> = obj.get("duration")?;
-    let duration =
-      enforce_range_unsigned_long_long_optional(&env_wrapper, duration_f64, "duration")?
-        .map(|v| v.min(i64::MAX as u64) as i64);
-    let layout: Option<Vec<PlaneLayout>> = obj.get("layout")?;
-    let visible_rect: Option<DOMRectInit> = obj.get("visibleRect")?;
-    let rotation: Option<f64> = obj.get("rotation")?;
-    let flip: Option<bool> = obj.get("flip")?;
-    let display_width: Option<u32> = obj.get("displayWidth")?;
-    let display_height: Option<u32> = obj.get("displayHeight")?;
-    let color_space: Option<VideoColorSpaceInit> = obj.get("colorSpace")?;
-    let metadata: Option<VideoFrameMetadata> = obj.get("metadata")?;
-    let transfer: Option<Vec<Uint8Array>> = obj.get("transfer")?;
-
-    Ok(VideoFrameBufferInit {
-      format,
-      coded_width,
-      coded_height,
-      timestamp,
-      duration,
-      layout,
-      visible_rect,
-      rotation,
-      flip,
-      display_width,
-      display_height,
-      color_space,
-      metadata,
-      transfer,
-    })
-  }
 }
 
 /// Options for creating a VideoFrame from an image source (VideoFrameInit per spec)
@@ -1159,7 +1036,7 @@ pub struct VideoFrameConstructorInit {
   pub display_height: Option<u32>,
   pub color_space: Option<VideoColorSpaceInit>,
   pub metadata: Option<VideoFrameMetadata>,
-  pub transfer: Option<Vec<Uint8Array>>,
+  transfer: Option<TransferList>,
   // Only for frame clone (VideoFrameInit)
   pub alpha: Option<String>,
 }
@@ -1177,12 +1054,22 @@ impl FromNapiValue for VideoFrameConstructorInit {
     env: napi::sys::napi_env,
     value: napi::sys::napi_value,
   ) -> Result<Self> {
-    unsafe { Self::read(env, value, InitDictionary::Buffer) }
+    unsafe { Self::read(&Env::from_raw(env), value, InitDictionary::Buffer) }
   }
 }
 
 impl VideoFrameConstructorInit {
+  /// Converts the init argument. An error is a pending JS exception.
   unsafe fn read(
+    env: &Env,
+    value: napi::sys::napi_value,
+    dictionary: InitDictionary,
+  ) -> Result<Self> {
+    unsafe { Self::read_members(env.raw(), value, dictionary) }
+      .map_err(|error| throw_as_native_error(env, error))
+  }
+
+  unsafe fn read_members(
     env: napi::sys::napi_env,
     value: napi::sys::napi_value,
     dictionary: InitDictionary,
@@ -1234,29 +1121,30 @@ impl VideoFrameConstructorInit {
     // them relative to the others: displayHeight/displayWidth after codedWidth/codedHeight and
     // before layout, rotation after flip. Before displayHeight, VideoFrameBufferInit has
     // colorSpace and VideoFrameInit has alpha.
-    let coded_width: Option<u32> = obj.get("codedWidth")?;
-    let coded_height: Option<u32> = obj.get("codedHeight")?;
+    let unsigned_long = |name: &str| {
+      super::error::enforce_range_unsigned_long_optional(
+        &env_wrapper,
+        super::error::get_number_member(&obj, name)?,
+        name,
+      )
+    };
+    let coded_width = unsigned_long("codedWidth")?;
+    let coded_height = unsigned_long("codedHeight")?;
     let mut color_space: Option<VideoColorSpaceInit> = None;
     let mut alpha: Option<String> = None;
     match dictionary {
       InitDictionary::Buffer => color_space = obj.get("colorSpace")?,
       InitDictionary::Image => alpha = obj.get("alpha")?,
     }
-    // displayWidth/displayHeight are WebIDL [EnforceRange] unsigned long: a plain u32
-    // conversion would wrap -1 or 2^32 + 1 into range instead of throwing. WebIDL converts
-    // dictionary members in lexicographic order and stops at the first failure, so
-    // displayHeight is read and checked before the displayWidth getter runs. null is 0.
-    let display_height = super::error::enforce_range_unsigned_long_optional(
-      &env_wrapper,
-      super::error::get_number_member(&obj, "displayHeight")?,
-      "displayHeight",
-    )?;
-    let display_width = super::error::enforce_range_unsigned_long_optional(
-      &env_wrapper,
-      super::error::get_number_member(&obj, "displayWidth")?,
-      "displayWidth",
-    )?;
-    let layout: Option<Vec<PlaneLayout>> = obj.get("layout")?;
+    // The sizes are WebIDL [EnforceRange] unsigned long: a plain u32 conversion would wrap -1
+    // or 2^32 + 1 into range instead of throwing. WebIDL converts dictionary members in
+    // lexicographic order and stops at the first failure, so displayHeight is read and checked
+    // before the displayWidth getter runs. null is 0.
+    let display_height = unsigned_long("displayHeight")?;
+    let display_width = unsigned_long("displayWidth")?;
+    let layout = webidl_member(&obj, "layout")?
+      .map(|layout| webidl_sequence(layout, "layout", plane_layout_from_js))
+      .transpose()?;
     let visible_rect: Option<DOMRectInit> = obj.get("visibleRect")?;
     let flip: Option<bool> = obj.get("flip")?;
     // rotation is a WebIDL (restricted) double. null is 0, as for displayWidth/displayHeight.
@@ -1284,7 +1172,11 @@ impl VideoFrameConstructorInit {
       display_height,
       color_space,
       metadata: obj.get("metadata")?,
-      transfer: obj.get("transfer")?,
+      // VideoFrameInit has no transfer list.
+      transfer: match dictionary {
+        InitDictionary::Buffer => TransferList::read(&obj)?,
+        InitDictionary::Image => None,
+      },
       alpha: match dictionary {
         InitDictionary::Buffer => obj.get("alpha")?,
         InitDictionary::Image => alpha,
@@ -1401,7 +1293,7 @@ impl CopyToOptions {
       }
     }
     if let Some(value) = webidl_member(&dict, "layout")? {
-      options.layout = Some(plane_layouts_from_js(value)?);
+      options.layout = Some(webidl_sequence(value, "layout", plane_layout_from_js)?);
     }
     if let Some(value) = webidl_member(&dict, "rect")? {
       options.rect = Some(dom_rect_init_from_js(value)?);
@@ -1436,12 +1328,15 @@ fn webidl_dictionary<'env>(value: Unknown<'env>, type_name: &str) -> Result<Opti
 }
 
 /// A dictionary member, read once with [[Get]]; `None` when it is undefined.
-fn webidl_member<'env>(dict: &Object<'env>, name: &str) -> Result<Option<Unknown<'env>>> {
+pub(crate) fn webidl_member<'env>(
+  dict: &Object<'env>,
+  name: &str,
+) -> Result<Option<Unknown<'env>>> {
   let value: Unknown = dict.get_named_property(name)?;
   Ok((value.get_type()? != ValueType::Undefined).then_some(value))
 }
 
-/// `sequence<PlaneLayout>`, converted the way Chrome 155 does it:
+/// The `sequence<T>` member `name`, converted the way Chrome 155 does it:
 /// - A JS Array (not a Proxy) is read by index, and its `length` is read again before each entry.
 ///   Like Chrome's fast path (WebIDL itself would iterate), its `@@iterator` and the array
 ///   iterator's `next` are not used, even when page code replaced them.
@@ -1451,56 +1346,59 @@ fn webidl_member<'env>(dict: &Object<'env>, name: &str) -> Result<Option<Unknown
 ///
 /// A non-object, or an object without a callable `@@iterator`, is a TypeError. An exception from
 /// the iterator or from an entry stays pending.
-fn plane_layouts_from_js(value: Unknown) -> Result<Vec<PlaneLayout>> {
+pub(crate) fn webidl_sequence<T>(
+  value: Unknown,
+  name: &str,
+  convert: impl Fn(Unknown) -> Result<T>,
+) -> Result<Vec<T>> {
+  let error = |message: &str| type_error(&format!("{name}: {message}"));
   if !is_js_object(&value)? {
-    return Err(type_error(
-      "layout: The provided value cannot be converted to a sequence.",
+    return Err(error(
+      "The provided value cannot be converted to a sequence.",
     ));
   }
   let env = value.value().env;
   let object = Object::from_raw(env, value.raw());
-  let mut layouts = Vec::new();
+  let mut entries = Vec::new();
   if value.is_array()? {
     let mut index = 0;
     while index < object.get_array_length_unchecked()? {
-      layouts.push(plane_layout_from_js(object.get_element::<Unknown>(index)?)?);
+      entries.push(convert(object.get_element::<Unknown>(index)?)?);
       index += 1;
     }
-    return Ok(layouts);
+    return Ok(entries);
   }
 
   let method: Unknown = object.get_property(iterator_symbol(env)?)?;
   match method.get_type()? {
     ValueType::Function => {}
     ValueType::Undefined | ValueType::Null => {
-      return Err(type_error(
-        "layout: The object must have a callable @@iterator property.",
+      return Err(error(
+        "The object must have a callable @@iterator property.",
       ));
     }
-    _ => return Err(type_error("layout: @@iterator must be a callable.")),
+    _ => return Err(error("@@iterator must be a callable.")),
   }
   let iterator = call_with_no_arguments(env, value.raw(), method.raw())?;
   if !is_js_object(&iterator)? {
-    return Err(type_error("layout: Iterator object must be an object."));
+    return Err(error("Iterator object must be an object."));
   }
   let next: Unknown = Object::from_raw(env, iterator.raw()).get_named_property("next")?;
   if next.get_type()? != ValueType::Function {
-    return Err(type_error("layout: Expected next() function on iterator."));
+    return Err(error("Expected next() function on iterator."));
   }
   loop {
     let result = call_with_no_arguments(env, iterator.raw(), next.raw())?;
     if !is_js_object(&result)? {
-      return Err(type_error(
-        "layout: Expected iterator.next() to return an Object.",
-      ));
+      return Err(error("Expected iterator.next() to return an Object."));
     }
     let result = Object::from_raw(env, result.raw());
     let entry: Unknown = result.get_named_property("value")?;
     let done: Unknown = result.get_named_property("done")?;
     if done.coerce_to_bool()? {
-      return Ok(layouts);
+      return Ok(entries);
     }
-    layouts.push(plane_layout_from_js(entry)?);
+    entries.push(convert(entry)?);
   }
 }
 
@@ -1771,65 +1669,6 @@ fn format_describes_frame(format: VideoPixelFormat, frame: &Frame) -> bool {
     )
 }
 
-/// Calculate plane end offset with overflow checking
-///
-/// Computes `offset + stride * height` using u64 to prevent u32 overflow.
-/// Returns TypeError on arithmetic overflow per W3C WebCodecs spec.
-///
-/// This is used to validate custom layout parameters and prevent buffer overflows
-/// when large offset/stride values (like WPT's "address overflow" case: offset = 2^32 - 2)
-/// would wrap in u32 arithmetic.
-fn calculate_plane_end_checked(offset: u32, stride: u32, height: u32) -> Result<u64> {
-  let stride_u64 = stride as u64;
-  let height_u64 = height as u64;
-  let offset_u64 = offset as u64;
-
-  let plane_size = stride_u64.checked_mul(height_u64).ok_or_else(|| {
-    Error::new(
-      Status::InvalidArg,
-      "TypeError: layout stride * height overflow",
-    )
-  })?;
-
-  offset_u64.checked_add(plane_size).ok_or_else(|| {
-    Error::new(
-      Status::InvalidArg,
-      "TypeError: layout offset + size overflow",
-    )
-  })
-}
-
-/// The bytes a Uint8Array views right now. They stay valid only until JS runs again, since JS
-/// can detach, transfer or shrink the buffer: look them up after every getter has run and finish
-/// writing before calling back into JS.
-unsafe fn typed_array_bytes<'a>(
-  env: napi::sys::napi_env,
-  view: napi::sys::napi_value,
-) -> Result<&'a mut [u8]> {
-  let mut length = 0;
-  let mut data = std::ptr::null_mut();
-  napi::check_status!(
-    unsafe {
-      napi::sys::napi_get_typedarray_info(
-        env,
-        view,
-        std::ptr::null_mut(),
-        &mut length,
-        &mut data,
-        std::ptr::null_mut(),
-        std::ptr::null_mut(),
-      )
-    },
-    "Get TypedArray info failed"
-  )?;
-  // A detached or out-of-bounds view reports length 0.
-  if length == 0 || data.is_null() {
-    return Ok(&mut []);
-  }
-  // `length` counts elements, and callers pass a Uint8Array.
-  Ok(unsafe { std::slice::from_raw_parts_mut(data.cast::<u8>(), length) })
-}
-
 /// How many row bands an RGB copy of `width` x `height` is split into: one per 256K pixels, at
 /// most 4, and at most the number of cores.
 fn rgb_copy_bands(width: u32, height: u32) -> u32 {
@@ -1926,26 +1765,24 @@ fn copy_rect_to_rgb_in_bands(
   })
 }
 
-/// The engine's own `ArrayBuffer.prototype.resizable` / `.detached` and
-/// `SharedArrayBuffer.prototype.growable` getters, captured when the module loads into an env.
+/// The engine's own `ArrayBuffer.prototype.resizable` and `SharedArrayBuffer.prototype.growable`
+/// getters, captured when the module loads into an env.
 /// Calling them reads the buffer's internal state and runs no page code, like Chrome: a later
 /// patch to those prototypes, or an own property on a buffer, does not change the result.
 /// A getter that was missing at load time is null and reads as `false`.
 ///
-/// Limit: Node-API has no call that reads these flags (nothing for resizable or growable, and
-/// `napi_is_detached_arraybuffer` needs napi7), so they are looked up through the env's globals.
-/// Code that patches those prototypes, or `Object.getOwnPropertyDescriptor`, before the module
-/// loads gets its own getter captured: it then runs on every copyTo and can change the resizable,
-/// growable and detached answers, so the Chrome parity checks can go wrong. Memory safety does not
+/// Limit: Node-API has no call that reads these flags, so they are looked up through the env's
+/// globals. Code that patches those prototypes, or `Object.getOwnPropertyDescriptor`, before the
+/// module loads gets its own getter captured: it then runs on every copyTo and can change the
+/// resizable and growable answers, so the Chrome parity checks can go wrong. Memory safety does not
 /// depend on them. copyTo reads the destination's pointer and length after every JS call that
-/// comes before the write, and runs no JS while it writes (the detached check runs only on the
-/// path that writes nothing). Only the thread that owns an ArrayBuffer can resize or detach it,
-/// and that thread is inside copyTo; a growable SharedArrayBuffer can only grow.
+/// comes before the write, and runs no JS while it writes. Only the thread that owns an ArrayBuffer
+/// can resize or detach it, and that thread is inside copyTo; a growable SharedArrayBuffer can only
+/// grow.
 #[derive(Clone, Copy)]
 struct BufferFlagGetters {
   env: napi::sys::napi_env,
   resizable: napi::sys::napi_ref,
-  detached: napi::sys::napi_ref,
   growable: napi::sys::napi_ref,
 }
 
@@ -1983,7 +1820,6 @@ fn capture_buffer_flag_getters(env: &Env) -> Result<()> {
   let getters = BufferFlagGetters {
     env: env.raw(),
     resizable: prototype_getter_ref(env, c"ArrayBuffer", c"resizable")?,
-    detached: prototype_getter_ref(env, c"ArrayBuffer", c"detached")?,
     growable: prototype_getter_ref(env, c"SharedArrayBuffer", c"growable")?,
   };
   unsafe extern "C" fn forget(env: *mut std::ffi::c_void) {
@@ -2140,37 +1976,11 @@ fn prototype_getter_ref(
   Ok(reference)
 }
 
-/// The buffer `view` is on, read from the engine (not through `view.buffer`), and whether it is
-/// a SharedArrayBuffer.
-fn view_buffer(env: &Env, view: napi::sys::napi_value) -> Result<(napi::sys::napi_value, bool)> {
-  let mut buffer = std::ptr::null_mut();
-  napi::check_status!(
-    unsafe {
-      napi::sys::napi_get_typedarray_info(
-        env.raw(),
-        view,
-        std::ptr::null_mut(),
-        std::ptr::null_mut(),
-        std::ptr::null_mut(),
-        &mut buffer,
-        std::ptr::null_mut(),
-      )
-    },
-    "Get TypedArray info failed"
-  )?;
-  // False for a SharedArrayBuffer.
-  let mut is_array_buffer = false;
-  napi::check_status!(unsafe {
-    napi::sys::napi_is_arraybuffer(env.raw(), buffer, &mut is_array_buffer)
-  })?;
-  Ok((buffer, !is_array_buffer))
-}
-
 /// Calls the captured getter that `pick` selects on `buffer`.
 fn buffer_flag(
   env: &Env,
   buffer: napi::sys::napi_value,
-  pick: fn(&BufferFlagGetters) -> napi::sys::napi_ref,
+  pick: impl Fn(&BufferFlagGetters) -> napi::sys::napi_ref,
 ) -> Result<bool> {
   let getters = match BUFFER_FLAG_GETTERS.get() {
     Some(getters) if getters.env == env.raw() => getters,
@@ -2199,50 +2009,16 @@ fn buffer_flag(
   Ok(flag)
 }
 
-/// Whether `value` is a Uint8Array (a Buffer is one). Runs no page code.
-fn is_uint8_array(env: &Env, value: napi::sys::napi_value) -> Result<bool> {
-  let mut is_typed_array = false;
-  napi::check_status!(unsafe {
-    napi::sys::napi_is_typedarray(env.raw(), value, &mut is_typed_array)
-  })?;
-  if !is_typed_array {
-    return Ok(false);
-  }
-  let mut kind = 0;
-  napi::check_status!(unsafe {
-    napi::sys::napi_get_typedarray_info(
-      env.raw(),
-      value,
-      &mut kind,
-      std::ptr::null_mut(),
-      std::ptr::null_mut(),
-      std::ptr::null_mut(),
-      std::ptr::null_mut(),
-    )
-  })?;
-  Ok(kind == napi::sys::TypedarrayType::uint8_array)
-}
-
-/// Whether `view` is on a resizable ArrayBuffer or a growable SharedArrayBuffer. Runs no page code
-/// (see the limit on `BufferFlagGetters`).
-fn is_resizable_view(env: &Env, view: napi::sys::napi_value) -> Result<bool> {
-  let (buffer, shared) = view_buffer(env, view)?;
-  if shared {
-    buffer_flag(env, buffer, |getters| getters.growable)
-  } else {
-    buffer_flag(env, buffer, |getters| getters.resizable)
-  }
-}
-
-/// Whether the ArrayBuffer under `view` is detached. Runs no page code (see the limit on
-/// `BufferFlagGetters`).
-fn is_detached_view(env: &Env, view: napi::sys::napi_value) -> Result<bool> {
-  let (buffer, shared) = view_buffer(env, view)?;
-  // A SharedArrayBuffer cannot be detached.
-  if shared {
-    return Ok(false);
-  }
-  buffer_flag(env, buffer, |getters| getters.detached)
+/// Whether `source` is on a resizable ArrayBuffer or a growable SharedArrayBuffer. Runs no page
+/// code (see the limit on `BufferFlagGetters`).
+fn is_resizable(env: &Env, source: &RawBufferSource) -> Result<bool> {
+  buffer_flag(env, source.buffer(), |getters| {
+    if source.is_shared() {
+      getters.growable
+    } else {
+      getters.resizable
+    }
+  })
 }
 
 /// Per W3C spec: Parse Visible Rect algorithm
@@ -2553,29 +2329,39 @@ impl VideoFrame {
   /// 3. `new VideoFrame(canvas, init)` - from @napi-rs/canvas Canvas (requires timestamp in init)
   #[napi(
     constructor,
-    ts_args_type = "source: VideoFrame | Uint8Array | CanvasLike, init?: VideoFrameBufferInit | VideoFrameInit"
+    ts_args_type = "source: VideoFrame | AllowSharedBufferSource | CanvasLike, init?: VideoFrameBufferInit | VideoFrameInit"
   )]
   pub fn new(env: Env, source: Unknown, init: Option<Unknown>) -> Result<Self> {
     // Try VideoFrame first. This is a real `instanceof` check rather than a probe for
     // `codedWidth`: any object could carry that property, and unwrapping a non-VideoFrame
     // would blindly cast a foreign pointer to `&VideoFrame`.
     let is_video_frame = VideoFrame::instance_of(&env, &source).unwrap_or(false);
-    let canvas = if is_video_frame {
+    let buffer_source = || unsafe { buffer_source::inspect(env.raw(), source.raw()) };
+    // Only the kind of source counts here: the init getters below can change the bytes.
+    let is_buffer = !is_video_frame && buffer_source()?.is_some();
+    let canvas = if is_video_frame || is_buffer {
       None
     } else {
       canvas_source(&source)
     };
+    let not_a_source = || {
+      throw_type_error(
+        env.raw(),
+        "First argument must be a VideoFrame, a Canvas, or a BufferSource (an ArrayBuffer, SharedArrayBuffer, TypedArray or DataView)",
+      )
+    };
+    if !is_video_frame && !is_buffer && canvas.is_none() {
+      return Err(not_a_source());
+    }
     // The source picks the dictionary (VideoFrameInit or VideoFrameBufferInit), and WebIDL
     // converts it before any constructor step below.
-    let dictionary = if is_video_frame || canvas.is_some() {
-      InitDictionary::Image
-    } else {
+    let dictionary = if is_buffer {
       InitDictionary::Buffer
+    } else {
+      InitDictionary::Image
     };
     let init = match init {
-      Some(init) => {
-        Some(unsafe { VideoFrameConstructorInit::read(env.raw(), init.raw(), dictionary)? })
-      }
+      Some(init) => Some(unsafe { VideoFrameConstructorInit::read(&env, init.raw(), dictionary)? }),
       None => None,
     };
 
@@ -2608,150 +2394,85 @@ impl VideoFrame {
         .map_err(|error| throw_as_native_error(&env, error));
     }
 
-    // Try as Uint8Array/Buffer
-    let data = Uint8ArraySlice::from_unknown(source).map_err(|_| {
-      let _ = env.throw_type_error(
-        "First argument must be a VideoFrame, Canvas, or BufferSource (Uint8Array/Buffer)",
-        None,
-      );
-      Error::new(
-        Status::InvalidArg,
-        "First argument must be a VideoFrame, Canvas, or BufferSource (Uint8Array/Buffer)",
-      )
-    })?;
-
+    let data = buffer_source()?.ok_or_else(not_a_source)?;
     Self::new_from_buffer(env, &data, init).map_err(|error| throw_as_native_error(&env, error))
   }
 
   /// Internal: Create VideoFrame from buffer data (VideoFrameBufferInit constructor form)
+  ///
+  /// `data` is read in place, so nothing here runs JS before the copy.
   fn new_from_buffer(
     env: Env,
-    data: &[u8],
+    data: &RawBufferSource,
     init: Option<VideoFrameConstructorInit>,
   ) -> Result<Self> {
-    // init is required for buffer constructor
-    let init = init.ok_or_else(|| {
-      let _ = env.throw_type_error("init is required when creating from buffer", None);
-      Error::new(
-        Status::InvalidArg,
-        "init is required when creating from buffer",
-      )
-    })?;
+    let required = |name: &str| type_error(&format!("{name} is required"));
+    let init = init.ok_or_else(|| type_error("init is required when creating from buffer"))?;
+    let format = init.format.ok_or_else(|| required("format"))?;
+    let width = init.coded_width.ok_or_else(|| required("codedWidth"))?;
+    let height = init.coded_height.ok_or_else(|| required("codedHeight"))?;
+    let timestamp = init.timestamp.ok_or_else(|| required("timestamp"))?;
 
-    // Validate required fields for buffer constructor
-    let format = init.format.ok_or_else(|| {
-      let _ = env.throw_type_error("format is required", None);
-      Error::new(Status::InvalidArg, "format is required")
-    })?;
-    let width = init.coded_width.ok_or_else(|| {
-      let _ = env.throw_type_error("codedWidth is required", None);
-      Error::new(Status::InvalidArg, "codedWidth is required")
-    })?;
-    let height = init.coded_height.ok_or_else(|| {
-      let _ = env.throw_type_error("codedHeight is required", None);
-      Error::new(Status::InvalidArg, "codedHeight is required")
-    })?;
-    let timestamp = init.timestamp.ok_or_else(|| {
-      let _ = env.throw_type_error("timestamp is required", None);
-      Error::new(Status::InvalidArg, "timestamp is required")
-    })?;
-
-    // Validate zero dimensions
+    // Like Chrome, check everything first: a call that throws detaches nothing.
     if width == 0 {
-      let _ = env.throw_type_error("codedWidth must be greater than 0", None);
-      return Err(Error::new(
-        Status::InvalidArg,
-        "codedWidth must be greater than 0",
-      ));
+      return Err(type_error("codedWidth must be greater than 0"));
     }
     if height == 0 {
-      let _ = env.throw_type_error("codedHeight must be greater than 0", None);
-      return Err(Error::new(
-        Status::InvalidArg,
-        "codedHeight must be greater than 0",
-      ));
+      return Err(type_error("codedHeight must be greater than 0"));
     }
-
-    // Validate buffer size before creating frame
-    let expected_size = Self::calculate_buffer_size(format, width, height) as usize;
-    if data.len() < expected_size {
-      let _ = env.throw_type_error(
-        &format!(
-          "Buffer too small: need {} bytes, got {}",
-          expected_size,
-          data.len()
-        ),
-        None,
-      );
-      return Err(Error::new(
-        Status::InvalidArg,
-        format!(
-          "Buffer too small: need {} bytes, got {}",
-          expected_size,
-          data.len()
-        ),
-      ));
+    // Chrome's limit on the area. Its limit of 32767 on each side is not applied: such frames have
+    // always been accepted here. FFmpeg may still refuse the size below.
+    if u64::from(width) * u64::from(height) > MAX_CANVAS {
+      return Err(type_error(&format!(
+        "Coded size {width} x {height} exceeds implementation limit."
+      )));
     }
-
-    let av_format = format.to_av_format();
-
-    // Create internal frame
-    let mut frame = Frame::new_video(width, height, av_format).map_err(|e| {
-      Error::new(
-        Status::GenericFailure,
-        format!("Failed to create frame: {}", e),
-      )
-    })?;
-
-    // Copy data into the frame (with optional custom layout)
-    Self::copy_data_to_frame(
-      &mut frame,
-      data,
-      format,
-      width,
-      height,
-      init.layout.as_deref(),
-    )?;
-
-    // Set timestamps (convert from microseconds to time_base units)
-    // We use microseconds as time_base internally
-    frame.set_pts(timestamp);
-    if let Some(duration) = init.duration {
-      frame.set_duration(duration);
-    }
-
-    // Parse rotation and flip per W3C spec
-    let rotation = parse_rotation(init.rotation.unwrap_or(0.0));
-    let flip = init.flip.unwrap_or(false);
-
-    // Parse visible rect per W3C spec (default to full coded size)
-    let default_rect = (0.0, 0.0, width as f64, height as f64);
     let (visible_left, visible_top, visible_width, visible_height) = parse_visible_rect(
-      default_rect,
+      (0.0, 0.0, width as f64, height as f64),
       init.visible_rect.as_ref(),
       width,
       height,
       format,
     )?;
-
+    let (layout, size) = Self::resolve_layout(format, width, height, init.layout)?;
+    if data.is_detached()? {
+      return Err(type_error("data is detached"));
+    }
+    if data.len() < size {
+      return Err(type_error(&format!(
+        "data is too small: need {} bytes, got {}",
+        size,
+        data.len()
+      )));
+    }
     // Store the natural (unrotated) size. Explicit displayWidth/displayHeight are
     // taken as the natural size too, like Chromium (the spec text stores them as
     // already rotated). The displayWidth/displayHeight getters apply rotation.
     let (display_width, display_height) =
       parse_display_size(init.display_width, init.display_height)
-        .map_err(|message| throw_type_error(env.raw(), &message))?
+        .map_err(|message| type_error(&message))?
         .unwrap_or((visible_width, visible_height));
 
-    // Color space: use provided value, or default to sRGB for RGB formats
+    let mut frame = Frame::new_video(width, height, format.to_av_format()).map_err(|error| {
+      Error::new(
+        Status::GenericFailure,
+        format!(
+          "OperationError: Failed to create a VideoFrame with format {format:?} and coded size {width} x {height}: {error}"
+        ),
+      )
+    })?;
+    data
+      .read(|bytes| Self::copy_data_to_frame(&mut frame, bytes, format, width, height, &layout))?;
+
+    // Microseconds are the time base of every VideoFrame.
+    frame.set_pts(timestamp);
+    if let Some(duration) = init.duration {
+      frame.set_duration(duration);
+    }
+
     let color_space = if init.color_space.is_some() {
       VideoColorSpace::new(init.color_space)
-    } else if matches!(
-      format,
-      VideoPixelFormat::RGBA
-        | VideoPixelFormat::RGBX
-        | VideoPixelFormat::BGRA
-        | VideoPixelFormat::BGRX
-    ) {
+    } else if format.is_rgb() {
       // Default to sRGB color space for RGB formats per W3C spec
       VideoColorSpace::from_components(
         Some(VideoColorPrimaries::Bt709),
@@ -2763,7 +2484,11 @@ impl VideoFrame {
       VideoColorSpace::new(None)
     };
 
-    let inner = VideoFrameInner {
+    if let Some(transfer) = init.transfer {
+      transfer.detach(&env)?;
+    }
+
+    Ok(Self::from_inner(VideoFrameInner {
       resource: VideoFrameResource::Software {
         frame: frame.into_shared(),
         format,
@@ -2776,12 +2501,10 @@ impl VideoFrame {
       visible_height,
       display_width,
       display_height,
-      rotation,
-      flip,
+      rotation: parse_rotation(init.rotation.unwrap_or(0.0)),
+      flip: init.flip.unwrap_or(false),
       color_space,
-    };
-
-    Ok(Self::from_inner(inner))
+    }))
   }
 
   /// Internal: Create VideoFrame from @napi-rs/canvas Canvas (CanvasImageSource constructor form)
@@ -2849,7 +2572,7 @@ impl VideoFrame {
       .get_named_property("data")
       .map_err(|_| Error::new(Status::GenericFailure, "Failed to get Canvas.data method"))?;
 
-    let pixel_data: &mut [u8] = {
+    let pixel_data = {
       let mut result: napi::sys::napi_value = std::ptr::null_mut();
       let status = unsafe {
         napi::sys::napi_call_function(
@@ -2867,7 +2590,8 @@ impl VideoFrame {
           "Canvas.data() call failed",
         ));
       }
-      unsafe { FromNapiValue::from_napi_value(env.raw(), result)? }
+      unsafe { buffer_source::inspect(env.raw(), result)? }
+        .ok_or_else(|| type_error("Canvas.data() did not return a buffer"))?
     };
 
     // Validate buffer size (RGBA = 4 bytes per pixel)
@@ -2905,10 +2629,12 @@ impl VideoFrame {
 
     // If discarding alpha, create a new buffer with all alpha bytes set to 255
     if should_discard_alpha {
-      // Set all alpha bytes (every 4th byte, starting at index 3) to 255
-      for i in (3..pixel_data.len()).step_by(4) {
-        pixel_data[i] = 255; // Opaque alpha
-      }
+      pixel_data.write_with(pixel_data.len(), |pixels| {
+        for alpha in pixels.iter_mut().skip(3).step_by(4) {
+          *alpha = 255;
+        }
+        Ok(())
+      })?;
     };
 
     // Build init with Canvas-derived values, preserving user-provided options
@@ -2931,7 +2657,7 @@ impl VideoFrame {
     };
 
     // Delegate to new_from_buffer with processed pixel data
-    Self::new_from_buffer(env, pixel_data, Some(canvas_init))
+    Self::new_from_buffer(env, &pixel_data, Some(canvas_init))
   }
 
   /// Internal: Create VideoFrame from another VideoFrame (image source constructor form)
@@ -3488,40 +3214,12 @@ impl VideoFrame {
       (inner.visible_width, inner.visible_height)
     };
 
-    // If custom layout is provided, validate and calculate size from layout
-    if let Some(ref opts) = options
-      && let Some(ref layout) = opts.layout
-    {
-      // Validate the layout (throws TypeError on invalid layout)
-      // Note: validate_copy_layout needs Env for throwing, but returns Result
-      Self::validate_copy_layout(layout, format, width)?;
-
-      // Calculate total size as max(offset + stride * plane_height) across all planes
-      // Use u64 to prevent overflow and checked arithmetic per W3C spec
-      let mut max_end: u64 = 0;
-
-      for (plane_idx, plane_layout) in layout.iter().enumerate() {
-        let plane_height = Self::get_plane_height(format, height, plane_idx as u32);
-        let plane_end =
-          calculate_plane_end_checked(plane_layout.offset, plane_layout.stride, plane_height)?;
-        max_end = max_end.max(plane_end);
-      }
-
-      // Ensure result fits in u32 (reasonable limit for allocation size)
-      if max_end > u32::MAX as u64 {
-        return Err(Error::new(
-          Status::InvalidArg,
-          "TypeError: computed allocation size exceeds maximum",
-        ));
-      }
-
-      return Ok(max_end as u32);
-    }
-
-    Ok(Self::calculate_buffer_size(format, width, height))
+    let layout = options.and_then(|options| options.layout);
+    let (_, size) = Self::resolve_layout(format, width, height, layout)?;
+    Ok(size as u32)
   }
 
-  /// Copy frame data to a Uint8Array
+  /// Copy frame data to an ArrayBuffer, SharedArrayBuffer, TypedArray or DataView
   ///
   /// Returns a Promise that resolves with an array of PlaneLayout objects.
   /// Options can specify target format and rect for cropped copy.
@@ -3531,7 +3229,7 @@ impl VideoFrame {
   // call. So the destination is looked up only after the getters have run, and it is never
   // written once JS can run again (no later write, no write from another thread).
   #[napi(
-    ts_args_type = "destination: Uint8Array, options?: VideoFrameCopyToOptions | undefined | null",
+    ts_args_type = "destination: AllowSharedBufferSource, options?: VideoFrameCopyToOptions | undefined | null",
     ts_return_type = "Promise<PlaneLayout[]>"
   )]
   pub fn copy_to<'env>(
@@ -3566,14 +3264,10 @@ impl VideoFrame {
     options: Unknown,
   ) -> Result<Vec<PlaneLayout>> {
     // WebIDL order: the destination converts before the options, so a bad destination rejects
-    // without running the options getters. The bytes it views can change once they run, so keep
-    // only the JS value.
-    let destination = destination.raw();
-    if !is_uint8_array(env, destination)? {
-      return Err(type_error("destination is not a Uint8Array."));
-    }
-    // Chrome rejects a resizable or growable buffer while it converts the destination.
-    if is_resizable_view(env, destination)? {
+    // without running the options getters. The bytes it views can change once they run, so they
+    // are looked up again below. Chrome rejects a resizable or growable buffer here.
+    let converted = buffer_source::copy_to_destination(env.raw(), &destination)?;
+    if is_resizable(env, &converted)? {
       return Err(type_error(
         "The provided ArrayBufferView value must not be resizable.",
       ));
@@ -3582,7 +3276,6 @@ impl VideoFrame {
       options,
       unsupported_color_space,
     } = CopyToOptions::from_js(options)?;
-    let options = Some(&options);
 
     // Get format, rect info and validate the options (brief lock)
     let (
@@ -3593,8 +3286,8 @@ impl VideoFrame {
       rect_y,
       rect_width,
       rect_height,
+      layout,
       size,
-      custom_layout,
       original_format,
       needs_conversion,
     ) = {
@@ -3617,7 +3310,7 @@ impl VideoFrame {
         return Err(not_supported_error(UNSUPPORTED_COLOR_SPACE_MESSAGE));
       }
       let (frame, original_format) = inner.resource.software()?;
-      let format = options.and_then(|o| o.format).unwrap_or(original_format);
+      let format = options.format.unwrap_or(original_format);
 
       // Check if format conversion is supported
       // Per WPT: YUV→RGB and RGB→RGB work; RGB→YUV throws NotSupportedError
@@ -3637,11 +3330,10 @@ impl VideoFrame {
         inner.visible_width as f64,
         inner.visible_height as f64,
       );
-      let rect = options.and_then(|o| o.rect.as_ref());
       let frame_guard = frame.read();
       let (rect_x, rect_y, rect_width, rect_height) = parse_visible_rect(
         default_rect,
-        rect,
+        options.rect.as_ref(),
         frame_guard.width(),
         frame_guard.height(),
         format,
@@ -3652,35 +3344,7 @@ impl VideoFrame {
       let rect_x = rect_x / h_factor * h_factor;
       let rect_y = rect_y / v_factor * v_factor;
 
-      // Get and validate custom layout if provided
-      let custom_layout = options.and_then(|o| o.layout.clone());
-      if let Some(ref layout) = custom_layout {
-        Self::validate_copy_layout(layout, format, rect_width)?;
-      }
-
-      // Calculate actual required size based on layout or default
-      // Use u64 to prevent overflow and checked arithmetic per W3C spec
-      let required_size = if let Some(ref layout) = custom_layout {
-        // For custom layout, need space for all planes at their offsets + sizes
-        let mut max_end: u64 = 0;
-        for (plane_idx, plane_layout) in layout.iter().enumerate() {
-          let plane_height = Self::get_plane_height(format, rect_height, plane_idx as u32);
-          let plane_end =
-            calculate_plane_end_checked(plane_layout.offset, plane_layout.stride, plane_height)?;
-          max_end = max_end.max(plane_end);
-        }
-
-        // Ensure result fits in usize (prevent overflow on 32-bit systems)
-        if max_end > usize::MAX as u64 {
-          return Err(Error::new(
-            Status::InvalidArg,
-            "TypeError: computed buffer size exceeds maximum",
-          ));
-        }
-        max_end as usize
-      } else {
-        Self::calculate_buffer_size(format, rect_width, rect_height) as usize
-      };
+      let (layout, size) = Self::resolve_layout(format, rect_width, rect_height, options.layout)?;
 
       (
         frame.clone(),
@@ -3691,135 +3355,62 @@ impl VideoFrame {
         rect_y,
         rect_width,
         rect_height,
-        required_size,
-        custom_layout,
+        layout,
+        size,
         original_format,
         needs_conversion,
       )
     };
 
     // No JS runs from here until the copy ends, so the destination cannot change under it.
-    let destination_bytes = unsafe { typed_array_bytes(env.raw(), destination)? };
-    let available = destination_bytes.len();
-    if available < size {
-      if is_detached_view(env, destination)? {
-        return Err(type_error("destination is detached"));
-      }
-      return Err(Error::new(
-        Status::InvalidArg,
-        format!(
-          "TypeError: destination buffer too small: need {} bytes, got {}",
-          size, available
-        ),
-      ));
+    let destination = buffer_source::copy_to_destination(env.raw(), &destination)?;
+    if destination.is_detached()? {
+      return Err(type_error("destination is detached"));
+    }
+    if destination.len() < size {
+      return Err(type_error(&format!(
+        "destination buffer too small: need {} bytes, got {}",
+        size,
+        destination.len()
+      )));
     }
     // Like Chrome, an explicit format must be an RGB one, even when it is the frame's own
     // format. Chrome checks this after the destination.
-    if options.is_some_and(|o| o.format.is_some()) && !format.is_rgb() {
+    if options.format.is_some() && !format.is_rgb() {
       return Err(not_supported_error(
         "copyTo() doesn't support explicit copy to non-RGB formats. Remove the format option to copy in the frame's pixel format.",
       ));
     }
-    let dest = &mut destination_bytes[..size];
+    let target_color = options
+      .format
+      .map(|_| options.color_space.unwrap_or(PredefinedColorSpace::Srgb));
 
-    // Hold the frame's read lock for the duration of the copy
-    let frame_guard = frame.read();
-
-    let target_color = options.and_then(|o| {
-      o.format
-        .filter(|f| {
+    let ranges = || Self::layout_ranges(format, rect_width, rect_height, &layout);
+    destination.write_ranges(size, ranges, |dest| {
+      // Hold the frame's read lock for the duration of the copy
+      let frame = frame.read();
+      let rect = (rect_x, rect_y, rect_width, rect_height);
+      if let Some(target) = target_color {
+        return copy_rect_to_rgb_in_bands(
+          &frame,
+          rect,
+          color_tags,
+          target == PredefinedColorSpace::DisplayP3,
+          matches!(format, VideoPixelFormat::BGRA | VideoPixelFormat::BGRX),
+          !needs_conversion,
           matches!(
-            f,
-            VideoPixelFormat::RGBA
-              | VideoPixelFormat::BGRA
-              | VideoPixelFormat::RGBX
-              | VideoPixelFormat::BGRX
-          )
-        })
-        .map(|_| o.color_space.unwrap_or(PredefinedColorSpace::Srgb))
-    });
-    if let Some(target) = target_color {
-      // stride/offset of the single RGB plane in the destination
-      let (offset, stride) = match custom_layout.as_deref() {
-        Some(layout) => (layout[0].offset as usize, layout[0].stride as usize),
-        None => (0, rect_width as usize * 4),
-      };
-      copy_rect_to_rgb_in_bands(
-        &frame_guard,
-        (rect_x, rect_y, rect_width, rect_height),
-        color_tags,
-        target == PredefinedColorSpace::DisplayP3,
-        matches!(format, VideoPixelFormat::BGRA | VideoPixelFormat::BGRX),
-        format == original_format,
-        matches!(
-          original_format,
-          VideoPixelFormat::RGBX | VideoPixelFormat::BGRX
-        ),
-        dest.get_mut(offset..).unwrap_or_default(),
-        stride,
-      )?;
-    } else if needs_conversion {
-      let src_av_format = original_format.to_av_format();
-      let dst_av_format = format.to_av_format();
-
-      // Use Scaler for format conversion (operates on full frame, then crop)
-      let scaler = Scaler::new_converter(
-        frame_guard.width(),
-        frame_guard.height(),
-        src_av_format,
-        dst_av_format,
-      )
-      .map_err(|e| {
-        Error::new(
-          Status::GenericFailure,
-          format!(
-            "NotSupportedError: Failed to create format converter: {}",
-            e
+            original_format,
+            VideoPixelFormat::RGBX | VideoPixelFormat::BGRX
           ),
-        )
-      })?;
-
-      // scale_alloc creates a new frame with converted data
-      let converted = scaler.scale_alloc(&frame_guard).map_err(|e| {
-        Error::new(
-          Status::GenericFailure,
-          format!("EncodingError: Format conversion failed: {}", e),
-        )
-      })?;
-      drop(frame_guard);
-
-      // Copy cropped region from converted frame
-      Self::copy_cropped_data(
-        &converted,
-        format,
-        rect_x,
-        rect_y,
-        rect_width,
-        rect_height,
-        dest,
-        custom_layout.as_deref(),
-      )?;
-    } else {
-      // No conversion needed - copy straight from the read-locked frame
-      Self::copy_cropped_data(
-        &frame_guard,
-        format,
-        rect_x,
-        rect_y,
-        rect_width,
-        rect_height,
-        dest,
-        custom_layout.as_deref(),
-      )?;
-    }
-
-    // Return custom layout if provided, otherwise calculate default layout
-    let layouts = if let Some(layout) = custom_layout {
-      layout
-    } else {
-      Self::get_plane_layouts(format, rect_width, rect_height)
-    };
-    Ok(layouts)
+          dest
+            .get_mut(layout[0].offset as usize..)
+            .unwrap_or_default(),
+          layout[0].stride as usize,
+        );
+      }
+      Self::copy_cropped_data(&frame, format, rect, dest, &layout)
+    })?;
+    Ok(layout)
   }
 
   /// Minimum stride of a plane: its columns times the bytes per element
@@ -3865,17 +3456,12 @@ impl VideoFrame {
   }
 
   /// Copy cropped region from frame to buffer (row-by-row per plane)
-  /// If custom_layout is provided, uses its offset/stride for destination buffer.
-  #[allow(clippy::too_many_arguments)]
   fn copy_cropped_data(
     frame: &Frame,
     format: VideoPixelFormat,
-    rect_x: u32,
-    rect_y: u32,
-    rect_width: u32,
-    rect_height: u32,
+    (rect_x, rect_y, rect_width, rect_height): (u32, u32, u32, u32),
     dest: &mut [u8],
-    custom_layout: Option<&[PlaneLayout]>,
+    layout: &[PlaneLayout],
   ) -> Result<()> {
     // The planes are read with `format`'s geometry, so it must be the frame's real layout.
     if !format_describes_frame(format, frame) {
@@ -3888,12 +3474,7 @@ impl VideoFrame {
         ),
       ));
     }
-    let num_planes = Self::get_number_of_planes(format);
-
-    // Track default offset for when no custom layout is provided
-    let mut default_dest_offset = 0usize;
-
-    for plane_idx in 0..num_planes {
+    for (plane_idx, plane) in (0u32..).zip(layout) {
       let (plane_h_factor, plane_v_factor, plane_sample_bytes) = plane_sample(format, plane_idx);
 
       // Calculate plane dimensions
@@ -3901,16 +3482,8 @@ impl VideoFrame {
       let plane_src_y = rect_y / plane_v_factor;
       let plane_width = rect_width.div_ceil(plane_h_factor);
       let plane_height = rect_height.div_ceil(plane_v_factor);
-      let default_bytes_per_row = plane_width * plane_sample_bytes;
-
-      // Use custom layout offset/stride if provided, otherwise use calculated defaults
-      let (dest_plane_offset, dest_stride) = match custom_layout {
-        Some(layout) => (
-          layout[plane_idx as usize].offset as usize,
-          layout[plane_idx as usize].stride as usize,
-        ),
-        None => (default_dest_offset, default_bytes_per_row as usize),
-      };
+      let row_bytes = (plane_width * plane_sample_bytes) as usize;
+      let (dest_plane_offset, dest_stride) = (plane.offset as usize, plane.stride as usize);
 
       // Get source plane data and stride (FFmpeg allows a negative stride)
       let src_data = frame.data(plane_idx as usize);
@@ -3927,7 +3500,6 @@ impl VideoFrame {
       // (subsampled sizes rounded up) of `|linesize|` bytes each.
       let plane_rows = frame.height().div_ceil(plane_v_factor) as u64;
       let src_row_start = (plane_src_x as usize) * (plane_sample_bytes as usize);
-      let row_bytes = default_bytes_per_row as usize;
       if plane_src_y as u64 + plane_height as u64 > plane_rows
         || src_row_start + row_bytes > src_stride.unsigned_abs()
       {
@@ -3968,12 +3540,59 @@ impl VideoFrame {
           );
         }
       }
-
-      // Update default offset for next plane (only used when no custom layout)
-      default_dest_offset += (plane_height * default_bytes_per_row) as usize;
     }
 
     Ok(())
+  }
+
+  /// The planes of a `width` x `height` buffer and its size in bytes: `custom` once it is
+  /// checked, or tightly packed planes.
+  fn resolve_layout(
+    format: VideoPixelFormat,
+    width: u32,
+    height: u32,
+    custom: Option<Vec<PlaneLayout>>,
+  ) -> Result<(Vec<PlaneLayout>, usize)> {
+    let layout = match custom {
+      Some(layout) => {
+        Self::validate_copy_layout(&layout, format, width)?;
+        layout
+      }
+      None => Self::get_plane_layouts(format, width, height),
+    };
+    let size = (0u32..)
+      .zip(&layout)
+      .map(|(plane, PlaneLayout { offset, stride })| {
+        let rows = Self::get_plane_height(format, height, plane);
+        u64::from(*offset) + u64::from(*stride) * u64::from(rows)
+      })
+      .max()
+      .unwrap_or(0);
+    // Chrome sizes the buffer in 32 bits too.
+    let size = u32::try_from(size)
+      .map_err(|_| type_error("layout is too large: the planes end past 2^32 - 1 bytes"))?;
+    Ok((layout, size as usize))
+  }
+
+  /// The bytes that a copy into `layout` writes: the rows of every plane, joined where they touch.
+  fn layout_ranges(
+    format: VideoPixelFormat,
+    width: u32,
+    height: u32,
+    layout: &[PlaneLayout],
+  ) -> Vec<Range<usize>> {
+    let mut ranges: Vec<Range<usize>> = Vec::new();
+    for (plane, PlaneLayout { offset, stride }) in (0u32..).zip(layout) {
+      let row_bytes = Self::get_min_plane_stride(format, width, plane) as usize;
+      for row in 0..Self::get_plane_height(format, height, plane) as usize {
+        let start = *offset as usize + row * *stride as usize;
+        match ranges.last_mut() {
+          Some(last) if last.end == start => last.end += row_bytes,
+          _ => ranges.push(start..start + row_bytes),
+        }
+      }
+    }
+    ranges
   }
 
   /// Tightly packed plane layouts for a given format, like Chromium's VideoFrameLayout
@@ -4167,16 +3786,6 @@ impl VideoFrame {
     }
   }
 
-  /// Size of the tightly packed planes
-  fn calculate_buffer_size(format: VideoPixelFormat, width: u32, height: u32) -> u32 {
-    (0..Self::get_number_of_planes(format))
-      .map(|plane| {
-        Self::get_min_plane_stride(format, width, plane)
-          * Self::get_plane_height(format, height, plane)
-      })
-      .sum()
-  }
-
   fn get_number_of_planes(format: VideoPixelFormat) -> u32 {
     match format {
       // RGBA formats: single packed plane
@@ -4206,80 +3815,31 @@ impl VideoFrame {
     }
   }
 
+  /// Copy the planes of `data` into a new frame of the same format. `layout` comes from
+  /// `resolve_layout`, and `data` is at least as large as the size it returned.
   fn copy_data_to_frame(
     frame: &mut Frame,
     data: &[u8],
     format: VideoPixelFormat,
     width: u32,
     height: u32,
-    layout: Option<&[PlaneLayout]>,
+    layout: &[PlaneLayout],
   ) -> Result<()> {
-    // Helper to get source offset and stride for a plane
-    let get_src_layout =
-      |plane_idx: usize, default_offset: usize, default_stride: usize| match layout {
-        Some(l) if plane_idx < l.len() => {
-          (l[plane_idx].offset as usize, l[plane_idx].stride as usize)
-        }
-        _ => (default_offset, default_stride),
-      };
-
-    // Validate layout and source data size
-    if let Some(l) = layout {
-      Self::validate_copy_layout(l, format, width)?;
-
-      // Calculate required size from custom layout
-      let mut max_end = 0usize;
-      for (plane_idx, plane_layout) in l.iter().enumerate() {
-        let plane_height = Self::get_plane_height(format, height, plane_idx as u32);
-        let plane_end =
-          plane_layout.offset as usize + (plane_layout.stride as usize * plane_height as usize);
-        max_end = max_end.max(plane_end);
-      }
-
-      if data.len() < max_end {
-        return Err(type_error(&format!(
-          "Source data too small for custom layout: need {} bytes, got {}",
-          max_end,
-          data.len()
-        )));
-      }
-    } else {
-      // Default tightly-packed layout check
-      let expected_size = Self::calculate_buffer_size(format, width, height) as usize;
-      if data.len() < expected_size {
-        return Err(Error::new(
-          Status::GenericFailure,
-          format!(
-            "Input data too small: need {} bytes, got {}",
-            expected_size,
-            data.len()
-          ),
-        ));
-      }
-    }
-
-    // Copy each plane row by row from the source layout into FFmpeg's padded planes
-    let mut default_offset = 0;
-    for plane_idx in 0..Self::get_number_of_planes(format) {
-      let row_bytes = Self::get_min_plane_stride(format, width, plane_idx) as usize;
-      let rows = Self::get_plane_height(format, height, plane_idx) as usize;
-      let (src_offset, src_stride) = get_src_layout(plane_idx as usize, default_offset, row_bytes);
-      let linesize = frame.linesize(plane_idx as usize) as usize;
-      let plane = frame.plane_data_mut(plane_idx as usize).ok_or_else(|| {
+    for (index, PlaneLayout { offset, stride }) in layout.iter().enumerate() {
+      let row_bytes = Self::get_min_plane_stride(format, width, index as u32) as usize;
+      let rows = Self::get_plane_height(format, height, index as u32) as usize;
+      let linesize = frame.linesize(index) as usize;
+      let plane = frame.plane_data_mut(index).ok_or_else(|| {
         Error::new(
           Status::GenericFailure,
-          format!("Failed to get plane {}", plane_idx),
+          format!("Failed to get plane {index}"),
         )
       })?;
       for row in 0..rows {
-        let src_start = src_offset + row * src_stride;
-        let dst_start = row * linesize;
-        plane[dst_start..dst_start + row_bytes]
-          .copy_from_slice(&data[src_start..src_start + row_bytes]);
+        let source = *offset as usize + row * *stride as usize;
+        plane[row * linesize..][..row_bytes].copy_from_slice(&data[source..][..row_bytes]);
       }
-      default_offset += row_bytes * rows;
     }
-
     Ok(())
   }
 }
@@ -4409,8 +3969,35 @@ mod tests {
     rect: (u32, u32, u32, u32),
     dest: &mut [u8],
   ) -> Result<()> {
-    let (x, y, w, h) = rect;
-    VideoFrame::copy_cropped_data(frame, format, x, y, w, h, dest, None)
+    let layout = VideoFrame::get_plane_layouts(format, rect.2, rect.3);
+    VideoFrame::copy_cropped_data(frame, format, rect, dest, &layout)
+  }
+
+  #[test]
+  fn layout_ranges_join_rows_that_touch_and_skip_padding() {
+    let format = VideoPixelFormat::I420;
+    let ranges = |layout| VideoFrame::layout_ranges(format, 4, 4, layout);
+    let (packed, size) = VideoFrame::resolve_layout(format, 4, 4, None).unwrap();
+    assert_eq!(size, 24);
+    assert_eq!(ranges(&packed), std::slice::from_ref(&(0..24)));
+
+    let plane = |offset, stride| PlaneLayout { offset, stride };
+    let padded = vec![plane(0, 4), plane(20, 2), plane(24, 3)];
+    let (padded, size) = VideoFrame::resolve_layout(format, 4, 4, Some(padded)).unwrap();
+    assert_eq!(size, 30);
+    assert_eq!(ranges(&padded), [0..16, 20..26, 27..29]);
+  }
+
+  #[test]
+  fn a_layout_past_32_bits_is_a_type_error() {
+    for plane in [(u32::MAX - 1, 8), (0, u32::MAX), (u32::MAX, u32::MAX)] {
+      let layout = vec![PlaneLayout {
+        offset: plane.0,
+        stride: plane.1,
+      }];
+      let error = VideoFrame::resolve_layout(VideoPixelFormat::RGBA, 2, 2, Some(layout)).err();
+      assert!(error.unwrap().reason.starts_with("TypeError:"));
+    }
   }
 
   #[test]
