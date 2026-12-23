@@ -78,6 +78,8 @@ const messageOf = (run: () => unknown): string | undefined => {
 
 const HOUR = 3_600_000_000
 const DAY = 24 * HOUR
+/** 2^31 ticks of a video track without a framerate, in microseconds: the longest time between chunks */
+const LONGEST = Math.floor((2 ** 31 / 90_000) * 1e6)
 
 const JUMPS = Object.entries({
   'an hour on': HOUR,
@@ -91,6 +93,8 @@ const JUMPS = Object.entries({
   '2^31 - 40000': 2 ** 31 - 40_000,
   '2^31': 2 ** 31,
   '-2^31': -(2 ** 31),
+  '2^31 ticks': LONGEST,
+  '40 ms less than 2^31 ticks': LONGEST - 40_000,
   '2^53 - 1': 2 ** 53 - 1,
   '-2^53 + 1': -(2 ** 53) + 1,
 })
@@ -152,9 +156,9 @@ for (const { name, Muxer, Demuxer, options } of LAYOUTS) {
 }
 
 for (const { name, options } of LAYOUTS.filter(({ Muxer }) => Muxer === Mp4Muxer)) {
-  test(`${name}: a gap of 2^31 us after pictures that are reordered`, async (t) => {
+  test(`${name}: a gap of 2^31 ticks after pictures that are reordered`, async (t) => {
     // FFmpeg adds the delay of the first picture to its limit
-    for (const gap of [2 ** 31 - 80_000, 2 ** 31 - 40_000, 2 ** 31 - 1, 2 ** 31, 2 ** 32]) {
+    for (const gap of [LONGEST - 80_000, LONGEST - 40_000, LONGEST - 1, LONGEST, 2 * LONGEST]) {
       for (const after of [1, 20]) {
         const muxer = new Mp4Muxer(options)
         muxer.addVideoTrack({ codec: H264, ...size, description: silentAvcc() })
@@ -169,11 +173,9 @@ for (const { name, options } of LAYOUTS.filter(({ Muxer }) => Muxer === Mp4Muxer
           if (message !== undefined) t.regex(message, /comes too long after the last one/, `${gap}`)
         }
         const result = await demuxAll(Mp4Demuxer, finish(muxer))
-        t.deepEqual(
-          result.video.map(({ timestamp }) => timestamp),
-          written,
-          `${gap} ${after}`,
-        )
+        t.is(result.video.length, written.length)
+        const largest = Math.max(...result.video.map(({ timestamp }, i) => Math.abs(timestamp - written[i])))
+        t.true(largest <= 6, `${gap} ${after}: ${largest}`)
       }
     }
   })
@@ -184,8 +186,8 @@ test('Mp4Muxer: a negative start that an edit list cannot hold is an error', asy
   for (const options of [{}, { fragmented: true }]) {
     const muxer = new Mp4Muxer(options)
     muxer.addVideoTrack({ codec: H264, ...size, description: silentAvcc() })
-    t.throws(() => muxer.addVideoChunk(video(-HOUR, slice(true))), {
-      message: /chunk with timestamp -3600000000 comes before -2147483647, which is the earliest time/,
+    t.throws(() => muxer.addVideoChunk(video(-7 * HOUR, slice(true))), {
+      message: /chunk with timestamp -25200000000 comes before -23860929411, which is the earliest time/,
     })
     muxer.addVideoChunk(video(0, slice(true)))
     t.deepEqual(
@@ -201,12 +203,12 @@ test('Mp4Muxer: a duration that is too long for the time scale is an error', asy
     muxer.addVideoTrack({ codec: H264, ...size, description: silentAvcc() })
     muxer.addAudioTrack({ codec: 'opus', ...stereo })
     for (const add of [
-      () => muxer.addVideoChunk(video(0, slice(true), 'key', HOUR)),
+      () => muxer.addVideoChunk(video(0, slice(true), 'key', LONGEST + 40_000)),
       () => muxer.addAudioChunk(audio(0, undefined, 2 ** 53 - 1)),
     ]) {
       t.throws(add, { message: /chunk with timestamp 0 lasts too long for the time scale of the MP4 track/ })
     }
-    muxer.addVideoChunk(video(0, slice(true), 'key', HOUR / 2))
+    muxer.addVideoChunk(video(0, slice(true), 'key', LONGEST - 40_000))
     muxer.addAudioChunk(audio(0, undefined, 20_000))
     const result = await demuxAll(Mp4Demuxer, finish(muxer))
     t.deepEqual([result.video.length, result.audio.length], [1, 1])

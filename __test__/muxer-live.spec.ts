@@ -188,8 +188,8 @@ for (const { name, Muxer, Demuxer, options } of LAYOUTS.filter(({ codecs }) => c
       const file = await demuxAll(Demuxer, Buffer.concat([...parts, readAll(muxer)]))
       muxer.close()
       const off = (chunks: { timestamp: number }[], times: number[]) => chunks.map((c, i) => c.timestamp - times[i])
-      // Audio has a time scale of the sample rate in MP4, and Matroska counts milliseconds
-      const [videoLimit, audioLimit] = Muxer === Mp4Muxer ? [0, 11] : [500, 500]
+      // MP4 counts video in 1/90000 s and audio in samples, and Matroska counts milliseconds
+      const [videoLimit, audioLimit] = Muxer === Mp4Muxer ? [6, 11] : [500, 500]
       t.deepEqual([file.video.length, file.audio.length], [videoTimes.length, audioTimes.length])
       const largest = (offsets: number[]) => Math.max(...offsets.map(Math.abs))
       const [videoOff, audioOff] = [off(file.video, videoTimes), off(file.audio, audioTimes)]

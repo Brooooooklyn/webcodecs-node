@@ -371,12 +371,8 @@ impl Track {
   /// Why the chunk with this timestamp cannot be written.
   fn time_error(&self, timestamp: i64, error: TimeError) -> Error {
     let kind = self.kind.name();
-    let coarser = match self.kind {
-      TrackKind::Video => ". It is coarser when the track config has a framerate",
-      TrackKind::Audio => "",
-    };
     let limit = format!(
-      "the time scale of the MP4 track, which goes up to {} s{coarser}",
+      "the time scale of the MP4 track, which goes up to {} s",
       self.times.limit() / 1_000_000
     );
     failed(match error {
@@ -479,7 +475,12 @@ impl VideoTrack {
       }
       _ => None,
     };
-    let time_base = framerate.map_or(AVRational::MICROSECONDS, video_time_base);
+    let time_base = match (framerate, config.framerate) {
+      (Some(rate), _) => video_time_base(rate),
+      // Said to be unknown: keeps every microsecond, but pauses last 35 minutes at most
+      (None, Some(_)) => AVRational::MICROSECONDS,
+      (None, None) => USUAL_TIME_BASE,
+    };
     let times = target.times(time_base, DEFAULT_FRAME_DURATION);
     Ok(Self {
       track: Track::new(TrackKind::Video, codec_id, config.description, times),
@@ -706,11 +707,16 @@ fn rational_framerate(rate: f64) -> AVRational {
   }
 }
 
-/// A time base in which frames of this rate start on whole ticks, and other times come out a few
-/// microseconds off at most. Finer ones would keep the rounding of timestamps to microseconds.
+/// For a video whose config does not mention a rate: times come out 6 microseconds off at most, and
+/// the pauses in a recording may last 6 hours. The limit is 2^31 ticks, and with B-frames 2^28 for
+/// FFmpeg up to version 6, which drops the display times of the whole track after a longer one.
+const USUAL_TIME_BASE: AVRational = AVRational::new(1, 90_000);
+
+/// A time base in which frames of this rate start on whole ticks, about as fine as
+/// `USUAL_TIME_BASE`. Much finer ones would also keep how timestamps were rounded to microseconds.
 fn video_time_base(rate: AVRational) -> AVRational {
   let mut timescale = rate.num;
-  while timescale <= 200_000 {
+  while timescale <= 100_000 {
     timescale *= 2;
   }
   AVRational::new(1, timescale)
@@ -980,6 +986,11 @@ mod tests {
       (30_000.0 / 1001.0, 30_000, 1001),
       (23.976, 24_000, 1001),
       (59.94, 60_000, 1001),
+      (30.0, 30, 1),
+      (50.0, 50, 1),
+      (60.0, 60, 1),
+      (119.88, 120_000, 1001),
+      (120.0, 120, 1),
       (12.5, 12_500, 1000),
       (1.0, 1, 1),
       (0.5, 500, 1000),
@@ -990,8 +1001,8 @@ mod tests {
       let time_base = video_time_base(rate);
       let ticks = i64::from(time_base.den) * i64::from(rate.den);
       assert_eq!(ticks % i64::from(rate.num), 0, "{given}");
-      // 5 microseconds at most, and 90 minutes fit in 31 bits
-      assert!((200_001..=400_000).contains(&time_base.den), "{given}");
+      // 5 microseconds at most, and 3 hours less a minute fit in 31 bits
+      assert!((100_001..=200_000).contains(&time_base.den), "{given}");
     }
   }
 
