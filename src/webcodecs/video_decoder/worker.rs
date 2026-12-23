@@ -1,7 +1,9 @@
 //! What a VideoDecoder does on its worker thread (see `codec_core`).
 
+use crate::codec::Sink;
+use crate::webcodecs::VideoFrame;
 use crate::webcodecs::codec_core::{CodecWork, unsupported};
-use crate::webcodecs::codec_epoch::{BufferedOutput, buffered_output};
+use crate::webcodecs::codec_queue::Output;
 
 use super::config::DecoderPlan;
 use super::session::{DecoderSession, SharedChunk};
@@ -13,7 +15,6 @@ pub(super) struct DecoderWork {
 
 impl CodecWork for DecoderWork {
   const NAME: &'static str = "VideoDecoder";
-  const FAILURE: &'static str = "Decode error occurred";
   type Config = DecoderPlan;
   type Input = SharedChunk;
 
@@ -22,7 +23,7 @@ impl CodecWork for DecoderWork {
   fn configure(
     &mut self,
     plan: Result<DecoderPlan, String>,
-    outputs: &mut Vec<BufferedOutput>,
+    outputs: &mut dyn Sink<Output>,
   ) -> Result<(), String> {
     self.flush(outputs)?;
     self.session = None;
@@ -32,27 +33,24 @@ impl CodecWork for DecoderWork {
     Ok(())
   }
 
-  fn process(
-    &mut self,
-    chunk: SharedChunk,
-    outputs: &mut Vec<BufferedOutput>,
-  ) -> Result<(), String> {
+  fn process(&mut self, chunk: SharedChunk, outputs: &mut dyn Sink<Output>) -> Result<(), String> {
     let Some(session) = &mut self.session else {
       return Err("EncodingError: No decoder".into());
     };
-    let mut frames = Vec::new();
-    let result = session.decode(&chunk, &mut frames);
-    outputs.extend(frames.into_iter().map(buffered_output));
+    let result = session.decode(&chunk, &mut |frame| outputs.push(output(frame)));
     result.map_err(|message| format!("EncodingError: {message}"))
   }
 
-  fn flush(&mut self, outputs: &mut Vec<BufferedOutput>) -> Result<(), String> {
+  fn flush(&mut self, outputs: &mut dyn Sink<Output>) -> Result<(), String> {
     let Some(session) = &mut self.session else {
       return Ok(());
     };
-    let mut frames = Vec::new();
-    let result = session.drain(&mut frames);
-    outputs.extend(frames.into_iter().map(buffered_output));
+    let result = session.drain(&mut |frame| outputs.push(output(frame)));
     result.map_err(|message| format!("EncodingError: {message}"))
   }
+}
+
+fn output(frame: VideoFrame) -> Output {
+  let bytes = frame.frame_arc().map(|frame| frame.read().byte_size());
+  Output::new(bytes.unwrap_or(0), frame)
 }

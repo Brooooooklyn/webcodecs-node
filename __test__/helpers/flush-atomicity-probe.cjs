@@ -101,9 +101,8 @@ async function runOnce(iteration, chunks, decoderConfig, expected) {
   let settlement = 'pending'
   let notifyError
   // Resolve from error() so we wait for the callback itself, not a sleep that
-  // close() can outrun. Flush does not wait for this configure-error tail:
-  // send_error is a later ThreadsafeFunction wakeup, and close() advances the
-  // epoch which drops an undelivered Work error (Chrome-compatible).
+  // close() can outrun. The error comes after flush() settles, and close()
+  // drops one that has not reached JS yet, as in Chrome.
   const errorSeen = new Promise((resolve) => {
     notifyError = resolve
   })

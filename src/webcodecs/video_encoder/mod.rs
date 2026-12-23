@@ -22,7 +22,6 @@ use napi_derive::napi;
 use crate::webcodecs::codec_core::Codec;
 use crate::webcodecs::codec_object::CodecInit;
 use crate::webcodecs::error::{throw_data_error, throw_type_error_unit};
-use crate::webcodecs::event_target::{self, CodecEventState};
 use crate::webcodecs::promise_reject::reject_with_type_error;
 use crate::webcodecs::{VideoEncoderConfig, VideoFrame, VideoPixelFormat};
 
@@ -90,7 +89,7 @@ impl VideoEncoder {
 
   /// Get number of pending encode operations (per WebCodecs spec)
   #[napi(getter)]
-  pub fn encode_queue_size(&self) -> Result<u32> {
+  pub fn encode_queue_size(&self) -> u32 {
     self.codec.queue_size()
   }
 
@@ -105,10 +104,9 @@ impl VideoEncoder {
   pub fn set_ondequeue(
     &self,
     env: &Env,
-    this: This,
     callback: Option<FunctionRef<Unknown<'static>, UnknownReturnValue>>,
   ) -> Result<()> {
-    CodecEventState::set_ondequeue_handler(self.codec.events(), env, this.object, callback)
+    self.codec.set_ondequeue(env, callback)
   }
 
   /// Get the dequeue event handler (per WebCodecs spec)
@@ -117,7 +115,7 @@ impl VideoEncoder {
     &self,
     env: &'env Env,
   ) -> Result<Option<Function<'env, Unknown<'static>, UnknownReturnValue>>> {
-    CodecEventState::ondequeue_handler(self.codec.events(), env)
+    self.codec.ondequeue(env)
   }
 
   /// Configure the encoder
@@ -215,18 +213,15 @@ impl VideoEncoder {
   pub fn add_event_listener(
     &self,
     env: Env,
-    this: This,
     event_type: String,
     callback: FunctionRef<Unknown<'static>, UnknownReturnValue>,
     options: Option<AddEventListenerOptions>,
   ) -> Result<()> {
     let options = options.unwrap_or_default();
-    CodecEventState::add_event_listener(
-      self.codec.events(),
+    self.codec.add_event_listener(
       &env,
-      this.object,
-      &event_type,
-      callback,
+      event_type,
+      &callback,
       options.once.unwrap_or(false),
       options.capture.unwrap_or(false),
     )
@@ -244,19 +239,16 @@ impl VideoEncoder {
     options: Option<EventListenerOptions>,
   ) -> Result<()> {
     let capture = options.unwrap_or_default().capture.unwrap_or(false);
-    CodecEventState::remove_event_listener(
-      self.codec.events(),
-      &env,
-      &event_type,
-      &callback,
-      capture,
-    )
+    self
+      .codec
+      .remove_event_listener(&env, &event_type, &callback, capture);
+    Ok(())
   }
 
   /// Dispatch an event to all registered listeners
   #[napi]
   pub fn dispatch_event(&self, env: Env, event_type: String) -> Result<bool> {
-    event_target::dispatch(&env, self.codec.events(), &event_type);
+    self.codec.dispatch_event(&env, &event_type);
     Ok(true) // Event was not cancelled
   }
 
