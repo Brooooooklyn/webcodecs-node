@@ -1634,6 +1634,17 @@ export interface DemuxerVideoDecoderConfig {
   description?: Uint8Array
   /** Colour space, when the container or the bitstream says it */
   colorSpace?: VideoColorSpaceInit
+  /**
+   * With displayAspectHeight the ratio in which a picture is shown, before it is rotated. Only
+   * there when the pixels are not square.
+   */
+  displayAspectWidth?: number
+  /** See displayAspectWidth */
+  displayAspectHeight?: number
+  /** Clockwise rotation in degrees that the pictures are shown with: 90, 180 or 270 */
+  rotation?: number
+  /** `true` when the pictures are shown mirrored, after the rotation */
+  flip?: boolean
 }
 
 /** DOMRectInit for specifying regions */
@@ -1976,6 +1987,20 @@ export interface VideoDecoderConfigJs {
   codedHeight?: number
   /** Colour space, written into the container when this comes with the first chunk */
   colorSpace?: VideoColorSpaceInit
+  /**
+   * With displayAspectHeight the ratio in which the pictures are shown, before they are rotated.
+   * Written into the container when this comes with the first chunk.
+   */
+  displayAspectWidth?: number
+  /** See displayAspectWidth */
+  displayAspectHeight?: number
+  /**
+   * Clockwise rotation in degrees (0, 90, 180, 270) that the pictures are shown with, written into
+   * the container when this comes with the first chunk
+   */
+  rotation?: number
+  /** Whether the pictures are shown mirrored, after the rotation. Written like that. */
+  flip?: boolean
 }
 
 /** Decoder configuration output (for passing to decoder) */

@@ -11,10 +11,11 @@ use crate::ffi::accessors::{
   ffcodecpar_set_bits_per_raw_sample, ffcodecpar_set_channels, ffcodecpar_set_codec_id,
   ffcodecpar_set_codec_tag, ffcodecpar_set_codec_type, ffcodecpar_set_color_primaries,
   ffcodecpar_set_color_range, ffcodecpar_set_color_space, ffcodecpar_set_color_trc,
-  ffcodecpar_set_extradata, ffcodecpar_set_format, ffcodecpar_set_frame_size,
-  ffcodecpar_set_height, ffcodecpar_set_initial_padding, ffcodecpar_set_sample_rate,
-  ffcodecpar_set_width, fffmt_get_stream, fffmt_set_pb, ffstream_get_codecpar, ffstream_get_index,
-  ffstream_get_time_base, ffstream_set_avg_frame_rate, ffstream_set_time_base,
+  ffcodecpar_set_display_matrix, ffcodecpar_set_extradata, ffcodecpar_set_format,
+  ffcodecpar_set_frame_size, ffcodecpar_set_height, ffcodecpar_set_initial_padding,
+  ffcodecpar_set_sample_rate, ffcodecpar_set_width, fffmt_get_stream, fffmt_set_pb,
+  ffstream_get_codecpar, ffstream_get_index, ffstream_get_time_base, ffstream_set_avg_frame_rate,
+  ffstream_set_sample_aspect_ratio, ffstream_set_time_base,
 };
 use crate::ffi::avformat::{
   AVCodecParameters, AVFormatContext, AVStream, av_interleaved_write_frame, av_write_frame,
@@ -81,12 +82,22 @@ pub struct VideoStreamConfig {
   pub time_base: AVRational,
   /// Frame rate, for containers that store it
   pub frame_rate: Option<AVRational>,
-  /// Colour description, for containers that store it
-  pub color: StreamColor,
+  /// How the pictures are to be shown
+  pub presentation: Presentation,
   /// Codec extradata (avcC, hvcC, av1C, etc.)
   pub extradata: Option<Vec<u8>>,
   /// Four-character code of the MP4 sample entry, instead of FFmpeg's choice
   pub codec_tag: Option<[u8; 4]>,
+}
+
+/// How the pictures of a stream are to be shown
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Presentation {
+  pub color: StreamColor,
+  /// How to rotate and mirror them, see libavutil/display.h
+  pub display_matrix: Option<[i32; 9]>,
+  /// Width to height of a pixel, when it is known not to be square
+  pub pixel_aspect: Option<AVRational>,
 }
 
 /// Audio stream configuration
@@ -235,10 +246,7 @@ impl MuxerContext {
       ffcodecpar_set_width(codecpar, config.width as c_int);
       ffcodecpar_set_height(codecpar, config.height as c_int);
       ffcodecpar_set_format(codecpar, config.pixel_format as c_int);
-      ffcodecpar_set_color_primaries(codecpar, config.color.primaries);
-      ffcodecpar_set_color_trc(codecpar, config.color.transfer);
-      ffcodecpar_set_color_space(codecpar, config.color.matrix);
-      ffcodecpar_set_color_range(codecpar, config.color.range);
+      set_presentation(stream, codecpar, &config.presentation)?;
       if let Some(tag) = config.codec_tag {
         ffcodecpar_set_codec_tag(codecpar, u32::from_le_bytes(tag));
       }
@@ -294,16 +302,28 @@ impl MuxerContext {
   /// written. Only an MP4 file that is not fragmented takes it that late, and
   /// only before the first packet of the stream.
   pub fn set_extradata(&mut self, stream_index: i32, data: &[u8]) -> Result<(), CodecError> {
-    let stream = self
-      .stream(stream_index)
-      .ok_or_else(|| CodecError::InvalidState("No such stream".to_string()))?;
+    let stream = self.stream(stream_index)?;
     set_extradata(unsafe { ffstream_get_codecpar(stream) }, data)
   }
 
-  fn stream(&self, stream_index: i32) -> Option<*mut AVStream> {
-    let index = u32::try_from(stream_index).ok()?;
+  /// The same for how the pictures of a video stream are to be shown.
+  pub fn set_presentation(
+    &mut self,
+    stream_index: i32,
+    presentation: &Presentation,
+  ) -> Result<(), CodecError> {
+    let stream = self.stream(stream_index)?;
+    // SAFETY: the stream belongs to `self`
+    unsafe { set_presentation(stream, ffstream_get_codecpar(stream), presentation) }
+  }
+
+  fn stream(&self, stream_index: i32) -> Result<*mut AVStream, CodecError> {
+    let index = u32::try_from(stream_index).unwrap_or(u32::MAX);
     let stream = unsafe { fffmt_get_stream(self.ptr.as_ptr(), index) };
-    (!stream.is_null()).then_some(stream)
+    if stream.is_null() {
+      return Err(CodecError::InvalidState("No such stream".to_string()));
+    }
+    Ok(stream)
   }
 
   /// Write the container header
@@ -371,7 +391,7 @@ impl MuxerContext {
 
   /// The time base of a stream, which is final once the header is written.
   pub fn time_base(&self, stream_index: i32) -> Option<AVRational> {
-    let stream = self.stream(stream_index)?;
+    let stream = self.stream(stream_index).ok()?;
     let mut time_base = AVRational::new(0, 1);
     unsafe { ffstream_get_time_base(stream, &mut time_base.num, &mut time_base.den) };
     Some(time_base)
@@ -437,6 +457,33 @@ impl MuxerContext {
 fn set_extradata(codecpar: *mut AVCodecParameters, data: &[u8]) -> Result<(), CodecError> {
   let size = data_size(data.len())?;
   check_error(unsafe { ffcodecpar_set_extradata(codecpar, data.as_ptr(), size) })?;
+  Ok(())
+}
+
+/// # Safety
+/// `codecpar` must be that of `stream`, which must be valid.
+unsafe fn set_presentation(
+  stream: *mut AVStream,
+  codecpar: *mut AVCodecParameters,
+  presentation: &Presentation,
+) -> Result<(), CodecError> {
+  let Presentation {
+    color,
+    display_matrix,
+    pixel_aspect,
+  } = presentation;
+  unsafe {
+    ffcodecpar_set_color_primaries(codecpar, color.primaries);
+    ffcodecpar_set_color_trc(codecpar, color.transfer);
+    ffcodecpar_set_color_space(codecpar, color.matrix);
+    ffcodecpar_set_color_range(codecpar, color.range);
+    if let Some(matrix) = display_matrix {
+      check_error(ffcodecpar_set_display_matrix(codecpar, matrix))?;
+    }
+    if let Some(pixel) = pixel_aspect {
+      ffstream_set_sample_aspect_ratio(stream, pixel.num, pixel.den);
+    }
+  }
   Ok(())
 }
 

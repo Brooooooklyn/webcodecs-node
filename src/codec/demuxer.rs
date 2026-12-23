@@ -8,23 +8,23 @@ use super::io_buffer::InputStream;
 use crate::ffi::accessors::{
   ffcodecpar_get_channels, ffcodecpar_get_codec_id, ffcodecpar_get_codec_type,
   ffcodecpar_get_color_primaries, ffcodecpar_get_color_range, ffcodecpar_get_color_space,
-  ffcodecpar_get_color_trc, ffcodecpar_get_extradata, ffcodecpar_get_extradata_size,
-  ffcodecpar_get_format, ffcodecpar_get_height, ffcodecpar_get_initial_padding,
-  ffcodecpar_get_level, ffcodecpar_get_profile, ffcodecpar_get_sample_rate, ffcodecpar_get_width,
-  fffmt_get_duration, fffmt_get_nb_streams, fffmt_get_stream, fffmt_set_pb,
-  ffstream_get_avg_frame_rate, ffstream_get_codecpar, ffstream_get_disposition,
-  ffstream_get_duration, ffstream_get_index, ffstream_get_time_base,
+  ffcodecpar_get_color_trc, ffcodecpar_get_display_matrix, ffcodecpar_get_extradata,
+  ffcodecpar_get_extradata_size, ffcodecpar_get_format, ffcodecpar_get_height,
+  ffcodecpar_get_initial_padding, ffcodecpar_get_level, ffcodecpar_get_profile,
+  ffcodecpar_get_sample_rate, ffcodecpar_get_width, fffmt_get_duration, fffmt_get_nb_streams,
+  fffmt_get_stream, fffmt_set_pb, ffstream_get_avg_frame_rate, ffstream_get_codecpar,
+  ffstream_get_disposition, ffstream_get_duration, ffstream_get_index, ffstream_get_time_base,
 };
 use crate::ffi::avformat::{
-  AVFormatContext, av_find_input_format, av_read_frame, av_seek_frame, avformat_alloc_context,
-  avformat_close_input, avformat_find_stream_info, avformat_free_context, avformat_open_input,
-  disposition, media_type, seek_flag,
+  AVFormatContext, av_find_input_format, av_guess_sample_aspect_ratio, av_read_frame,
+  av_seek_frame, avformat_alloc_context, avformat_close_input, avformat_find_stream_info,
+  avformat_free_context, avformat_open_input, disposition, media_type, seek_flag,
 };
 use crate::ffi::avutil::av_opt_set;
 use crate::ffi::error::{AVERROR_EOF, AVERROR_INVALIDDATA};
 use crate::ffi::{
   AVCodecID, AVColorPrimaries, AVColorRange, AVColorSpace, AVColorTransferCharacteristic,
-  AVPixelFormat, FFmpegError,
+  AVPixelFormat, AVRational, FFmpegError,
 };
 use std::ffi::CStr;
 use std::io::{self, Read, SeekFrom};
@@ -200,6 +200,11 @@ pub struct StreamInfo {
   pub frame_rate: (i32, i32),
   /// Colour description (if video)
   pub color: StreamColor,
+  /// How the pictures are to be rotated and mirrored (if video), see libavutil/display.h
+  pub display_matrix: Option<[i32; 9]>,
+  /// Width to height of a picture as it is shown, before the matrix (if video). `None` when its
+  /// pixels are square, or nothing says otherwise.
+  pub display_aspect: Option<AVRational>,
   /// Whether the stream is cover art, not a video track
   pub attached_picture: bool,
 }
@@ -316,7 +321,13 @@ impl DemuxerContext {
     if ret < 0 {
       return Err(FFmpegError::from_code(ret).into());
     }
+    let declared = std::mem::take(&mut demuxer.streams);
     demuxer.parse_streams();
+    // What the container says is about pictures of the size that it gives. The bitstream may crop
+    // them, for example from 1088 rows to 1080.
+    for (stream, declared) in demuxer.streams.iter_mut().zip(declared) {
+      stream.display_aspect = declared.display_aspect.or(stream.display_aspect);
+    }
     Ok(demuxer)
   }
 
@@ -401,6 +412,8 @@ impl DemuxerContext {
 
       let mut frame_rate = (0, 0);
       let mut color = StreamColor::default();
+      let mut display_matrix = None;
+      let mut display_aspect = None;
       if media_type == MediaType::Video {
         unsafe {
           ffstream_get_avg_frame_rate(stream, &mut frame_rate.0, &mut frame_rate.1);
@@ -410,6 +423,14 @@ impl DemuxerContext {
             matrix: ffcodecpar_get_color_space(codecpar),
             range: ffcodecpar_get_color_range(codecpar),
           };
+          let mut matrix = [0; 9];
+          if ffcodecpar_get_display_matrix(codecpar, &mut matrix) != 0 {
+            display_matrix = Some(matrix);
+          }
+          let pixel = av_guess_sample_aspect_ratio(self.ptr.as_ptr(), stream, ptr::null_mut());
+          display_aspect = width
+            .zip(height)
+            .and_then(|size| aspect_of_picture(pixel, size));
         }
       }
       let disposition = unsafe { ffstream_get_disposition(stream) };
@@ -431,6 +452,8 @@ impl DemuxerContext {
         level: unsafe { ffcodecpar_get_level(codecpar) },
         frame_rate,
         color,
+        display_matrix,
+        display_aspect,
         attached_picture: disposition & disposition::ATTACHED_PIC != 0,
       });
     }
@@ -497,6 +520,19 @@ impl DemuxerContext {
   pub fn get_stream(&self, index: i32) -> Option<&StreamInfo> {
     self.streams.iter().find(|s| s.index == index)
   }
+}
+
+/// Width to height of a picture with this shape of a pixel, or `None` when that is square or not
+/// known.
+fn aspect_of_picture(pixel: AVRational, (width, height): (u32, u32)) -> Option<AVRational> {
+  if pixel.num == pixel.den {
+    return None;
+  }
+  let picture = AVRational::reduce(
+    i64::from(pixel.num) * i64::from(width),
+    i64::from(pixel.den) * i64::from(height),
+  );
+  (picture.num > 0 && picture.den > 0).then_some(picture)
 }
 
 /// # Safety

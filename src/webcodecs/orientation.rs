@@ -1,5 +1,8 @@
-//! How an image is to be turned and mirrored for display. Like Chrome, the pixels of a decoded
-//! image stay as they are stored, and its VideoFrame says the rest (`rotation`, `flip`).
+//! How the pictures of an image or a video are to be turned and mirrored for display. Like Chrome,
+//! the pixels of a decoded one stay as they are stored, and its VideoFrame says the rest
+//! (`rotation`, `flip`).
+
+use crate::webcodecs::video_frame::parse_rotation;
 
 /// A clockwise rotation, then a horizontal flip
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -10,6 +13,64 @@ pub(crate) struct Orientation {
 }
 
 impl Orientation {
+  /// The members of a VideoDecoderConfig, where `rotation` is rounded as the specification says.
+  pub(crate) fn from_config(rotation: Option<f64>, flip: Option<bool>) -> Self {
+    Self {
+      rotation: parse_rotation(rotation.unwrap_or(0.0)) as u16,
+      flip: flip.unwrap_or(false),
+    }
+  }
+
+  /// The matrix `a b u, c d v, x y w` of a video track, which moves the point (p, q) of a picture
+  /// to (ap + cq + x, bp + dq + y), down and to the right of the top left corner. Its scale and
+  /// `x` and `y` do not matter here. One that does more than quarter turns and mirroring is no
+  /// orientation.
+  pub(crate) fn from_display_matrix(matrix: &[i32; 9]) -> Self {
+    let [a, b, u, c, d, v, ..] = matrix.map(f64::from);
+    // Within half a degree, for files that were made with rounded numbers
+    let is_along = |axis: [f64; 2], other: [f64; 2]| {
+      let is_small = |main: f64| other.iter().all(|value| value.abs() * 100.0 < main.abs());
+      axis.into_iter().all(is_small)
+    };
+    let (rotation, flip) = if (u, v) != (0.0, 0.0) {
+      (0, false)
+    } else if is_along([a, d], [b, c]) {
+      match (a > 0.0, d > 0.0) {
+        (true, true) => (0, false),
+        (false, false) => (180, false),
+        (false, true) => (0, true),
+        (true, false) => (180, true),
+      }
+    } else if is_along([b, c], [a, d]) {
+      match (b > 0.0, c > 0.0) {
+        (true, false) => (90, false),
+        (false, true) => (270, false),
+        (true, true) => (90, true),
+        (false, false) => (270, true),
+      }
+    } else {
+      (0, false)
+    };
+    Self { rotation, flip }
+  }
+
+  /// The other way round. `None` for an upright picture.
+  pub(crate) fn to_display_matrix(self) -> Option<[i32; 9]> {
+    if self == Self::default() {
+      return None;
+    }
+    const ONE: i32 = 1 << 16;
+    let (cos, sin) = match self.rotation {
+      90 => (0, ONE),
+      180 => (-ONE, 0),
+      270 => (0, -ONE),
+      _ => (ONE, 0),
+    };
+    // Mirrored last: left and right change places
+    let x = if self.flip { -1 } else { 1 };
+    Some([x * cos, sin, 0, x * -sin, cos, 0, 0, 0, 1 << 30])
+  }
+
   /// The orientation tag of Exif data, which starts with its TIFF header. Like Chrome (Skia's
   /// SkExif): the first entry of the first directory, or of the Exif directory where that lists
   /// it, that holds one of the eight values. Anything else is no orientation.
@@ -118,6 +179,92 @@ impl<'a> Tiff<'a> {
 #[cfg(test)]
 mod tests {
   use super::Orientation;
+
+  /// Where a matrix moves the corners of a picture of 3x2, as positions in the result
+  fn corners(matrix: &[i32; 9]) -> [(i32, i32); 4] {
+    let [a, b, _, c, d, ..] = matrix.map(|value| value >> 16);
+    let moved = [(0, 0), (3, 0), (3, 2), (0, 2)].map(|(p, q)| (a * p + c * q, b * p + d * q));
+    let left = moved.iter().map(|point| point.0).min().unwrap();
+    let top = moved.iter().map(|point| point.1).min().unwrap();
+    moved.map(|(x, y)| (x - left, y - top))
+  }
+
+  #[test]
+  fn display_matrices() {
+    // Where the top left, top right, bottom right and bottom left corner are to be seen
+    for (rotation, flip, expected) in [
+      (0, false, [(0, 0), (3, 0), (3, 2), (0, 2)]),
+      (90, false, [(2, 0), (2, 3), (0, 3), (0, 0)]),
+      (180, false, [(3, 2), (0, 2), (0, 0), (3, 0)]),
+      (270, false, [(0, 3), (0, 0), (2, 0), (2, 3)]),
+      (0, true, [(3, 0), (0, 0), (0, 2), (3, 2)]),
+      (90, true, [(0, 0), (0, 3), (2, 3), (2, 0)]),
+      (180, true, [(0, 2), (3, 2), (3, 0), (0, 0)]),
+      (270, true, [(2, 3), (2, 0), (0, 0), (0, 3)]),
+    ] {
+      let orientation = Orientation { rotation, flip };
+      let Some(matrix) = orientation.to_display_matrix() else {
+        assert_eq!(orientation, Orientation::default());
+        continue;
+      };
+      assert_eq!(corners(&matrix), expected, "{orientation:?}");
+      assert_eq!(Orientation::from_display_matrix(&matrix), orientation);
+      // Scaled, not quite at a right angle, and moved
+      for (scale, error) in [(1, 0), (20_000, 100), (i32::MAX, -9_999)] {
+        let mut other = matrix.map(|value| {
+          if value == 0 {
+            error
+          } else {
+            value.signum() * scale
+          }
+        });
+        other[2..]
+          .iter_mut()
+          .step_by(3)
+          .for_each(|value| *value = 0);
+        (other[6], other[7]) = (i32::MIN, 1080 << 16);
+        assert_eq!(
+          Orientation::from_display_matrix(&other),
+          orientation,
+          "{other:?}"
+        );
+      }
+    }
+  }
+
+  #[test]
+  fn matrices_that_are_no_orientation() {
+    const ONE: i32 = 1 << 16;
+    for matrix in [
+      [0; 9],
+      [i32::MIN; 9],
+      [i32::MAX; 9],
+      // 45 degrees, and 10
+      [46_341, 46_341, 0, -46_341, 46_341, 0, 0, 0, 1 << 30],
+      [64_540, 11_380, 0, -11_380, 64_540, 0, 0, 0, 1 << 30],
+      // Sheared, flat, and with a perspective
+      [ONE, ONE / 2, 0, 0, ONE, 0, 0, 0, 1 << 30],
+      [ONE, 0, 0, 0, 0, 0, 0, 0, 1 << 30],
+      [0, ONE, 0, 0, 0, 0, 0, 0, 1 << 30],
+      [0, ONE, 1, -ONE, 0, 0, 0, 0, 1 << 30],
+    ] {
+      let orientation = Orientation::from_display_matrix(&matrix);
+      assert_eq!(orientation, Orientation::default(), "{matrix:?}");
+    }
+  }
+
+  #[test]
+  fn config_members_are_rounded() {
+    for (rotation, expected) in [
+      (None, 0),
+      (Some(90.0), 90),
+      (Some(-90.0), 270),
+      (Some(46.0), 90),
+    ] {
+      let orientation = Orientation::from_config(rotation, Some(true));
+      assert_eq!((orientation.rotation, orientation.flip), (expected, true));
+    }
+  }
 
   /// TIFF data with one directory of these entries: tag, type, number of values, value
   fn tiff(little_endian: bool, entries: &[(u16, u16, u32, u32)]) -> Vec<u8> {

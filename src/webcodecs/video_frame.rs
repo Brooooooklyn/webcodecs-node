@@ -40,6 +40,7 @@ use crate::webcodecs::external_memory::KeepsMemory;
 use crate::webcodecs::webidl::{check_new, promise};
 
 use geometry::{Rect, is_display_size_within_limits, natural_size_for_display_aspect};
+pub(crate) use geometry::{is_display_aspect_within_limits, parse_rotation};
 use resource::VideoFrameResource;
 
 static NEXT_FRAME_ID: AtomicU64 = AtomicU64::new(1);

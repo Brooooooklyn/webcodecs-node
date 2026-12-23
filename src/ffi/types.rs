@@ -25,6 +25,22 @@ impl AVRational {
     Self { num, den }
   }
 
+  /// The reduced fraction, or the closest one with parts of 31 bits. A part can become 0.
+  pub fn reduce(num: i64, den: i64) -> Self {
+    let mut reduced = Self::new(0, 1);
+    // SAFETY: only computes
+    unsafe {
+      super::avutil::av_reduce(
+        &mut reduced.num,
+        &mut reduced.den,
+        num,
+        den,
+        c_int::MAX.into(),
+      )
+    };
+    reduced
+  }
+
   pub fn as_f64(&self) -> f64 {
     if self.den == 0 {
       0.0

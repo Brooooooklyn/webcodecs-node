@@ -500,6 +500,12 @@ void ffstream_set_avg_frame_rate(AVStream* stream, int num, int den) {
     stream->avg_frame_rate = (AVRational){ num, den };
 }
 
+// The shape of a pixel. FFmpeg refuses to write a file when the stream and its parameters differ.
+void ffstream_set_sample_aspect_ratio(AVStream* stream, int num, int den) {
+    stream->sample_aspect_ratio = (AVRational){ num, den };
+    stream->codecpar->sample_aspect_ratio = stream->sample_aspect_ratio;
+}
+
 int ffstream_get_disposition(const AVStream* stream) {
     return stream->disposition;
 }
@@ -630,6 +636,24 @@ int ffcodecpar_get_color_range(const AVCodecParameters* par) {
 
 void ffcodecpar_set_color_range(AVCodecParameters* par, int color_range) {
     par->color_range = color_range;
+}
+
+// The nine numbers of the display matrix (see libavutil/display.h). Returns whether there is one.
+int ffcodecpar_get_display_matrix(const AVCodecParameters* par, int32_t matrix[9]) {
+    const AVPacketSideData* data = av_packet_side_data_get(
+        par->coded_side_data, par->nb_coded_side_data, AV_PKT_DATA_DISPLAYMATRIX);
+    if (!data || data->size != 9 * sizeof(*matrix)) return 0;
+    memcpy(matrix, data->data, data->size);
+    return 1;
+}
+
+int ffcodecpar_set_display_matrix(AVCodecParameters* par, const int32_t matrix[9]) {
+    AVPacketSideData* data = av_packet_side_data_new(
+        &par->coded_side_data, &par->nb_coded_side_data,
+        AV_PKT_DATA_DISPLAYMATRIX, 9 * sizeof(*matrix), 0);
+    if (!data) return AVERROR(ENOMEM);
+    memcpy(data->data, matrix, data->size);
+    return 0;
 }
 
 int ffcodecpar_get_profile(const AVCodecParameters* par) {

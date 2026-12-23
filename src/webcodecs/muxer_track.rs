@@ -8,13 +8,16 @@ use crate::codec::decode_order::{
   ChunkTimes, TimeError, TimelineRules, Times, TrackTimes, from_microseconds,
 };
 use crate::codec::demuxer::StreamColor;
-use crate::codec::muxer::{AudioStreamConfig, ContainerFormat, MuxerContext, VideoStreamConfig};
+use crate::codec::muxer::{
+  AudioStreamConfig, ContainerFormat, MuxerContext, Presentation, VideoStreamConfig,
+};
 use crate::codec::{CodecError, Packet};
 use crate::ffi::{AVCodecID, AVPixelFormat, AVRational, AVSampleFormat};
 use crate::webcodecs::bitstream::av1;
 use crate::webcodecs::bitstream::hevc::{self, Hvcc};
 use crate::webcodecs::bitstream::nal::{length_prefixed_nals, to_annexb};
 use crate::webcodecs::bitstream::reorder_depth;
+use crate::webcodecs::container_codec::is_same_aspect;
 use crate::webcodecs::error::{codec_error, failed};
 use crate::webcodecs::hevc_sample_entry::{HevcSampleEntry, Hvc1Context};
 use crate::webcodecs::muxer_config::{
@@ -24,6 +27,7 @@ use crate::webcodecs::muxer_extradata::{
   AudioTrackParameters, adts_header_len, audio_extradata, bits_per_sample, needs_description,
   same_configuration, video_extradata,
 };
+use crate::webcodecs::orientation::Orientation;
 use napi::bindgen_prelude::*;
 use std::collections::{HashSet, VecDeque};
 
@@ -414,12 +418,61 @@ fn layered_hvcc(codec_id: AVCodecID, extradata: Option<&[u8]>) -> Option<(u8, Ve
 // Video
 // ============================================================================
 
+/// How the pictures of a track are to be shown
+#[derive(Clone, Copy, Default)]
+struct Display {
+  orientation: Orientation,
+  /// Width to height, before the rotation. `None`: that of the picture
+  aspect: Option<(u32, u32)>,
+  /// The same as the shape of a pixel, unless that is square
+  pixel_aspect: Option<AVRational>,
+}
+
+impl Display {
+  /// What `config` says of pictures of this size.
+  fn of(config: &VideoDecoderConfigJs, (width, height): (u32, u32)) -> Result<Self> {
+    let mut display = Self {
+      orientation: Orientation::from_config(config.rotation, config.flip),
+      ..Self::default()
+    };
+    let aspect = match (config.display_aspect_width, config.display_aspect_height) {
+      (None, None) => return Ok(display),
+      (Some(width @ 1..), Some(height @ 1..)) => (width, height),
+      _ => {
+        return Err(failed(
+          "Invalid display aspect: displayAspectWidth and displayAspectHeight have to be there both, and at least 1",
+        ));
+      }
+    };
+    display.aspect = Some(aspect);
+    let num = i64::from(aspect.0) * i64::from(height);
+    let den = i64::from(aspect.1) * i64::from(width);
+    if num != den {
+      // Files have the width that a picture of this height is shown with, in pixels
+      let shown = f64::from(width) * num as f64 / den as f64;
+      if !(1.0..=f64::from(u16::MAX)).contains(&shown) {
+        return Err(failed(format!(
+          "Invalid display aspect {}:{}: with a height of {height} the width would be {shown:.3}, and a file can only say 1 to {}",
+          aspect.0,
+          aspect.1,
+          u16::MAX
+        )));
+      }
+      display.pixel_aspect = Some(AVRational::reduce(num, den));
+    }
+    Ok(display)
+  }
+}
+
 /// See `Step`.
 pub struct VideoStep {
   step: Step,
   /// Set when the chunk makes the sample entry 'hvc1'
   hvc1: Option<Hvc1Context>,
   color: Option<StreamColor>,
+  display: Display,
+  /// The stream, when it was made before this first chunk and still takes how it is to be shown
+  late_stream: Option<i32>,
   has_alpha: bool,
   duration: Option<i64>,
 }
@@ -435,6 +488,7 @@ pub struct VideoTrack {
   /// 'hvc1' forbids parameter sets in the samples. `None` when 'hev1' is in use.
   hvc1: Option<Hvc1Context>,
   color: StreamColor,
+  display: Display,
   /// Duration of the first chunk
   first_duration: Option<i64>,
 }
@@ -491,6 +545,7 @@ impl VideoTrack {
       sample_entry: config.hevc_sample_entry,
       hvc1,
       color: StreamColor::default(),
+      display: Display::default(),
       first_duration: None,
     })
   }
@@ -513,6 +568,7 @@ impl VideoTrack {
     config: Option<&VideoDecoderConfigJs>,
   ) -> Result<VideoStep> {
     let track = &self.track;
+    let display = self.display_for(target, config)?;
     let config_description = config.and_then(|config| config.description.as_ref());
     let given = track
       .given_description(config_description, &packet)
@@ -573,6 +629,11 @@ impl VideoTrack {
       color: config
         .and_then(|config| config.color_space.as_ref())
         .map(StreamColor::from_webcodecs),
+      display,
+      late_stream: match &track.stream {
+        Some(stream) if !track.has_chunks && target.has_late_header() => Some(stream.index),
+        _ => None,
+      },
       has_alpha: packet.get_matroska_blockadditional().is_some(),
       duration: (chunk.duration > 0).then_some(chunk.duration),
       step: Step {
@@ -597,9 +658,64 @@ impl VideoTrack {
       self.first_duration = step.duration;
       self.alpha |= step.has_alpha;
       self.color = step.color.unwrap_or(self.color);
+      self.display = step.display;
       self.hvc1 = step.hvc1.or(self.hvc1.take());
     }
+    if let Some(index) = step.late_stream {
+      muxer.set_presentation(index, &self.presentation())?;
+    }
     Ok(ready)
+  }
+
+  /// How the file shows the pictures when `config` comes with the next chunk. The first one decides
+  /// that, and the others may only repeat it.
+  fn display_for(&self, target: Target, config: Option<&VideoDecoderConfigJs>) -> Result<Display> {
+    let is_open =
+      !self.track.has_chunks && (self.track.stream.is_none() || target.has_late_header());
+    let Some(config) = config else {
+      return Ok(self.display);
+    };
+    let size = (self.width, self.height);
+    let display = Display::of(config, size)?;
+    if is_open {
+      return Ok(display);
+    }
+
+    let coded = match (config.coded_width, config.coded_height) {
+      (Some(width @ 1..), Some(height @ 1..)) => (width, height),
+      _ => size,
+    };
+    let what = if display.orientation != self.display.orientation {
+      "rotation or flip"
+    } else if (display.aspect.is_some() || self.display.aspect.is_some())
+      && !is_same_aspect(
+        display.aspect.unwrap_or(coded),
+        self.display.aspect.unwrap_or(size),
+        size,
+      )
+    {
+      "display aspect"
+    } else {
+      return Ok(self.display);
+    };
+    Err(failed(if self.track.has_chunks {
+      format!(
+        "The {what} changed mid-stream, which a {} file cannot represent. It comes with the first chunk",
+        target.name()
+      )
+    } else {
+      format!(
+        "The file header was written before the first chunk of this track, so it is too late for its {what}"
+      )
+    }))
+  }
+
+  fn presentation(&self) -> Presentation {
+    Presentation {
+      color: self.color,
+      display_matrix: self.display.orientation.to_display_matrix(),
+      pixel_aspect: self.display.pixel_aspect,
+    }
   }
 
   /// Settle the sample entry for a chunk that comes with the description
@@ -688,7 +804,7 @@ impl VideoTrack {
       },
       time_base: self.track.times.time_base(),
       frame_rate,
-      color: self.color,
+      presentation: self.presentation(),
       extradata: self.track.first_extradata.clone(),
       codec_tag: self.hvc1.is_some().then_some(*b"hvc1"),
     }
