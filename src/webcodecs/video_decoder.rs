@@ -212,7 +212,7 @@ impl VideoDecoder {
       env.spawn_future(async move {
         // What configure() does: resolve the config, then open a decoder for it.
         let supported = match DecoderPlan::resolve(&config) {
-          Ok(plan) => spawn_blocking(move || DecoderSession::open(plan).is_ok())
+          Ok(plan) => tokio::task::spawn_blocking(move || DecoderSession::open(plan).is_ok())
             .await
             .map_err(|error| Error::from_reason(error.to_string()))?,
           Err(_) => false,

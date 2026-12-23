@@ -14,7 +14,7 @@
  *   it, and so do we.
  */
 
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 
 import test from 'ava'
 
@@ -1756,4 +1756,53 @@ rssTest('VideoEncoder: an encoder an error closed frees its codec while it is st
   // them back early for the first encoder only, and RSS seemed to grow 22 MB per encoder.
   const growth = (result.peaks[2] - result.peaks[0]) / 2
   t.true(growth < 20, `peak RSS grows ${growth.toFixed(1)} MB per closed encoder (peaks ${result.peaks.join(', ')})`)
+})
+
+test('a worker_thread that ends in the middle of blocking work leaves no panics in the log', (t) => {
+  const script = `
+    const { Worker } = require('node:worker_threads')
+    const work = {
+      support: () => webcodecs.VideoDecoder.isConfigSupported({ codec: 'vp8', codedWidth: 64, codedHeight: 64 }),
+      demux: () => {
+        const demuxer = new webcodecs.MkvDemuxer({ videoOutput: async () => {}, error() {} })
+        return demuxer.loadBuffer(file()).then(() => demuxer.demuxAsync())
+      },
+      next: () => {
+        const demuxer = new webcodecs.MkvDemuxer({ error() {} })
+        return demuxer.loadBuffer(file()).then(() => demuxer[Symbol.asyncIterator]().next())
+      },
+    }
+    const file = () => {
+      const muxer = new webcodecs.MkvMuxer()
+      muxer.addVideoTrack({ codec: 'vp8', width: 16, height: 16 })
+      for (let i = 0; i < 100; i++) {
+        muxer.addVideoChunk(new webcodecs.EncodedVideoChunk({ type: 'key', timestamp: i * 1000, data: new Uint8Array(9) }))
+      }
+      return muxer.finalize()
+    }
+    const loop = async (start) => { for (;;) await start() }
+    ;(async () => {
+      for (const start of Object.values(work)) {
+        for (let i = 0; i < 25; i++) {
+          // Only the worker loads the package, so its runtime ends with the worker.
+          const source = \`
+            const webcodecs = require(\${JSON.stringify(require.resolve('./index.js'))})
+            const file = \${file}
+            for (let i = 0; i < 20; i++) void (\${loop})(\${start})
+            require('node:worker_threads').parentPort.postMessage('ready')
+          \`
+          const worker = new Worker(source, { eval: true })
+          const exited = new Promise((resolve) => worker.once('exit', resolve))
+          await new Promise((resolve) => worker.once('message', resolve))
+          await new Promise((resolve) => setTimeout(resolve, i % 5))
+          void worker.terminate()
+          await exited
+        }
+      }
+      console.log('done')
+    })()
+  `
+  const { stdout, stderr } = spawnSync(process.execPath, ['-e', script], { encoding: 'utf8', timeout: 120_000 })
+  t.is(stdout, 'done\n')
+  t.is(stderr, '')
 })
