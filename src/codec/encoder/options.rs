@@ -42,9 +42,15 @@ pub const DEFAULT_QP: u8 = 23;
 /// The same on the 0 to 255 scale of VP9 and AV1.
 pub const DEFAULT_Q_INDEX: u8 = 92;
 
-/// Encoders count in kbit/s, where less than one means no rate control or an error. The upper
-/// end is a plain int in most of them, and has to hold the 2x peak rate.
-const BITRATES: std::ops::RangeInclusive<u32> = 1000..=i32::MAX as u32 / 2;
+/// A bit rate all encoders take. They count in kbit/s, where less than one means no rate control
+/// or an error, and each temporal layer has to add at least one. The upper end is a plain int in
+/// most of them, and has to hold the 2x peak rate.
+fn bitrate_in_range(rate: u32, settings: &VideoEncoderSettings) -> u32 {
+  rate.clamp(
+    1000 * u32::from(settings.temporal_layers),
+    i32::MAX as u32 / 2,
+  )
+}
 
 /// All options for opening `encoder` with `settings` for frames with the colour `color`.
 pub fn options(
@@ -107,7 +113,7 @@ pub fn rate_options(settings: &VideoEncoderSettings) -> Vec<EncoderOption> {
 fn rate(options: &mut Options, settings: &VideoEncoderSettings) {
   match settings.rate_control {
     RateControl::Constant(rate) => {
-      let rate = rate.clamp(*BITRATES.start(), *BITRATES.end());
+      let rate = bitrate_in_range(rate, settings);
       options
         .set("b", rate)
         .set("minrate", rate)
@@ -116,7 +122,7 @@ fn rate(options: &mut Options, settings: &VideoEncoderSettings) {
         .set("rc_init_occupancy", u64::from(rate) * 6 / 10);
     }
     RateControl::Variable(rate) => {
-      let rate = rate.clamp(*BITRATES.start(), *BITRATES.end());
+      let rate = bitrate_in_range(rate, settings);
       options
         .set("b", rate)
         .set("minrate", 0)
@@ -288,7 +294,9 @@ fn vpx_layers(options: &mut Options, encoder: &EncoderCandidate, settings: &Vide
 /// Layer rates are cumulative and in kbit/s. The mode has to come last: it copies the rates.
 fn ts_parameters(layers: u8, settings: &VideoEncoderSettings) -> String {
   let kbps = match settings.rate_control {
-    RateControl::Constant(rate) | RateControl::Variable(rate) => (rate / 1000).max(1),
+    RateControl::Constant(rate) | RateControl::Variable(rate) => {
+      bitrate_in_range(rate, settings) / 1000
+    }
     RateControl::Quantizer => 1000,
   };
   let (shares, mode): (&[u32], u8) = if layers == 2 {

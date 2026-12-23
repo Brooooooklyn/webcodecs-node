@@ -766,8 +766,13 @@ test('frame rates and bit rates beyond reason are refused, all others work', asy
     const codec = name === 'HEVC' ? 'hevc' : CODECS[name]
     for (const framerate of [0.0001, 0.5, 1e6]) t.true(await supportOf(t, configOf(name, { codec, framerate })), name)
     for (const bitrateMode of ['constant', 'variable'] as const) {
-      for (const bitrate of [1, 4_000_000_000])
+      for (const bitrate of [1, 4_000_000_000]) {
         t.true(await supportOf(t, configOf(name, { bitrate, bitrateMode })), name)
+        // Whether there are layers depends on the archive, but supportOf() proves the answer.
+        for (const scalabilityMode of ['L1T2', 'L1T3']) {
+          await supportOf(t, configOf(name, { bitrate, bitrateMode, scalabilityMode }))
+        }
+      }
     }
   }
 })
