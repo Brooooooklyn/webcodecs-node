@@ -13,6 +13,8 @@ const {
   ImageDecoder,
   MkvDemuxer,
   MkvMuxer,
+  VideoDecoder,
+  VideoEncoder,
   VideoFrame,
 } = require('../../index.js')
 
@@ -72,6 +74,43 @@ function bitmap(width, height) {
   file.writeUInt16LE(1, 26)
   file.writeUInt16LE(24, 28)
   return file
+}
+
+/** Counts the full collections from now on. */
+function fullCollections() {
+  const kinds = []
+  const observer = new PerformanceObserver((list) => kinds.push(...list.getEntries().map((entry) => entry.detail.kind)))
+  observer.observe({ entryTypes: ['gc'] })
+  return () => kinds.filter((kind) => kind === constants.NODE_PERFORMANCE_GC_MAJOR).length
+}
+
+/** A codec for pictures in 4K, for which the encoder keeps about 240 MB and the decoder 100 MB */
+function codec(Codec, error = fail) {
+  const codec = new Codec({ output: () => codec.state, error })
+  const string = Codec === VideoEncoder ? 'avc1.640033' : 'vp8'
+  codec.configure({ codec: string, width: 3840, height: 2160, codedWidth: 3840, codedHeight: 2160 })
+  return codec
+}
+
+/** Ways to end the work of a codec */
+const ends = {
+  async close(codec) {
+    codec.close()
+  },
+  async reset(codec) {
+    codec.reset()
+  },
+  async unsupported(codec, failed) {
+    codec.configure({ codec: 'vp8', codedWidth: 100_000, codedHeight: 100_000 })
+    await failed
+  },
+  async error(codec, failed) {
+    // A key picture that says that it is longer, and an empty one
+    const key = new Uint8Array([0xf0, 0xff, 0xff, 0x9d, 0x01, 0x2a, 0x40, 0, 0x40, 0, 0, 0])
+    codec.decode(new EncodedVideoChunk({ type: 'key', timestamp: 0, data: key }))
+    codec.decode(new EncodedVideoChunk({ type: 'delta', timestamp: 1, data: new Uint8Array() }))
+    await failed
+  },
 }
 
 const scenarios = {
@@ -148,11 +187,7 @@ const scenarios = {
 
   /** How many full collections a program causes that has 8 pictures in 4K open and closes them all */
   async batches() {
-    const kinds = []
-    const observer = new PerformanceObserver((list) =>
-      kinds.push(...list.getEntries().map((entry) => entry.detail.kind)),
-    )
-    observer.observe({ entryTypes: ['gc'] })
+    const major = fullCollections()
     const batches = 12
     for (let batch = 0; batch < batches; batch++) {
       const frames = Array.from({ length: 8 }, (_, i) => videoFrame(3840, 2160, i))
@@ -160,7 +195,37 @@ const scenarios = {
       await turn()
     }
     await turn()
-    return { batches, major: kinds.filter((kind) => kind === constants.NODE_PERFORMANCE_GC_MAJOR).length }
+    return { batches, major: major() }
+  },
+
+  /** The most codecs that were left when `total` were made, used and dropped */
+  async codecs(name, total) {
+    let left = 0
+    let peak = 0
+    const registry = new FinalizationRegistry(() => left--)
+    for (let i = 0; i < total; i++) {
+      const dropped = codec({ VideoDecoder, VideoEncoder }[name])
+      registry.register(dropped)
+      peak = Math.max(peak, ++left)
+      await dropped.flush()
+      await turn()
+    }
+    return { peak }
+  },
+
+  /** How many full collections codecs cause whose work has ended, but that are still referenced */
+  async ended(way, total) {
+    const major = fullCollections()
+    const kept = []
+    for (let i = 0; i < total; i++) {
+      const failed = Promise.withResolvers()
+      const ended = codec(VideoDecoder, failed.resolve)
+      await ends[way](ended, failed.promise)
+      kept.push(ended)
+      await turn()
+    }
+    await turn()
+    return { major: major(), states: [...new Set(kept.map((codec) => codec.state))] }
   },
 
   /** Envs that end with objects of every kind: in use, closed and collected */
@@ -183,7 +248,8 @@ function fail(error) {
 
 async function runWorker(keepRunning) {
   const { parentPort } = require('node:worker_threads')
-  globalThis.kept = []
+  globalThis.kept = [codec(VideoEncoder), codec(VideoDecoder)]
+  codec(VideoEncoder)
   for (const [, make] of Object.values(objects)) {
     for (let i = 0; i < 90; i++) {
       const object = make(i)

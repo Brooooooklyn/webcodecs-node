@@ -1,5 +1,5 @@
 /**
- * What the garbage collector knows of the native memory of frames, AudioData and chunks. Without a
+ * What the garbage collector knows of the native memory of frames, AudioData, chunks and codecs. Without a
  * hint it sees no reason to collect them: each is a few words to it.
  */
 
@@ -42,6 +42,22 @@ test('image decoders that nobody closed are collected with their files and frame
   const { peak } = await probe<{ peak: number }>('images', '1200')
   t.true(peak < 700, `${peak} of 1200 MB in use`)
 })
+
+for (const name of ['VideoEncoder', 'VideoDecoder']) {
+  test(`${name}: codecs that nobody closed are collected long before they fill the memory`, async (t) => {
+    const { peak } = await probe<{ peak: number }>('codecs', name, '30')
+    t.true(peak < 15, `${peak} of 30 codecs for pictures in 4K left`)
+  })
+}
+
+const ends = { close: 'closed', reset: 'unconfigured', unsupported: 'closed', error: 'closed' }
+for (const [way, state] of Object.entries(ends)) {
+  test(`codecs whose work has ended keep nothing for the garbage collector to find (${way})`, async (t) => {
+    const { major, states } = await probe<{ major: number; states: string[] }>('ended', way, '40')
+    t.deepEqual(states, [state])
+    t.true(major < 5, `${major} full collections for 40 codecs`)
+  })
+}
 
 test('a program that opens and closes the same few frames causes no full collections', async (t) => {
   const { batches, major } = await probe<{ batches: number; major: number }>('batches')

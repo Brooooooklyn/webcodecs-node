@@ -11,7 +11,7 @@ use super::webp::WebpState;
 use crate::ffi::AVCodecID;
 use crate::webcodecs::apng::CrcMemo;
 use crate::webcodecs::error::{abort_error, invalid_state_error, not_supported_error};
-use crate::webcodecs::external_memory::ExternalMemory;
+use crate::webcodecs::external_memory::{ExternalMemory, Keeper};
 use napi::bindgen_prelude::*;
 use napi::tokio::sync::Notify;
 use napi::tokio::sync::mpsc::WeakUnboundedSender;
@@ -353,7 +353,7 @@ pub(super) fn update_loop(env: &Env, inner: &Arc<Mutex<ImageDecoderInner>>) {
   // Its jobs can hold the decoder
   drop(unused);
   if let Some(memory) = memory {
-    memory.lock().update_open(env.raw(), bytes);
+    memory.lock().update(env.raw(), Keeper::Open, bytes);
   }
 }
 

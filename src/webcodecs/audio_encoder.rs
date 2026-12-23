@@ -79,6 +79,11 @@ impl CodecWork for EncoderWork {
   /// The samples and their timestamp
   type Input = (Arc<Frame>, i64);
 
+  /// With its thread
+  fn memory(_: &Configuration) -> u64 {
+    2 << 20
+  }
+
   fn configure(
     &mut self,
     configuration: std::result::Result<Configuration, String>,
