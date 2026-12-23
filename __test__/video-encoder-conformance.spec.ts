@@ -727,8 +727,8 @@ test('alpha is kept next to VP8 and VP9 pictures, and padding is not alpha', asy
       await handle.encoder.flush()
       assertNoErrors(t, handle)
       const [{ chunk, metadata }] = handle.outputs
-      // A Matroska BlockAdditional: 8 bytes of id, then the alpha plane as a stream of its own.
-      const data = metadata!.alphaSideData!.slice(8)
+      // The alpha plane as a stream of its own.
+      const data = metadata!.alphaSideData!
       const plane = new EncodedVideoChunk({ type: 'key', timestamp: 0, data })
       const [picture] = await decodeOutputs([{ chunk: plane, data, type: 'key', timestamp: 0, metadata }])
       t.true(Math.abs(picture.data[0] - alpha) <= 2, `${name} ${format}: ${picture.data[0]}`)

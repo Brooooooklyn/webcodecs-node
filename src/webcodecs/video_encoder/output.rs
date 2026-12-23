@@ -139,14 +139,17 @@ impl OutputStream {
     Some(output)
   }
 
-  /// The encoded alpha plane of VP8 and VP9: a Matroska BlockAdditional, which starts with its
-  /// 8-byte id. HEVC keeps alpha inside the bitstream.
+  /// The encoded alpha plane of VP8 and VP9. FFmpeg gives it as a Matroska BlockAdditional, whose
+  /// data follows its 8-byte id. HEVC keeps alpha inside the bitstream.
   fn alpha(&self, encoded: &EncodedPacket) -> Option<Uint8Array> {
     if !self.format.alpha || self.format.codec == VideoCodec::Hevc {
       return None;
     }
-    let data = encoded.packet.get_matroska_blockadditional()?;
-    (data.len() > 8).then(|| Uint8Array::from(data.to_vec()))
+    let (_id, data) = encoded
+      .packet
+      .get_matroska_blockadditional()?
+      .split_first_chunk::<8>()?;
+    (!data.is_empty()).then(|| Uint8Array::from(data.to_vec()))
   }
 }
 

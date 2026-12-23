@@ -82,9 +82,8 @@ pub struct EncodedVideoChunkMetadataJs {
   pub decoder_config: Option<VideoDecoderConfigJs>,
   /// SVC output metadata
   pub svc: Option<SvcOutputMetadataJs>,
-  /// Alpha channel side data (for VP9 alpha support)
-  /// This contains the encoded alpha channel data that should be written
-  /// as BlockAdditions in WebM/MKV containers.
+  /// The encoded alpha plane of a VP8 or VP9 chunk, which WebM and MKV files
+  /// have next to the picture (BlockAdditions).
   #[napi(ts_type = "Uint8Array")]
   pub alpha_side_data: Option<Uint8ArrayCopy>,
 }
@@ -394,6 +393,28 @@ impl Track {
     self.description.as_deref().or(given)
   }
 
+  /// The hvcC record of a stream with an alpha layer: the size of its
+  /// lengths, and its parameter sets in Annex B form. From a record
+  /// FFmpeg takes only the sets of the picture, from Annex B also those of the
+  /// alpha layer. The chunks then have to be Annex B too.
+  fn layered_hvcc(&self) -> Option<(u8, Vec<u8>)> {
+    if self.codec_id != AVCodecID::Hevc {
+      return None;
+    }
+    let hvcc = Hvcc::parse(self.extradata.as_deref()?)?;
+    let sets: Vec<_> = hvcc.parameter_sets().collect();
+    let has_layers = sets.iter().any(|set| hevc::layer(set) != 0);
+    has_layers.then(|| (hvcc.length_size, to_annexb(&sets)))
+  }
+
+  /// The extradata in the form that FFmpeg needs.
+  fn ffmpeg_extradata(&self) -> Option<Vec<u8>> {
+    match self.layered_hvcc() {
+      Some((_, sets)) => Some(sets),
+      None => self.extradata.clone(),
+    }
+  }
+
   /// Use `new`, the description that is right from the chunk in `packet` on.
   fn adopt(
     &mut self,
@@ -410,20 +431,36 @@ impl Track {
     if is_same {
       return Ok(());
     }
+    let old = std::mem::replace(&mut self.extradata, new);
+    let result = self.announce_extradata(target, muxer, packet);
+    if result.is_err() {
+      self.extradata = old;
+    }
+    result
+  }
+
+  /// Tell FFmpeg of new extradata.
+  fn announce_extradata(
+    &self,
+    target: Target,
+    muxer: &mut MuxerContext,
+    packet: &mut Packet,
+  ) -> Result<()> {
+    let extradata = self.ffmpeg_extradata().unwrap_or_default();
     match (&self.output, self.has_chunks) {
       // For the header, which is not written yet
       (None, false) => {}
       (Some(output), false) if target.has_late_header() => muxer
-        .set_extradata(output.stream_index, new.as_deref().unwrap_or_default())
+        .set_extradata(output.stream_index, &extradata)
         .map_err(codec_error)?,
       (Some(_), false) => {
         return Err(failed(
           "The file header was written before the first chunk of this track. Pass its description in the track config",
         ));
       }
-      (_, true) if target.has_late_header() => packet
-        .set_new_extradata(new.as_deref().unwrap_or_default())
-        .map_err(codec_error)?,
+      (_, true) if target.has_late_header() => {
+        packet.set_new_extradata(&extradata).map_err(codec_error)?
+      }
       (_, true) => {
         return Err(failed(format!(
           "The codec description changed mid-stream, which a {} file cannot represent",
@@ -431,7 +468,6 @@ impl Track {
         )));
       }
     }
-    self.extradata = new;
     Ok(())
   }
 }
@@ -491,9 +527,17 @@ impl VideoTrack {
         self.color = StreamColor::from_webcodecs(color);
       }
     } else if given.is_some() && given != self.track.announced {
-      self.track.adopt(target, muxer, packet, given.clone())?;
+      let extradata = video_extradata(self.track.codec_id, given.as_deref(), packet.as_slice())
+        .map_err(failed)?;
+      self.track.adopt(target, muxer, packet, extradata)?;
     }
     self.track.announced = given.or(self.track.announced.take());
+    if let Some((length_size, _)) = self.track.layered_hvcc() {
+      let nals = length_prefixed_nals(packet.as_slice(), length_size).ok_or_else(|| {
+        failed("The HEVC chunk does not consist of NAL units with the length size of its hvcC")
+      })?;
+      *packet = with_data(packet, &to_annexb(&nals))?;
+    }
     Ok(())
   }
 
@@ -581,7 +625,7 @@ impl VideoTrack {
       time_base,
       frame_rate,
       color: self.color,
-      extradata: self.track.extradata.clone(),
+      extradata: self.track.ffmpeg_extradata(),
       codec_tag: self.hvc1.is_some().then_some(*b"hvc1"),
     }
   }

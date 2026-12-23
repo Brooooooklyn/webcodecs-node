@@ -1635,7 +1635,10 @@ export interface EncodedVideoChunkMetadata {
   decoderConfig?: VideoDecoderConfigOutput
   /** SVC metadata (temporal layer info) */
   svc?: SvcOutputMetadata
-  /** Alpha channel side data (when alpha option is "keep") */
+  /**
+   * The alpha plane of a VP8 or VP9 chunk, as an encoded picture of the same codec (when the
+   * alpha option is "keep")
+   */
   alphaSideData?: Uint8Array
 }
 
@@ -1646,9 +1649,8 @@ export interface EncodedVideoChunkMetadataJs {
   /** SVC output metadata */
   svc?: SvcOutputMetadataJs
   /**
-   * Alpha channel side data (for VP9 alpha support)
-   * This contains the encoded alpha channel data that should be written
-   * as BlockAdditions in WebM/MKV containers.
+   * The encoded alpha plane of a VP8 or VP9 chunk, which WebM and MKV files
+   * have next to the picture (BlockAdditions).
    */
   alphaSideData?: Uint8Array
 }
