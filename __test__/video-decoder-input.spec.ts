@@ -135,10 +135,21 @@ async function hevcWithPps(change: (bits: string) => string) {
   return { config, chunks: [copyChunk(chunks[0], { data }), ...chunks.slice(1)] }
 }
 
-test('hevc: a stream of which the decoder makes no frame is an error', async (t) => {
+test('hevc: a picture that the decoder leaves out because it is damaged is an error', async (t) => {
+  const damaged = { name: 'EncodingError', message: /picture of the chunk with timestamp \d+ is damaged/ }
   // The PPS refers to an SPS that does not exist. FFmpeg leaves out all that needs it.
   const { config, chunks } = await hevcWithPps((bits) => bits.replace(/^11/, '1010'))
-  await assertFails(t, config, chunks, { name: 'EncodingError', message: /no frame for any chunk/ })
+  await assertFails(t, config, chunks, damaged)
+
+  // One picture refers to a PPS that does not exist: in the middle, where the next chunk shows it,
+  // and at the end, where flush() does.
+  const stream = await encodeVideo(annexb.hevc, 5)
+  for (const [at, optimizeForLatency] of [[2, false], [2, true], [4, false], [4, true]] as const) {
+    const nals = splitAnnexb(chunkData(stream.chunks[at]))
+    nals.find((nal) => nalType.hevc(nal) < 32)![2] = 0xa8
+    const broken = stream.chunks.with(at, copyChunk(stream.chunks[at], { data: joinAnnexb(nals) }))
+    await assertFails(t, { ...stream.config, optimizeForLatency }, broken, damaged)
+  }
 })
 
 test('hevc: screen content coding is refused', async (t) => {

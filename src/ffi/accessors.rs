@@ -9,6 +9,9 @@ use super::avformat::{
 use super::types::*;
 use std::os::raw::{c_char, c_int, c_uint, c_void};
 
+/// AVCodecContext.get_buffer2
+pub type GetBuffer = unsafe extern "C" fn(*mut AVCodecContext, *mut AVFrame, c_int) -> c_int;
+
 unsafe extern "C" {
   /// Convert a rect of `src` to RGBA (dst_bgr = 0) or BGRA. Tags are AVCOL_* values; -1 = use src's.
   /// same_format: the target format is the VideoFrame's own; src_x: the VideoFrame is RGBX/BGRX.
@@ -61,6 +64,12 @@ unsafe extern "C" {
   pub fn ffctx_set_max_b_frames(ctx: *mut AVCodecContext, max_b_frames: c_int);
   pub fn ffctx_set_has_b_frames(ctx: *mut AVCodecContext, has_b_frames: c_int);
   pub fn ffctx_get_has_b_frames(ctx: *const AVCodecContext) -> c_int;
+  pub fn ffctx_set_get_buffer(
+    ctx: *mut AVCodecContext,
+    get_buffer: GetBuffer,
+    opaque: *mut std::ffi::c_void,
+  );
+  pub fn ffctx_get_opaque(ctx: *const AVCodecContext) -> *mut std::ffi::c_void;
   pub fn ffctx_set_time_base(ctx: *mut AVCodecContext, num: c_int, den: c_int);
   pub fn ffctx_set_framerate(ctx: *mut AVCodecContext, num: c_int, den: c_int);
   pub fn ffctx_set_sample_aspect_ratio(ctx: *mut AVCodecContext, num: c_int, den: c_int);

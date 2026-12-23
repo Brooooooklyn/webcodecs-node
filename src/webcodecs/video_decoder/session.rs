@@ -14,9 +14,9 @@ use crate::codec::{
 use crate::ffi::log::QuietLog;
 use crate::ffi::{AV_NOPTS_VALUE, AVCodecID, AVHWDeviceType};
 use crate::webcodecs::bitstream::h264::{H264Sps, MAX_REORDER_DEPTH};
-use crate::webcodecs::bitstream::nal::{has_valid_nal, nals, to_framing};
+use crate::webcodecs::bitstream::nal::{nals, to_framing};
 use crate::webcodecs::bitstream::{
-  av1, display_event_count, h264_in_band_sps, has_several_frames, hevc, may_have_no_frame,
+  av1, display_event_count, h264_in_band_sps, has_several_frames, hevc,
 };
 use crate::webcodecs::decoded_frame::{DecodedSource, decoded_frame_format, separate_chroma};
 use crate::webcodecs::encoded_video_chunk::InternalSlice;
@@ -111,6 +111,9 @@ fn open_context(
   if plan.codec == AVCodecID::Av1 && threads == 2 && !plan.low_delay {
     context.set_max_frame_delay(1)?;
   }
+  if plan.codec == AVCodecID::Hevc && device.is_none() {
+    context.track_pictures();
+  }
   context.open()?;
   Ok(context)
 }
@@ -128,6 +131,8 @@ struct ChunkMeta {
   remaining: u32,
   /// Whether it is no loss when no frame comes.
   optional: bool,
+  /// Whether the decoder started a picture, where the context tells that.
+  started: bool,
 }
 
 /// The chunk a decoded frame belongs to.
@@ -306,6 +311,8 @@ pub(super) struct DecoderSession {
   devices_out: usize,
   /// What the open context knows about an H.264 stream.
   sps: Option<H264Sps>,
+  /// HEVC: which chunks give no frame.
+  left_out: hevc::LeftOut,
   /// The context got no packet since it was opened or flushed.
   idle: bool,
   /// The context gave no frame since then.
@@ -335,6 +342,7 @@ impl DecoderSession {
       context,
       opener,
       devices_out,
+      left_out: hevc::LeftOut::default(),
       idle: true,
       silent: true,
       pending: PendingChunks::default(),
@@ -452,10 +460,6 @@ impl DecoderSession {
       return self.decode_access_unit(chunk, &data, &[], out);
     }
 
-    // FFmpeg skips damaged NAL units, and for HEVC it does not say so when nothing is left.
-    if self.plan.codec == AVCodecID::Hevc && !has_valid_nal(&data, self.plan.framing) {
-      return Err("The chunk has no valid NAL unit".into());
-    }
     let nals = nals(&data, self.plan.framing);
     if self.plan.codec == AVCodecID::Hevc {
       hevc::check_picture_parameter_sets(&nals)?;
@@ -482,13 +486,20 @@ impl DecoderSession {
     // A VP9 frame that is not shown is not pending: a later show_existing_frame chunk outputs it,
     // and its entry could win the match by PTS against that chunk.
     if remaining > 0 {
+      let optional = match self.plan.codec {
+        // The second field of a frame
+        AVCodecID::H264 => self.sps.is_none_or(|sps| !sps.frames_only),
+        AVCodecID::Hevc => self.left_out.includes(nals, self.idle),
+        _ => false,
+      };
       self.pending.0.insert(
         seq,
         ChunkMeta {
           timestamp: chunk.timestamp_us,
           duration: chunk.duration_us,
           remaining,
-          optional: may_have_no_frame(self.plan.codec, self.sps, nals),
+          optional,
+          started: false,
         },
       );
     }
@@ -510,6 +521,7 @@ impl DecoderSession {
     self.follow_reordering();
     self.finish_frames(frames, out)?;
     result.map_err(|error| format!("Decode failed: {error}"))?;
+    self.check_started_pictures(seq)?;
     self.give_up_all_but(MAX_PENDING)
   }
 
@@ -577,6 +589,7 @@ impl DecoderSession {
     };
     self.finish_frames(frames, out)?;
     result.map_err(|error| format!("Flush failed: {error}"))?;
+    self.check_started_pictures(self.next_seq)?;
     self.give_up_all_but(0)?;
     if let Some(alpha) = self.alpha.as_mut() {
       alpha.clear();
@@ -587,19 +600,38 @@ impl DecoderSession {
     Ok(())
   }
 
+  /// FFmpeg skips an HEVC picture whose header is damaged and only logs that. A frame thread starts
+  /// the picture of one chunk before the next gets its own, so all before chunk `seq` have one now.
+  fn check_started_pictures(&mut self, seq: u64) -> DecodeResult {
+    let Some(started) = self.context.take_started_pictures() else {
+      return Ok(());
+    };
+    for seq in started {
+      if let Some(chunk) = self.pending.0.get_mut(&seq) {
+        chunk.started = true;
+      }
+    }
+    let mut chunks = self.pending.0.range(..seq).map(|(_, chunk)| chunk);
+    match chunks.find(|chunk| !chunk.started && !chunk.optional) {
+      Some(ChunkMeta { timestamp, .. }) => Err(format!(
+        "The picture of the chunk with timestamp {timestamp} is damaged"
+      )),
+      None => Ok(()),
+    }
+  }
+
   /// No frame will come any more for all chunks but the last `count`. FFmpeg does not say which it
   /// leaves out. When it gave no frame at all, not even for the key frame at the start, the stream
-  /// is not what the decoder was told. Else nothing may be wrong: pictures can refer to some before
-  /// the key frame.
+  /// is not what the decoder was told. Else nothing may be wrong: a stream can say that a picture is
+  /// not shown.
   fn give_up_all_but(&mut self, count: usize) -> DecodeResult {
-    let chunks = self.pending.give_up_all_but(count);
-    if chunks == 0 {
-      return Ok(());
-    }
-    if self.silent {
+    if self.silent && self.pending.0.len() > count {
       return Err("The decoder gave no frame for any chunk".into());
     }
-    tracing::warn!(target: "webcodecs", codec = ?self.plan.codec, chunks, "The decoder gave no frame for some chunks");
+    let chunks = self.pending.give_up_all_but(count);
+    if chunks > 0 {
+      tracing::warn!(target: "webcodecs", codec = ?self.plan.codec, chunks, "The decoder gave no frame for some chunks");
+    }
     Ok(())
   }
 
@@ -1015,6 +1047,7 @@ mod tests {
         duration: None,
         remaining: 1,
         optional: false,
+        started: false,
       },
     );
     let mut picture = Frame::new_video(64, 48, AVPixelFormat::Nv12).unwrap();
@@ -1071,7 +1104,8 @@ mod tests {
     let error = session.drain(&mut frames).unwrap_err();
     assert!(error.contains("no frame for any chunk"));
 
-    // It does not take a flush to find out, and the list of chunks does not grow without end.
+    // It does not take a flush to find out, also when each chunk alone may be without a frame, and
+    // the list of chunks does not grow without end.
     let mut session = silent_session();
     for seq in 0..MAX_PENDING as u64 + 1 {
       session.pending.0.insert(
@@ -1080,11 +1114,14 @@ mod tests {
           timestamp: 0,
           duration: None,
           remaining: 1,
-          optional: false,
+          optional: true,
+          started: false,
         },
       );
     }
     assert!(session.give_up_all_but(MAX_PENDING).is_err());
+    session.silent = false;
+    assert!(session.give_up_all_but(MAX_PENDING).is_ok());
     assert_eq!(session.pending.0.len(), MAX_PENDING);
     assert_eq!(frames.len(), 0);
 
@@ -1146,6 +1183,7 @@ mod tests {
                 duration,
                 remaining,
                 optional: false,
+                started: false,
               },
             )
           })

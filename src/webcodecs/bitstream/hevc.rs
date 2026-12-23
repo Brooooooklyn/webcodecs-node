@@ -1,5 +1,7 @@
 //! HEVC: the hvcC record, its parameter sets and what makes a key frame.
 
+use std::ops::RangeInclusive;
+
 use super::bits::{BitReader, Bytes};
 use super::h264::{length_size, push_units};
 use super::nal::annexb_nals;
@@ -212,15 +214,49 @@ fn hvcc_from_annexb(data: &[u8], complete: bool) -> Option<Vec<u8>> {
   Some(record)
 }
 
-/// RASL_N and RASL_R: a picture that is shown before the random access point it comes after, and can
-/// refer to some before that. A decoder that starts there leaves it out.
-pub(super) fn is_rasl(nal: &[u8]) -> bool {
-  matches!(nal_type(nal), 8 | 9)
-}
-
 /// A NAL unit with a slice segment (ITU-T H.265, table 7-1).
 fn is_slice(nal: &[u8]) -> bool {
   nal_type(nal) < NAL_VPS
+}
+
+/// forbidden_zero_bit is 0 and nuh_temporal_id_plus1 is not (ITU-T H.265, 7.4.2.2).
+fn has_valid_header(nal: &[u8]) -> bool {
+  matches!(nal, [first, second, ..] if first & 0x80 == 0 && second & 7 != 0)
+}
+
+/// Knows which chunks give no frame although nothing is wrong.
+#[derive(Debug, Default)]
+pub struct LeftOut {
+  /// Decoding started at the last random access point. RASL pictures come after it, are shown before
+  /// it and can refer to some before it, so they are left out then (ITU-T H.265, NoRaslOutputFlag).
+  rasl: bool,
+  /// The last chunk ends the sequence.
+  ended: bool,
+}
+
+impl LeftOut {
+  /// Whether the decoder may give no frame for the next chunk. `first`: it decoded none before.
+  pub fn includes(&mut self, nals: &[&[u8]], first: bool) -> bool {
+    const RASL: RangeInclusive<u8> = 8..=9;
+    const CRA: u8 = 21;
+    const END: RangeInclusive<u8> = 36..=37;
+
+    let ends = nals.iter().any(|nal| END.contains(&nal_type(nal)));
+    let ended = std::mem::replace(&mut self.ended, ends);
+    // The types in between are reserved.
+    let is_picture = |kind: &u8| matches!(kind, 0..=9 | 16..=CRA);
+    match nals.iter().map(|nal| nal_type(nal)).find(is_picture) {
+      Some(kind) if RASL.contains(&kind) => self.rasl,
+      Some(kind) => {
+        if kind >= 16 {
+          self.rasl = kind != CRA || first || ended || ends;
+        }
+        false
+      }
+      // A damaged NAL unit could have been a picture.
+      None => !nals.is_empty() && nals.iter().all(|nal| has_valid_header(nal)),
+    }
+  }
 }
 
 /// The first picture is an IRAP picture (types 16 to 23).
@@ -344,6 +380,40 @@ mod tests {
     record.extend_from_slice(&[0xa0, 0, 1, 0, 2, 0x40, 1]); // VPS
     record.extend_from_slice(&[0xa1, 0, 1, 0, 3, 0x42, 1, 9]); // SPS
     record
+  }
+
+  #[test]
+  fn some_pictures_are_left_out() {
+    let nal = |kind: u8| [kind << 1, 1, 0x80];
+    let mut left_out = LeftOut::default();
+    let mut next = |kinds: &[u8], first| {
+      let nals: Vec<_> = kinds.iter().map(|&kind| nal(kind)).collect();
+      left_out.includes(&nals.iter().map(|nal| &nal[..]).collect::<Vec<_>>(), first)
+    };
+    // RASL pictures after a CRA picture that decoding starts at, and after a later one
+    assert!(!next(&[32, 33, 34, 21], true));
+    assert!(next(&[8], false));
+    assert!(next(&[39, 9], false));
+    assert!(!next(&[1], false));
+    assert!(!next(&[21], false));
+    assert!(!next(&[8], false));
+    // After the end of a sequence, and after a BLA picture
+    assert!(!next(&[1, 36], false));
+    assert!(!next(&[21], false));
+    assert!(next(&[8], false));
+    assert!(!next(&[21], false));
+    assert!(!next(&[8], false));
+    assert!(!next(&[16], false));
+    assert!(next(&[8], false));
+    // No picture
+    assert!(next(&[35, 39], false));
+    assert!(next(&[41, 22], false));
+
+    let one = |nals: &[&[u8]]| LeftOut::default().includes(nals, true);
+    assert!(!one(&[]));
+    assert!(!one(&[&[0x80 | 39 << 1, 1]]), "damaged");
+    assert!(!one(&[&nal(39), &[0x80 | 1 << 1, 1]]), "damaged");
+    assert!(!one(&[&[1 << 1, 1 << 3]]), "damaged");
   }
 
   #[test]

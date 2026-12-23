@@ -3,25 +3,27 @@
 //! Provides encoding and decoding functionality with RAII cleanup.
 
 use crate::ffi::{
-  self, AVCodec, AVCodecContext, AVCodecID, AVHWDeviceType, AVPixelFormat, AVRational,
+  self, AVCodec, AVCodecContext, AVCodecID, AVFrame, AVHWDeviceType, AVPixelFormat, AVRational,
   accessors::{
     ffctx_get_extradata, ffctx_get_extradata_size, ffctx_get_frame_size, ffctx_get_has_b_frames,
-    ffctx_get_height, ffctx_get_pix_fmt, ffctx_get_sample_rate, ffctx_get_time_base,
-    ffctx_get_width, ffctx_set_has_b_frames, ffctx_set_height, ffctx_set_hw_device_ctx,
-    ffctx_set_hw_frames_ctx, ffctx_set_pix_fmt, ffctx_set_thread_count, ffctx_set_thread_type,
-    ffctx_set_width,
+    ffctx_get_height, ffctx_get_opaque, ffctx_get_pix_fmt, ffctx_get_sample_rate,
+    ffctx_get_time_base, ffctx_get_width, ffctx_set_get_buffer, ffctx_set_has_b_frames,
+    ffctx_set_height, ffctx_set_hw_device_ctx, ffctx_set_hw_frames_ctx, ffctx_set_pix_fmt,
+    ffctx_set_thread_count, ffctx_set_thread_type, ffctx_set_width, ffframe_get_opaque,
   },
   avcodec::{
-    avcodec_alloc_context3, avcodec_find_decoder, avcodec_find_decoder_by_name,
-    avcodec_find_encoder, avcodec_find_encoder_by_name, avcodec_flush_buffers,
-    avcodec_free_context, avcodec_open2, avcodec_receive_frame, avcodec_receive_packet,
-    avcodec_send_frame, avcodec_send_packet,
+    avcodec_alloc_context3, avcodec_default_get_buffer2, avcodec_find_decoder,
+    avcodec_find_decoder_by_name, avcodec_find_encoder, avcodec_find_encoder_by_name,
+    avcodec_flush_buffers, avcodec_free_context, avcodec_open2, avcodec_receive_frame,
+    avcodec_receive_packet, avcodec_send_frame, avcodec_send_packet,
   },
   avutil::{av_opt_set_int, opt_flag},
   error::{AVERROR_EAGAIN, AVERROR_EOF, AVERROR_OPTION_NOT_FOUND},
 };
-use std::ffi::CString;
+use std::ffi::{CString, c_int};
 use std::ptr::NonNull;
+
+use parking_lot::Mutex;
 
 use super::packet::data_size;
 use super::{
@@ -46,9 +48,27 @@ pub enum ReceiveResult<T> {
   EndOfStream,
 }
 
+/// The opaque values of the packets that a decoder allocated a picture for.
+type StartedPictures = Mutex<Vec<u64>>;
+
+/// avcodec_default_get_buffer2 that writes them down. FFmpeg calls it on its frame threads too.
+unsafe extern "C" fn get_buffer(
+  ctx: *mut AVCodecContext,
+  frame: *mut AVFrame,
+  flags: c_int,
+) -> c_int {
+  unsafe {
+    let started = &*ffctx_get_opaque(ctx).cast::<StartedPictures>();
+    started.lock().push(ffframe_get_opaque(frame) as u64);
+    avcodec_default_get_buffer2(ctx, frame, flags)
+  }
+}
+
 /// Safe wrapper around AVCodecContext
 pub struct CodecContext {
   ptr: NonNull<AVCodecContext>,
+  /// Boxed, because `ptr` points to it.
+  started_pictures: Option<Box<StartedPictures>>,
   codec: *const AVCodec,
   codec_type: CodecType,
   hw_device: Option<HwDeviceContext>,
@@ -142,6 +162,7 @@ impl CodecContext {
     NonNull::new(ptr)
       .map(|ptr| Self {
         ptr,
+        started_pictures: None,
         codec,
         codec_type,
         hw_device: None,
@@ -252,6 +273,21 @@ impl CodecContext {
   /// What `set_reorder_depth` set, or what FFmpeg raised it to since.
   pub fn reorder_depth(&self) -> i32 {
     unsafe { ffctx_get_has_b_frames(self.ptr.as_ptr()) }
+  }
+
+  /// Makes a software decoder tell which packets it starts a picture for. Call it before `open()`.
+  pub fn track_pictures(&mut self) {
+    let started = self.started_pictures.insert(Box::default());
+    let started = std::ptr::from_ref(&**started).cast_mut().cast();
+    unsafe { ffctx_set_get_buffer(self.ptr.as_ptr(), get_buffer, started) }
+  }
+
+  /// The opaque values of the packets that a picture was started for since the last call, after
+  /// `track_pictures`. The one of the last packet may be missing as long as it is with a frame
+  /// thread.
+  pub fn take_started_pictures(&self) -> Option<Vec<u64>> {
+    let started = self.started_pictures.as_ref()?;
+    Some(std::mem::take(&mut *started.lock()))
   }
 
   /// AV1: how many frames libdav1d may decode at once, 0 to let it choose. It holds back as many,

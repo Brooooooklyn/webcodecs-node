@@ -90,16 +90,6 @@ pub fn has_several_frames(codec: AVCodecID, sps: Option<H264Sps>, nals: &[&[u8]]
   }
 }
 
-/// Whether a decoder may give no frame of its own for a chunk, although nothing is wrong: the second
-/// field of an H.264 frame, or an HEVC picture that refers to some before the key frame.
-pub fn may_have_no_frame(codec: AVCodecID, sps: Option<H264Sps>, nals: &[&[u8]]) -> bool {
-  match codec {
-    AVCodecID::H264 => sps.is_none_or(|sps| !sps.frames_only),
-    AVCodecID::Hevc => nals.iter().any(|nal| hevc::is_rasl(nal)),
-    _ => false,
-  }
-}
-
 /// The description of a stream in the form that the WebCodecs registry gives, made from the
 /// extradata of an encoder or a container (a record, Annex B or OBUs) or else from a key frame.
 /// `None` when neither has the parameter sets, and for VP8 and VP9, which have no description.
@@ -312,22 +302,5 @@ mod tests {
     assert_eq!(display_event_count(AVCodecID::Av1, &[0x12, 0]), 0);
     assert_eq!(display_event_count(AVCodecID::Av1, &[0x32, 1, 0x10]), 1);
     assert_eq!(display_event_count(AVCodecID::H264, &hidden), 1);
-  }
-
-  #[test]
-  fn some_chunks_may_have_no_frame() {
-    let sps = |frames_only: u32| {
-      let bits = Bits::default().u(77, 8).u(0, 8).u(30, 8).ue(0).ue(0).ue(0);
-      let bits = bits.ue(0).ue(1).u(0, 1).ue(19).ue(14).u(frames_only, 1);
-      let bits = if frames_only == 0 { bits.u(0, 1) } else { bits };
-      H264Sps::parse(&bits.u(0b100, 3).nal(&[0x67]))
-    };
-    let optional = |codec, sps, nal: &[u8]| may_have_no_frame(codec, sps, &[nal]);
-    assert!(!optional(AVCodecID::H264, sps(1), &[0x41, 9]));
-    assert!(optional(AVCodecID::H264, sps(0), &[0x41, 9]));
-    assert!(optional(AVCodecID::H264, None, &[0x41, 9]));
-    assert!(optional(AVCodecID::Hevc, None, &[8 << 1, 1, 9]));
-    assert!(!optional(AVCodecID::Hevc, None, &[1 << 1, 1, 9]));
-    assert!(!may_have_no_frame(AVCodecID::Av1, None, &[]));
   }
 }
