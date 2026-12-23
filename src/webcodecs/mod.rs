@@ -28,6 +28,7 @@ mod encoded_video_chunk;
 mod env_workers;
 mod error;
 mod event_target;
+mod external_memory;
 mod gif_decoder;
 mod hardware;
 mod hevc_sample_entry;

@@ -6,6 +6,7 @@
 use crate::codec::EncodedData;
 use crate::codec::audio::EncodedAudio;
 use crate::webcodecs::buffer_source::{self, BufferSource, TransferList};
+use crate::webcodecs::external_memory::{ExternalMemory, KeepsMemory};
 use crate::webcodecs::webidl::{
   Dictionary, FromDictionary, boolean, check_new, dictionary_arguments, enforced_long_long,
   enforced_unsigned_long, enforced_unsigned_long_long, enumeration, set_member, string,
@@ -91,13 +92,21 @@ pub(crate) struct EncodedAudioChunkInner {
 #[napi]
 pub struct EncodedAudioChunk {
   pub(crate) inner: Arc<EncodedAudioChunkInner>,
+  memory: ExternalMemory,
 }
 
 impl From<EncodedAudioChunkInner> for EncodedAudioChunk {
   fn from(inner: EncodedAudioChunkInner) -> Self {
     Self {
       inner: Arc::new(inner),
+      memory: ExternalMemory::default(),
     }
+  }
+}
+
+impl KeepsMemory for EncodedAudioChunk {
+  fn report_memory(&self, env: napi::sys::napi_env) {
+    self.memory.report(env, self.inner.data.as_slice().len());
   }
 }
 
@@ -120,13 +129,15 @@ impl EncodedAudioChunk {
   #[napi(catch_unwind, constructor)]
   pub fn new(env: Env, this: This, init: EncodedAudioChunkInit) -> Result<Self> {
     check_new::<Self>(&env, &this)?;
-    Ok(Self::from(EncodedAudioChunkInner {
+    let chunk = Self::from(EncodedAudioChunkInner {
       data: EncodedData::Bytes(init.data),
       chunk_type: init.chunk_type,
       timestamp_us: init.timestamp,
       duration_us: init.duration,
       delay_us: None,
-    }))
+    });
+    chunk.report_memory(env.raw());
+    Ok(chunk)
   }
 
   /// Get the chunk type

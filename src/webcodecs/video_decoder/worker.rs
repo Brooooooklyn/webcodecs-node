@@ -4,6 +4,7 @@ use crate::codec::Sink;
 use crate::webcodecs::VideoFrame;
 use crate::webcodecs::codec_core::{CodecWork, unsupported};
 use crate::webcodecs::codec_queue::Output;
+use crate::webcodecs::external_memory::Reporting;
 
 use super::config::DecoderPlan;
 use super::session::{DecoderSession, SharedChunk};
@@ -52,5 +53,5 @@ impl CodecWork for DecoderWork {
 
 fn output(frame: VideoFrame) -> Output {
   let bytes = frame.frame_arc().map(|frame| frame.byte_size());
-  Output::new(bytes.unwrap_or(0), frame)
+  Output::new(bytes.unwrap_or(0), Reporting(frame))
 }

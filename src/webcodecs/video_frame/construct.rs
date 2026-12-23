@@ -152,10 +152,7 @@ impl VideoFrame {
     }
 
     let inner = VideoFrameInner {
-      resource: VideoFrameResource::Software {
-        frame: Arc::new(frame),
-        format,
-      },
+      resource: VideoFrameResource::from_frame(Arc::new(frame), format),
       visible,
       display_width,
       display_height,
@@ -321,7 +318,7 @@ impl VideoFrame {
 impl VideoFrameInner {
   /// All of `frame`, upright and in its own size.
   fn of_frame(frame: Arc<Frame>, format: VideoPixelFormat, color_space: VideoColorSpace) -> Self {
-    let resource = VideoFrameResource::Software { frame, format };
+    let resource = VideoFrameResource::from_frame(frame, format);
     let (width, height) = resource.dimensions();
     Self {
       resource,

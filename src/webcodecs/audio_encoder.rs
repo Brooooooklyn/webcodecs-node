@@ -13,6 +13,7 @@ use crate::webcodecs::codec_object::CodecInit;
 use crate::webcodecs::codec_queue::Output;
 use crate::webcodecs::error::{throw_type_error, type_error};
 use crate::webcodecs::event_target::{AddEventListenerOptions, EventListenerOptions};
+use crate::webcodecs::external_memory::Reporting;
 use crate::webcodecs::webidl::{FromDictionary, Instance, check_new, promise};
 use crate::webcodecs::{
   AudioData, AudioEncoderConfig, AudioEncoderSupport, CodecState, EncodedAudioChunk,
@@ -68,7 +69,7 @@ fn output(encoded: EncodedAudio, decoder_config: Option<AudioDecoderConfigOutput
   let bytes = encoded.data.as_slice().len();
   let chunk = EncodedAudioChunk::from(encoded);
   let metadata = EncodedAudioChunkMetadata { decoder_config };
-  Output::new(bytes, FnArgs::from((chunk, metadata)))
+  Output::new(bytes, FnArgs::from((Reporting(chunk), metadata)))
 }
 
 impl CodecWork for EncoderWork {

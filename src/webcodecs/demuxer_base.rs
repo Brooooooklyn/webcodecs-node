@@ -19,6 +19,7 @@ use crate::webcodecs::encoded_video_chunk::{
   EncodedVideoChunk, EncodedVideoChunkInner, EncodedVideoChunkType,
 };
 use crate::webcodecs::error::{codec_error, failed, throw_as_native_error, type_error};
+use crate::webcodecs::external_memory::Reporting;
 use crate::webcodecs::video_frame::VideoColorSpaceInit;
 use crate::webcodecs::webidl::{Dictionary, FromDictionary, dictionary_arguments, nullable};
 use futures::FutureExt;
@@ -176,11 +177,11 @@ impl ToNapiValue for DemuxerChunk {
     match val {
       Self::Video(chunk) => {
         obj.set("chunkType", "video")?;
-        obj.set("videoChunk", chunk)?;
+        obj.set("videoChunk", Reporting(chunk))?;
       }
       Self::Audio(chunk) => {
         obj.set("chunkType", "audio")?;
-        obj.set("audioChunk", chunk)?;
+        obj.set("audioChunk", Reporting(chunk))?;
       }
     }
 
@@ -195,8 +196,8 @@ impl ToNapiValue for DemuxerChunk {
 /// The dictionary that every demuxer constructor takes.
 #[derive(Clone)]
 pub struct DemuxerInit {
-  video_output: Option<Callback<EncodedVideoChunk, OutputResult>>,
-  audio_output: Option<Callback<EncodedAudioChunk, OutputResult>>,
+  video_output: Option<Callback<Reporting<EncodedVideoChunk>, OutputResult>>,
+  audio_output: Option<Callback<Reporting<EncodedAudioChunk>, OutputResult>>,
   error: Callback<Error, UnknownReturnValue>,
 }
 
@@ -786,8 +787,12 @@ impl DemuxerInner {
         break;
       };
       let result = match next? {
-        Some(DemuxerChunk::Video(chunk)) => deliver("Video", callbacks.video_output, chunk),
-        Some(DemuxerChunk::Audio(chunk)) => deliver("Audio", callbacks.audio_output, chunk),
+        Some(DemuxerChunk::Video(chunk)) => {
+          deliver("Video", callbacks.video_output, Reporting(chunk))
+        }
+        Some(DemuxerChunk::Audio(chunk)) => {
+          deliver("Audio", callbacks.audio_output, Reporting(chunk))
+        }
         None => break,
       };
       outputs.extend(result?);

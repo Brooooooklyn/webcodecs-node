@@ -1,0 +1,44 @@
+/**
+ * What the garbage collector knows of the native memory of frames, AudioData and chunks. Without a
+ * hint it sees no reason to collect them: each is a few words to it.
+ */
+
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
+
+import test from 'ava'
+
+const execFileAsync = promisify(execFile)
+
+/** Runs a scenario of the probe, which never calls gc(). */
+async function probe<T>(scenario: string, ...args: string[]): Promise<T> {
+  // The child's stdout carries the test result, so it must not inherit WEBCODECS_LOG
+  const { WEBCODECS_LOG: _, ...env } = process.env
+  const child = ['__test__/helpers/native-memory-probe.cjs', scenario, ...args]
+  const { stdout } = await execFileAsync(process.execPath, child, { env, timeout: 120_000 })
+  return JSON.parse(stdout) as T
+}
+
+for (const name of ['EncodedVideoChunk', 'EncodedAudioChunk', 'VideoFrame', 'AudioData']) {
+  test(`${name}: objects that nobody closed are collected long before they fill the memory`, async (t) => {
+    const { peak } = await probe<{ peak: number }>('dropped', name, '1200')
+    t.true(peak < 700, `${peak} of 1200 MB in use`)
+  })
+}
+
+for (const way of ['callback', 'iterator']) {
+  test(`chunks of a demuxer are collected while it reads (${way})`, async (t) => {
+    const { peak } = await probe<{ peak: number }>('demuxed', way, '800')
+    t.true(peak < 400, `${peak} of 800 MB in use`)
+  })
+}
+
+test('a program that opens and closes the same few frames causes no full collections', async (t) => {
+  const { batches, major } = await probe<{ batches: number; major: number }>('batches')
+  t.true(major < batches / 4, `${major} in ${batches} batches of 8 pictures in 4K`)
+})
+
+test('an env that ends gives the memory of its objects back once', async (t) => {
+  const { codes } = await probe<{ codes: number[] }>('envs')
+  t.deepEqual(codes, [0, 1, 0, 1])
+})

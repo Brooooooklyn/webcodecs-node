@@ -14,6 +14,7 @@ use crate::webcodecs::codec_queue::Output;
 use crate::webcodecs::encoded_audio_chunk::{EncodedAudioChunkInner, EncodedAudioChunkType};
 use crate::webcodecs::error::{throw_data_error, throw_type_error, type_error};
 use crate::webcodecs::event_target::{AddEventListenerOptions, EventListenerOptions};
+use crate::webcodecs::external_memory::Reporting;
 use crate::webcodecs::webidl::{FromDictionary, Instance, check_new, promise};
 use crate::webcodecs::{
   AudioData, AudioDecoderConfig, AudioDecoderSupport, CodecState, EncodedAudioChunk,
@@ -78,7 +79,7 @@ impl CodecWork for DecoderWork {
 fn output(decoded: DecodedAudio) -> Output {
   let bytes = decoded.frame.byte_size();
   let data = AudioData::from_internal(decoded.frame, decoded.timestamp);
-  Output::new(bytes, data)
+  Output::new(bytes, Reporting(data))
 }
 
 /// AudioDecoder - WebCodecs-compliant audio decoder
