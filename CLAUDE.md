@@ -16,6 +16,7 @@ src/
 ├── ffi/                  # FFmpeg bindings, written by hand (no bindgen). accessors.c reads struct fields
 ├── codec/                # Safe wrappers and sessions, without knowledge of JS
 │   ├── context.rs        # CodecContext; frame.rs, packet.rs, scaler.rs, resampler.rs: RAII wrappers
+│   ├── picture_buffer.rs # The memory of pictures: used again, or given back to the system
 │   ├── encoder/          # Video encoding: an EncoderPlan goes into an EncoderSession
 │   │   ├── backend.rs        # The FFmpeg encoders and what each can really do (asked at run time)
 │   │   ├── settings.rs       # A resolved configuration
@@ -33,7 +34,8 @@ src/
 │   ├── webidl.rs         # Conversion of every argument and dictionary, as WebIDL defines it
 │   ├── buffer_source.rs  # Reads and writes ArrayBuffers and views safely
 │   ├── error.rs, event_target.rs
-│   ├── external_memory.rs # What V8 knows of native memory; report it for every object that keeps much
+│   ├── external_memory.rs # What V8 knows of native memory; report it for every object that keeps much.
+│   │                     # Codecs count with an estimate (CodecWork::memory()) and have a limit of their own
 │   ├── codec_core.rs     # What the four codec classes share, see "Threads"
 │   ├── codec_object.rs, codec_queue.rs, env_workers.rs
 │   ├── video_encoder/, video_decoder.rs + video_decoder/, audio_encoder.rs, audio_decoder.rs
@@ -103,6 +105,8 @@ Static linking only. `build.rs` takes, in this order: `FFMPEG_DIR`, `ffmpeg-<tar
 
 Chunks, descriptions and files are hostile. Parsers in `bitstream/` and the image readers return `None` or an error, never read past the end, and refuse sizes and counts before they allocate. Sizes that go to FFmpeg as `int` are checked by `data_size()` in `codec/packet.rs`. After an FFmpeg call on a muxer or demuxer failed, its context is only freed (state `failed`).
 
+`Frame::new_video()` holds what an earlier picture left in the memory. Write every sample (`__test__/picture-memory.spec.ts`).
+
 ### Errors
 
 `DOMException`s with the names of the specification, `TypeError`s for wrong arguments, both made in `error.rs`. The text names the option at fault and what it may be. A configuration that is valid but not supported is `NotSupportedError` through the error callback, after the outputs of earlier work.
@@ -119,7 +123,7 @@ JS thread: Codec                                Worker thread: Worker<W: CodecWo
     <- CodecQueue: outputs, errors, flush results, in one order
 ```
 
-- **The JS thread never waits for FFmpeg**, except in `close()` and the `seek()` of a demuxer (at most 1 s) and when the env ends (at most 5 s for all workers, so that no driver works on while the process exits). A thread that is left alone after that does no harm. The limits are in `env_workers.rs`.
+- **The JS thread never waits for FFmpeg**, except in `close()` (at most 1 s), in the `seek()` of a demuxer (as long as the input goes on, at most 1 s for one read) and when the env ends (at most 5 s for all workers, so that no driver works on while the process exits). A thread that is left alone after that does no harm. The limits are in `env_workers.rs`.
 - **`state` belongs to the JS thread.** `configure()` sets it to `configured` also for a config that turns out to be unsupported. An error closes the codec right before its callback runs.
 - **`reset()`, `close()`, an error and the end of the env start a new generation** of the queue. Everything of an older one is dropped, including the `NotSupportedError` of a pending `configure()`.
 - **Outputs arrive while a `flush()` is pending**; it settles after the outputs before it. An exception in an output callback is an uncaught exception.
@@ -142,6 +146,7 @@ The modules `ffi`, `codec` and `webcodecs` are private, so rustc finds unused co
 - **x264 with several threads is not deterministic** when it keeps a rate. Tests that compare bytes use pictures below 128 rows, or quantizers.
 - **RGB frames in the size of the encoder** are converted to 8-bit 4:2:0 by `crates/pixel-simd/src/yuv420` (called from `picture.rs`), chroma from the mean of 2x2 pixels as in libyuv. swscale does the other sizes and formats.
 - **Narrow HEVC**: pictures up to 32 samples wide use coding tree units of 16 and stay below level 5, where x265 crashes with them. A width of 16 needs the x265 patch.
+- **One description per stream**: an encoder that is opened again for another pace or bitrate keeps the level and the frame rate of the first one (`declared` in `session.rs`). x265 has to know the real rates, so its new parameter sets are dropped (`continue_stream()`).
 - **Fallback**: an encoder that fails before its first packet is replaced by the next candidate, and its frames are encoded again (`session.rs`).
 - **Hardware**: frames live in system memory and are uploaded. `no-preference` uses hardware on macOS only. The paths for Linux and Windows are tested with substitutes, not with GPUs.
 
@@ -158,6 +163,7 @@ The modules `ffi`, `codec` and `webcodecs` are private, so rustc finds unused co
 
 - Chunks go in with their timestamps in microseconds, in decode order. `decode_order.rs` makes up the decode times and refuses what the file cannot hold, before it changes anything.
 - The time scale of MP4 video is 1/90000 without a framerate, microseconds with `framerate: 0`, else a multiple of the rate above 100000.
+- Rotation, flip and aspect ratio come from the `decoderConfig` of the first chunk (`Display` in `muxer_track.rs`) and go into the display matrix and the sample aspect ratio. Demuxers leave out what a `VideoFrame` cannot be shown with. The ratio of a container is about the size that the container gives, before the cropping of the bitstream.
 - Encoder delay of audio: files start at a negative time, as an edit list (MP4) or `CodecDelay` (Matroska).
 - States: muxer `configuring -> muxing -> finalized -> closed`, demuxer `unloaded -> ready -> demuxing -> ended -> closed`. `failed` is reached from any state in which FFmpeg is called, keeps the first error, and only `close()` leaves it.
 - Demuxers only accept their own container (`Mp4Demuxer` refuses AVIF and HEIF) and never open URLs or other files (`container-security.spec.ts`).
@@ -168,7 +174,7 @@ The modules `ffi`, `codec` and `webcodecs` are private, so rustc finds unused co
 
 ## Known limitations
 
-1. Temporal layers for H.264 and AV1, quantizer mode for AV1, and rate changes without a key frame for VP9 and AV1 need the patched archives. Spatial layers are refused.
+1. Temporal layers for H.264 and AV1, quantizer mode for AV1, quantizers together with alpha for VP9 and HEVC, and rate changes without a key frame for VP9 and AV1 need the patched archives. Spatial layers are refused.
 2. Windows x64 encodes AV1 with rav1e: 13 frames of delay, no layers, no quantizers.
 3. HEVC alpha is software only (x265), 4:2:0 with 8 or 10 bits.
 4. HEVC screen content coding is refused.

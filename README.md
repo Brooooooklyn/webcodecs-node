@@ -101,10 +101,11 @@ decoder.close()
 
 - Each chunk is one picture with everything that belongs to it. `decode()` throws `DataError` for a first key chunk of H.264 or H.265 whose parameter sets are neither in the chunk nor in the `description`, and two pictures in one chunk are an `EncodingError`.
 - A damaged chunk ends the decoder with an `EncodingError` when FFmpeg notices the damage. H.264 pictures that are lost to damage are only logged, see [Logging](#logging).
-
 - H.264 and H.265 chunks may have start codes or lengths, with or without a `description`. The first key chunk decides for all chunks up to the next `configure()`.
 
 Close every `VideoFrame` and `AudioData` when you are done with it. The garbage collector frees the ones that nobody closed, but later. Chunks have no `close()` and need none.
+
+Close the codecs as well: an encoder for 1920x1080 keeps 60 to 200 MB and several threads. Up to 64 MB of the memory of closed frames stays with the process for the next ones.
 
 ### Audio Encoding
 
@@ -232,14 +233,15 @@ demuxer.close()
 ```
 
 - `load()` takes file names only, no URLs.
-- `seek()` normally takes less than a millisecond. When the input stalls, for example a file on a network drive, it throws after a second.
+- `videoDecoderConfig` also says how the pictures are to be shown: `rotation` and `flip`, for example of a video that a phone recorded upright, and `displayAspectWidth` and `displayAspectHeight` when the pixels are not square. The decoder gives them on to its frames as `rotation`, `flip`, `displayWidth` and `displayHeight`; the pixels stay as they are in the file.
+- `seek()` normally takes less than a millisecond. In a file without an index it reads up to the target, and your program waits for that time. On a pipe that somebody still writes to, that is until the target has arrived. `seek()` throws when a single read takes more than a second, for example on a network drive that stalls.
 - `Mp4Demuxer` does not read AVIF and HEIF pictures; AVIF files are for `ImageDecoder`.
 - A damaged file ends in the state `'failed'`: every method then reports the same error, and only `close()` is left to call.
 - Audio and video may start at negative timestamps: the delay of the audio encoder, or what somebody cut off without encoding again. Decode these chunks, because later ones need them, but do not play what comes before 0.
 
 ### Container Muxing
 
-Add the tracks first, then the chunks in the order in which the encoder gives them out. The muxer takes the `description` from the `metadata` of the first chunk.
+Add the tracks first, then the chunks in the order in which the encoder gives them out. The muxer takes the `description`, the colour space, the rotation and flip and the display aspect ratio from the `metadata` of the first chunk.
 
 ```typescript
 import { writeFileSync } from 'node:fs'
@@ -272,6 +274,33 @@ encoder.close()
 writeFileSync('output.mp4', muxer.finalize())
 muxer.close()
 ```
+
+To copy a file into another container without encoding it again, pass the configs of the demuxer with the chunks. That keeps the rotation and the shape of the pixels too:
+
+```typescript
+import { writeFileSync } from 'node:fs'
+import { MkvMuxer, Mp4Demuxer } from '@napi-rs/webcodecs'
+
+const demuxer = new Mp4Demuxer({ error: (e) => console.error(e) })
+await demuxer.load('./video.mp4')
+const video = demuxer.videoDecoderConfig!
+const audio = demuxer.audioDecoderConfig!
+
+const muxer = new MkvMuxer()
+muxer.addVideoTrack({ codec: video.codec, width: video.codedWidth!, height: video.codedHeight! })
+muxer.addAudioTrack(audio)
+
+for await (const { videoChunk, audioChunk } of demuxer) {
+  if (videoChunk) muxer.addVideoChunk(videoChunk, { decoderConfig: video })
+  if (audioChunk) muxer.addAudioChunk(audioChunk, { decoderConfig: audio })
+}
+
+writeFileSync('copy.mkv', muxer.finalize())
+muxer.close()
+demuxer.close()
+```
+
+A later chunk with another rotation, flip or aspect ratio is an error, because a file has only one for the whole track.
 
 #### Live Output
 
@@ -306,7 +335,7 @@ muxer.close()
 
 - A fragment comes about every second and at each key frame. `flush()` ends the present one early, so that everything added so far can be read.
 - Call `read()` often: output that you do not read stays in memory, however much it is.
-- Every track needs a chunk, or a `description`, within the first 10 seconds of media.
+- Every track needs a chunk, or a `description`, within the first 10 seconds of media. A video with a rotation, a flip or pixels that are not square needs its first chunk by then, because the header of the file says so. The same holds for WebM and MKV without `streaming`.
 
 #### Timestamps in MP4
 
@@ -402,7 +431,7 @@ All of them can be decoded, with alpha where it exists.
 
 ¹ `scalabilityMode` `L1T2` and `L1T3`. `metadata.svc.temporalLayerId` names the layer of each chunk, and the chunks of the higher layers can be left out. Modes with spatial layers are not supported.
 
-² Needs the patches of [tools/build-ffmpeg](tools/build-ffmpeg/README.md) in the FFmpeg archive. Without them AV1 and H.264 have no temporal layers, AV1 has no quantizer mode, and VP9 quantizers above 220 count as 220. On Windows x64, AV1 has neither layers nor quantizers in any case.
+² Needs the patches of [tools/build-ffmpeg](tools/build-ffmpeg/README.md) in the FFmpeg archive. Without them AV1 and H.264 have no temporal layers, AV1 has no quantizer mode, and VP9 quantizers above 220 count as 220, and VP9 and H.265 cannot combine quantizers with `alpha: 'keep'`. On Windows x64, AV1 has neither layers nor quantizers in any case.
 
 ³ In software only, Main and Main 10. `hardwareAcceleration: 'prefer-hardware'` is not supported together with it.
 
@@ -512,7 +541,9 @@ encoder.close()
 
 ### Codec Strings and Levels
 
-The size has to fit the level of an H.264 or H.265 codec string, as in Chrome: `avc1.42001E` (level 3.0) is not supported at 1920x1080, `avc1.420028` (level 4.0) is. A bitrate or framerate above the level is accepted; the stream then declares the level that it needs.
+The size has to fit the level of an H.264 or H.265 codec string, as in Chrome: `avc1.42001E` (level 3.0) is not supported at 1920x1080, `avc1.420028` (level 4.0) is. A bitrate or framerate above the level is accepted; the stream then declares the level that it needs for its bitrate and frame rate at the start.
+
+A stream keeps its `description` when frames come faster or slower than announced, and when only the bitrate changes, so that one file can hold it. A new one comes with another size, codec string, colour space or `framerate`, and for H.265 also with another `latencyMode` and when `bitrateMode` changes from or to `'quantizer'`. MP4, WebM and MKV refuse chunks with another `description`.
 
 ### Alpha
 

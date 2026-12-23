@@ -17,18 +17,19 @@ This version does what the WebCodecs specification and Chrome do in many places 
 
 `isConfigSupported()` answers `supported: false`, and `configure()` reports `NotSupportedError`, for what the encoder cannot do. 1.5 accepted these and did something else, or failed later.
 
-| Configuration                                                              | Use instead                                                                                       |
-| -------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
-| H.264 or H.265 with a size above the level, e.g. `avc1.42001E` at 1080p    | A higher level, e.g. `avc1.420028` or `avc1.640028`                                               |
-| Odd width or height for H.264 and H.265                                    | Even sizes                                                                                        |
-| `scalabilityMode` with spatial layers (`L2T1`, `S2T2`, ...)                | `L1T2` or `L1T3`. 1.5 only labelled the chunks; now the layers are real                           |
-| `L1T2` and `L1T3` for H.264 and AV1, without the patched FFmpeg            | VP8 or VP9, or a build with the archives of [tools/build-ffmpeg](../tools/build-ffmpeg/README.md) |
-| `bitrateMode: 'quantizer'` for VP8, and for AV1 without the patched FFmpeg | VP9, H.264 or H.265                                                                               |
-| `alpha: 'keep'` for H.264 and AV1                                          | VP8, VP9 or H.265                                                                                 |
-| Audio: HE-AAC encoding (`mp4a.40.5`, `mp4a.40.29`)                         | `mp4a.40.2`. 1.5 made AAC-LC and called it HE-AAC                                                 |
-| Audio: `bitrateMode: 'constant'` for AAC, FLAC and ALAC                    | `'variable'`. It was ignored                                                                      |
-| Malformed or impossible codec strings, e.g. with reserved values           |                                                                                                   |
-| `new Mp4Muxer({ streaming })` without `fragmented: true`                   | Set both. The constructor throws                                                                  |
+| Configuration                                                                 | Use instead                                                                                       |
+| ----------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| H.264 or H.265 with a size above the level, e.g. `avc1.42001E` at 1080p       | A higher level, e.g. `avc1.420028` or `avc1.640028`                                               |
+| Odd width or height for H.264 and H.265                                       | Even sizes                                                                                        |
+| `scalabilityMode` with spatial layers (`L2T1`, `S2T2`, ...)                   | `L1T2` or `L1T3`. 1.5 only labelled the chunks; now the layers are real                           |
+| `L1T2` and `L1T3` for H.264 and AV1, without the patched FFmpeg               | VP8 or VP9, or a build with the archives of [tools/build-ffmpeg](../tools/build-ffmpeg/README.md) |
+| `bitrateMode: 'quantizer'` for VP8, and for AV1 without the patched FFmpeg    | VP9, H.264 or H.265                                                                               |
+| `alpha: 'keep'` for H.264 and AV1                                             | VP8, VP9 or H.265                                                                                 |
+| `alpha: 'keep'` with quantizers for VP9 and H.265, without the patched FFmpeg | `bitrateMode: 'variable'` or `'constant'`                                                         |
+| Audio: HE-AAC encoding (`mp4a.40.5`, `mp4a.40.29`)                            | `mp4a.40.2`. 1.5 made AAC-LC and called it HE-AAC                                                 |
+| Audio: `bitrateMode: 'constant'` for AAC, FLAC and ALAC                       | `'variable'`. It was ignored                                                                      |
+| Malformed or impossible codec strings, e.g. with reserved values              |                                                                                                   |
+| `new Mp4Muxer({ streaming })` without `fragmented: true`                      | Set both. The constructor throws                                                                  |
 
 ## Video encoding
 
@@ -37,7 +38,7 @@ This version does what the WebCodecs specification and Chrome do in many places 
 - **Default bitrate**: 2 Mbit/s for 1280x720 at 30 fps, scaled by size and frame rate, at least 10 kbit/s. It was 5 Mbit/s for every size.
 - **Default mode**: `bitrateMode` is `'variable'`. `'constant'` is a real constant bitrate now.
 - **Key frames**: `latencyMode: 'realtime'` no longer makes every tenth frame a key frame. Ask for the ones you need with `encode(frame, { keyFrame: true })`. In quality mode VP9 has one after 250 frames at the latest, not 128. H.265 adds one when the frames come at another rate than `framerate` says.
-- **`metadata.decoderConfig`** comes with the first key frame, and again when a new config changes it.
+- **`metadata.decoderConfig`** comes with the first key frame, and again when a new config changes it. The level in the `description` is the one that the stream needs at its start.
 - **`configure()` on a running encoder** encodes the frames before it first. 1.5 dropped some. Changing only the bitrate or frame rate causes no key frame for H.264, and with the patched FFmpeg also not for most other codecs.
 - **`latencyMode: 'quality'`**, the default, spends more time than `'realtime'` on better pictures. Compared with 1.5 that is 2.5 to 3.5 times the CPU time for VP9 and about 1.5 times for H.264 in Main and High profile; VP8 takes less. `'realtime'` is at least as fast as 1.5 was.
 - **Delay**: with `latencyMode: 'realtime'` each chunk comes right after its frame. AV1 no longer keeps 35 frames, and VP9 no longer looks ahead in either mode.
@@ -110,7 +111,10 @@ This version does what the WebCodecs specification and Chrome do in many places 
 - After an error `state` is `'failed'`, and every method reports the same error until you call `close()`. `loadBuffer()`, `seek()`, `demux()` and the track selection throw `TypeError` for arguments of a wrong type or range, for example `demux(-1)`.
 - `demux()` keeps the process alive until it ends, and an output callback may return a promise to slow it down. When that promise rejects, demuxing ends with the error; 1.5 went on.
 - `Mp4Demuxer` refuses AVIF and HEIF pictures. Use `ImageDecoder` for AVIF.
-- `seek()` throws after a second when the input stalls.
+- `seek()` throws when a read of the input takes longer than a second. In a file without an index it reads up to the target, as in 1.5, and your program waits for that time.
+- Video configs have `rotation`, `flip`, `displayAspectWidth` and `displayAspectHeight` when the file has them, so the frames of an upright phone video have `displayWidth` and `displayHeight` swapped. Draw them with their `rotation`, or leave these members out of the decoder's config for the result of 1.5.
+- `codedWidth` and `codedHeight` are missing when the size of a track is not known, and optional in the types. They were 0.
+- G.711 tracks are named `ulaw` and `alaw`; their codec was `none`.
 - The errors of `load()` name the file and say what is wrong with it: `Failed to open './video.mp4': ...`, `The input is not an MP4 file`.
 - A demuxer that is not referenced any more is collected, also without `close()`.
 
@@ -127,7 +131,10 @@ This version does what the WebCodecs specification and Chrome do in many places 
 - Opus starts earlier by the delay that its `description` names: chunks that you number from 0 are read back from -6500 µs.
 - `flush()` of a streaming muxer ends the current fragment, so `read()` then has everything.
 - H.265 in MP4 has the sample entry `hvc1`, which Apple's players need, instead of `hev1`. Fragmented files have no index (`mfra`) at the end.
-- A chunk without `duration` lasts as long in MP4 as the one before it.
+- A chunk without `duration` lasts as long as the one before it. In WebM and MKV that is the shorter of the last two, so a pause does not count twice. The duration of a WebM or MKV file includes its last chunk now.
+- An MP4 video that starts before 0 stays in sync with the audio, also when its chunks have no `duration`.
+- The rotation, flip and display aspect ratio of the first `decoderConfig` are written into the file, so players turn it or stretch it. They were lost. A later chunk with others throws.
+- `MkvMuxer` takes `ulaw` and `alaw`.
 - MP4 video tracks without a `framerate` count in 1/90000 s, not 1/15360 s, so timestamps are at most 6 µs off. `framerate: 0` keeps every microsecond.
 
 ## Hardware acceleration
@@ -157,6 +164,7 @@ This version does what the WebCodecs specification and Chrome do in many places 
 - `dispatchEvent()` takes `Event` objects, and returns `false` when a listener called `preventDefault()`.
 - Getters and methods that are called on an object of another class throw `TypeError`.
 - `Object.prototype.toString.call(frame)` gives `[object VideoFrame]`, and so on for all classes.
-- The garbage collector knows how much memory frames, `AudioData`, chunks, demuxers and image decoders keep. It frees the ones that nobody closed sooner.
+- The garbage collector knows how much memory frames, `AudioData`, chunks, codecs, demuxers and image decoders keep. It frees the ones that nobody closed sooner.
+- Encoding needs less memory. On Linux with glibc, the memory of closed frames goes back to the system.
 - The log goes to stderr instead of stdout. A `WEBCODECS_LOG` that does not parse is reported and ignored; it ended the process. An empty one is no log; it logged errors.
 - `isConfigSupported()`, `ImageDecoder.decode()` and `ImageDecoder.isTypeSupported()` reject for every wrong argument; some made them throw.
