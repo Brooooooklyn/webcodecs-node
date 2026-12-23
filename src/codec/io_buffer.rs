@@ -3,17 +3,12 @@
 //! FFmpeg never opens anything itself: input comes from an owned buffer or an
 //! already open file, output goes to a memory buffer or a streaming queue.
 
+use parking_lot::Mutex;
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-
-/// Lock a buffer. A panic elsewhere cannot leave plain bytes half updated, so
-/// a poisoned lock stays usable, and the FFmpeg callbacks never unwind.
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-  mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
+use std::sync::Arc;
 
 /// The position that `pos` names in a stream of `len` bytes.
 ///
@@ -212,13 +207,13 @@ impl MemoryBuffer {
   /// Take the bytes and leave the buffer empty.
   pub fn take_bytes(&mut self) -> Vec<u8> {
     self.position = 0;
-    std::mem::take(&mut lock(&self.data))
+    std::mem::take(&mut self.data.lock())
   }
 }
 
 impl Write for MemoryBuffer {
   fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-    let mut data = lock(&self.data);
+    let mut data = self.data.lock();
     let too_large = || io::Error::from(io::ErrorKind::OutOfMemory);
     let start = usize::try_from(self.position).map_err(|_| too_large())?;
     let end = start.checked_add(buf.len()).ok_or_else(too_large)?;
@@ -240,7 +235,7 @@ impl Write for MemoryBuffer {
 
 impl Read for MemoryBuffer {
   fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-    let count = read_at(&lock(&self.data), self.position, buf);
+    let count = read_at(&self.data.lock(), self.position, buf);
     self.position += count as u64;
     Ok(count)
   }
@@ -256,7 +251,7 @@ impl Seek for MemoryBuffer {
 
 impl InputStream for MemoryBuffer {
   fn size(&mut self) -> io::Result<u64> {
-    Ok(lock(&self.data).len() as u64)
+    Ok(self.data.lock().len() as u64)
   }
 }
 
@@ -293,13 +288,13 @@ impl StreamingBuffer {
 
   /// Signal that no more data will be written.
   pub fn finish(&self) {
-    lock(&self.state).finished = true;
+    self.state.lock().finished = true;
   }
 
   /// The next chunk: `None` when there is no data yet, an empty chunk when
   /// everything was read after `finish`.
   pub fn read_available(&self) -> Option<Vec<u8>> {
-    let mut state = lock(&self.state);
+    let mut state = self.state.lock();
     if state.buffer.is_empty() && !state.finished {
       return None;
     }
@@ -309,14 +304,14 @@ impl StreamingBuffer {
 
   /// Whether everything was written and read.
   pub fn is_eof(&self) -> bool {
-    let state = lock(&self.state);
+    let state = self.state.lock();
     state.finished && state.buffer.is_empty()
   }
 }
 
 impl Write for StreamingBuffer {
   fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-    let mut state = lock(&self.state);
+    let mut state = self.state.lock();
     state
       .buffer
       .try_reserve(buf.len())

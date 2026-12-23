@@ -1,19 +1,16 @@
 //! What the unit tests of the decoder share
 
 use super::decode::decode_frame;
-use super::frame_cache::FrameCache;
 use super::hooks::{AFTER_JPEG_DECODE, BEFORE_FRAME};
-use super::init::ColorSpaceConversion;
 use super::read::{FrameCall, read_data};
 use super::state::{ImageDecoderInner, close_decoder};
-use super::tracks::{ImageTrackData, ImageTrackList, ImageTrackListInner};
+use super::tracks::{ImageTrackData, ImageTrackList};
 use crate::ffi::AVCodecID;
-use napi::tokio::sync::Notify;
+use parking_lot::Mutex;
 use std::cell::Cell;
-use std::collections::HashSet;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 
 /// A JPEG whose data ends inside its scan: Chrome fails its frame at a decode()
 pub(super) const TRUNCATED_JPEG: &[u8] =
@@ -30,58 +27,16 @@ pub(super) fn decoder(
   codec_id: AVCodecID,
   mime_type: &str,
 ) -> Arc<Mutex<ImageDecoderInner>> {
-  let tracks = ImageTrackList {
-    inner: Arc::new(Mutex::new(ImageTrackListInner {
-      tracks: vec![ImageTrackData {
-        animated: false,
-        frame_count: 1,
-        repetition_count: 0.0,
-      }],
-      selected_index: Some(0),
-    })),
-    ready: Arc::new(AtomicBool::new(true)),
-    failed: Arc::default(),
-    aborted: Arc::default(),
-    ready_notify: Arc::new(Notify::new()),
-  };
+  let tracks = ImageTrackList::with_track(ImageTrackData::new(1, None));
+  tracks.ready.store(true, Ordering::Release);
   Arc::new(Mutex::new(ImageDecoderInner {
     data: Arc::new(data.to_vec()),
     mime_type: mime_type.to_string(),
     codec_id: Some(codec_id),
     complete: Arc::new(AtomicBool::new(true)),
     all_data: true,
-    rgb_decode: false,
-    stream_bytes: 0,
-    stream_ended: false,
-    decode_posted_bytes: 0,
-    stream_reads: 0,
-    stream_closed: false,
-    jpeg_unposted: 0,
-    jpeg_drains: Vec::new(),
-    jpeg_items: None,
-    jpeg_requests: 0,
-    jpeg_fill: None,
-    frame_failed: None,
-    end_deferred: false,
-    image: None,
-    unread: None,
-    crc: Default::default(),
-    webp: Default::default(),
     tracks,
-    decode_notify: Arc::new(Notify::new()),
-    closed: false,
-    close_called: false,
-    frames: FrameCache::default(),
-    session: None,
-    failed_frames: HashSet::new(),
-    frames_failed: false,
-    next_decode: 0,
-    decode_turn: 0,
-    cache_epoch: 0,
-    color_space_conversion: ColorSpaceConversion::Default,
-    desired_width: None,
-    desired_height: None,
-    prefer_animation: None,
+    ..Default::default()
   }))
 }
 
@@ -116,7 +71,7 @@ pub(super) fn decode_with_hook(
 
 /// What `ImageDecoder::reset` does to an open decoder (the method needs an Env)
 pub(super) fn reset(inner: &Arc<Mutex<ImageDecoderInner>>) {
-  let mut guard = inner.lock().unwrap();
+  let mut guard = inner.lock();
   assert!(!guard.closed);
   guard.reset();
 }
@@ -151,9 +106,9 @@ pub(super) fn unread_decoder(
 ) -> Arc<Mutex<ImageDecoderInner>> {
   let inner = decoder(data, codec_id, "");
   {
-    let mut guard = inner.lock().unwrap();
+    let mut guard = inner.lock();
     guard.tracks.ready.store(false, Ordering::Release);
-    guard.tracks.inner.lock().unwrap().tracks[0] = ImageTrackData::initial(Some(codec_id));
+    guard.tracks.inner.lock().tracks[0] = ImageTrackData::initial(Some(codec_id));
     if open {
       guard.all_data = false;
       guard.complete.store(false, Ordering::Release);
@@ -167,8 +122,8 @@ pub(super) type TrackOf = (bool, u32, f64);
 
 /// The track of a decoder
 pub(super) fn track_of(inner: &Arc<Mutex<ImageDecoderInner>>) -> TrackOf {
-  let guard = inner.lock().unwrap();
-  let tracks = guard.tracks.inner.lock().unwrap();
+  let guard = inner.lock();
+  let tracks = guard.tracks.inner.lock();
   let track = &tracks.tracks[0];
   (track.animated, track.frame_count, track.repetition_count)
 }
@@ -202,7 +157,7 @@ pub(super) const TWELVE_BIT_JPEG: &[u8] =
 pub(super) fn failed_open_jpeg_stream(data: &[u8]) -> Arc<Mutex<ImageDecoderInner>> {
   let inner = jpeg_decoder(data);
   {
-    let mut guard = inner.lock().unwrap();
+    let mut guard = inner.lock();
     guard.all_data = false;
     guard.complete.store(false, Ordering::Release);
     guard.jpeg_requests = 1;

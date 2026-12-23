@@ -14,9 +14,10 @@ use super::webp::read_webp;
 use crate::ffi::AVCodecID;
 use crate::webcodecs::error::invalid_state_error;
 use napi::bindgen_prelude::*;
+use parking_lot::Mutex;
 use std::mem;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
 
 /// Who reads the data. Only the JPEG path tells them apart (see `read_jpeg`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,9 +84,7 @@ pub(super) fn read_data(
 ) -> Result<()> {
   // The data is read without the lock: close() and reset() must not wait for it.
   let (data, codec_id, prefer_animation, mut crc, mut webp) = {
-    let mut guard = inner
-      .lock()
-      .map_err(|_| Error::new(Status::GenericFailure, "Lock poisoned"))?;
+    let mut guard = inner.lock();
     if guard.closed {
       return Err(invalid_state_error("ImageDecoder is closed"));
     }
@@ -112,9 +111,7 @@ pub(super) fn read_data(
     // specification
     _ => Err(Unread::Error(unsupported(inner))),
   };
-  let mut guard = inner
-    .lock()
-    .map_err(|_| Error::new(Status::GenericFailure, "Lock poisoned"))?;
+  let mut guard = inner.lock();
   if guard.closed {
     return Err(invalid_state_error("ImageDecoder is closed"));
   }
@@ -139,7 +136,7 @@ pub(super) fn read_data(
       return Err(reject_metadata(inner, at_end));
     }
     Err(Unread::Incomplete) => {
-      let error = Error::new(Status::GenericFailure, "Incomplete image data");
+      let error = Error::from_reason("Incomplete image data");
       guard.unread = Some(error.reason.clone());
       return Err(error);
     }
@@ -152,9 +149,7 @@ pub(super) fn read_data(
   if prefer_animation == Some(false) && !reads_every_chunk(codec_id) {
     track = ImageTrackData::new(track.frame_count.min(1) as usize, None);
   }
-  if let Ok(mut tracks) = guard.tracks.inner.lock()
-    && let Some(stored) = tracks.tracks.get_mut(0)
-  {
+  if let Some(stored) = guard.tracks.inner.lock().tracks.get_mut(0) {
     *stored = track.clone();
   }
   guard.image = Some(Arc::new(Image {
@@ -166,12 +161,8 @@ pub(super) fn read_data(
 }
 
 fn unsupported(inner: &Arc<Mutex<ImageDecoderInner>>) -> Error {
-  let mime_type = inner
-    .lock()
-    .map(|guard| guard.mime_type.clone())
-    .unwrap_or_default();
-  Error::new(
-    Status::GenericFailure,
-    format!("Unsupported image type: {mime_type}"),
-  )
+  Error::from_reason(format!(
+    "Unsupported image type: {}",
+    inner.lock().mime_type
+  ))
 }

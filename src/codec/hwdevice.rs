@@ -6,8 +6,8 @@ use crate::ffi::{
   self, AVBufferRef, AVHWDeviceType, avutil::av_buffer_unref, hwaccel::av_hwdevice_ctx_create,
   log::QuietLog,
 };
+use parking_lot::Mutex;
 use std::ptr::NonNull;
-use std::sync::{Mutex, PoisonError};
 
 use super::{CodecError, CodecResult};
 
@@ -70,11 +70,7 @@ impl HwDeviceContext {
 
 /// Look for missing hardware devices again the next time they are asked for.
 pub fn forget_missing_devices() {
-  KNOWN_DEVICES
-    .0
-    .lock()
-    .unwrap_or_else(PoisonError::into_inner)
-    .retain(|(_, present)| *present);
+  KNOWN_DEVICES.0.lock().retain(|(_, present)| *present);
 }
 
 /// Which devices this process has looked for, and whether they opened. Looking takes a driver
@@ -87,7 +83,7 @@ impl KnownDevices {
   /// `opens` runs when nothing is known, and with `again` also for a device that opened before.
   fn check(&self, device_type: AVHWDeviceType, again: bool, opens: impl FnOnce() -> bool) -> bool {
     // Held while looking, so that two threads do not start the same driver at once.
-    let mut known = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut known = self.0.lock();
     match known.iter().find(|(known, _)| *known == device_type) {
       Some((_, true)) if again => opens(),
       Some((_, present)) => *present,

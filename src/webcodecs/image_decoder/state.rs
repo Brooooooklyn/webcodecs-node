@@ -11,11 +11,13 @@ use crate::webcodecs::apng::CrcMemo;
 use napi::bindgen_prelude::*;
 use napi::tokio::sync::Notify;
 use napi::tokio::sync::mpsc::WeakUnboundedSender;
+use parking_lot::Mutex;
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 
 /// Internal decoder state
+#[derive(Default)]
 pub(super) struct ImageDecoderInner {
   /// The encoded bytes: a copy of the BufferSource, or the stream chunks so far. The work that
   /// reads them holds on to the ones it started with.
@@ -194,9 +196,7 @@ impl ImageDecoderInner {
 
 /// What close() does to the decoder's state. Returns whether it was open.
 pub(super) fn close_decoder(inner: &Arc<Mutex<ImageDecoderInner>>) -> Result<bool> {
-  let mut inner = inner
-    .lock()
-    .map_err(|_| Error::new(Status::GenericFailure, "Lock poisoned"))?;
+  let mut inner = inner.lock();
   // A metadata failure counts once `close_if_metadata_failed` has closed the decoder. A close()
   // that comes first wins, also when a worker thread already found the failure
   // (`reject_metadata`). A GIF track goes back to how it was built the same way: until
@@ -217,8 +217,7 @@ pub(super) fn close_decoder(inner: &Arc<Mutex<ImageDecoderInner>>) -> Result<boo
     }
     if inner.codec_id == Some(AVCodecID::Gif)
       && !inner.tracks.ready.load(Ordering::Acquire)
-      && let Ok(mut tracks) = inner.tracks.inner.lock()
-      && let Some(track) = tracks.tracks.get_mut(0)
+      && let Some(track) = inner.tracks.inner.lock().tracks.get_mut(0)
     {
       *track = ImageTrackData::initial(inner.codec_id);
     }
@@ -239,14 +238,12 @@ pub(super) async fn wait_until(
   inner: &Arc<Mutex<ImageDecoderInner>>,
   done: impl Fn(&ImageDecoderInner) -> bool,
 ) {
-  let Ok(notify) = inner.lock().map(|guard| guard.decode_notify.clone()) else {
-    return;
-  };
+  let notify = inner.lock().decode_notify.clone();
   loop {
     // Registered before the check, so a change in between still wakes it
     let mut notified = std::pin::pin!(notify.notified());
     notified.as_mut().enable();
-    if !inner.lock().is_ok_and(|guard| !done(&guard)) {
+    if done(&inner.lock()) {
       return;
     }
     notified.await;

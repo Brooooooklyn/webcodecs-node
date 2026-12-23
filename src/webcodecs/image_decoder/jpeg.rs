@@ -11,8 +11,9 @@ use crate::ffi::AVPixelFormat;
 use crate::webcodecs::VideoPixelFormat;
 use crate::webcodecs::error::invalid_state_error;
 use napi::bindgen_prelude::*;
+use parking_lot::Mutex;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
 
 /// The JPEG frame decode that a decode() runs (see `ImageDecoderInner::jpeg_fill`). It ends when
 /// that decode() has its result, also on an error or a panic, and wakes the calls that wait for
@@ -24,21 +25,18 @@ pub(super) struct JpegFill<'a> {
 
 impl Drop for JpegFill<'_> {
   fn drop(&mut self) {
-    if let Ok(mut guard) = self.inner.lock() {
-      if guard.jpeg_fill == Some(self.epoch) {
-        guard.jpeg_fill = None;
-      }
-      guard.decode_notify.notify_waiters();
+    let mut guard = self.inner.lock();
+    if guard.jpeg_fill == Some(self.epoch) {
+      guard.jpeg_fill = None;
     }
+    guard.decode_notify.notify_waiters();
   }
 }
 
 /// Read the data so far: the metadata, and the frame when Chrome decodes it now (`jpeg_frame`)
 pub(super) fn read_jpeg(inner: &Arc<Mutex<ImageDecoderInner>>, call: FrameCall) -> Result<()> {
   let (data, desired, state) = {
-    let guard = inner
-      .lock()
-      .map_err(|_| Error::new(Status::GenericFailure, "Lock poisoned"))?;
+    let guard = inner.lock();
     if guard.closed {
       return Err(invalid_state_error("ImageDecoder is closed"));
     }
@@ -55,9 +53,7 @@ pub(super) fn read_jpeg(inner: &Arc<Mutex<ImageDecoderInner>>, call: FrameCall) 
     return Ok(());
   };
   let frame = DecodedFrame::new(frame, format, None);
-  let mut guard = inner
-    .lock()
-    .map_err(|_| Error::new(Status::GenericFailure, "Lock poisoned"))?;
+  let mut guard = inner.lock();
   if guard.closed {
     return Err(invalid_state_error("ImageDecoder is closed"));
   }
@@ -98,10 +94,7 @@ pub(super) fn jpeg_frame(
   let info = match jpeg_info(data, 8, allow_yuv) {
     Ok(Some(info)) => info,
     Ok(None) if !all_data => {
-      return Err(Error::new(
-        Status::GenericFailure,
-        "The JPEG header has not arrived yet",
-      ));
+      return Err(Error::from_reason("The JPEG header has not arrived yet"));
     }
     // A header cut short by the end of the data fails only once the data is complete.
     Ok(None) => return Err(reject_metadata(inner, true)),
@@ -133,9 +126,8 @@ pub(super) fn jpeg_frame(
       result,
       Ok(JpegDecode::Frame(_) | JpegDecode::Incomplete { rows_started: true })
     )
-    && let Ok(mut guard) = inner.lock()
   {
-    guard.rgb_decode = true;
+    inner.lock().rgb_decode = true;
   }
   match result {
     Ok(JpegDecode::Frame(mut frame)) => {
@@ -149,10 +141,7 @@ pub(super) fn jpeg_frame(
     }
     // Part of the data. Chrome resolves `completed` before it tries the frame with all the data.
     Ok(JpegDecode::Incomplete { .. })
-      if !all_data
-        || !inner
-          .lock()
-          .is_ok_and(|guard| guard.complete.load(Ordering::Acquire)) =>
+      if !all_data || !inner.lock().complete.load(Ordering::Acquire) =>
     {
       Ok(None)
     }
@@ -161,18 +150,17 @@ pub(super) fn jpeg_frame(
     // once the data is complete. Only recorded here, with the epoch this work was made for: the
     // JS thread applies it.
     result => {
-      if let Ok(mut guard) = inner.lock() {
-        // A close() that came first wins (`ImageDecoder::close`), as for a frame that decodes
-        // (`read_jpeg`).
-        if guard.closed {
-          return Err(invalid_state_error("ImageDecoder is closed"));
-        }
-        if (attempt || result.is_err()) && guard.frame_failed.is_none() {
-          guard.frame_failed = Some(match call {
-            FrameCall::Decode(epoch) | FrameCall::Arrival(epoch) => epoch,
-            FrameCall::Probe => state.cache_epoch,
-          });
-        }
+      let mut guard = inner.lock();
+      // A close() that came first wins (`ImageDecoder::close`), as for a frame that decodes
+      // (`read_jpeg`).
+      if guard.closed {
+        return Err(invalid_state_error("ImageDecoder is closed"));
+      }
+      if (attempt || result.is_err()) && guard.frame_failed.is_none() {
+        guard.frame_failed = Some(match call {
+          FrameCall::Decode(epoch) | FrameCall::Arrival(epoch) => epoch,
+          FrameCall::Probe => state.cache_epoch,
+        });
       }
       Err(frame_failure(0))
     }
@@ -212,9 +200,10 @@ mod tests {
     failed_open_jpeg_stream, jpeg_decoder, reason, reset,
   };
   use super::jpeg_scale_numerator;
+  use parking_lot::Mutex;
   use std::cell::RefCell;
   use std::rc::Rc;
-  use std::sync::{Arc, Mutex};
+  use std::sync::Arc;
 
   #[test]
   fn computes_chromes_jpeg_scale_numerator() {
@@ -265,7 +254,7 @@ mod tests {
     assert_eq!(error, "Failed to decode frame at index 0");
     // The work only records the failure, with its epoch
     {
-      let guard = inner.lock().unwrap();
+      let guard = inner.lock();
       assert!(!guard.closed);
       assert_eq!(guard.frame_failed, Some(0));
     }
@@ -274,7 +263,7 @@ mod tests {
       apply_frame_failure(&inner, 0, 0, frame_failure(0)).reason,
       "Failed to decode frame at index 0"
     );
-    assert!(inner.lock().unwrap().closed);
+    assert!(inner.lock().closed);
   }
 
   #[test]
@@ -285,7 +274,7 @@ mod tests {
     assert!(ran);
     assert_eq!(error, "Failed to decode frame at index 0");
     {
-      let guard = inner.lock().unwrap();
+      let guard = inner.lock();
       // Like Chrome, the reset() dropped what the work found: the decoder is still open
       assert!(!guard.closed);
       // and it stays failed, like Chrome's decoder: the failure of the work made at epoch 0
@@ -300,12 +289,12 @@ mod tests {
     let (error, ran) = decode_with_hook(&inner, 1, 1, || {});
     assert!(!ran);
     assert_eq!(error, "Failed to decode frame at index 1");
-    assert!(!inner.lock().unwrap().closed);
+    assert!(!inner.lock().closed);
     assert_eq!(
       apply_frame_failure(&inner, 1, 1, frame_failure(1)).reason,
       "Failed to decode frame at index 1"
     );
-    assert!(inner.lock().unwrap().closed);
+    assert!(inner.lock().closed);
   }
 
   #[test]
@@ -316,7 +305,7 @@ mod tests {
     // Like Chrome, which checks the abort flag before it decodes
     assert!(!ran);
     {
-      let guard = inner.lock().unwrap();
+      let guard = inner.lock();
       assert!(!guard.closed);
       assert!(guard.frame_failed.is_none());
     }
@@ -328,9 +317,9 @@ mod tests {
     let (error, ran) = decode_with_hook(&inner, 0, 1, || {});
     assert!(ran);
     assert_eq!(error, "Failed to decode frame at index 0");
-    assert!(!inner.lock().unwrap().closed);
+    assert!(!inner.lock().closed);
     apply_frame_failure(&inner, 1, 0, frame_failure(0));
-    assert!(inner.lock().unwrap().closed);
+    assert!(inner.lock().closed);
   }
 
   #[test]
@@ -340,7 +329,7 @@ mod tests {
     let (error, ran) = decode_with_hook(&inner, 0, 0, move || close(&hook_inner));
     assert!(ran);
     assert_eq!(error, "InvalidStateError: ImageDecoder is closed");
-    let guard = inner.lock().unwrap();
+    let guard = inner.lock();
     assert!(guard.closed);
     assert!(guard.frame_failed.is_none());
   }
@@ -360,7 +349,7 @@ mod tests {
   /// first one returns. Checks that the second one waits and is woken when the first one ends.
   fn decode_during_another(data: &[u8]) -> (Arc<Mutex<ImageDecoderInner>>, String) {
     let inner = jpeg_decoder(data);
-    let notify = inner.lock().unwrap().decode_notify.clone();
+    let notify = inner.lock().decode_notify.clone();
     let mut notified = std::pin::pin!(notify.notified());
     notified.as_mut().enable();
     let second = Rc::new(RefCell::new(String::new()));
@@ -374,7 +363,7 @@ mod tests {
     // The end of the first call's decode wakes it
     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
     assert!(notified.as_mut().poll(&mut cx).is_ready());
-    assert_eq!(inner.lock().unwrap().jpeg_fill, None);
+    assert_eq!(inner.lock().jpeg_fill, None);
     (inner, first)
   }
 
@@ -395,7 +384,7 @@ mod tests {
     assert!(!ran);
     assert_eq!(second, "Failed to decode frame at index 0");
     // Still only recorded: a decode() closes the decoder on the JS thread
-    assert!(!inner.lock().unwrap().closed);
+    assert!(!inner.lock().closed);
   }
 
   #[test]
@@ -413,22 +402,22 @@ mod tests {
       reason(abort_if_reset(&inner, 0)),
       "AbortError: Aborted by reset."
     );
-    assert_eq!(inner.lock().unwrap().jpeg_fill, None);
+    assert_eq!(inner.lock().jpeg_fill, None);
   }
 
   #[test]
   fn a_jpeg_frame_failure_found_for_a_waiting_decode_closes_the_decoder_on_the_js_thread() {
     let inner = failed_open_jpeg_stream(TWELVE_BIT_JPEG);
     // The collector left the decoder open, and so does the decode(), off the JS thread
-    assert!(!inner.lock().unwrap().closed);
+    assert!(!inner.lock().closed);
     let error = decode_frame(&inner, 0, 0).err().unwrap();
-    assert!(!inner.lock().unwrap().closed);
+    assert!(!inner.lock().closed);
     // It closes the decoder on the JS thread
     assert_eq!(
       apply_frame_failure(&inner, 0, 0, error).reason,
       "Failed to decode frame at index 0"
     );
-    assert!(inner.lock().unwrap().closed);
+    assert!(inner.lock().closed);
   }
 
   #[test]
@@ -443,18 +432,18 @@ mod tests {
       "AbortError: Aborted by reset."
     );
     {
-      let guard = inner.lock().unwrap();
+      let guard = inner.lock();
       assert!(!guard.closed);
       assert_eq!(guard.frame_failed, Some(0));
     }
     // The next decode() fails and closes the decoder
     let error = decode_frame(&inner, 0, 1).err().unwrap();
-    assert!(!inner.lock().unwrap().closed);
+    assert!(!inner.lock().closed);
     assert_eq!(
       apply_frame_failure(&inner, 1, 0, error).reason,
       "Failed to decode frame at index 0"
     );
-    assert!(inner.lock().unwrap().closed);
+    assert!(inner.lock().closed);
   }
 
   #[test]
@@ -475,7 +464,7 @@ mod tests {
     // The try that a decode() made after the reset() posted fails at once, like Chrome's
     assert!(!take_frame_failure(&inner, 0));
     assert!(take_frame_failure(&inner, 1));
-    let guard = inner.lock().unwrap();
+    let guard = inner.lock();
     assert_eq!(guard.frame_failed, Some(1));
     assert!(frame_failure_pending(&guard));
   }

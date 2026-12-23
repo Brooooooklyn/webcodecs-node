@@ -17,8 +17,9 @@ use crate::webcodecs::buffer_source::Uint8ArrayCopy;
 use futures::future::{Either, select};
 use futures::stream::StreamExt;
 use napi::bindgen_prelude::*;
+use parking_lot::Mutex;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Weak};
 
 /// Read a stream until its end, an error or the close of the decoder. Ends with whether the decoder
 /// failed before the data was complete: Chrome then closes it and stops reading, and `completed`
@@ -42,11 +43,7 @@ async fn read_all(
   inner: Arc<Mutex<ImageDecoderInner>>,
   codec_id: Option<AVCodecID>,
 ) -> Result<StreamEnd> {
-  let data_complete = inner
-    .lock()
-    .map_err(|_| Error::new(Status::GenericFailure, "Lock poisoned"))?
-    .complete
-    .clone();
+  let data_complete = inner.lock().complete.clone();
   let mut next_probe_size = 1usize;
   let jpeg = matches!(reader, ChunkReader::Jpeg(_));
   let mut retries = JpegRetries::default();
@@ -153,12 +150,10 @@ async fn read_all(
         {
           return Err(error);
         }
-        if let Ok(mut inner_guard) = inner.lock() {
-          if pending {
-            inner_guard.end_deferred = true;
-          } else {
-            inner_guard.set_complete();
-          }
+        if pending {
+          inner.lock().end_deferred = true;
+        } else {
+          inner.lock().set_complete();
         }
         signal_tracks_ready(&inner);
         if pending {
@@ -168,9 +163,7 @@ async fn read_all(
       }
     };
     let buffered_len = {
-      let mut inner_guard = inner
-        .lock()
-        .map_err(|_| Error::new(Status::GenericFailure, "Lock poisoned"))?;
+      let mut inner_guard = inner.lock();
       let data = Arc::make_mut(&mut inner_guard.data);
       data.extend_from_slice(&chunk);
       data.len()
@@ -213,12 +206,10 @@ async fn read_all(
   {
     return Ok(StreamEnd::Aborted(!data_complete.load(Ordering::Acquire)));
   }
-  if let Ok(mut inner_guard) = inner.lock() {
-    if pending {
-      inner_guard.end_deferred = true;
-    } else {
-      inner_guard.set_complete();
-    }
+  if pending {
+    inner.lock().end_deferred = true;
+  } else {
+    inner.lock().set_complete();
   }
   signal_tracks_ready(&inner);
   if pending {
@@ -230,10 +221,9 @@ async fn read_all(
 /// Mark a stream EOF or error before starting its final refresh. The return value lets the
 /// collector defer its end to a pending JPEG frame failure.
 pub(super) fn begin_terminal_refresh(inner: &Arc<Mutex<ImageDecoderInner>>) -> bool {
-  inner.lock().is_ok_and(|mut guard| {
-    guard.all_data = true;
-    frame_failure_pending(&guard)
-  })
+  let mut guard = inner.lock();
+  guard.all_data = true;
+  frame_failure_pending(&guard)
 }
 
 /// How the collector of a stream ends. `completed` settles on the JS thread.
@@ -254,9 +244,7 @@ pub(super) enum StreamEnd {
 /// `completed` settles as at any end, and the next decode() fails and closes the decoder.
 /// Returns whether `completed` rejects with AbortError.
 pub(super) fn end_with_frame_failure(inner: &Arc<Mutex<ImageDecoderInner>>) -> bool {
-  let Ok(mut guard) = inner.lock() else {
-    return false;
-  };
+  let mut guard = inner.lock();
   if frame_failure_pending(&guard) {
     guard.close();
   }
@@ -299,9 +287,7 @@ impl StreamHandle {
         let _ = reader.cancel_on_js_thread(env, None);
       }
       Self::Jpeg(refs) => {
-        let cancel = refs
-          .upgrade()
-          .and_then(|refs| refs.lock().ok()?.cancel.take());
+        let cancel = refs.upgrade().and_then(|refs| refs.lock().cancel.take());
         let cancelled = cancel.map(|cancel| {
           let promise = cancel.borrow_back(env)?.call(())?;
           // Nobody waits for a cancel() that fails.
@@ -356,21 +342,22 @@ mod tests {
   use super::super::state::ImageDecoderInner;
   use super::super::testing::{TWELVE_BIT_JPEG, failed_open_jpeg_stream, reset};
   use super::end_with_frame_failure;
+  use parking_lot::Mutex;
+  use std::sync::Arc;
   use std::sync::atomic::Ordering;
-  use std::sync::{Arc, Mutex};
 
   /// `failed_open_jpeg_stream`, once the JS thread has read the end of the stream (the collector
   /// has not taken it yet)
   fn failed_ended_jpeg_stream(data: &[u8]) -> Arc<Mutex<ImageDecoderInner>> {
     let inner = failed_open_jpeg_stream(data);
-    inner.lock().unwrap().stream_ended = true;
+    inner.lock().stream_ended = true;
     inner
   }
 
   /// What the collector does at the end with a frame failure that waits for a decode() of the
   /// current epoch: the data is all here, and the JS thread decides (`StreamEnd::FrameFailure`)
   fn take_the_end(inner: &Arc<Mutex<ImageDecoderInner>>) {
-    let mut guard = inner.lock().unwrap();
+    let mut guard = inner.lock();
     guard.all_data = true;
     guard.end_deferred = true;
   }
@@ -387,7 +374,7 @@ mod tests {
         // No reset() since the try: Chrome's failed decode comes before its end, so the decoder
         // closes, and `completed` rejects
         let aborted = end_with_frame_failure(&inner);
-        assert!(inner.lock().unwrap().closed);
+        assert!(inner.lock().closed);
         let error = decode_frame(&inner, 0, 0).err().unwrap();
         assert_eq!(
           apply_frame_failure(&inner, 0, 0, error).reason,
@@ -400,11 +387,11 @@ mod tests {
           apply_frame_failure(&inner, 0, 0, error).reason,
           "Failed to decode frame at index 0"
         );
-        assert!(inner.lock().unwrap().closed);
+        assert!(inner.lock().closed);
         end_with_frame_failure(&inner)
       };
       assert!(aborted, "end first: {end_first}");
-      assert!(!inner.lock().unwrap().complete.load(Ordering::Acquire));
+      assert!(!inner.lock().complete.load(Ordering::Acquire));
     }
   }
 
@@ -421,7 +408,7 @@ mod tests {
       // Whichever comes first on the JS thread.
       let aborted = if end_first {
         let aborted = end_with_frame_failure(&inner);
-        assert!(!inner.lock().unwrap().closed);
+        assert!(!inner.lock().closed);
         let error = decode_frame(&inner, 0, 1).err().unwrap();
         apply_frame_failure(&inner, 1, 0, error);
         aborted
@@ -434,7 +421,7 @@ mod tests {
         end_with_frame_failure(&inner)
       };
       assert!(!aborted, "end first: {end_first}");
-      let guard = inner.lock().unwrap();
+      let guard = inner.lock();
       assert!(guard.closed);
       assert!(guard.complete.load(Ordering::Acquire));
     }

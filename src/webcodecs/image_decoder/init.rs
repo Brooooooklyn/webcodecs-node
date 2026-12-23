@@ -157,8 +157,8 @@ pub(super) fn parse_mime_type(mime_type: &str) -> Result<AVCodecID> {
     return Ok(AVCodecID::Jpegxl);
   }
 
-  Err(Error::new(
-    Status::GenericFailure,
-    format!("Unsupported image type: {}", mime_type),
-  ))
+  Err(Error::from_reason(format!(
+    "Unsupported image type: {}",
+    mime_type
+  )))
 }
