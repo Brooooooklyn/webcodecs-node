@@ -913,6 +913,10 @@ pub mod pkt_side_data_type {
   /// AV_PKT_DATA_QUALITY_STATS - quality statistics from encoder
   pub const AV_PKT_DATA_QUALITY_STATS: c_int = 8;
 
+  /// How many samples to drop from the start (u32le) and the end (u32le) of a decoded audio
+  /// packet, and why (two bytes)
+  pub const AV_PKT_DATA_SKIP_SAMPLES: c_int = 11;
+
   /// Key/value strings, each NUL-terminated ("key\0value\0")
   pub const AV_PKT_DATA_STRINGS_METADATA: c_int = 13;
 

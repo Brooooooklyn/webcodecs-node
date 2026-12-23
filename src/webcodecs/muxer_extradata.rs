@@ -5,9 +5,11 @@
 //! not there: then the first key chunk, or the config itself, has what a
 //! decoder needs.
 
+use crate::codec::audio::OpusHead;
 use crate::ffi::AVCodecID;
 use crate::webcodecs::bitstream;
 use crate::webcodecs::bitstream::av1::{av1c_obus, is_av1c, sequence_header};
+use crate::webcodecs::bitstream::bits::Bytes;
 use crate::webcodecs::bitstream::h264::{self, Avcc};
 use crate::webcodecs::bitstream::hevc::{self, Hvcc};
 use crate::webcodecs::bitstream::nal::{annexb_nals, has_start_code, to_annexb};
@@ -134,7 +136,8 @@ pub fn audio_extradata(
 ) -> Result<Option<Vec<u8>>, String> {
   match track.codec_id {
     AVCodecID::Aac => match description {
-      Some(data) => Ok(Some(data.to_vec())),
+      Some(data) if is_audio_specific_config(data) => Ok(Some(data.to_vec())),
+      Some(_) => Err("The AAC description is not an AudioSpecificConfig".to_string()),
       // Without a description the chunks are ADTS frames, which say it
       None => first_chunk
         .and_then(adts_config)
@@ -143,7 +146,7 @@ pub fn audio_extradata(
         .ok_or_else(|| "The AAC track needs a description (AudioSpecificConfig)".to_string()),
     },
     AVCodecID::Opus => match description {
-      Some(data) if data.starts_with(b"OpusHead") => Ok(Some(data.to_vec())),
+      Some(data) if OpusHead::parse(data).is_some() => Ok(Some(data.to_vec())),
       Some(_) => Err("The Opus description is not an OpusHead identification header".to_string()),
       None => opus_head(track).map(Some),
     },
@@ -153,9 +156,13 @@ pub fn audio_extradata(
         .map(|info| Some(info.to_vec()))
         .ok_or_else(|| "The FLAC description has no STREAMINFO block".to_string())
     }
-    AVCodecID::Vorbis => description
-      .map(|data| Some(data.to_vec()))
-      .ok_or_else(|| "The Vorbis track needs a description (its three headers)".to_string()),
+    AVCodecID::Vorbis => match description {
+      Some(data) if are_vorbis_headers(data) => Ok(Some(data.to_vec())),
+      Some(_) => {
+        Err("The Vorbis description does not have the three headers of Vorbis".to_string())
+      }
+      None => Err("The Vorbis track needs a description (its three headers)".to_string()),
+    },
     AVCodecID::Alac => {
       let config = description.ok_or("The ALAC track needs a description (magic cookie)")?;
       alac_box(config)
@@ -165,6 +172,52 @@ pub fn audio_extradata(
     AVCodecID::Mp3 | AVCodecID::Ac3 => Ok(None),
     _ => Ok(description.map(<[u8]>::to_vec)),
   }
+}
+
+/// Whether `data` can be an AudioSpecificConfig: its object type and sampling rate have a meaning.
+fn is_audio_specific_config(data: &[u8]) -> bool {
+  let &[first, second, ..] = data else {
+    return false;
+  };
+  const ESCAPE: u8 = 31;
+  let object_type = first >> 3;
+  let rate_index = (first & 0b111) << 1 | second >> 7;
+  object_type == ESCAPE || object_type != 0 && !(13..=14).contains(&rate_index)
+}
+
+/// Whether `data` is the three headers of Vorbis, with their lengths as Matroska or FFmpeg store
+/// them.
+fn are_vorbis_headers(data: &[u8]) -> bool {
+  const IDENTIFICATION_LEN: usize = 30;
+  let headers = if data.first() == Some(&2) {
+    split_xiph_lacing(data)
+  } else {
+    let mut rest = Bytes(data);
+    let mut header = || rest.u16_prefixed();
+    (|| Some([header()?, header()?, header()?]))()
+  };
+  headers.is_some_and(|headers| {
+    let starts: [&[u8]; 3] = [b"\x01vorbis", b"\x03vorbis", b"\x05vorbis"];
+    headers[0].len() == IDENTIFICATION_LEN
+      && headers
+        .iter()
+        .zip(starts)
+        .all(|(h, start)| h.starts_with(start))
+  })
+}
+
+/// Three headers behind the lengths of the first two, each of which goes on after a byte of 255.
+fn split_xiph_lacing(data: &[u8]) -> Option<[&[u8]; 3]> {
+  let mut rest = Bytes(data.get(1..)?);
+  let mut lengths = [0; 2];
+  for length in &mut lengths {
+    let mut byte = u8::MAX;
+    while byte == u8::MAX {
+      byte = rest.u8()?;
+      *length += usize::from(byte);
+    }
+  }
+  Some([rest.take(lengths[0])?, rest.take(lengths[1])?, rest.0])
 }
 
 /// The length of the ADTS header that `chunk` starts with, if it is an ADTS frame.
@@ -474,8 +527,8 @@ mod tests {
       Ok(Some(vec![0x11, 0x88]))
     );
     assert_eq!(
-      audio_extradata(&aac, Some(&[7]), Some(&adts)),
-      Ok(Some(vec![7]))
+      audio_extradata(&aac, Some(&[0x13, 0x08]), Some(&adts)),
+      Ok(Some(vec![0x13, 0x08]))
     );
     let sbr = track(AVCodecID::Aac, "mp4a.40.5", 48_000, 2);
     assert!(audio_extradata(&sbr, None, Some(&[1, 2])).is_err());
@@ -489,8 +542,50 @@ mod tests {
     let head = audio_extradata(&stereo, None, None).unwrap().unwrap();
     assert_eq!(head, b"OpusHead\x01\x02\0\0\x80\xBB\0\0\0\0\0");
     assert!(audio_extradata(&stereo, Some(b"dOps"), None).is_err());
+    assert!(audio_extradata(&stereo, Some(&head[..18]), None).is_err());
     let surround = track(AVCodecID::Opus, "opus", 48_000, 6);
     assert!(audio_extradata(&surround, None, None).is_err());
+  }
+
+  #[test]
+  fn aac_description_is_an_audio_specific_config() {
+    let aac = track(AVCodecID::Aac, "mp4a.40.2", 48_000, 2);
+    // LC at 48 kHz, xHE-AAC with an escaped object type, a rate of its own
+    for config in [&[0x11, 0x90][..], &[0xF9, 0x46], &[0x17, 0x80, 0, 0, 0]] {
+      assert!(audio_extradata(&aac, Some(config), None).is_ok());
+    }
+    // Too short, no object type, a reserved rate
+    for config in [&[0x11][..], &[1, 2, 3], &[0x16, 0x90]] {
+      assert!(audio_extradata(&aac, Some(config), None).is_err());
+    }
+  }
+
+  #[test]
+  fn vorbis_description_is_three_headers() {
+    let vorbis = track(AVCodecID::Vorbis, "vorbis", 48_000, 2);
+    let header = |kind: u8, len: usize| {
+      let mut header = [&[kind], &b"vorbis"[..]].concat();
+      header.resize(len, 9);
+      header
+    };
+    let [first, second, third] = [header(1, 30), header(3, 300), header(5, 40)];
+    let is_ok = |data: &[u8]| audio_extradata(&vorbis, Some(data), None).is_ok();
+    let laced = [&[2, 30, 255, 45][..], &first, &second, &third].concat();
+    assert!(is_ok(&laced));
+    let prefixed = [&[0, 30][..], &first, &[1, 44], &second, &[0, 40], &third].concat();
+    assert!(is_ok(&prefixed));
+    let swapped = [&[2, 30, 40][..], &first, &third, &second].concat();
+    for data in [
+      &[1, 2, 3][..],
+      &[2],
+      &[2, 30, 255],
+      &laced[..300],
+      &prefixed[..prefixed.len() - 1],
+      &swapped,
+    ] {
+      assert!(!is_ok(data), "{data:?}");
+    }
+    assert!(audio_extradata(&vorbis, None, None).is_err());
   }
 
   #[test]

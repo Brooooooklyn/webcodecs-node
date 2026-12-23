@@ -5,7 +5,7 @@
 //! Everything here works on untrusted bytes: a parse that fails returns `None`.
 
 pub mod av1;
-mod bits;
+pub mod bits;
 pub mod change;
 pub mod codec_string;
 pub mod h264;

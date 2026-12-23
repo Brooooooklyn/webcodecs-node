@@ -20,7 +20,7 @@ use crate::ffi::avformat::{
   av_write_trailer, avformat_alloc_output_context2, avformat_free_context, avformat_new_stream,
   avformat_write_header, media_type,
 };
-use crate::ffi::avutil::{av_opt_set, av_rescale_q, opt_flag};
+use crate::ffi::avutil::{av_opt_set, opt_flag};
 use crate::ffi::{AVCodecID, AVPixelFormat, AVRational, AVSampleFormat, FFmpegError, check_error};
 use std::ffi::CStr;
 use std::os::raw::c_int;
@@ -149,8 +149,15 @@ impl Layout {
         }
         options
       }
-      Self::Matroska { live: false } => vec![],
-      Self::Matroska { live: true } => vec![(c"live", c"1")],
+      Self::Matroska { live } => {
+        // FFmpeg would move all times so that the first packet is not before zero, whatever comes
+        // before it later
+        let mut options = vec![(c"avoid_negative_ts", c"disabled")];
+        if live {
+          options.push((c"live", c"1"));
+        }
+        options
+      }
     }
   }
 }
@@ -158,6 +165,9 @@ impl Layout {
 /// Muxer context wrapper
 ///
 /// Provides RAII wrapper around AVFormatContext for muxing operations.
+///
+/// FFmpeg frees parts of a context when a call fails, and later calls trust them. So after the
+/// first failure all methods return an error without calling it.
 pub struct MuxerContext {
   /// Pointer to AVFormatContext
   ptr: NonNull<AVFormatContext>,
@@ -167,6 +177,8 @@ pub struct MuxerContext {
   layout: Option<Layout>,
   /// Whether no packet has come since the last flush
   flushed: bool,
+  /// Whether a call has failed
+  failed: bool,
 }
 
 impl MuxerContext {
@@ -193,7 +205,23 @@ impl MuxerContext {
       io,
       layout: None,
       flushed: false,
+      failed: false,
     })
+  }
+
+  /// Call FFmpeg, unless it failed before. The output only remembers its errors.
+  fn call(&mut self, f: impl FnOnce(*mut AVFormatContext) -> c_int) -> Result<(), CodecError> {
+    if self.failed {
+      let message = "the muxer failed before".to_string();
+      return Err(CodecError::InvalidState(message));
+    }
+    let result = match (check_error(f(self.ptr.as_ptr())), self.io.error()) {
+      (Err(error), _) => Err(error.into()),
+      (Ok(_), Some(code)) => Err(FFmpegError::from_code(code).into()),
+      (Ok(_), None) => Ok(()),
+    };
+    self.failed = result.is_err();
+    result
   }
 
   /// Add a video stream and return its index. Must be called before `write_header`.
@@ -281,13 +309,13 @@ impl MuxerContext {
   ///
   /// Must be called after adding streams and before writing packets.
   ///
-  /// `starts` has the earliest decode timestamp of each stream, zero or less, in microseconds.
-  /// Fragments cannot hold negative ones, so their header says how far they are shifted.
+  /// `starts` has the earliest decode timestamp of each stream, zero or less, in units of the
+  /// stream. Fragments cannot hold negative ones, so their header says how far they are shifted.
   pub fn write_header(&mut self, layout: Layout, starts: &[i64]) -> Result<(), CodecError> {
     for (name, value) in layout.options() {
       self.set_option(name, value)?;
     }
-    check_error(unsafe { avformat_write_header(self.ptr.as_ptr(), ptr::null_mut()) })?;
+    self.call(|context| unsafe { avformat_write_header(context, ptr::null_mut()) })?;
     self.layout = Some(layout);
     if let Layout::FragmentedMp4 { .. } = layout {
       for (index, &start) in (0..).zip(starts) {
@@ -296,7 +324,7 @@ impl MuxerContext {
       // Now it has what it needs for the header
       self.write_unqueued(None)?;
     }
-    self.check_output()
+    Ok(())
   }
 
   /// Tell the MP4 muxer at which decode timestamp a stream starts. It would take that of the first
@@ -304,10 +332,6 @@ impl MuxerContext {
   /// overlook this. From an earlier start it counts the time in the fragments instead, and a track
   /// that starts after the header is written gets the right time too.
   fn set_fragments_start(&mut self, stream_index: i32, start: i64) -> Result<(), CodecError> {
-    let Some(time_base) = self.time_base(stream_index) else {
-      return Ok(());
-    };
-    let start = unsafe { av_rescale_q(start.min(0), AVRational::MICROSECONDS, time_base) };
     // The start comes with an empty packet. The second one only makes FFmpeg accept a first real
     // packet with the same timestamp, which it does when the last one was zero.
     for dts in [start, 0] {
@@ -338,15 +362,10 @@ impl MuxerContext {
   }
 
   fn set_option(&mut self, name: &CStr, value: &CStr) -> Result<(), CodecError> {
-    check_error(unsafe {
-      av_opt_set(
-        self.ptr.as_ptr().cast(),
-        name.as_ptr(),
-        value.as_ptr(),
-        opt_flag::SEARCH_CHILDREN,
-      )
-    })?;
-    Ok(())
+    self.call(|context| unsafe {
+      let (name, value) = (name.as_ptr(), value.as_ptr());
+      av_opt_set(context.cast(), name, value, opt_flag::SEARCH_CHILDREN)
+    })
   }
 
   /// The time base of a stream, which is final once the header is written.
@@ -366,21 +385,18 @@ impl MuxerContext {
     if let Some(Layout::FragmentedMp4 { .. }) = self.layout {
       self.keep_fragment_time(packet)?;
     }
-    check_error(unsafe { av_interleaved_write_frame(self.ptr.as_ptr(), packet.as_mut_ptr()) })?;
-    self.check_output()
+    self.call(|context| unsafe { av_interleaved_write_frame(context, packet.as_mut_ptr()) })
   }
 
   /// Write the packets that wait for those of the other streams
   pub fn write_queued(&mut self) -> Result<(), CodecError> {
-    check_error(unsafe { av_interleaved_write_frame(self.ptr.as_ptr(), ptr::null_mut()) })?;
-    self.check_output()
+    self.call(|context| unsafe { av_interleaved_write_frame(context, ptr::null_mut()) })
   }
 
   /// Write a packet past the queue, or without one end the fragment or cluster.
   fn write_unqueued(&mut self, packet: Option<&mut Packet>) -> Result<(), CodecError> {
     let packet = packet.map_or(ptr::null_mut(), Packet::as_mut_ptr);
-    check_error(unsafe { av_write_frame(self.ptr.as_ptr(), packet) })?;
-    self.check_output()
+    self.call(|context| unsafe { av_write_frame(context, packet) })
   }
 
   /// Write all packets, and end the fragment or cluster that they are in, so that they can be
@@ -401,17 +417,9 @@ impl MuxerContext {
 
   /// Write the trailer. Must be called once, after the header and all packets.
   pub fn write_trailer(&mut self) -> Result<(), CodecError> {
-    check_error(unsafe { av_write_trailer(self.ptr.as_ptr()) })?;
+    self.call(|context| unsafe { av_write_trailer(context) })?;
     self.io.flush();
-    self.check_output()
-  }
-
-  /// An error of the output, which FFmpeg only remembers.
-  fn check_output(&self) -> Result<(), CodecError> {
-    match self.io.error() {
-      Some(code) => Err(FFmpegError::from_code(code).into()),
-      None => Ok(()),
-    }
+    self.call(|_| 0)
   }
 
   /// Take the written bytes. `None` when the output is streamed.
@@ -445,6 +453,7 @@ unsafe impl Send for MuxerContext {}
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::codec::decode_order::from_microseconds;
 
   #[test]
   fn every_layout_has_options_that_ffmpeg_knows() {
@@ -480,14 +489,18 @@ mod tests {
           extradata: Some(b"OpusHead\x01\x02\0\0\x80\xBB\0\0\0\0\0".to_vec()),
         })
         .unwrap();
+      let time_base = match format {
+        ContainerFormat::Mp4 => AVRational::new(1, 48_000),
+        ContainerFormat::WebM | ContainerFormat::Mkv => AVRational::new(1, 1_000),
+      };
+      let start = from_microseconds(-6_500, time_base);
       muxer
-        .write_header(layout, &[-6_500])
+        .write_header(layout, &[start])
         .unwrap_or_else(|e| panic!("{format:?} {layout:?}: {e}"));
+      assert_eq!(muxer.time_base(index), Some(time_base));
       let mut packet = Packet::new().unwrap();
       packet.copy_data_from(&[0xFC, 0xFF, 0xFE]).unwrap();
       packet.set_stream_index(index);
-      let time_base = muxer.time_base(index).unwrap();
-      let start = unsafe { av_rescale_q(-6_500, AVRational::MICROSECONDS, time_base) };
       packet.set_pts(start);
       packet.set_dts(start);
       packet.set_duration(960);
@@ -507,6 +520,41 @@ mod tests {
         .write_header(Layout::Mp4 { fast_start: true }, &[])
         .is_err()
     );
+  }
+
+  #[test]
+  fn nothing_calls_ffmpeg_after_a_failure() {
+    // FFmpeg frees its state when it cannot write the header, and crashes in the next call
+    let mut muxer = MuxerContext::new(ContainerFormat::Mkv, MuxerOutput::Buffer).unwrap();
+    let index = muxer
+      .add_audio_stream(&AudioStreamConfig {
+        codec_id: AVCodecID::Vorbis,
+        sample_rate: 48_000,
+        channels: 2,
+        sample_format: AVSampleFormat::Fltp,
+        frame_size: None,
+        priming: 0,
+        bits_per_sample: None,
+        extradata: Some(vec![1, 2, 3]),
+      })
+      .unwrap();
+    let layout = Layout::Matroska { live: false };
+    let first = muxer.write_header(layout, &[0]).unwrap_err().to_string();
+    assert!(first.contains("FFmpeg error"), "{first}");
+    let mut packet = Packet::new().unwrap();
+    packet.copy_data_from(&[1]).unwrap();
+    packet.set_stream_index(index);
+    let later = [
+      muxer.write_header(layout, &[0]),
+      muxer.write_packet(&mut packet),
+      muxer.write_queued(),
+      muxer.flush(None),
+      muxer.write_trailer(),
+    ];
+    for result in later {
+      let error = result.unwrap_err().to_string();
+      assert!(error.contains("failed before"), "{error}");
+    }
   }
 
   #[test]

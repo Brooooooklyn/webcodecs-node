@@ -70,6 +70,11 @@ fn obus(data: &[u8]) -> impl Iterator<Item = Obu<'_>> {
   })
 }
 
+/// Whether a chunk consists of whole units.
+pub fn is_well_formed(data: &[u8]) -> bool {
+  obus(data).map(|obu| obu.data.len()).sum::<usize>() == data.len()
+}
+
 /// The first sequence header OBU, with its size.
 pub fn sequence_header(data: &[u8]) -> Option<Vec<u8>> {
   let header = obus(data).find(|obu| obu.kind() == OBU_SEQUENCE_HEADER)?;

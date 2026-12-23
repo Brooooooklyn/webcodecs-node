@@ -688,10 +688,12 @@ export declare class MkvDemuxer {
  * muxer.addVideoTrack({ codec: 'avc1.42001E', width: 1920, height: 1080 });
  * muxer.addAudioTrack({ codec: 'opus', sampleRate: 48000, numberOfChannels: 2 });
  *
- * // Add encoded chunks from VideoEncoder/AudioEncoder
- * encoder.configure({
- *   output: (chunk, metadata) => muxer.addVideoChunk(chunk, metadata)
+ * // Add the chunks of a VideoEncoder and an AudioEncoder as they are, with their metadata
+ * const encoder = new VideoEncoder({
+ *   output: (chunk, metadata) => muxer.addVideoChunk(chunk, metadata),
+ *   error: console.error,
  * });
+ * // configure() and encode() with both, then flush() them
  *
  * // Finalize and get MKV data
  * const mkvData = muxer.finalize();
@@ -746,7 +748,8 @@ export declare class MkvMuxer {
    * Read available data from streaming buffer (streaming mode only)
    *
    * Returns available data, or null if no data is ready yet.
-   * Returns empty Uint8Array when streaming is finished.
+   * Returns empty Uint8Array when streaming is finished. After a failure, returns what
+   * was written before it, then throws the error of the failure.
    */
   read(): Uint8Array | null
   /** Check if muxer is in streaming mode */
@@ -760,7 +763,11 @@ export declare class MkvMuxer {
    * but can be called explicitly to release resources early.
    */
   close(): void
-  /** Get the current state of the muxer */
+  /**
+   * The current state of the muxer: 'configuring', 'muxing', 'finalized', 'closed', or
+   * 'failed' after an error that broke the file. All methods except close() then throw
+   * this error. Other errors only refuse a chunk, and the muxer goes on.
+   */
   get state(): string
 }
 
@@ -871,10 +878,12 @@ export declare class Mp4Demuxer {
  * muxer.addVideoTrack({ codec: 'avc1.42001E', width: 1920, height: 1080 });
  * muxer.addAudioTrack({ codec: 'mp4a.40.2', sampleRate: 48000, numberOfChannels: 2 });
  *
- * // Add encoded chunks from VideoEncoder/AudioEncoder
- * encoder.configure({
- *   output: (chunk, metadata) => muxer.addVideoChunk(chunk, metadata)
+ * // Add the chunks of a VideoEncoder and an AudioEncoder as they are, with their metadata
+ * const encoder = new VideoEncoder({
+ *   output: (chunk, metadata) => muxer.addVideoChunk(chunk, metadata),
+ *   error: console.error,
  * });
+ * // configure() and encode() with both, then flush() them
  *
  * // Finalize and get MP4 data
  * const mp4Data = muxer.finalize();
@@ -929,7 +938,8 @@ export declare class Mp4Muxer {
    * Read available data from streaming buffer (streaming mode only)
    *
    * Returns available data, or null if no data is ready yet.
-   * Returns empty Uint8Array when streaming is finished.
+   * Returns empty Uint8Array when streaming is finished. After a failure, returns what
+   * was written before it, then throws the error of the failure.
    */
   read(): Uint8Array | null
   /** Check if muxer is in streaming mode */
@@ -943,7 +953,11 @@ export declare class Mp4Muxer {
    * but can be called explicitly to release resources early.
    */
   close(): void
-  /** Get the current state of the muxer */
+  /**
+   * The current state of the muxer: 'configuring', 'muxing', 'finalized', 'closed', or
+   * 'failed' after an error that broke the file. All methods except close() then throw
+   * this error. Other errors only refuse a chunk, and the muxer goes on.
+   */
   get state(): string
 }
 
@@ -1338,10 +1352,12 @@ export declare class WebMDemuxer {
  * muxer.addVideoTrack({ codec: 'vp09.00.10.08', width: 1920, height: 1080 });
  * muxer.addAudioTrack({ codec: 'opus', sampleRate: 48000, numberOfChannels: 2 });
  *
- * // Add encoded chunks from VideoEncoder/AudioEncoder
- * encoder.configure({
- *   output: (chunk, metadata) => muxer.addVideoChunk(chunk, metadata)
+ * // Add the chunks of a VideoEncoder and an AudioEncoder as they are, with their metadata
+ * const encoder = new VideoEncoder({
+ *   output: (chunk, metadata) => muxer.addVideoChunk(chunk, metadata),
+ *   error: console.error,
  * });
+ * // configure() and encode() with both, then flush() them
  *
  * // Finalize and get WebM data
  * const webmData = muxer.finalize();
@@ -1396,7 +1412,8 @@ export declare class WebMMuxer {
    * Read available data from streaming buffer (streaming mode only)
    *
    * Returns available data, or null if no data is ready yet.
-   * Returns empty Uint8Array when streaming is finished.
+   * Returns empty Uint8Array when streaming is finished. After a failure, returns what
+   * was written before it, then throws the error of the failure.
    */
   read(): Uint8Array | null
   /** Check if muxer is in streaming mode */
@@ -1410,7 +1427,11 @@ export declare class WebMMuxer {
    * but can be called explicitly to release resources early.
    */
   close(): void
-  /** Get the current state of the muxer */
+  /**
+   * The current state of the muxer: 'configuring', 'muxing', 'finalized', 'closed', or
+   * 'failed' after an error that broke the file. All methods except close() then throw
+   * this error. Other errors only refuse a chunk, and the muxer goes on.
+   */
   get state(): string
 }
 

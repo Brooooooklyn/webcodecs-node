@@ -1,21 +1,27 @@
 //! Mp4Muxer - WebCodecs-style muxer for MP4 containers
 
 use crate::codec::muxer::ContainerFormat;
-use crate::webcodecs::buffer_source::BufferSourceCopy;
 use crate::webcodecs::encoded_audio_chunk::EncodedAudioChunk;
 use crate::webcodecs::encoded_video_chunk::EncodedVideoChunk;
+use crate::webcodecs::error::type_error;
 use crate::webcodecs::hevc_sample_entry::HevcSampleEntry;
 use crate::webcodecs::muxer_base::{
-  AudioTrackConfig, EncodedAudioChunkMetadataJs, EncodedVideoChunkMetadataJs, MuxerInner,
-  MuxerOptions, SharedMuxer, StreamingMuxerOptions, VideoTrackConfig, lock_muxer, muxer_members,
-  with_muxer,
+  MuxerInner, SharedMuxer, lock_muxer, muxer_members, with_muxer,
+};
+use crate::webcodecs::muxer_config::{
+  AudioTrackConfig, EncodedAudioChunkMetadataJs, EncodedVideoChunkMetadataJs, MuxerOptions,
+  StreamingMuxerOptions, VideoTrackConfig, description, muxer_dictionary,
+};
+use crate::webcodecs::webidl::{
+  Dictionary, FromDictionary, Instance, boolean, dictionary_arguments, double,
+  enforced_unsigned_long, string,
 };
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
 use std::sync::Mutex;
 
 /// MP4 muxer options
-#[napi(object)]
+#[napi(object, object_from_js = false)]
 #[derive(Debug, Clone, Default)]
 pub struct Mp4MuxerOptions {
   /// Move moov atom to beginning for better streaming (default: false)
@@ -42,7 +48,7 @@ pub enum HevcSampleEntryJs {
 }
 
 /// Video track configuration for MP4 muxer
-#[napi(object)]
+#[napi(object, object_from_js = false)]
 pub struct Mp4VideoTrackConfig {
   /// Codec string (e.g., "avc1.42001E", "hev1.1.6.L93.B0", "av01.0.04M.08")
   pub codec: String,
@@ -56,7 +62,7 @@ pub struct Mp4VideoTrackConfig {
   /// Codec-specific description data (avcC/hvcC/av1C from encoder metadata)
   /// Default: that of the decoderConfig that comes with the first chunk
   #[napi(ts_type = "AllowSharedBufferSource")]
-  pub description: Option<BufferSourceCopy>,
+  pub description: Option<Vec<u8>>,
   /// HEVC sample-entry override. Default picks "hvc1" when the hvcC
   /// description is well-formed, single-layer, and complete; "hev1" permits
   /// in-band parameter sets (e.g. remuxing hev1 streams with parameter-set
@@ -65,7 +71,7 @@ pub struct Mp4VideoTrackConfig {
 }
 
 /// Audio track configuration for MP4 muxer
-#[napi(object)]
+#[napi(object, object_from_js = false)]
 pub struct Mp4AudioTrackConfig {
   /// Codec string (e.g., "mp4a.40.2" for AAC-LC, "opus")
   pub codec: String,
@@ -76,8 +82,40 @@ pub struct Mp4AudioTrackConfig {
   /// Codec-specific description data (esds for AAC, etc.)
   /// Default: that of the decoderConfig that comes with the first chunk
   #[napi(ts_type = "AllowSharedBufferSource")]
-  pub description: Option<BufferSourceCopy>,
+  pub description: Option<Vec<u8>>,
 }
+
+muxer_dictionary!(Mp4MuxerOptions as "Mp4MuxerOptions" {
+  "fastStart" => fast_start: optional boolean,
+  "fragmented" => fragmented: optional boolean,
+  "streaming" => streaming: optional StreamingMuxerOptions::convert,
+});
+
+muxer_dictionary!(Mp4VideoTrackConfig as "Mp4VideoTrackConfig" {
+  "codec" => codec: required string,
+  "description" => description: optional description,
+  "framerate" => framerate: optional double,
+  "height" => height: required enforced_unsigned_long,
+  "sampleEntry" => sample_entry: optional sample_entry,
+  "width" => width: required enforced_unsigned_long,
+});
+
+fn sample_entry(value: Unknown) -> Result<HevcSampleEntryJs> {
+  match string(value)?.as_str() {
+    "hev1" => Ok(HevcSampleEntryJs::Hev1),
+    "hvc1" => Ok(HevcSampleEntryJs::Hvc1),
+    other => Err(type_error(&format!(
+      "The provided value '{other}' is neither 'hev1' nor 'hvc1'."
+    ))),
+  }
+}
+
+muxer_dictionary!(Mp4AudioTrackConfig as "Mp4AudioTrackConfig" {
+  "codec" => codec: required string,
+  "description" => description: optional description,
+  "numberOfChannels" => number_of_channels: required enforced_unsigned_long,
+  "sampleRate" => sample_rate: required enforced_unsigned_long,
+});
 
 impl From<Mp4MuxerOptions> for MuxerOptions {
   fn from(options: Mp4MuxerOptions) -> Self {
@@ -127,10 +165,12 @@ impl From<Mp4AudioTrackConfig> for AudioTrackConfig {
 /// muxer.addVideoTrack({ codec: 'avc1.42001E', width: 1920, height: 1080 });
 /// muxer.addAudioTrack({ codec: 'mp4a.40.2', sampleRate: 48000, numberOfChannels: 2 });
 ///
-/// // Add encoded chunks from VideoEncoder/AudioEncoder
-/// encoder.configure({
-///   output: (chunk, metadata) => muxer.addVideoChunk(chunk, metadata)
+/// // Add the chunks of a VideoEncoder and an AudioEncoder as they are, with their metadata
+/// const encoder = new VideoEncoder({
+///   output: (chunk, metadata) => muxer.addVideoChunk(chunk, metadata),
+///   error: console.error,
 /// });
+/// // configure() and encode() with both, then flush() them
 ///
 /// // Finalize and get MP4 data
 /// const mp4Data = muxer.finalize();

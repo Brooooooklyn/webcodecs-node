@@ -692,7 +692,8 @@ test('muxers take a description from isConfigSupported (an ArrayBuffer) or any o
 
   const rejects = new Mp4Muxer()
   t.throws(() => rejects.addVideoTrack({ codec, width, height, description: {} as ArrayBuffer }), {
-    message: /Expected an ArrayBuffer, SharedArrayBuffer, TypedArray or DataView/,
+    instanceOf: TypeError,
+    message: /'description'.* must be an ArrayBuffer, SharedArrayBuffer, TypedArray or DataView/,
   })
   rejects.close()
 })
