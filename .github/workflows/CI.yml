@@ -77,7 +77,9 @@ jobs:
         run: cargo clippy
 
       - name: Rust unit tests
-        run: cargo test --lib
+        run: |
+          cargo test --lib
+          cargo test -p build-ffmpeg
 
   pixel-simd:
     strategy:

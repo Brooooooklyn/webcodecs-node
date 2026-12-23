@@ -255,7 +255,11 @@ mod tests {
       assert!(!content.contains('\r'), "{name} has CRLF line endings");
       let (header, _) = content.split_once("\n---\n").unwrap();
       let (subject, description) = header.split_once("\n\n").unwrap();
-      assert!(subject.contains("\nSubject: avcodec/"), "{name}: {subject}");
+      let title = subject.split_once("\nSubject: ").unwrap().1;
+      assert!(
+        title.starts_with("avcodec/") || title.starts_with("avformat/"),
+        "{name}: {title}"
+      );
       assert!(subject.starts_with("Date: "), "{name}: {subject}");
       assert!(!description.trim().is_empty(), "{name} has no description");
     }
