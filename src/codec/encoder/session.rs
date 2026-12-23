@@ -520,8 +520,7 @@ impl OpenEncoder {
   }
 
   /// Set everything on the frame that the encoder reads besides its samples and times. A
-  /// decoded frame still carries the picture type and quality it was coded with, and an
-  /// uploaded one carries nothing.
+  /// decoded frame still carries the picture type and quality it was coded with.
   fn prepare(
     &mut self,
     frame: &mut Frame,
