@@ -287,9 +287,11 @@ pub struct TrackTimes {
   /// The time between the last two chunks in units of the stream. One that does not tell its
   /// duration lasts as long.
   step: i64,
-  /// Whether a picture that starts before zero was taken for the one on screen at zero, without
-  /// knowing its duration
-  has_guessed_start: bool,
+  /// The one before it. After a pause this tells better how long a chunk lasts.
+  step_before: i64,
+  /// The earliest start of a picture that was taken for the one on screen at zero without knowing its
+  /// duration, or 0. In microseconds
+  guessed_start: i64,
 }
 
 impl TrackTimes {
@@ -302,7 +304,8 @@ impl TrackTimes {
       order: DecodeOrder::default(),
       timeline: Timeline::new(rules, units(1_000).max(1), units(MAX_LEAD)),
       step: units(usual_duration),
-      has_guessed_start: false,
+      step_before: units(usual_duration),
+      guessed_start: 0,
     }
   }
 
@@ -406,18 +409,26 @@ impl TrackTimes {
     }
     let is_guess = duration == 0;
     let duration = if is_guess {
-      self.microseconds(self.step)
+      self.microseconds(self.shorter_step())
     } else {
       duration
     };
     let is_on_screen = timestamp > -1_000 || timestamp.saturating_add(duration) > 1_000;
-    // After a guess that was too long, those that follow it cannot start before it.
-    if is_on_screen || is_guess && self.has_guessed_start {
-      self.has_guessed_start |= is_guess;
+    // After a guess that was too long, those that are shown later cannot start before it. With
+    // B-frames, those that are shown earlier can still come.
+    if is_on_screen || is_guess && timestamp >= self.guessed_start {
+      if is_guess {
+        self.guessed_start = self.guessed_start.min(timestamp);
+      }
       0
     } else {
       timestamp
     }
+  }
+
+  /// The last step, unless that was a pause
+  fn shorter_step(&self) -> i64 {
+    self.step.min(self.step_before)
   }
 
   /// The longest gap between two chunks in microseconds
@@ -435,13 +446,12 @@ impl TrackTimes {
     let (pts, dts) = (convert(times.pts), convert(times.dts));
     let last = self.timeline.last_dts;
     let (pts, dts) = self.timeline.fit(pts, dts)?;
-    let earlier_step = self.step;
     if let Some(last) = last.filter(|last| *last < dts) {
-      self.step = dts - last;
+      self.step_before = std::mem::replace(&mut self.step, dts - last);
     }
     let duration = match times.duration {
       // After a pause, the file would last too long by the length of the pause
-      0 if self.timeline.rules.lasts_until_latest_end => self.step.min(earlier_step),
+      0 if self.timeline.rules.lasts_until_latest_end => self.shorter_step(),
       0 => self.step,
       duration => self.units(duration),
     };
@@ -731,6 +741,15 @@ mod tests {
     assert_eq!(times.picture_start(-30_000, 0), 0);
     times.step = 10;
     assert_eq!(times.picture_start(-20_000, 0), 0);
+    // B-frames that are shown before that one stay there.
+    assert_eq!(times.picture_start(-40_000, 0), -40_000);
+
+    // The last picture did not last as long as the pause before it.
+    let mut times = track(Some(0));
+    for start in [-9_000, -8_960, -4_000] {
+      times = times.push(at(start, 0)).unwrap().0;
+    }
+    assert_eq!(times.picture_start(-3_960_000, 0), -3_960_000);
   }
 
   #[test]

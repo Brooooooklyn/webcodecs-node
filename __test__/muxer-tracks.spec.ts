@@ -330,6 +330,8 @@ test('Mp4Muxer: a video that starts before zero is not early without durations',
   for (const [framesPerSecond, start, expected] of [
     [30, -40_000, [-40_000, 0, 26_667, 60_000]],
     [30, -20_000, [0, 13_333, 46_667, 80_000]],
+    // The second one is a B-frame that comes after the third
+    [30, -90_000, [-90_000, -56_667, 0, 10_000]],
     // The first picture may last 33 ms, so more than one seems to be on screen at zero
     [60, -30_000, [0, 0, 3_333, 20_000]],
     [120, -30_000, [0, 0, 0, 0, 3_333, 11_667]],
