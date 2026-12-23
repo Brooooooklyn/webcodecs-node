@@ -9,9 +9,11 @@ use crate::ffi::avutil::{av_opt_set, opt_flag};
 use crate::ffi::check_error;
 
 use super::backend::{EncoderBackend, EncoderCandidate, FrameQuantizer, TemporalLayers};
+use super::level;
 use super::settings::{
   ColorTags, ContentHint, LevelVariant, RateControl, VideoCodec, VideoEncoderSettings,
 };
+use super::x264_rate;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EncoderOption {
@@ -108,32 +110,63 @@ pub fn rate_options(settings: &VideoEncoderSettings) -> Vec<EncoderOption> {
   options.0
 }
 
+/// The bit rate to tell an encoder. `None` in quantizer mode.
+pub fn target_rate(settings: &VideoEncoderSettings) -> Option<u32> {
+  match settings.rate_control {
+    RateControl::Constant(rate) | RateControl::Variable(rate) => {
+      Some(bitrate_in_range(rate, settings))
+    }
+    RateControl::Quantizer => None,
+  }
+}
+
 /// The buffer holds one second (two at a variable rate, whose peak is twice the target) and
 /// starts 60 % full, like Chromium's 600 and 1000 ms.
 fn rate(options: &mut Options, settings: &VideoEncoderSettings) {
+  let Some(rate) = target_rate(settings) else {
+    options.set("b", 0);
+    return;
+  };
+  let (minimum, peak) = if settings.holds_rate() {
+    (rate, rate)
+  } else {
+    (0, rate * 2)
+  };
+  let buffer = match settings.rate_control {
+    RateControl::Constant(_) => rate,
+    _ => rate * 2,
+  };
+  options
+    .set("b", rate)
+    .set("minrate", minimum)
+    .set("maxrate", peak)
+    .set("bufsize", buffer)
+    .set("rc_init_occupancy", u64::from(buffer) * 6 / 10);
+}
+
+/// The rate buffer of x264 in seconds. The rate evens out over this time. More seconds would serve
+/// busy scenes better, but a new rate would take as many to arrive.
+pub fn x264_buffer(settings: &VideoEncoderSettings) -> f64 {
   match settings.rate_control {
-    RateControl::Constant(rate) => {
-      let rate = bitrate_in_range(rate, settings);
-      options
-        .set("b", rate)
-        .set("minrate", rate)
-        .set("maxrate", rate)
-        .set("bufsize", rate)
-        .set("rc_init_occupancy", u64::from(rate) * 6 / 10);
-    }
-    RateControl::Variable(rate) => {
-      let rate = bitrate_in_range(rate, settings);
-      options
-        .set("b", rate)
-        .set("minrate", 0)
-        .set("maxrate", rate * 2)
-        .set("bufsize", rate * 2)
-        .set("rc_init_occupancy", u64::from(rate) * 12 / 10);
-    }
-    RateControl::Quantizer => {
-      options.set("b", 0);
-    }
+    RateControl::Constant(_) => 1.0,
+    _ if settings.realtime => 2.0,
+    _ => 4.0,
   }
+}
+
+/// x264 always gets a peak that is equal to the rate: only then can the rate change later. How far
+/// it may vary is up to the buffer.
+fn x264_rate(options: &mut Options, settings: &VideoEncoderSettings) {
+  let Some(rate) = target_rate(settings) else {
+    options.set("b", 0);
+    return;
+  };
+  let buffer = (f64::from(rate) * x264_buffer(settings)).min(x264_rate::MOST_BITS);
+  options
+    .set("b", rate)
+    .set("maxrate", rate)
+    .set("bufsize", buffer as u32)
+    .set("rc_init_occupancy", (buffer * 0.6) as u32);
 }
 
 fn key_frame_interval(options: &mut Options, settings: &VideoEncoderSettings) {
@@ -157,17 +190,11 @@ fn x264(options: &mut Options, encoder: &EncoderCandidate, settings: &VideoEncod
   options.set("threads", 0);
   options.set("forced-idr", 1);
   options.set("profile", h264_profile_name(settings.profile));
-  match (settings.level, settings.level_variant) {
-    (Some(_), LevelVariant::H264Level1b) => {
-      options.set("level", "1b");
-    }
-    (Some(level), _) => {
-      options.set("level", level);
-    }
-    (None, _) => {}
+  if let Some(level) = level::h264_level(settings, settings.encoder_frame_rate().as_f64()) {
+    options.set("level", level);
   }
   key_frame_interval(options, settings);
-  rate(options, settings);
+  x264_rate(options, settings);
   if settings.rate_control == RateControl::Quantizer {
     options.set("mbtree", 0);
     whole_frame_quantizer(options, encoder);
@@ -216,17 +243,20 @@ fn h264_profile_name(profile_idc: u8) -> &'static str {
   }
 }
 
+/// The AVX code behind `cutree` always writes four numbers, into a buffer with one for every 16
+/// pixels of the width.
+const CUTREE_OVERFLOWS: u32 = 48;
+
 fn x265(options: &mut Options, encoder: &EncoderCandidate, settings: &VideoEncoderSettings) {
   // x265 writes to stderr on its own; errors are the only thing worth that.
   // Its open GOPs start with a CRA picture, which is no key frame for WebCodecs.
   let mut params = vec!["log-level=error".to_string(), "open-gop=0".to_string()];
 
-  options.set("preset", "ultrafast");
+  // With more frame threads, x265 can miss a wakeup while it drains and wait for ever, once in
+  // some thousand flushes. Wavefronts still use the other cores.
+  options.set("preset", "ultrafast").set("threads", 1);
   if settings.is_low_delay() {
-    // Frame threads each hold back one picture. Wavefronts still use the other cores.
-    options.set("tune", "zerolatency").set("threads", 1);
-  } else {
-    options.set("threads", 0);
+    options.set("tune", "zerolatency");
   }
   options.set("forced-idr", 1);
   key_frame_interval(options, settings);
@@ -244,13 +274,16 @@ fn x265(options: &mut Options, encoder: &EncoderCandidate, settings: &VideoEncod
       }
       FrameQuantizer::MaxQuantizer | FrameQuantizer::Unsupported => {}
     }
-  } else if let Some(level) = settings.level {
+  } else {
     // Not with quantizers: a level would add the rate buffer that overrides them.
-    params.push(format!("level-idc={}", level / 3));
-    params.push(format!(
-      "high-tier={}",
-      i32::from(settings.level_variant == LevelVariant::HevcHighTier)
-    ));
+    let frame_rate = encoder.frame_rate(settings).as_f64();
+    if let Some((level, high_tier)) = level::hevc_level(settings, frame_rate) {
+      params.push(format!("level-idc={}", level / 3));
+      params.push(format!("high-tier={}", i32::from(high_tier)));
+    }
+    if settings.width <= CUTREE_OVERFLOWS {
+      params.push("cutree=0".into());
+    }
   }
   options.set("x265-params", params.join(":"));
 }
@@ -293,12 +326,7 @@ fn vpx_layers(options: &mut Options, encoder: &EncoderCandidate, settings: &Vide
 
 /// Layer rates are cumulative and in kbit/s. The mode has to come last: it copies the rates.
 fn ts_parameters(layers: u8, settings: &VideoEncoderSettings) -> String {
-  let kbps = match settings.rate_control {
-    RateControl::Constant(rate) | RateControl::Variable(rate) => {
-      bitrate_in_range(rate, settings) / 1000
-    }
-    RateControl::Quantizer => 1000,
-  };
+  let kbps = target_rate(settings).map_or(1000, |rate| rate / 1000);
   let (shares, mode): (&[u32], u8) = if layers == 2 {
     (&[60, 100], 2)
   } else {
@@ -364,10 +392,10 @@ fn vpx9(
     .set("tile-columns", tile_columns)
     .set("max-intra-rate", 600)
     .set("profile", settings.profile)
-    .set(
-      "lag-in-frames",
-      if settings.is_low_delay() { 0 } else { 25 },
-    );
+    // In quality mode too, like Chromium. With a lookahead, a variable rate ends up at almost
+    // twice the target and gives no better picture for its bits. It also overflows a buffer of
+    // libvpx at sizes below 8 pixels.
+    .set("lag-in-frames", 0);
   if settings.content == ContentHint::Screen {
     options.set("tune-content", "screen");
   }
@@ -386,7 +414,7 @@ fn vpx9(
     }
   } else {
     vpx_rate_limits(options, settings);
-    if matches!(settings.rate_control, RateControl::Constant(_)) {
+    if settings.holds_rate() {
       options.set("aq-mode", 3);
     }
   }
@@ -406,7 +434,14 @@ fn aom(
     4.. => (1, 1),
     _ => (threads.max(1).ilog2(), 0),
   };
-  let mut params = Vec::new();
+  // A tile is at most 4096 samples wide and at least one superblock wide and high.
+  let fewest_columns = settings.width.div_ceil(4096).next_power_of_two().ilog2();
+  let most = |length: u32| length.div_ceil(64).ilog2();
+  let tile_columns = tile_columns.max(fewest_columns).min(most(settings.width));
+  let tile_rows = tile_rows.min(most(settings.height));
+  // The limit for key frames that libaom has by itself only in builds for realtime use. Without
+  // it, one can take the bits of seconds.
+  let mut params = vec!["max-intra-rate=300"];
   // The option stops at 8 in stock FFmpeg; the parameter list goes to libaom unchecked.
   if settings.realtime {
     params.push("cpu-used=9");
@@ -445,7 +480,7 @@ fn aom(
         .set("overshoot-pct", 50)
         .set("aq-mode", 3);
       // Realtime usage means a constant rate unless a quality floor is given.
-      if matches!(settings.rate_control, RateControl::Variable(_)) {
+      if !settings.holds_rate() {
         options.set("crf", 10);
       }
     }
@@ -453,9 +488,7 @@ fn aom(
   if settings.temporal_layers > 1 {
     options.set("temporal_layers", settings.temporal_layers);
   }
-  if !params.is_empty() {
-    options.set("aom-params", params.join(":"));
-  }
+  options.set("aom-params", params.join(":"));
 }
 
 /// A level index with the largest picture, width, height, samples per second and bits per second
@@ -783,6 +816,38 @@ mod tests {
   }
 
   #[test]
+  fn x264_always_gets_a_peak_equal_to_the_rate() {
+    let mut settings = test_settings(VideoCodec::H264);
+    for (rate_control, realtime, buffer) in [
+      (RateControl::Constant(1_000_000), false, "1000000"),
+      (RateControl::Variable(1_000_000), true, "2000000"),
+      (RateControl::Variable(1_000_000), false, "4000000"),
+      (RateControl::Variable(u32::MAX), false, "2000000000"),
+    ] {
+      settings.rate_control = rate_control;
+      settings.realtime = realtime;
+      let given = Given::new(encoder(EncoderBackend::X264, STOCK), &settings);
+      assert_eq!(given.get("maxrate"), given.get("b"));
+      assert_eq!(given.get("bufsize"), Some(buffer));
+    }
+  }
+
+  #[test]
+  fn layers_hold_their_rate_in_both_modes() {
+    let mut settings = test_settings(VideoCodec::Vp9);
+    settings.temporal_layers = 3;
+    let given = Given::new(encoder(EncoderBackend::Vpx9, PATCHED), &settings);
+    for name in ["b", "minrate", "maxrate"] {
+      assert_eq!(given.get(name), Some("500000"));
+    }
+    assert_eq!(given.get("bufsize"), Some("1000000"));
+    assert_eq!(given.get("aq-mode"), Some("3"));
+    let given = Given::new(encoder(EncoderBackend::Aom, PATCHED), &settings);
+    assert_eq!(given.get("minrate"), Some("500000"));
+    assert_eq!(given.get("crf"), None);
+  }
+
+  #[test]
   fn huge_rates_stay_ints() {
     let mut settings = test_settings(VideoCodec::H264);
     settings.rate_control = RateControl::Variable(u32::MAX);
@@ -826,8 +891,10 @@ mod tests {
     settings.level = Some(11);
     settings.level_variant = LevelVariant::H264Level1b;
     settings.realtime = false;
+    settings.rate_control = RateControl::Variable(100_000);
+    (settings.width, settings.height) = (128, 96);
     let given = Given::new(encoder(EncoderBackend::X264, STOCK), &settings);
-    assert_eq!(given.get("level"), Some("1b"));
+    assert_eq!(given.get("level"), Some("9"));
     assert_eq!(given.get("tune"), Some("zerolatency"));
   }
 
@@ -866,11 +933,36 @@ mod tests {
     let given = Given::new(encoder(EncoderBackend::X265, STOCK), &settings);
     let params = given.get("x265-params").unwrap();
     assert!(params.contains("level-idc=41:high-tier=1"));
-    assert_eq!(given.get("threads"), Some("1"));
+    assert_eq!(given.get("tune"), Some("zerolatency"));
     settings.realtime = false;
     let given = Given::new(encoder(EncoderBackend::X265, STOCK), &settings);
-    assert_eq!(given.get("threads"), Some("0"));
     assert_eq!(given.get("tune"), None);
+  }
+
+  #[test]
+  fn x265_has_no_frame_threads_that_could_wait_for_ever() {
+    let mut settings = test_settings(VideoCodec::Hevc);
+    for realtime in [true, false] {
+      settings.realtime = realtime;
+      let given = Given::new(encoder(EncoderBackend::X265, STOCK), &settings);
+      assert_eq!(given.get("threads"), Some("1"));
+    }
+  }
+
+  #[test]
+  fn x265_is_kept_from_what_crashes_it_in_small_pictures() {
+    let mut settings = test_settings(VideoCodec::Hevc);
+    settings.level = Some(150);
+    settings.realtime = false;
+    let mut params = |width, height| {
+      (settings.width, settings.height) = (width, height);
+      let given = Given::new(encoder(EncoderBackend::X265, STOCK), &settings);
+      given.get("x265-params").unwrap().to_owned()
+    };
+    assert!(params(320, 24).contains("level-idc=41:"));
+    assert!(params(320, 32).contains("level-idc=50:"));
+    assert!(params(48, 64).contains("cutree=0"));
+    assert!(!params(50, 64).contains("cutree=0"));
   }
 
   #[test]
@@ -936,7 +1028,10 @@ mod tests {
     let given = Given::new(encoder(EncoderBackend::Aom, STOCK), &settings);
     assert_eq!(given.get("usage"), Some("realtime"));
     assert_eq!(given.get("cpu-used"), Some("8"));
-    assert_eq!(given.get("aom-params"), Some("cpu-used=9"));
+    assert_eq!(
+      given.get("aom-params"),
+      Some("max-intra-rate=300:cpu-used=9")
+    );
     assert_eq!(given.get("crf"), Some("10"));
 
     settings.realtime = false;
@@ -946,11 +1041,36 @@ mod tests {
     let given = Given::new(encoder(EncoderBackend::Aom, STOCK), &settings);
     assert_eq!(given.get("usage"), Some("realtime"));
     assert_eq!(given.get("cpu-used"), Some("7"));
-    assert_eq!(given.get("aom-params"), Some("tune-content=screen"));
+    assert_eq!(
+      given.get("aom-params"),
+      Some("max-intra-rate=300:tune-content=screen")
+    );
     assert_eq!(given.get("crf"), None);
     assert_eq!(given.get("threads"), Some("8"));
     assert_eq!(given.get("tile-columns"), Some("2"));
     assert_eq!(given.get("tile-rows"), Some("1"));
+  }
+
+  #[test]
+  fn aom_tiles_fit_long_pictures() {
+    let mut settings = test_settings(VideoCodec::Av1);
+    for (width, height, columns, rows) in [
+      (4096, 16, "0", "0"),
+      (4097, 2, "1", "0"),
+      (16_384, 60, "2", "0"),
+      (60, 16_384, "0", "1"),
+      (1280, 720, "1", "1"),
+    ] {
+      (settings.width, settings.height) = (width, height);
+      let given = Given(options(
+        &encoder(EncoderBackend::Aom, STOCK),
+        &settings,
+        ColorTags::default(),
+        4,
+      ));
+      let tiles = (given.get("tile-columns"), given.get("tile-rows"));
+      assert_eq!(tiles, (Some(columns), Some(rows)), "{width}x{height}");
+    }
   }
 
   #[test]

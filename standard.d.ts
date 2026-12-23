@@ -116,9 +116,15 @@ export interface VideoEncoderConfig {
   displayWidth?: number
   /** Display height (optional, defaults to height) */
   displayHeight?: number
-  /** Target bitrate in bits per second */
+  /**
+   * Target bitrate in bits per second. The default is 2 Mbit/s for 1280x720 at 30 fps, scaled by
+   * the number of pixels and `framerate`, and at least 10 kbit/s.
+   */
   bitrate?: number
-  /** Target framerate */
+  /**
+   * Expected framerate, 30 by default. The software encoders keep the bitrate by the timestamps
+   * of the frames, also when those come at another rate.
+   */
   framerate?: number
   /** Hardware acceleration preference */
   hardwareAcceleration?: HardwareAcceleration

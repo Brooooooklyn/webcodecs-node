@@ -200,7 +200,12 @@ test('x264 receives the rate control, latency and profile of the config', async 
   t.is(constant.rc_lookahead, '0')
   t.is(constant.bframes, '0')
   const variable = await settings({ bitrateMode: 'variable', latencyMode: 'quality', bitrate: 500_000 })
-  t.is(variable.rc, 'abr')
+  // With a peak above its bit rate x264 could never change that again. The buffer sets how far a
+  // variable rate may vary.
+  t.is(variable.rc, 'cbr')
+  t.is(variable.vbv_maxrate, '500')
+  t.is(constant.vbv_bufsize, '500')
+  t.is(variable.vbv_bufsize, '2000')
   t.is(variable.bframes, '0')
 })
 
@@ -263,19 +268,50 @@ for (const name of ['H.264', 'HEVC', 'VP9', 'AV1'] as const) {
   })
 }
 
-/** libvpx has 64 quantizers for the 256 q indexes. Chrome rounds up to the next one. */
-const libvpxQIndex = (q: number) => (q <= 244 ? Math.ceil(q / 4) * 4 : q <= 249 ? 249 : 255)
+/**
+ * libvpx has 64 quantizers for the 256 q indexes. Chrome rounds up to the next one. Without our
+ * patches libvpx cannot be told to go above 220, or 219 in key frames.
+ */
+function libvpxQIndex(quantizer: number, isKey: boolean): number {
+  if (!hasPatchedEncoders() && quantizer > 216) return isKey ? 219 : 220
+  return quantizer <= 244 ? Math.ceil(quantizer / 4) * 4 : quantizer <= 249 ? 249 : 255
+}
 
 test('VP9: the quantizer of each frame is the q index in the bitstream', async (t) => {
-  const quantizers = [80, 255, 1, 133, 180, 20, 246]
-  const handle = await encodeMovingFrames(
-    configOf('VP9', { bitrateMode: 'quantizer', bitrate: undefined }),
-    quantizers.length,
-    (i) => ({ vp9: { quantizer: quantizers[i] } }),
-  )
-  assertNoErrors(t, handle)
-  const found = handle.outputs.map((output) => parseVp9(output.data).baseQIndex)
-  t.deepEqual(found, quantizers.map(libvpxQIndex))
+  const jumps = [80, 255, 1, 133, 180, 20, 246, 0, 128, 220, 16, 60, 240, 224, 4, 217, 96, 232, 32, 248]
+  for (const latencyMode of ['realtime', 'quality'] as const) {
+    const config = configOf('VP9', { latencyMode, bitrateMode: 'quantizer', bitrate: undefined })
+    const quantizerOf = (i: number) => jumps[i % jumps.length]
+    const handle = await encodeMovingFrames(config, 50, (i) => ({
+      keyFrame: i % 11 === 5,
+      vp9: { quantizer: quantizerOf(i) },
+    }))
+    assertNoErrors(t, handle)
+    const frames = handle.outputs.map((output) => parseVp9(output.data))
+    t.deepEqual(
+      frames.map(({ baseQIndex }) => baseQIndex),
+      frames.map(({ isKey }, i) => libvpxQIndex(quantizerOf(i), isKey)),
+      latencyMode,
+    )
+  }
+})
+
+test('VP9: a larger quantizer never takes more bytes', async (t) => {
+  for (const latencyMode of ['realtime', 'quality'] as const) {
+    const config = configOf('VP9', { latencyMode, bitrateMode: 'quantizer', bitrate: undefined })
+    let last: { key: number; all: number } | undefined
+    for (const quantizer of [100, 184, 216, 220, 230, 240, 250, 255]) {
+      const handle = await encodeMovingFrames(config, 26, (i) => ({ keyFrame: i === 17, vp9: { quantizer } }))
+      assertNoErrors(t, handle)
+      const { outputs } = handle
+      t.is(typesOf(outputs), `K${'.'.repeat(16)}K${'.'.repeat(8)}`)
+      const size = { key: bytesOf(outputs.filter(({ type }) => type === 'key')), all: bytesOf(outputs) }
+      const label = `${latencyMode} ${quantizer}: ${JSON.stringify(size)} after ${JSON.stringify(last)}`
+      // A coarser picture can leave a little more for the frames after it.
+      if (last) t.true(size.key <= last.key && size.all <= 1.05 * last.all, label)
+      last = size
+    }
+  }
 })
 
 test('a per-frame quantizer has no effect outside bitrateMode quantizer', async (t) => {
@@ -525,6 +561,42 @@ test('the frame size has to fit the H.264 level', async (t) => {
   t.true(await supportOf(t, at('avc1.42001F', 1280, 720)))
   t.false(await supportOf(t, at('avc1.64001F', 1920, 1080)))
   t.true(await supportOf(t, at('avc1.640028', 1920, 1080)))
+})
+
+test('a level limits the size only: a stream that needs a higher one for its rate declares that', async (t) => {
+  const cases = [
+    // Level 2 has 1.5 Mbit/s and 3,686,400 samples a second.
+    { codec: 'hvc1.1.6.L60.B0', bitrate: 1_000_000, framerate: 30, level: 60 },
+    { codec: 'hvc1.1.6.L60.B0', bitrate: 5_000_000, framerate: 30, level: 90 },
+    { codec: 'hvc1.1.6.L60.B0', bitrate: 1_000_000, framerate: 120, level: 63 },
+    // Level 1.3 has 768 kbit/s and 11,880 macroblocks a second.
+    { codec: 'avc1.42000D', bitrate: 700_000, framerate: 30, level: 13 },
+    { codec: 'avc1.42000D', bitrate: 5_000_000, framerate: 30, level: 30 },
+    { codec: 'avc1.42000D', bitrate: 700_000, framerate: 120, level: 30 },
+  ]
+  let random = 1
+  const noise = () => {
+    random = (Math.imul(random, 1_103_515_245) + 12_345) >>> 0
+    return random >>> 24
+  }
+  const samples = Array.from({ length: 60 }, () => Uint8Array.from({ length: WIDTH * HEIGHT * 1.5 }, noise))
+  for (const { codec, bitrate, framerate, level } of cases) {
+    const config = configOf('HEVC', { codec, bitrate, framerate, latencyMode: 'realtime' })
+    t.true((await VideoEncoder.isConfigSupported(config)).supported)
+    const handle = openEncoder(config)
+    for (const [i, data] of samples.entries()) {
+      const init = { format: 'I420', codedWidth: WIDTH, codedHeight: HEIGHT } as const
+      handle.encode(new VideoFrame(data, { ...init, timestamp: Math.round((i * 1e6) / framerate) }))
+    }
+    await handle.encoder.flush()
+    assertNoErrors(t, handle)
+    const label = `${codec} ${bitrate} ${framerate}`
+    t.is(streamParameters(handle.outputs).level, level, label)
+    // Noise takes all the bits it gets.
+    const rate = (bytesOf(handle.outputs) * 8 * framerate) / samples.length
+    t.true(rate > 0.8 * bitrate, `${label}: ${rate}`)
+    handle.encoder.close()
+  }
 })
 
 test('odd sizes work where the codec allows them', async (t) => {
@@ -798,9 +870,7 @@ test('frame rates and bit rates beyond reason are refused, all others work', asy
     t.false(await supportOf(t, configOf('VP8', { framerate })), `${framerate}`)
   }
   for (const name of CODEC_NAMES) {
-    // HEVC levels limit the frame rate, so this one goes without a level.
-    const codec = name === 'HEVC' ? 'hevc' : CODECS[name]
-    for (const framerate of [0.0001, 0.5, 1e6]) t.true(await supportOf(t, configOf(name, { codec, framerate })), name)
+    for (const framerate of [0.0001, 0.5, 1e6]) t.true(await supportOf(t, configOf(name, { framerate })), name)
     for (const bitrateMode of ['constant', 'variable'] as const) {
       for (const bitrate of [1, 4_000_000_000]) {
         t.true(await supportOf(t, configOf(name, { bitrate, bitrateMode })), name)

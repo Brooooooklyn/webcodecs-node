@@ -9,12 +9,21 @@ use crate::ffi::accessors::{
 use crate::ffi::avcodec::avcodec_find_encoder_by_name;
 use crate::ffi::{AVCodec, AVHWDeviceType, AVPixelFormat, AVRational};
 
+use super::level;
 use super::settings::{RateControl, VideoCodec, VideoEncoderSettings};
 
 const MIN_RAV1E_DIMENSION: u32 = 16;
 
 /// Samples per second in one tile: MaxTileSizeRate in Annex A of the AV1 specification, as in rav1e.
 const MAX_AV1_TILE_RATE: f64 = 4096.0 * 2176.0 * 60.0 * 1.1;
+
+/// rav1e takes no picture with fewer rows of superblocks than it needs tiles.
+fn rav1e_fastest(settings: &VideoEncoderSettings) -> f64 {
+  let samples =
+    f64::from(settings.width.next_multiple_of(8)) * f64::from(settings.height.next_multiple_of(8));
+  let most_tiles = settings.height.div_ceil(64).min(64).next_power_of_two();
+  MAX_AV1_TILE_RATE * f64::from(most_tiles) / samples
+}
 
 /// Which library or device API does the encoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -311,17 +320,15 @@ impl EncoderCandidate {
     if nv12 { AVPixelFormat::Nv12 } else { planar }
   }
 
-  /// The frame rate this encoder is told. rav1e aborts the process if AV1 demands more tiles for
-  /// the samples per second than the picture has rows of superblocks.
+  /// The frame rate this encoder is told. Some crash or abort the process when no level or no
+  /// number of tiles allows the samples per second.
   pub fn frame_rate(&self, settings: &VideoEncoderSettings) -> AVRational {
     let rate = settings.encoder_frame_rate();
-    if self.backend != EncoderBackend::Rav1e {
-      return rate;
-    }
-    let samples = f64::from(settings.width.next_multiple_of(8))
-      * f64::from(settings.height.next_multiple_of(8));
-    let most_tiles = settings.height.div_ceil(64).min(64).next_power_of_two();
-    let fastest = MAX_AV1_TILE_RATE * f64::from(most_tiles) / samples;
+    let fastest = match self.backend {
+      EncoderBackend::X265 => level::hevc_fastest(settings),
+      EncoderBackend::Rav1e => rav1e_fastest(settings),
+      _ => return rate,
+    };
     if rate.as_f64() > fastest {
       AVRational::new(fastest as i32, 1)
     } else {

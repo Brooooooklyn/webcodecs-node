@@ -126,6 +126,13 @@ impl VideoEncoderSettings {
     self.realtime || self.temporal_layers > 1
   }
 
+  /// Whether the encoder is told to hold a constant rate. The variable modes of libvpx and libaom
+  /// miss the rate of a stream with layers by a factor of up to eight.
+  pub fn holds_rate(&self) -> bool {
+    matches!(self.rate_control, RateControl::Constant(_))
+      || (matches!(self.rate_control, RateControl::Variable(_)) && self.temporal_layers > 1)
+  }
+
   /// Hardware encoders are only used for what all of them do the same way.
   pub fn fits_hardware(&self) -> bool {
     self.bit_depth == 8
@@ -137,10 +144,10 @@ impl VideoEncoderSettings {
 
   /// Whether going from `self` to `next` needs nothing but new rate control numbers.
   pub fn differs_only_in_rate(&self, next: &Self) -> bool {
-    use RateControl::{Constant, Variable};
+    use RateControl::{Constant, Quantizer, Variable};
     let same_mode = matches!(
       (self.rate_control, next.rate_control),
-      (Constant(_), Constant(_)) | (Variable(_), Variable(_))
+      (Constant(_), Constant(_)) | (Variable(_), Variable(_)) | (Quantizer, Quantizer)
     );
     let with_rate = Self {
       rate_control: next.rate_control,

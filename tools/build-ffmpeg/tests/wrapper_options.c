@@ -43,7 +43,7 @@
 #define LIVE_CONFIG 2
 #define ENCODER_FLUSH 4
 #define TEMPORAL_LAYERS 8
-/* Changes the rate without the option, once it runs with a VBV buffer. */
+/* Changes the rate without the option, once it runs with a peak equal to it. */
 #define LIVE_VBV 16
 
 typedef struct Encoder {
@@ -631,6 +631,48 @@ static void test_live_config(const Encoder *encoder, int layers) {
   avcodec_free_context(&ctx);
 }
 
+/*
+ * What LIVE_VBV does not cover, and nothing reports: a new rate below the peak,
+ * and a new frame rate. If this fails, the README and the callers can change.
+ */
+static void test_vbv_limits(const Encoder *encoder) {
+  static const struct {
+    const char *what;
+    int peak, rate, fps, got;
+  } cases[] = {{"a peak above the rate", 2, 800, 30, 200},
+               {"a new frame rate", 1, 200, 10, 67}};
+  const int nb = 48;
+
+  for (int c = 0; c < sizeof(cases) / sizeof(*cases); c++) {
+    AVCodecContext *ctx = new_encoder(encoder);
+    Packets packets = {0};
+    double rate = 0;
+    int64_t pts = 0;
+    int ret = 0;
+
+    for (int i = 0; i < 2 * nb && ret >= 0; i++) {
+      set_rate(ctx, (i < nb ? 200 : cases[c].rate) * 1000);
+      ctx->rc_max_rate *= cases[c].peak;
+      ctx->rc_min_rate = 0;
+      if (i == 0)
+        CHECK(avcodec_open2(ctx, NULL, NULL));
+      if (i == nb)
+        ctx->framerate = (AVRational){cases[c].fps, 1};
+      ret = send_picture_at(ctx, i, pts, -1, 0, &packets);
+      pts += av_rescale_q(1, av_inv_q(ctx->framerate), ctx->time_base);
+    }
+    if (ret >= 0)
+      ret = drain(ctx, &packets);
+    if (ret >= 0 && packets.nb == 2 * nb)
+      rate = measure(&packets, nb + nb / 3, 2 * nb, cases[c].fps);
+    report(rate > 0.6 * cases[c].got && rate < 1.5 * cases[c].got,
+           "%s is not taken live: %.0f kbit/s instead of %d", cases[c].what,
+           rate, cases[c].rate);
+    free_packets(&packets);
+    avcodec_free_context(&ctx);
+  }
+}
+
 static void test_encoder_flush(const Encoder *encoder, int layers) {
   AVCodecContext *ctx = new_encoder(encoder);
   static Picture pictures[MAX_PACKETS];
@@ -756,6 +798,8 @@ int main(int argc, char **argv) {
         test_frame_qp(encoder, layers);
       if (encoder->features & (LIVE_CONFIG | LIVE_VBV))
         test_live_config(encoder, layers);
+      if (encoder->features & LIVE_VBV && layers == 1)
+        test_vbv_limits(encoder);
       if (encoder->features & ENCODER_FLUSH)
         test_encoder_flush(encoder, layers);
     }

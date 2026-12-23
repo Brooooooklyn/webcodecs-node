@@ -598,6 +598,24 @@ pub enum AVColorSpace {
   Bt2020Cl = 10,
 }
 
+impl AVColorSpace {
+  /// Of an ITU-T H.273 code. One without a name here counts as unspecified.
+  pub fn from_code(code: i32) -> Self {
+    match code {
+      0 => Self::Rgb,
+      1 => Self::Bt709,
+      4 => Self::Fcc,
+      5 => Self::Bt470bg,
+      6 => Self::Smpte170m,
+      7 => Self::Smpte240m,
+      8 => Self::Ycgco,
+      9 => Self::Bt2020Ncl,
+      10 => Self::Bt2020Cl,
+      _ => Self::Unspecified,
+    }
+  }
+}
+
 /// Color primaries
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -615,6 +633,26 @@ pub enum AVColorPrimaries {
   Smpte431 = 11,
   Smpte432 = 12,
   JedecP22 = 22,
+}
+
+impl AVColorPrimaries {
+  /// Of an ITU-T H.273 code. One without a name here counts as unspecified.
+  pub fn from_code(code: i32) -> Self {
+    match code {
+      1 => Self::Bt709,
+      4 => Self::Bt470m,
+      5 => Self::Bt470bg,
+      6 => Self::Smpte170m,
+      7 => Self::Smpte240m,
+      8 => Self::Film,
+      9 => Self::Bt2020,
+      10 => Self::Smpte428,
+      11 => Self::Smpte431,
+      12 => Self::Smpte432,
+      22 => Self::JedecP22,
+      _ => Self::Unspecified,
+    }
+  }
 }
 
 /// Color transfer characteristics
@@ -639,6 +677,31 @@ pub enum AVColorTransferCharacteristic {
   Smpte2084 = 16, // PQ/HDR10
   Smpte428 = 17,
   AribStdB67 = 18, // HLG
+}
+
+impl AVColorTransferCharacteristic {
+  /// Of an ITU-T H.273 code. One without a name here counts as unspecified.
+  pub fn from_code(code: i32) -> Self {
+    match code {
+      1 => Self::Bt709,
+      4 => Self::Gamma22,
+      5 => Self::Gamma28,
+      6 => Self::Smpte170m,
+      7 => Self::Smpte240m,
+      8 => Self::Linear,
+      9 => Self::Log,
+      10 => Self::LogSqrt,
+      11 => Self::Iec61966_2_4,
+      12 => Self::Bt1361Ecg,
+      13 => Self::Iec61966_2_1,
+      14 => Self::Bt2020_10,
+      15 => Self::Bt2020_12,
+      16 => Self::Smpte2084,
+      17 => Self::Smpte428,
+      18 => Self::AribStdB67,
+      _ => Self::Unspecified,
+    }
+  }
 }
 
 /// Color range

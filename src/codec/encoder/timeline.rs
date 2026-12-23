@@ -1,9 +1,9 @@
-//! Maps packets back to the frames they were made from.
+//! Maps packets back to the frames they were made from, and tells encoders how time passes.
 //!
 //! Encoders do not see the timestamps of the application. Those may repeat, run backwards or
-//! leave gaps, which confuses rate control and is an error in some libraries. Like Chromium,
-//! each frame gets an artificial position instead: the sum of the durations before it, in
-//! microseconds.
+//! leave gaps, which is an error in some libraries. Each frame gets an artificial position
+//! instead: the sum of the durations before it, in microseconds. Rate control takes the time
+//! that each frame may fill from there, so these durations have to add up to the real time.
 
 use std::collections::VecDeque;
 
@@ -11,9 +11,77 @@ use crate::ffi::{AV_NOPTS_VALUE, AVRational};
 
 use super::settings::LONGEST_FRAME_SECONDS;
 
-/// Without a duration and a frame rate, the gap to the previous timestamp is the best guess,
-/// within 24 and 60 frames per second.
-const GUESSED_DURATION: std::ops::RangeInclusive<i64> = 16_667..=41_667;
+/// Timestamps closer together than this repeat, or do not count in microseconds.
+const SHORTEST_FRAME: i64 = 1_000;
+const LONGEST_FRAME: i64 = LONGEST_FRAME_SECONDS as i64 * 1_000_000;
+/// Until anything is known about the frames, there are 30 a second.
+const DEFAULT_FRAME: i64 = 33_333;
+/// A pause is made up for by the frames after it, as far as a rate buffer of a second would.
+const LONGEST_DEBT: i64 = 1_000_000;
+
+/// The first measurements come soon, the later ones last long enough to include pauses.
+const SHORTEST_STRETCH: i64 = 250_000;
+const LONGEST_STRETCH: i64 = 1_000_000;
+
+/// Whether two frame times are the same frame rate, given or take a quarter.
+pub fn is_close(a: i64, b: i64) -> bool {
+  4 * a.max(b) <= 5 * a.min(b)
+}
+
+fn plausible(duration: i64) -> Option<i64> {
+  (duration >= SHORTEST_FRAME).then_some(duration.min(LONGEST_FRAME))
+}
+
+pub fn frame_time(rate: AVRational) -> i64 {
+  ((1e6 / rate.as_f64()).round() as i64).clamp(1, LONGEST_FRAME)
+}
+
+/// Measures how long frames last.
+#[derive(Debug)]
+struct Pace {
+  /// What a frame usually lasts: first what the application says, then what was measured.
+  usual: Option<i64>,
+  measured: bool,
+  /// The stretch being measured, which ends after `stretch` microseconds and four frames.
+  time: i64,
+  frames: i64,
+  stretch: i64,
+  /// The mean of the stretch before.
+  before: Option<i64>,
+}
+
+impl Default for Pace {
+  fn default() -> Self {
+    Self {
+      usual: None,
+      measured: false,
+      time: 0,
+      frames: 0,
+      stretch: SHORTEST_STRETCH,
+      before: None,
+    }
+  }
+}
+
+impl Pace {
+  /// A mean counts when two stretches in a row agree on it. Neither one pause nor the moment
+  /// of a change makes such a pair.
+  fn add(&mut self, gap: i64) {
+    self.time += gap;
+    self.frames += 1;
+    if self.frames < 4 || self.time < self.stretch {
+      return;
+    }
+    let mean = self.time / self.frames;
+    let before = self.before.replace(mean);
+    if before.is_some_and(|before| is_close(before, mean)) {
+      self.usual = Some(mean);
+      self.measured = true;
+    }
+    self.stretch = (self.stretch * 2).min(LONGEST_STRETCH);
+    (self.time, self.frames) = (0, 0);
+  }
+}
 
 #[derive(Debug, Clone, Copy)]
 struct Entry {
@@ -28,7 +96,10 @@ struct Entry {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Slot {
   pub position: i64,
+  /// The time since the frame before it, which is all that is known when a frame comes in.
   pub duration: i64,
+  /// What frames usually last at the moment.
+  pub usual_duration: i64,
 }
 
 /// The times of a packet in the application's timeline.
@@ -47,6 +118,9 @@ pub struct Timeline {
   pending: usize,
   next_position: i64,
   previous_timestamp: Option<i64>,
+  pace: Pace,
+  /// Time that has passed but is not in the positions yet.
+  debt: i64,
   last_decode_timestamp: Option<i64>,
 }
 
@@ -63,28 +137,55 @@ impl Timeline {
     self.pending == 0
   }
 
+  /// The application expects another frame rate from now on.
+  pub fn forget_pace(&mut self) {
+    self.pace = Pace::default();
+  }
+
+  /// What frames were measured to last, once that is clear.
+  pub fn measured_duration(&self) -> Option<i64> {
+    self.pace.usual.filter(|_| self.pace.measured)
+  }
+
+  /// The frame rate for opening an encoder with a frame of this duration. The configured one,
+  /// unless the frames say something else.
+  pub fn frame_rate(&self, duration: Option<i64>, configured: Option<AVRational>) -> AVRational {
+    let seen = self.pace.usual.or(duration.and_then(plausible));
+    match (configured, seen) {
+      (Some(rate), None) => rate,
+      (Some(rate), Some(seen)) if is_close(frame_time(rate), seen) => rate,
+      (_, Some(seen)) => AVRational::new(1_000_000, seen as i32),
+      (None, None) => AVRational::new(30, 1),
+    }
+  }
+
   pub fn push(
     &mut self,
     timestamp: i64,
     duration: Option<i64>,
     frame_rate: Option<AVRational>,
   ) -> Slot {
-    let step = match (duration, frame_rate) {
-      (Some(duration), _) if duration > 0 => duration,
-      (_, Some(rate)) => (1e6 / rate.as_f64()).round() as i64,
-      (_, None) => {
-        let gap = match self.previous_timestamp {
-          Some(previous) => timestamp.saturating_sub(previous),
-          None => *GUESSED_DURATION.start(),
-        };
-        gap.clamp(*GUESSED_DURATION.start(), *GUESSED_DURATION.end())
-      }
+    let told = duration
+      .and_then(plausible)
+      .or_else(|| frame_rate.map(frame_time));
+    let gap = self
+      .previous_timestamp
+      .replace(timestamp)
+      .and_then(|previous| plausible(timestamp.saturating_sub(previous)));
+    self.pace.usual = self.pace.usual.or(told).or(gap);
+    if let Some(gap) = gap {
+      self.pace.add(gap);
     }
-    .clamp(1, i64::from(LONGEST_FRAME_SECONDS) * 1_000_000);
-    self.previous_timestamp = Some(timestamp);
+    let usual = self.pace.usual.unwrap_or(DEFAULT_FRAME);
+    // No frame gets the time of a long pause to itself: that would be one huge packet, or, where
+    // the encoder does not allow that, time lost.
+    let passed = gap.or(told).unwrap_or(usual) + self.debt;
+    let step = passed.min(2 * usual).min(LONGEST_FRAME);
+    self.debt = (passed - step).min(LONGEST_DEBT);
     let slot = Slot {
       position: self.next_position,
       duration: step,
+      usual_duration: usual,
     };
     self.next_position = self.next_position.saturating_add(step);
     self.entries.push_back(Entry {
@@ -111,7 +212,10 @@ impl Timeline {
     let entry = *entry;
     self.pending -= 1;
 
-    let in_order = dts == AV_NOPTS_VALUE || pts == AV_NOPTS_VALUE || dts >= pts;
+    // x265 starts its decode times below zero by the time of the frames it reorders. With fewer
+    // frames than that, which cannot be out of order, it returns uninitialized memory instead.
+    let in_order =
+      dts == AV_NOPTS_VALUE || pts == AV_NOPTS_VALUE || dts >= pts || dts < -self.next_position;
     let mut decode_timestamp = if in_order {
       entry.timestamp
     } else {
@@ -163,16 +267,103 @@ mod tests {
 
   const FPS_30: Option<AVRational> = Some(AVRational::new(30, 1));
 
+  /// The durations of frames with these gaps between their timestamps.
+  fn steps(timeline: &mut Timeline, rate: Option<AVRational>, gaps: &[i64]) -> Vec<i64> {
+    let mut timestamp = timeline.previous_timestamp.unwrap_or(0);
+    let mut push = |gap| {
+      timestamp += gap;
+      timeline.push(timestamp, None, rate).duration
+    };
+    gaps.iter().map(|gap| push(*gap)).collect()
+  }
+
   #[test]
-  fn positions_come_from_durations_then_rate_then_gaps() {
+  fn time_passes_as_the_timestamps_say() {
+    let mut timeline = Timeline::default();
+    assert_eq!(timeline.push(500, None, None).duration, 33_333);
+    assert_eq!(timeline.push(20_500, None, None).duration, 20_000);
+    // Whatever the frame and the configuration say.
+    let slot = timeline.push(50_500, Some(20_000), FPS_30);
+    assert_eq!((slot.position, slot.duration), (53_333, 30_000));
+  }
+
+  #[test]
+  fn useless_timestamps_leave_it_to_the_duration_then_the_rate() {
     let mut timeline = Timeline::default();
     assert_eq!(timeline.push(500, Some(20_000), FPS_30).duration, 20_000);
-    assert_eq!(timeline.push(500, Some(0), FPS_30).position, 20_000);
-    assert_eq!(timeline.push(500, None, FPS_30).position, 53_333);
-    assert_eq!(timeline.push(30_500, None, None).duration, 30_000);
-    assert_eq!(timeline.push(9_000_000, None, None).duration, 41_667);
-    assert_eq!(timeline.push(-5, None, None).duration, 16_667);
-    assert_eq!(timeline.push(0, Some(i64::MAX), None).duration, 10_000_000);
+    assert_eq!(timeline.push(500, Some(25_000), FPS_30).duration, 25_000);
+    assert_eq!(timeline.push(533, Some(0), FPS_30).duration, 33_333);
+    assert_eq!(timeline.push(-9_000, None, FPS_30).duration, 33_333);
+    assert_eq!(timeline.push(-9_000, None, None).duration, 20_000);
+    timeline = Timeline::default();
+    assert_eq!(
+      timeline.push(0, Some(i64::MAX), None).duration,
+      LONGEST_FRAME
+    );
+    assert_eq!(timeline.push(i64::MAX, None, None).duration, LONGEST_FRAME);
+    assert_eq!(
+      timeline.push(i64::MIN, Some(i64::MIN), None).duration,
+      LONGEST_FRAME
+    );
+  }
+
+  #[test]
+  fn a_pause_is_spread_over_the_frames_after_it() {
+    let mut timeline = Timeline::default();
+    steps(&mut timeline, FPS_30, &[0, 33_333, 33_333]);
+    assert_eq!(
+      steps(
+        &mut timeline,
+        FPS_30,
+        &[133_333, 33_333, 33_333, 33_333, 33_333, 33_333]
+      ),
+      [66_666, 66_666, 66_666, 33_334, 33_333, 33_333]
+    );
+    // A second of it at most.
+    let after = steps(&mut timeline, FPS_30, &[5_000_000]);
+    let rest = steps(&mut timeline, FPS_30, &[33_333; 60]);
+    let extra: i64 = after
+      .iter()
+      .chain(&rest)
+      .map(|step| (step - 33_333).max(0))
+      .sum();
+    assert!((1_000_000..1_050_000).contains(&extra), "{extra}");
+  }
+
+  #[test]
+  fn the_pace_follows_the_frames_but_not_their_jitter() {
+    let mut timeline = Timeline::default();
+    steps(&mut timeline, FPS_30, &[100_000; 5]);
+    assert_eq!(timeline.measured_duration(), None);
+    assert_eq!(steps(&mut timeline, FPS_30, &[100_000; 5])[4], 200_000);
+    assert_eq!(timeline.measured_duration(), Some(100_000));
+    let rate = timeline.frame_rate(None, FPS_30);
+    assert_eq!((rate.num, rate.den), (1_000_000, 100_000));
+
+    let mut timeline = Timeline::default();
+    for index in 0..300_i64 {
+      let gap = 33_333 + (index * 7919 % 31 - 15) * 1_000;
+      steps(&mut timeline, FPS_30, &[gap]);
+      let measured = timeline.measured_duration();
+      assert!(measured.is_none_or(|time| is_close(time, 33_333)));
+    }
+    assert_eq!(timeline.frame_rate(None, FPS_30), FPS_30.unwrap());
+    timeline.forget_pace();
+    assert_eq!(timeline.measured_duration(), None);
+  }
+
+  #[test]
+  fn an_encoder_opens_at_the_rate_of_its_first_frame() {
+    let timeline = Timeline::default();
+    let rate = |duration, configured| timeline.frame_rate(duration, configured);
+    assert_eq!(rate(None, None), AVRational::new(30, 1));
+    assert_eq!(rate(Some(40_000), None), AVRational::new(1_000_000, 40_000));
+    assert_eq!(rate(Some(33_000), FPS_30), FPS_30.unwrap());
+    assert_eq!(
+      rate(Some(100_000), FPS_30),
+      AVRational::new(1_000_000, 100_000)
+    );
+    assert_eq!(rate(Some(1), FPS_30), FPS_30.unwrap());
   }
 
   #[test]
@@ -254,5 +445,20 @@ mod tests {
       timeline.take(slot.position, slot.position);
     }
     assert!(timeline.entries.len() <= 2);
+  }
+
+  #[test]
+  fn decode_times_that_no_encoder_can_mean_are_ignored() {
+    let mut timeline = Timeline::default();
+    for (index, garbage) in [0, i64::MIN + 1, -6_755_502_521_843_736, i64::MAX]
+      .into_iter()
+      .enumerate()
+    {
+      let timestamp = index as i64 * 40_000;
+      timeline.restart();
+      timeline.push(timestamp, None, None);
+      let times = timeline.take(0, garbage).unwrap();
+      assert_eq!(times.decode_timestamp, timestamp);
+    }
   }
 }

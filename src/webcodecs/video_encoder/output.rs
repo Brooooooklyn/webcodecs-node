@@ -4,12 +4,11 @@ use napi::bindgen_prelude::{Either, Uint8Array};
 
 use crate::codec::Frame;
 use crate::codec::encoder::{ColorTags, EncodedPacket, VideoCodec};
-use crate::ffi::{
-  AVCodecID, AVColorPrimaries, AVColorRange, AVColorSpace, AVColorTransferCharacteristic,
-};
+use crate::ffi::{AVCodecID, AVColorRange};
 use crate::webcodecs::bitstream;
 use crate::webcodecs::bitstream::h264::is_avcc;
 use crate::webcodecs::bitstream::nal::{annexb_nals, to_length_prefixed};
+use crate::webcodecs::video_frame::color_range;
 use crate::webcodecs::{
   EncodedVideoChunk, EncodedVideoChunkType, VideoColorPrimaries, VideoColorSpaceInit,
   VideoMatrixCoefficients, VideoTransferCharacteristics,
@@ -183,71 +182,19 @@ pub(super) fn color_tags(color_space: &VideoColorSpaceInit, frame: &Frame) -> Co
   if primaries.is_none() && transfer.is_none() && matrix.is_none() && full_range.is_none() {
     return ColorTags::default();
   }
-  use AVColorTransferCharacteristic as Transfer;
   ColorTags {
-    primaries: match primaries {
-      None => frame.color_primaries(),
-      Some(VideoColorPrimaries::Bt709) => AVColorPrimaries::Bt709,
-      Some(VideoColorPrimaries::Bt470bg) => AVColorPrimaries::Bt470bg,
-      Some(VideoColorPrimaries::Smpte170m) => AVColorPrimaries::Smpte170m,
-      Some(VideoColorPrimaries::Bt2020) => AVColorPrimaries::Bt2020,
-      Some(VideoColorPrimaries::Smpte432) => AVColorPrimaries::Smpte432,
-    },
-    transfer: match transfer {
-      None => frame.color_trc(),
-      Some(VideoTransferCharacteristics::Bt709) => Transfer::Bt709,
-      Some(VideoTransferCharacteristics::Smpte170m) => Transfer::Smpte170m,
-      Some(VideoTransferCharacteristics::Iec6196621 | VideoTransferCharacteristics::Srgb) => {
-        Transfer::Iec61966_2_1
-      }
-      Some(VideoTransferCharacteristics::Linear) => Transfer::Linear,
-      Some(VideoTransferCharacteristics::Pq) => Transfer::Smpte2084,
-      Some(VideoTransferCharacteristics::Hlg) => Transfer::AribStdB67,
-    },
-    matrix: match matrix {
-      None => frame.colorspace(),
-      Some(VideoMatrixCoefficients::Rgb) => AVColorSpace::Rgb,
-      Some(VideoMatrixCoefficients::Bt709) => AVColorSpace::Bt709,
-      Some(VideoMatrixCoefficients::Bt470bg) => AVColorSpace::Bt470bg,
-      Some(VideoMatrixCoefficients::Smpte170m) => AVColorSpace::Smpte170m,
-      Some(VideoMatrixCoefficients::Bt2020Ncl) => AVColorSpace::Bt2020Ncl,
-    },
-    range: match full_range {
-      None => frame.color_range(),
-      Some(true) => AVColorRange::Jpeg,
-      Some(false) => AVColorRange::Mpeg,
-    },
+    primaries: primaries.map_or_else(|| frame.color_primaries(), VideoColorPrimaries::to_av),
+    transfer: transfer.map_or_else(|| frame.color_trc(), VideoTransferCharacteristics::to_av),
+    matrix: matrix.map_or_else(|| frame.colorspace(), VideoMatrixCoefficients::to_av),
+    range: full_range.map_or_else(|| frame.color_range(), color_range),
   }
 }
 
 fn color_space(color: &ColorTags) -> VideoColorSpaceInit {
-  use AVColorTransferCharacteristic as Transfer;
   VideoColorSpaceInit {
-    primaries: match color.primaries {
-      AVColorPrimaries::Bt709 => Some(VideoColorPrimaries::Bt709),
-      AVColorPrimaries::Bt470bg => Some(VideoColorPrimaries::Bt470bg),
-      AVColorPrimaries::Smpte170m => Some(VideoColorPrimaries::Smpte170m),
-      AVColorPrimaries::Bt2020 => Some(VideoColorPrimaries::Bt2020),
-      AVColorPrimaries::Smpte432 => Some(VideoColorPrimaries::Smpte432),
-      _ => None,
-    },
-    transfer: match color.transfer {
-      Transfer::Bt709 => Some(VideoTransferCharacteristics::Bt709),
-      Transfer::Smpte170m => Some(VideoTransferCharacteristics::Smpte170m),
-      Transfer::Iec61966_2_1 => Some(VideoTransferCharacteristics::Iec6196621),
-      Transfer::Linear => Some(VideoTransferCharacteristics::Linear),
-      Transfer::Smpte2084 => Some(VideoTransferCharacteristics::Pq),
-      Transfer::AribStdB67 => Some(VideoTransferCharacteristics::Hlg),
-      _ => None,
-    },
-    matrix: match color.matrix {
-      AVColorSpace::Rgb => Some(VideoMatrixCoefficients::Rgb),
-      AVColorSpace::Bt709 => Some(VideoMatrixCoefficients::Bt709),
-      AVColorSpace::Bt470bg => Some(VideoMatrixCoefficients::Bt470bg),
-      AVColorSpace::Smpte170m => Some(VideoMatrixCoefficients::Smpte170m),
-      AVColorSpace::Bt2020Ncl => Some(VideoMatrixCoefficients::Bt2020Ncl),
-      _ => None,
-    },
+    primaries: VideoColorPrimaries::from_av(color.primaries),
+    transfer: VideoTransferCharacteristics::from_av(color.transfer),
+    matrix: VideoMatrixCoefficients::from_av(color.matrix),
     full_range: match color.range {
       AVColorRange::Jpeg => Some(true),
       AVColorRange::Mpeg => Some(false),

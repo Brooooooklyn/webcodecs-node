@@ -26,7 +26,8 @@ fail if one of them does not apply. Most add private options to the encoder wrap
 | `temporal_layers` | `libx264`, `libvpx`, `libvpx-vp9`, `libaom-av1` (`realtime`) | 1 to 3 layers without delay. The packets have the entry `temporal_id` in `AV_PKT_DATA_STRINGS_METADATA`. Upper layers can be dropped. |
 | `signal`          | `libopus`                                                    | What the input is: `auto` (default), `voice` or `music`. Opus chooses its mode with it.                                               |
 
-- `libx264` applies new rates without an option, if it was opened with `rc_max_rate` and `rc_buffer_size`.
+- `libx264` applies new rates without an option, but only if it was opened with an `rc_max_rate` that is not above the
+  `bit_rate`, and an `rc_buffer_size`. Otherwise it silently keeps the first `bit_rate`. It never applies a new `framerate`.
 - `libx265` has no `live_config`, because `x265_encoder_reconfig()` accepts a new bitrate, but does not follow it.
 - `libx264` and `libx265` cannot continue after a drain. They have to be opened again.
 - VP8, VP9 and AV1 have 64 quantizers. A requested q index is rounded up to the next one of these.
