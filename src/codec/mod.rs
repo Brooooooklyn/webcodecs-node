@@ -64,7 +64,7 @@ impl Default for DecoderConfig {
 /// Codec error type
 #[derive(Debug, thiserror::Error)]
 pub enum CodecError {
-  #[error("FFmpeg error: {0}")]
+  #[error("{0}")]
   Ffmpeg(#[from] crate::ffi::FFmpegError),
 
   #[error("Codec not found: {0}")]
@@ -100,3 +100,18 @@ pub enum CodecError {
 }
 
 pub type CodecResult<T> = Result<T, CodecError>;
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::ffi::{FFmpegError, error::AVERROR_INVALIDDATA};
+
+  #[test]
+  fn an_ffmpeg_error_says_so_once() {
+    let error = CodecError::from(FFmpegError::from_code(AVERROR_INVALIDDATA));
+    assert_eq!(
+      error.to_string(),
+      "FFmpeg error -1094995529: Invalid data found when processing input"
+    );
+  }
+}
