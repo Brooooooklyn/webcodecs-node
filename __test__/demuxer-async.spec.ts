@@ -86,9 +86,9 @@ testPipe('nothing waits for a read that does not come back', async (t) => {
         }
         await chunks
         await new Promise((resolve) => setTimeout(resolve, 100))
-        seen.push(read, d.state, d.tracks.length, d.videoDecoderConfig.codec)
+        const reading = [d.state, d.tracks.length, d.videoDecoderConfig.codec]
         d.close()
-        seen.push(d.state, d.tracks.length, await pending)
+        seen.push([read, ...reading, d.state, d.tracks.length, await pending])
         await written
         await writer.close()
       }
@@ -96,9 +96,9 @@ testPipe('nothing waits for a read that does not come back', async (t) => {
     `)
     const reading = ['demuxing', 1, 'vp8', 'closed', 0]
     t.deepEqual(JSON.parse(output), [
-      ...['demux', ...reading, 'resolved'],
-      ...['demuxAsync', ...reading, 'resolved'],
-      ...['next', ...reading, 'Demuxer is closed'],
+      ['demux', ...reading, 'resolved'],
+      ['demuxAsync', ...reading, 'resolved'],
+      ['next', ...reading, 'Demuxer is closed'],
     ])
   })
 })

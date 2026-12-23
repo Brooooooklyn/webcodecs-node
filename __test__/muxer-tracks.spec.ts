@@ -362,8 +362,9 @@ for (const { name, Demuxer, options } of LAYOUTS.filter(({ Muxer }) => Muxer ===
         // The picture on screen at zero starts there. Those before it are never shown. Fragments keep all times.
         const isOnScreen = (time: number) => time < 0 && time + duration > 1000
         const expected = times.map((time) => (isOnScreen(time) && !('fragmented' in options) ? 0 : time))
-        const off = timestamps(video).map((time, i) => Math.abs(time - expected[i]))
-        t.true(Math.max(...off) <= 1, `${shift}: ${timestamps(video).slice(0, 6)} not ${expected.slice(0, 6)}`)
+        const found = timestamps(video)
+        const largest = Math.max(...found.map((time, i) => Math.abs(time - expected[i])))
+        t.true(largest <= 1, `${shift}: ${found.slice(0, 6).join()} not ${expected.slice(0, 6).join()}`)
       }
     }
   })

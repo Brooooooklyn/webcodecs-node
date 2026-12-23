@@ -192,8 +192,8 @@ for (const { name, Muxer, Demuxer, options } of LAYOUTS.filter(({ codecs }) => c
       t.deepEqual([file.video.length, file.audio.length], [videoTimes.length, audioTimes.length])
       const largest = (offsets: number[]) => Math.max(...offsets.map(Math.abs))
       const [videoOff, audioOff] = [off(file.video, videoTimes), off(file.audio, audioTimes)]
-      t.true(largest(videoOff) <= videoLimit, `${videoOff}`)
-      t.true(largest(audioOff) <= audioLimit, `${audioOff}`)
+      t.true(largest(videoOff) <= videoLimit, videoOff.join())
+      t.true(largest(audioOff) <= audioLimit, audioOff.join())
     }
   })
 
