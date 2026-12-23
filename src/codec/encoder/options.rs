@@ -182,11 +182,15 @@ fn key_frame_interval(options: &mut Options, settings: &VideoEncoderSettings) {
 fn x264(options: &mut Options, encoder: &EncoderCandidate, settings: &VideoEncoderSettings) {
   options.set("preset", "superfast");
   if !settings.realtime {
-    // A fifth more time for 0.1 to 0.4 dB, and about 1 dB on screens. The slower presets take 1.4
-    // to 4 times as long, and without a lookahead some pictures at 1080p get worse with them.
-    options
-      .set("trellis", 1)
-      .set("partitions", "i8x8,i4x4,p8x8");
+    // Up to 0.5 dB, and about 1 dB on screens, for 1.4 times the time (Baseline: 1.1 times and up to
+    // 0.4 dB). The slower presets take 1.4 to 4 times as long, and without a lookahead some pictures
+    // at 1080p get worse with them.
+    options.set("partitions", "i8x8,i4x4,p8x8");
+    // Baseline has no CABAC, and only that has SIMD code for the trellis: Baseline would take 1.5 to
+    // 2.2 times as long with it, for nothing in camera pictures and 0.4 dB on screens.
+    if settings.profile != 66 {
+      options.set("trellis", 1);
+    }
   }
   // In both latency modes: Chrome's H.264 streams never have B-frames, and applications hand
   // the chunks to muxers that need ascending timestamps. Many also wait for the chunk of a frame
@@ -970,6 +974,23 @@ mod tests {
         let given = Given::new(encoder(backend, STOCK), &settings);
         assert_eq!(given.get(name), expected, "{backend:?}");
       }
+    }
+  }
+
+  #[test]
+  fn x264_has_no_trellis_in_baseline() {
+    let mut settings = test_settings(VideoCodec::H264);
+    settings.realtime = false;
+    for (profile, trellis) in [
+      (66, None),
+      (77, Some("1")),
+      (100, Some("1")),
+      (110, Some("1")),
+    ] {
+      settings.profile = profile;
+      let given = Given::new(encoder(EncoderBackend::X264, STOCK), &settings);
+      assert_eq!(given.get("trellis"), trellis, "{profile}");
+      assert_eq!(given.get("partitions"), Some("i8x8,i4x4,p8x8"));
     }
   }
 
