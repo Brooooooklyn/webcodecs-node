@@ -181,6 +181,18 @@ unsafe extern "C" {
   /// Number of samples injected, or negative AVERROR on error
   pub fn swr_inject_silence(s: *mut SwrContext, count: c_int) -> c_int;
 
+  /// Set the mixing matrix; only possible before `swr_init`
+  ///
+  /// # Arguments
+  /// * `s` - SwrContext
+  /// * `matrix` - `matrix[i + stride * o]` is the weight of input channel `i` in
+  ///   output channel `o`
+  /// * `stride` - Distance between two output channels
+  ///
+  /// # Returns
+  /// 0 on success, negative AVERROR on error
+  pub fn swr_set_matrix(s: *mut SwrContext, matrix: *const f64, stride: c_int) -> c_int;
+
   // ========================================================================
   // Option Access
   // ========================================================================

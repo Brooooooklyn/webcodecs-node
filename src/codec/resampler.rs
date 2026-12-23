@@ -7,6 +7,7 @@ use crate::ffi::{
   swresample::{
     av_channel_layout_default, av_channel_layout_from_mask, av_channel_layout_uninit,
     swr_alloc_set_opts2, swr_convert, swr_free, swr_get_out_samples, swr_init, swr_inject_silence,
+    swr_set_matrix,
   },
 };
 use std::ptr::NonNull;
@@ -79,6 +80,19 @@ impl Resampler {
       received: 0,
       produced: 0,
     };
+    // As the Web Audio specification and Chrome do it. swresample makes mono
+    // quieter, and stereo louder than full scale when the samples are floats.
+    let matrix = match (source.channels, target.channels) {
+      (1, 2) => Some([1.0, 1.0]),
+      (2, 1) => Some([0.5, 0.5]),
+      _ => None,
+    };
+    if let Some(matrix) = matrix {
+      // SAFETY: the matrix has a weight for each pair of channels
+      ffi::check_error(unsafe {
+        swr_set_matrix(ptr.as_ptr(), matrix.as_ptr(), source.channels as i32)
+      })?;
+    }
     ffi::check_error(unsafe { swr_init(ptr.as_ptr()) })?;
     Ok(resampler)
   }
@@ -272,6 +286,33 @@ mod tests {
           assert!(
             first > 0.05,
             "{received} samples from {from} to {to} Hz: {first}"
+          );
+        }
+      }
+    }
+  }
+
+  #[test]
+  fn mono_and_stereo_keep_their_level() {
+    for format in [AVSampleFormat::Flt, AVSampleFormat::S16] {
+      for (from, to) in [(1, 2), (2, 1)] {
+        let source = spec(from, 48_000, AVSampleFormat::Flt);
+        let target = spec(to, 48_000, format);
+        let mut input = frame(source, 64);
+        for bytes in input.audio_channel_data_mut(0).unwrap().chunks_exact_mut(4) {
+          bytes.copy_from_slice(&0.75f32.to_ne_bytes());
+        }
+        let mut resampler = Resampler::new(source, target, None).unwrap();
+        let output = resampler.convert(&input).unwrap();
+        let data = output.audio_channel_data(0).unwrap();
+        for bytes in data.chunks_exact(format.bytes_per_sample()) {
+          let sample = match *bytes {
+            [a, b] => i16::from_ne_bytes([a, b]) as f32 / 32_768.0,
+            _ => f32::from_ne_bytes(bytes.try_into().unwrap()),
+          };
+          assert!(
+            (sample - 0.75).abs() < 0.001,
+            "{from} to {to} channels as {format:?}: {sample}"
           );
         }
       }
