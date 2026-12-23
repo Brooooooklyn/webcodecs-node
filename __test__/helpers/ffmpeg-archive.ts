@@ -30,6 +30,9 @@ function addonHas(text: string): boolean {
 export const hasPatchedEncoders = (): boolean =>
   addonHas('Encode each frame with the q index requested by AVFrame.quality')
 
+/** Whether libopus can encode a packet that a decoder can start with. */
+export const hasOpusPrediction = (): boolean => addonHas('Let packets depend on the ones before')
+
 /**
  * The AV1 encoder. rav1e needs 13 later frames before it returns one, in realtime too. It cannot go
  * on after a flush, and has neither temporal layers nor a quantizer per frame.

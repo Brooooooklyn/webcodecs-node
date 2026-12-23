@@ -12,6 +12,7 @@ import {
   encodesVp9HighBitDepth,
   hasAv1LayersAndQuantizer,
   hasDav1d,
+  hasOpusPrediction,
   hasPatchedEncoders,
 } from './helpers/ffmpeg-archive.js'
 
@@ -23,6 +24,10 @@ test('AV1 is encoded by rav1e on Windows x64 and by libaom everywhere else', (t)
 
 test('AV1 is decoded by dav1d on Windows, and everywhere with our patches', (t) => {
   t.is(hasDav1d(), windows || hasPatchedEncoders())
+})
+
+test('an archive has all of our patches or none', (t) => {
+  t.is(hasOpusPrediction(), hasPatchedEncoders())
 })
 
 test('libvpx has high bit depth, on Windows only since our patches', (t) => {

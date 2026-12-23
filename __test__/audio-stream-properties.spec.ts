@@ -16,6 +16,7 @@ import {
   type AudioSampleFormat,
 } from '../index.js'
 import { audioData, chunkBytes, collectAudio, decodeAll, encodeAll } from './helpers/audio-codec.js'
+import { hasOpusPrediction } from './helpers/ffmpeg-archive.js'
 
 /** Lets no shift go unnoticed: no two stretches of it are alike */
 const FREQUENCIES = [211.3, 307.7, 433.1, 577.9, 701.3, 877.7, 1013.9, 1201.1]
@@ -43,24 +44,26 @@ interface Codec {
   quality?: number
 }
 
+// libopus goes on from the segment before while the decoder starts over. Without our patch the first
+// 20 ms are only roughly alike, in Chrome too.
+const OPUS_QUALITY = hasOpusPrediction() ? 15 : 2
+
 const EXACT = { delay: 0, extra: (): [number, number] => [0, 0] }
 const CODECS: Codec[] = [
-  // The priming of 6.5 ms, and silence to fill the last 20 ms or 60 ms. libopus goes
-  // on from the segment before while the decoder starts over, so the first 20 ms are
-  // only roughly alike, in Chrome too.
+  // The priming of 6.5 ms, and silence to fill the last 20 ms or 60 ms
   {
     config: { codec: 'opus', bitrate: 256000 },
     rates: [48000, 16000],
     delay: 0,
     extra: (rate) => [rate * 0.0065, rate * 0.0265],
-    quality: 2,
+    quality: OPUS_QUALITY,
   },
   {
     config: { codec: 'opus', bitrate: 256000, opus: { frameDuration: 60000 } },
     rates: [48000, 24000],
     delay: 0,
     extra: (rate) => [rate * 0.0065, rate * 0.0665],
-    quality: 2,
+    quality: OPUS_QUALITY,
   },
   {
     config: { codec: 'mp4a.40.2', bitrate: 128000 },
@@ -438,6 +441,39 @@ test('Opus: decoding on after a flush loses nothing', async (t) => {
     chunks.map((chunk, i) => [chunk.timestamp, i === 0 ? 648 : 960]),
   )
   for (const data of outputs) data.close()
+})
+
+const testOpusRestart = hasOpusPrediction() ? test : test.failing
+testOpusRestart('Opus: a decoder can start with the first packet after a flush', async (t) => {
+  // A click after silence, which the decoder knows nothing about
+  const click = (frame: number) => (frame === 0 ? 1 : 0)
+  for (const frameDuration of [2500, 20000, 60000]) {
+    const config = { codec: 'opus', sampleRate: 48000, numberOfChannels: 1, bitrate: 128000, opus: { frameDuration } }
+    const segments: EncodedAudioChunk[][] = []
+    const encoder = new AudioEncoder({
+      output: (chunk) => segments.at(-1)!.push(chunk),
+      error: (error) => t.fail(error.message),
+    })
+    encoder.configure(config)
+    for (let segment = 0; segment < 3; segment++) {
+      segments.push([])
+      const data = audioData(click, { ...config, frames: 12000, timestamp: segment * 1_000_000 })
+      encoder.encode(data)
+      data.close()
+      await encoder.flush()
+    }
+    encoder.close()
+    const decoderConfig = { codec: 'opus', sampleRate: 48000, numberOfChannels: 1 }
+    const together = await decodeAll(decoderConfig, segments.flat())
+    for (const [name, decoded] of [
+      ['all segments', together],
+      ['the second one', await decodeAll(decoderConfig, segments[1])],
+      ['the third one', await decodeAll(decoderConfig, segments[2])],
+    ] as const) {
+      const peak = decoded.channels[0].reduce((most, sample) => Math.max(most, Math.abs(sample)), 0)
+      t.true(peak > 0.5 && peak < 1.2, `${name} in packets of ${frameDuration / 1000} ms: a peak of ${peak}`)
+    }
+  }
 })
 
 test('held audio needs little more memory than its samples', async (t) => {
