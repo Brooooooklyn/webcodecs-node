@@ -18,15 +18,19 @@
 
 use crate::codec::{CodecError, Frame};
 use crate::ffi::accessors::{
-  ffframe_convert_decoded, ffframe_get_color_primaries, ffframe_get_colorspace,
-  ffframe_palette_has_alpha, ffpixfmt_describe,
+  ffframe_convert_decoded, ffframe_get_color_primaries, ffframe_get_color_trc,
+  ffframe_get_colorspace, ffframe_palette_has_alpha, ffpixfmt_describe,
 };
 use crate::ffi::avutil::av_frame_copy_props;
-use crate::ffi::{AVCodecID, AVColorRange, AVColorSpace, AVPixelFormat, check_error};
+use crate::ffi::{
+  AVCodecID, AVColorPrimaries, AVColorRange, AVColorSpace, AVColorTransferCharacteristic,
+  AVPixelFormat, check_error,
+};
 use crate::webcodecs::VideoPixelFormat;
 use crate::webcodecs::avif::AvifImage;
 use crate::webcodecs::avif_rgb::avif_to_bgra;
 use crate::webcodecs::image_hints::PixelHint;
+use crate::webcodecs::video_frame::color_range;
 use pixel_simd::{Alpha, Be16, Plane, Yuva420};
 
 // libavutil/pixdesc.h AV_PIX_FMT_FLAG_*
@@ -44,10 +48,8 @@ pub(crate) enum DecodedSource {
   /// says it:
   /// - `alpha`: the alpha it declares (WebP alpha flag; PNG: see `image_hints`). Chrome labels
   ///   the image BGRA or BGRX by it.
-  /// - `yuv`: whether Chrome decodes the image to YUV planes (AVIF: see `avif_frame`, and
-  ///   FFmpeg's single frame of an AVIF that `avif::parse` declines; WebP: a simple lossy file,
-  ///   whose first chunk is VP8). FFmpeg's AVIF YUV planes stay YUV either way; only planar RGB
-  ///   (gbrp) follows `yuv`.
+  /// - `yuv`: whether Chrome decodes the image to YUV planes (AVIF: see `avif_frame`; WebP: a simple
+  ///   lossy file, whose first chunk is VP8).
   /// - `pixels`: what a PNG header says about pixels FFmpeg decodes differently.
   Image {
     codec: AVCodecID,
@@ -77,6 +79,12 @@ fn describe(raw: i32) -> Result<PixDesc, CodecError> {
     log2_chroma_h: out[3],
     depth: out[4],
   })
+}
+
+/// The pixels, across and down, that share a chroma sample
+pub(crate) fn chroma_sample(frame: &Frame) -> Option<(u32, u32)> {
+  let desc = describe(frame.format_raw()).ok()?;
+  Some((1 << desc.log2_chroma_w, 1 << desc.log2_chroma_h))
 }
 
 /// What to do with a decoded frame.
@@ -205,20 +213,41 @@ fn choose(frame: &mut Frame, source: DecodedSource) -> Result<Choice, CodecError
 /// frame's (the AV1 sequence header: Chrome ignores the colr of a track). Where CrabbyAvif cannot
 /// convert, Chrome fails the decode, and so does this.
 pub(crate) fn avif_frame(
-  color: Frame,
+  mut color: Frame,
   alpha: Option<&Frame>,
   image: &AvifImage,
 ) -> Result<(Frame, VideoPixelFormat), CodecError> {
-  let (matrix, primaries, full_range) = match image.nclx {
-    Some(nclx) => (nclx.matrix.into(), nclx.primaries.into(), nclx.full_range),
-    None => unsafe {
-      (
-        ffframe_get_colorspace(color.as_ptr()),
-        ffframe_get_color_primaries(color.as_ptr()),
-        color.color_range() == AVColorRange::Jpeg,
-      )
-    },
-  };
+  let nclx = image.nclx.map(|nclx| {
+    let codes = [nclx.matrix, nclx.primaries, nclx.transfer].map(i32::from);
+    (codes, nclx.full_range)
+  });
+  let ([matrix, primaries, transfer], full_range) = nclx.unwrap_or_else(|| {
+    let frame = color.as_ptr();
+    let codes = unsafe {
+      [
+        ffframe_get_colorspace(frame),
+        ffframe_get_color_primaries(frame),
+        ffframe_get_color_trc(frame),
+      ]
+    };
+    (codes, color.color_range() == AVColorRange::Jpeg)
+  });
+  // Chrome's tags: MIAF's defaults for what is unspecified, and sRGB's transfer for BT.709's
+  color.set_colorspace(match AVColorSpace::from_code(matrix) {
+    AVColorSpace::Unspecified => AVColorSpace::Smpte170m,
+    matrix => matrix,
+  });
+  color.set_color_primaries(match AVColorPrimaries::from_code(primaries) {
+    AVColorPrimaries::Unspecified => AVColorPrimaries::Bt709,
+    primaries => primaries,
+  });
+  color.set_color_trc(match AVColorTransferCharacteristic::from_code(transfer) {
+    AVColorTransferCharacteristic::Unspecified | AVColorTransferCharacteristic::Bt709 => {
+      AVColorTransferCharacteristic::Iec61966_2_1
+    }
+    transfer => transfer,
+  });
+  color.set_color_range(color_range(full_range));
   let gray = describe(color.format_raw())?.nb_components == 1;
   if image.color.len() == 1 && alpha.is_none() && !gray && !matches!(matrix, 16 | 17) {
     let source = DecodedSource::Image {

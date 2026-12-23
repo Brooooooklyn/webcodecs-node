@@ -16,7 +16,7 @@ function crc32(bytes: Uint8Array): number {
   return (c ^ 0xffffffff) >>> 0
 }
 
-function pngChunk(type: string, data: ArrayLike<number>): Buffer {
+export function pngChunk(type: string, data: ArrayLike<number>): Buffer {
   const body = Buffer.concat([Buffer.from(type, 'latin1'), Buffer.from(Uint8Array.from(data))])
   const out = Buffer.alloc(body.length + 8)
   out.writeUInt32BE(body.length - 4, 0)

@@ -152,18 +152,13 @@ impl Av1Config {
   /// Read the payload of a sequence header OBU (AV1 specification, 5.5).
   fn from_sequence_header(payload: &[u8]) -> Option<Self> {
     let mut reader = BitReader::new(payload);
-    let profile = reader.bits(3)? as u8;
-    let _still_picture = reader.bit()?;
-    let reduced = reader.bit()?;
-    let (level, high_tier) = if reduced {
-      (reader.bits(5)? as u8, false)
-    } else {
-      operating_point(&mut reader)?
-    };
-
-    let width_bits = reader.bits(4)? as usize + 1;
-    let height_bits = reader.bits(4)? as usize + 1;
-    reader.skip(width_bits + height_bits);
+    let SequenceStart {
+      profile,
+      reduced,
+      level,
+      high_tier,
+      ..
+    } = SequenceStart::read(&mut reader)?;
     if !reduced && reader.bit()? {
       // Sizes of the frame ids
       reader.skip(7);
@@ -255,6 +250,46 @@ impl Av1Config {
       0,
     ]
   }
+}
+
+/// The fields of a sequence header up to the largest size of its frames
+struct SequenceStart {
+  profile: u8,
+  /// reduced_still_picture_header
+  reduced: bool,
+  level: u8,
+  high_tier: bool,
+  max_size: (u32, u32),
+}
+
+impl SequenceStart {
+  fn read(reader: &mut BitReader) -> Option<Self> {
+    let profile = reader.bits(3)? as u8;
+    let _still_picture = reader.bit()?;
+    let reduced = reader.bit()?;
+    let (level, high_tier) = if reduced {
+      (reader.bits(5)? as u8, false)
+    } else {
+      operating_point(reader)?
+    };
+    let width_bits = reader.bits(4)? + 1;
+    let height_bits = reader.bits(4)? + 1;
+    Some(Self {
+      profile,
+      reduced,
+      level,
+      high_tier,
+      max_size: (reader.bits(width_bits)? + 1, reader.bits(height_bits)? + 1),
+    })
+  }
+}
+
+/// The largest width and height that each sequence header in these OBUs allows its frames, None for
+/// one that ends early
+pub fn max_frame_sizes(data: &[u8]) -> impl Iterator<Item = Option<(u32, u32)>> {
+  obus(data)
+    .filter(|obu| obu.kind() == OBU_SEQUENCE_HEADER)
+    .map(|obu| SequenceStart::read(&mut BitReader::new(obu.payload)).map(|start| start.max_size))
 }
 
 /// Read up to the end of the operating points. Returns the level and tier of the first.
@@ -363,6 +398,24 @@ pub(super) fn is_key_frame(data: &[u8]) -> bool {
   false
 }
 
+/// Whether a decoder can start at this temporal unit and then gives every frame like one that read
+/// the units before it: a sequence header, then a KEY_FRAME that is shown, which resets the rest of
+/// the decoder's state (AV1 specification, 7.20).
+pub fn starts_sequence(data: &[u8]) -> bool {
+  let mut units = obus(data);
+  let header = units.find(|obu| obu.kind() == OBU_SEQUENCE_HEADER);
+  let Some(&header) = header.as_ref().and_then(|header| header.payload.first()) else {
+    return false;
+  };
+  let frame = units.find(|obu| matches!(obu.kind(), OBU_FRAME_HEADER | OBU_FRAME));
+  let Some(&frame) = frame.as_ref().and_then(|frame| frame.payload.first()) else {
+    return false;
+  };
+  // reduced_still_picture_header: always a shown key frame. Else show_existing_frame (0),
+  // frame_type (KEY_FRAME) and show_frame (1).
+  header & 0x08 != 0 || frame >> 4 == 0b0001
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -468,5 +521,38 @@ mod tests {
     }
     assert_eq!(Av1Config::from_record(&[0x81, 0]), None);
     assert_eq!(Av1Config::from_record(&HEADER), None);
+  }
+
+  #[test]
+  fn a_sequence_header_limits_the_size_of_its_frames() {
+    let sizes = |data: &[&[u8]]| max_frame_sizes(&data.concat()).collect::<Vec<_>>();
+    // reduced_still_picture_header, and 16 bits for each side
+    let small = [0x0a, 8, 0x1f, 0xff, 0xc0, 0x3f, 0xc0, 0x3f, 0xe0, 0x54];
+    let large = [0x0a, 7, 0x1f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xc0];
+    let short = [0x0a, 5, 0x1f, 0xff, 0xff, 0xff, 0xff];
+    assert_eq!(
+      sizes(&[&DELIMITER, &small, &large, &short]),
+      [Some((256, 256)), Some((65536, 65536)), None]
+    );
+    assert!(sizes(&[&DELIMITER, &FRAME]).is_empty());
+  }
+
+  #[test]
+  fn a_shown_key_frame_with_its_sequence_header_starts_a_sequence() {
+    let sequence = |header: u8, frame: u8| {
+      starts_sequence(&[&DELIMITER[..], &[0x0a, 1, header], &[0x32, 1, frame]].concat())
+    };
+    assert!(sequence(0, 0x10));
+    // reduced_still_picture_header
+    assert!(sequence(0x18, 0x00));
+    // a key frame that is not shown, an inter frame, one that is shown again
+    assert!(!sequence(0, 0x00));
+    assert!(!sequence(0, 0x30));
+    assert!(!sequence(0, 0x90));
+    // no sequence header, one that comes too late, no frame
+    assert!(!starts_sequence(&[0x32, 1, 0x10]));
+    assert!(!starts_sequence(&[0x32, 1, 0x10, 0x0a, 1, 0]));
+    assert!(!starts_sequence(&HEADER));
+    assert!(!starts_sequence(&[]));
   }
 }

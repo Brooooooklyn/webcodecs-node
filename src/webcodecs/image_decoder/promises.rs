@@ -1,0 +1,261 @@
+//! The promises of an ImageDecoder that are settled on the JS thread: `completed` and the decode() calls
+
+use crate::webcodecs::error::{
+  DOMExceptionName, abort_error, dom_exception_for_rejection, native_dom_exception_error,
+  native_range_error, take_pending_exception,
+};
+use napi::bindgen_prelude::*;
+use std::cell::RefCell;
+use std::collections::HashMap;
+
+/// Chrome's message for what a close() rejects. A failure closes with "Aborted by close." (see
+/// `StreamEnd`): its two labels look swapped.
+pub(super) const ABORTED_BY_CLOSE: &str = "Aborted by failure.";
+
+pub(super) fn native_image_decode_error(env: &Env, error: Error) -> Result<Error> {
+  if let Some(message) = error.reason.strip_prefix("RangeError:") {
+    return native_range_error(env, message.trim());
+  }
+  if let Some(message) = error.reason.strip_prefix("InvalidStateError:") {
+    return native_dom_exception_error(env, DOMExceptionName::InvalidStateError, message.trim());
+  }
+  if let Some(message) = error.reason.strip_prefix("AbortError:") {
+    return native_dom_exception_error(env, DOMExceptionName::AbortError, message.trim());
+  }
+  if error.reason.starts_with("Unsupported image type:") {
+    return native_dom_exception_error(env, DOMExceptionName::NotSupportedError, &error.reason);
+  }
+
+  native_dom_exception_error(env, DOMExceptionName::EncodingError, &error.reason)
+}
+
+thread_local! {
+  /// The decode() calls whose promise is not settled yet, by decoder (`ImageDecoder::id`), in
+  /// call order, like Chrome's `pending_decodes_`. A decoder has an entry only while it has such
+  /// calls.
+  static DECODE_CALLS: RefCell<HashMap<u64, Vec<DecodeCall>>> = RefCell::new(HashMap::new());
+}
+
+thread_local! {
+  /// The `completed` promise of each decoder with a stream, until it settles, by decoder
+  /// (`ImageDecoder::id`). For its napi_deferred the same rule holds as for a `DecodeCall`.
+  static COMPLETED: RefCell<HashMap<u64, napi::sys::napi_deferred>> = RefCell::new(HashMap::new());
+}
+
+pub(super) fn push_completed(id: u64, deferred: napi::sys::napi_deferred) {
+  let _ = COMPLETED.try_with(|completed| completed.borrow_mut().insert(id, deferred));
+}
+
+pub(super) fn take_completed(id: u64) -> Option<napi::sys::napi_deferred> {
+  COMPLETED
+    .try_with(|completed| completed.borrow_mut().remove(&id))
+    .ok()
+    .flatten()
+}
+
+/// On the JS thread: settle a decoder's `completed`, unless it is settled
+pub(super) fn settle_completed(
+  env: &Env,
+  id: u64,
+  result: std::result::Result<(), napi::sys::napi_value>,
+) {
+  if let Some(deferred) = take_completed(id) {
+    // SAFETY: on the JS thread, with its env
+    let value = result.and_then(|()| {
+      unsafe { ToNapiValue::to_napi_value(env.raw(), ()) }.map_err(|error| error_value(env, error))
+    });
+    settle_call(env, deferred, value);
+  }
+}
+
+/// A decode() call whose promise is not settled yet: its ticket (see `DecodeTurn`) and the
+/// promise's napi_deferred. Like Chrome, which settles these on the main thread, also inside
+/// reset() and close() (ImageDecoderExternal::reset), so a call they reject is rejected before
+/// they return; napi-rs settles its own deferreds only in a later callback.
+///
+/// Safety rule for `deferred`: decode() makes it with `create_call_promise`, on the JS thread,
+/// and keeps it only in that thread's `DECODE_CALLS`. Whoever takes it out of the map settles it
+/// at once with `settle_call`, on the same thread and with the decoder's env: decode()'s work
+/// callback or its catch reaction (`take_call`), reset() or close() (`take_calls`). So it is
+/// settled once, and never used after. The decode work and its callback capture only the
+/// decoder's id and the ticket: the callback may be dropped on another thread (when the work
+/// panics, or at env teardown) and owns nothing of JS. A raw pointer is neither Send nor Sync,
+/// so the compiler keeps a DecodeCall on its thread. A call left in the map at env teardown is
+/// never settled; dropping it makes no napi call.
+pub(super) struct DecodeCall {
+  pub(super) ticket: u64,
+  pub(super) deferred: napi::sys::napi_deferred,
+}
+
+/// On the JS thread: a decode() call's promise and its napi_deferred (see `DecodeCall`)
+pub(super) fn create_call_promise(
+  env: &Env,
+) -> Result<(napi::sys::napi_deferred, napi::sys::napi_value)> {
+  let mut deferred = std::ptr::null_mut();
+  let mut promise = std::ptr::null_mut();
+  // SAFETY: on the JS thread, with its env; both out pointers are valid
+  napi::check_status!(
+    unsafe { napi::sys::napi_create_promise(env.raw(), &mut deferred, &mut promise) },
+    "Failed to create the promise of decode()"
+  )?;
+  Ok((deferred, promise))
+}
+
+pub(super) fn push_call(id: u64, ticket: u64, deferred: napi::sys::napi_deferred) {
+  let _ = DECODE_CALLS.try_with(|calls| {
+    calls
+      .borrow_mut()
+      .entry(id)
+      .or_default()
+      .push(DecodeCall { ticket, deferred })
+  });
+}
+
+/// Take the promise of a decoder's decode() call out of `DECODE_CALLS`, to settle it now. None
+/// when a reset() or a close() took it first.
+pub(super) fn take_call(id: u64, ticket: u64) -> Option<napi::sys::napi_deferred> {
+  DECODE_CALLS
+    .try_with(|calls| {
+      let mut calls = calls.borrow_mut();
+      let pending = calls.get_mut(&id)?;
+      let call = pending.remove(pending.iter().position(|call| call.ticket == ticket)?);
+      if pending.is_empty() {
+        calls.remove(&id);
+      }
+      Some(call.deferred)
+    })
+    .ok()
+    .flatten()
+}
+
+/// Take the promises of a decoder's decode() calls whose ticket is below `made` out of
+/// `DECODE_CALLS`, in call order, to settle them now
+pub(super) fn take_calls(id: u64, made: u64) -> Vec<DecodeCall> {
+  DECODE_CALLS
+    .try_with(|calls| {
+      let mut calls = calls.borrow_mut();
+      let Some(pending) = calls.get_mut(&id) else {
+        return Vec::new();
+      };
+      // in call order: the calls made before are first
+      let before = pending.iter().take_while(|call| call.ticket < made).count();
+      let taken = pending.drain(..before).collect();
+      if pending.is_empty() {
+        calls.remove(&id);
+      }
+      taken
+    })
+    .unwrap_or_default()
+}
+
+/// Whether a decoder's decode() call is still in `DECODE_CALLS`
+pub(super) fn has_call(id: u64, ticket: u64) -> bool {
+  DECODE_CALLS
+    .try_with(|calls| {
+      calls
+        .borrow()
+        .get(&id)
+        .is_some_and(|pending| pending.iter().any(|call| call.ticket == ticket))
+    })
+    .unwrap_or(false)
+}
+
+/// On the JS thread: settle a decode() call with `value`, made while the call was still in
+/// `DECODE_CALLS`, unless page code that ran while `value` was made settled it first. A rejection
+/// is made through the global DOMException, which page code can replace: a decode() made there
+/// finds this call still pending, and waits for its turn rather than reject before it, and a
+/// reset() or close() made there takes this call and rejects it first.
+pub(super) fn settle_listed_call(
+  env: &Env,
+  id: u64,
+  ticket: u64,
+  value: std::result::Result<napi::sys::napi_value, napi::sys::napi_value>,
+) {
+  if let Some(deferred) = take_call(id, ticket) {
+    settle_call(env, deferred, value);
+  }
+}
+
+/// Whether a decoder has decode() calls whose promise is not settled yet
+pub(super) fn has_calls(id: u64) -> bool {
+  DECODE_CALLS
+    .try_with(|calls| calls.borrow().contains_key(&id))
+    .unwrap_or(false)
+}
+
+/// On the JS thread: settle a decode() call's promise, taken out of `DECODE_CALLS` (or never put
+/// there) just before. Ok resolves with the value, Err rejects with it.
+pub(super) fn settle_call(
+  env: &Env,
+  deferred: napi::sys::napi_deferred,
+  value: std::result::Result<napi::sys::napi_value, napi::sys::napi_value>,
+) {
+  // SAFETY: see `DecodeCall`: `deferred` was made with this env, on this thread, and is not
+  // settled yet. Settling it frees it, and nothing holds it any more.
+  let status = unsafe {
+    match value {
+      Ok(value) => napi::sys::napi_resolve_deferred(env.raw(), deferred, value),
+      Err(value) => napi::sys::napi_reject_deferred(env.raw(), deferred, value),
+    }
+  };
+  // napi settles nothing while an exception is pending: reject with it rather than leave the
+  // promise pending for ever
+  if status == napi::sys::Status::napi_pending_exception
+    && let Ok(Some(exception)) = take_pending_exception(env)
+  {
+    // SAFETY: as above; the deferred was not settled
+    unsafe { napi::sys::napi_reject_deferred(env.raw(), deferred, exception.raw()) };
+  }
+}
+
+/// `error` as a JS value: the JS value it holds, as it is (a DOMException is no native Error,
+/// which `JsError::into_value` would replace with a new Error), else a new Error with its message
+pub(super) fn error_value(env: &Env, error: Error) -> napi::sys::napi_value {
+  // SAFETY: on the JS thread, with its env
+  unsafe { ToNapiValue::to_napi_value(env.raw(), error) }
+    .unwrap_or_else(|error| unsafe { napi::JsError::from(error).into_value(env.raw()) })
+}
+
+/// What a decode() call rejects with for `error`: the JS error it names
+/// (`native_image_decode_error`), or, when page code broke that (a replaced global DOMException),
+/// the exception it left pending
+pub(super) fn decode_rejection(env: &Env, error: Error) -> napi::sys::napi_value {
+  match native_image_decode_error(env, error) {
+    Ok(error) => error_value(env, error),
+    Err(error) => match take_pending_exception(env) {
+      Ok(Some(exception)) => exception.raw(),
+      _ => error_value(env, error),
+    },
+  }
+}
+
+/// An AbortError. Page code can run here (a replaced global DOMException).
+pub(super) fn abort_value(env: &Env, message: &str) -> napi::sys::napi_value {
+  dom_exception_for_rejection(env, abort_error(message))
+    .map(|error| error.raw())
+    .unwrap_or_else(|_| error_value(env, abort_error(message)))
+}
+
+/// On the JS thread, in reset() or close(): reject the decoder's decode() calls made before it
+/// (whose ticket is below `made`, `ImageDecoderInner::next_decode` then) and not settled yet, in
+/// call order, with one AbortError, like Chrome. Made once the decoder's lock is let go: page code
+/// can run while the error is made (a replaced global DOMException) and call the decoder. So the
+/// calls are taken only after the error is made: a close() made there rejects them first, with
+/// the calls made there, in call order, and leaves none here. A decode() made there that no
+/// close() rejects is a call made after this one, and stays.
+pub(super) fn reject_calls(env: &Env, id: u64, made: u64, message: &str) {
+  if !has_calls(id) {
+    return;
+  }
+  let error = abort_value(env, message);
+  for call in take_calls(id, made) {
+    settle_call(env, call.deferred, Err(error));
+  }
+}
+
+pub(super) fn clear_pending_exception(env: &Env) {
+  let mut exception = std::ptr::null_mut();
+  unsafe {
+    napi::sys::napi_get_and_clear_last_exception(env.raw(), &mut exception);
+  }
+}

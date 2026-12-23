@@ -546,7 +546,7 @@ export declare class ImageDecoder {
   decode(this: this, options?: ImageDecodeOptions | undefined | null): Promise<ImageDecodeResult>
   /**
    * Reset the decoder
-   * Clears cached frames - next decode() will re-decode from stored data
+   * Drops the decoded frames: the next decode() decodes from the stored data
    */
   reset(): void
   /**
@@ -558,18 +558,6 @@ export declare class ImageDecoder {
   get closed(): boolean
   /** Check if a MIME type is supported */
   static isTypeSupported(mimeType: string): Promise<boolean>
-}
-
-/**
- * Image decode result
- * Note: W3C spec defines this as a dictionary, but NAPI-RS doesn't support
- * class instances in objects, so we use a class with the same properties.
- */
-export declare class ImageDecodeResult {
-  /** Get the decoded image */
-  get image(): VideoFrame
-  /** Get whether the decode is complete */
-  get complete(): boolean
 }
 
 /** Image track information (W3C spec - class with writable selected property) */
@@ -1765,6 +1753,14 @@ export interface ImageDecodeOptions {
   frameIndex?: number
   /** Whether to only decode complete frames */
   completeFramesOnly?: boolean
+}
+
+/** Image decode result */
+export interface ImageDecodeResult {
+  /** The decoded image as a VideoFrame */
+  image: VideoFrame
+  /** Whether the image is fully decoded */
+  complete: boolean
 }
 
 /** Check if a specific hardware accelerator is available */

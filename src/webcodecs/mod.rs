@@ -4,6 +4,7 @@
 //! See: https://developer.mozilla.org/en-US/docs/Web/API/WebCodecs_API
 
 pub(crate) mod after_task;
+pub(crate) mod animation;
 mod apng;
 mod audio_config;
 mod audio_data;
@@ -34,6 +35,7 @@ mod hevc_sample_entry;
 pub(crate) mod hw_fallback;
 mod image_decoder;
 pub(crate) mod image_hints;
+pub(crate) mod jxl;
 mod mkv_demuxer;
 mod mkv_muxer;
 mod module_load;

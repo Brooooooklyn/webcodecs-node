@@ -41,8 +41,6 @@ pub enum InputContainer {
   IsoBmff,
   /// Matroska and its subset WebM
   Matroska,
-  /// JPEG XL, animated or not
-  JpegXl,
 }
 
 /// Decoders that `avformat_find_stream_info` may run to learn what a container
@@ -53,7 +51,7 @@ pub enum InputContainer {
 const PROBE_DECODERS: &CStr = c"h264,hevc,vp8,vp9,\
   aac,opus,libopus,mp3,mp3float,flac,vorbis,alac,\
   pcm_u8,pcm_s16le,pcm_s16be,pcm_s24le,pcm_s24be,pcm_s32le,pcm_s32be,pcm_f32le,pcm_f32be,\
-  pcm_alaw,pcm_mulaw,libjxl,libjxl_anim";
+  pcm_alaw,pcm_mulaw";
 
 /// With more audio and video tracks than this, only what the container says of
 /// them is used. A decoder for each could take gigabytes, for a file that holds
@@ -61,12 +59,11 @@ const PROBE_DECODERS: &CStr = c"h264,hevc,vp8,vp9,\
 const MAX_PROBED_TRACKS: usize = 16;
 
 impl InputContainer {
-  /// The FFmpeg demuxer, or `None` when it is probed for among `whitelist`.
-  fn demuxer(self) -> Option<&'static CStr> {
+  /// The FFmpeg demuxer.
+  fn demuxer(self) -> &'static CStr {
     match self {
-      Self::IsoBmff => Some(c"mov"),
-      Self::Matroska => Some(c"matroska"),
-      Self::JpegXl => None,
+      Self::IsoBmff => c"mov",
+      Self::Matroska => c"matroska",
     }
   }
 
@@ -75,7 +72,6 @@ impl InputContainer {
     match self {
       Self::IsoBmff => c"mov,mp4,m4a,3gp,3g2,mj2",
       Self::Matroska => c"matroska,webm",
-      Self::JpegXl => c"jpegxl_anim,jpegxl_pipe",
     }
   }
 
@@ -83,7 +79,6 @@ impl InputContainer {
     match self {
       Self::IsoBmff => "MP4",
       Self::Matroska => "Matroska or WebM",
-      Self::JpegXl => "JPEG XL",
     }
   }
 
@@ -221,19 +216,13 @@ impl DemuxerContext {
   ) -> Result<Self, CodecError> {
     let mut io = CustomIOContext::reader(input).map_err(CodecError::AllocationFailed)?;
 
-    let format = match container.demuxer() {
-      Some(name) => {
-        let format = unsafe { av_find_input_format(name.as_ptr()) };
-        if format.is_null() {
-          let name = container.name();
-          return Err(CodecError::Container(format!(
-            "This FFmpeg build cannot read {name} files"
-          )));
-        }
-        format
-      }
-      None => ptr::null(),
-    };
+    let format = unsafe { av_find_input_format(container.demuxer().as_ptr()) };
+    if format.is_null() {
+      let name = container.name();
+      return Err(CodecError::Container(format!(
+        "This FFmpeg build cannot read {name} files"
+      )));
+    }
 
     let mut ctx = unsafe { avformat_alloc_context() };
     if ctx.is_null() {

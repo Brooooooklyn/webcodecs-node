@@ -10,6 +10,7 @@ pub mod avutil;
 pub mod error;
 pub mod hwaccel;
 pub mod jpeg_blink;
+pub mod jxl;
 pub mod log;
 pub mod swresample;
 pub mod swscale;

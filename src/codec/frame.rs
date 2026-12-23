@@ -770,6 +770,20 @@ impl Frame {
     Ok(())
   }
 
+  /// Copy the picture of `tile`, which has the same format, to a place that starts on a chroma
+  /// sample. What sticks out is left out.
+  pub fn draw(&mut self, tile: &Frame, x: u32, y: u32) -> Result<(), CodecError> {
+    self.make_writable()?;
+    let width = tile.width().min(self.width().saturating_sub(x));
+    let height = tile.height().min(self.height().saturating_sub(y));
+    let mut source = tile.shallow_clone()?;
+    source.crop(0, 0, width, height)?;
+    let mut target = self.shallow_clone()?;
+    target.crop(x, y, width, height)?;
+    ffi::check_error(unsafe { av_frame_copy(target.as_mut_ptr(), source.as_ptr()) })?;
+    Ok(())
+  }
+
   /// Narrow this reference to a rect of the picture. The samples stay shared and untouched;
   /// the rect must start on a chroma sample.
   pub fn crop(&mut self, x: u32, y: u32, width: u32, height: u32) -> Result<(), CodecError> {
