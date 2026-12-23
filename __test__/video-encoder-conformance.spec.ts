@@ -1,0 +1,659 @@
+/**
+ * What the encoders really do with a VideoEncoderConfig.
+ *
+ * These tests look at the encoded bitstream and at the decoded pictures instead of the values the
+ * library reports, so a setting that is accepted but never reaches the codec library fails here.
+ */
+
+import test from 'ava'
+import type { ExecutionContext } from 'ava'
+
+import { resetHardwareFallbackState, VideoEncoder } from '../index.js'
+import type {
+  VideoColorSpaceInit,
+  VideoEncoderConfig,
+  VideoEncoderEncodeOptions,
+  VideoPixelFormat,
+} from '../index.js'
+import {
+  colorNames,
+  isAnnexB,
+  parseAv1,
+  parseAvc,
+  parseHevc,
+  parseVp9,
+  splitNalUnits,
+  x264Settings,
+  type StreamParameters,
+} from './helpers/bitstream.js'
+import {
+  decodeOutputs,
+  encodeMovingFrames,
+  movingFrame,
+  openEncoder,
+  planarSamples,
+  samplePsnr,
+  solidRgba,
+  type EncoderHandle,
+  type Output,
+} from './helpers/encode.js'
+import { hasPatchedEncoders } from './helpers/ffmpeg-archive.js'
+
+test.beforeEach(() => {
+  resetHardwareFallbackState()
+})
+
+const WIDTH = 320
+const HEIGHT = 180
+
+const CODECS = {
+  'H.264': 'avc1.64001E',
+  HEVC: 'hvc1.1.6.L93.B0',
+  VP8: 'vp8',
+  VP9: 'vp09.00.21.08',
+  AV1: 'av01.0.01M.08',
+} as const
+type CodecName = keyof typeof CODECS
+const CODEC_NAMES = Object.keys(CODECS) as CodecName[]
+
+function configOf(name: CodecName, overrides: Partial<VideoEncoderConfig> = {}): VideoEncoderConfig {
+  return {
+    codec: CODECS[name],
+    width: WIDTH,
+    height: HEIGHT,
+    bitrate: 600_000,
+    framerate: 30,
+    hardwareAcceleration: 'prefer-software',
+    ...overrides,
+  } as VideoEncoderConfig
+}
+
+const typesOf = (outputs: Output[]) => outputs.map((output) => (output.type === 'key' ? 'K' : '.')).join('')
+const bytesOf = (outputs: Output[]) => outputs.reduce((sum, output) => sum + output.data.byteLength, 0)
+const configsOf = (outputs: Output[]) =>
+  outputs.flatMap((output) => (output.metadata?.decoderConfig ? [output.metadata.decoderConfig] : []))
+
+function assertNoErrors(t: ExecutionContext, handle: EncoderHandle) {
+  t.deepEqual(
+    handle.errors.map((error) => error.message),
+    [],
+  )
+}
+
+/** Stream parameters from the bitstream itself. */
+function streamParameters(outputs: Output[]): StreamParameters {
+  const { metadata, data } = outputs[0]
+  const { codec, description } = metadata!.decoderConfig!
+  if (codec.startsWith('avc')) return parseAvc(description ?? data)
+  if (codec.startsWith('h')) return parseHevc(description ?? data)
+  if (codec.startsWith('vp09')) return parseVp9(data)
+  return parseAv1(data)
+}
+
+/** supported, plus proof that configure() and encode() agree with the answer. */
+async function supportOf(t: ExecutionContext, config: VideoEncoderConfig): Promise<boolean> {
+  const { supported } = await VideoEncoder.isConfigSupported(config)
+  const handle = openEncoder(config)
+  let failure: unknown
+  if (handle.encoder.state === 'configured') {
+    handle.encode(movingFrame('I420', Math.min(config.width, 4096), Math.min(config.height, 4096), 0))
+  }
+  await handle.encoder.flush().catch((error: unknown) => {
+    failure = error
+  })
+  const label = JSON.stringify(config)
+  if (supported) {
+    t.is(failure, undefined, `${label} is supported, so encoding must work`)
+    t.is(handle.outputs.length, 1, label)
+    handle.encoder.close()
+  } else {
+    t.is(handle.encoder.state, 'closed', `${label} is not supported, so configure() must fail`)
+    t.is(handle.errors[0]?.name, 'NotSupportedError', label)
+    t.is(handle.outputs.length, 0, label)
+  }
+  return supported === true
+}
+
+// ---------------------------------------------------------------------------------------------
+// Latency
+// ---------------------------------------------------------------------------------------------
+
+for (const name of CODEC_NAMES) {
+  test(`${name}: realtime returns every chunk without a flush and adds no periodic key frames`, async (t) => {
+    const handle = openEncoder(configOf(name, { latencyMode: 'realtime' }))
+    for (let i = 0; i < 40; i++) {
+      handle.encode(movingFrame('I420', WIDTH, HEIGHT, i))
+      if (i < 3) await handle.received(i + 1)
+    }
+    await handle.received(40)
+    assertNoErrors(t, handle)
+    t.is(typesOf(handle.outputs), `K${'.'.repeat(39)}`)
+    t.deepEqual(
+      handle.outputs.map((output) => output.timestamp),
+      Array.from({ length: 40 }, (_, i) => i * 33_333),
+    )
+    handle.encoder.close()
+  })
+
+  test(`${name}: forced key frames come out as asked, in both latency modes`, async (t) => {
+    const wanted = new Set([0, 1, 2, 5, 9, 21])
+    for (const latencyMode of ['realtime', 'quality'] as const) {
+      const handle = await encodeMovingFrames(configOf(name, { latencyMode }), 24, (i) => ({
+        keyFrame: wanted.has(i) && i > 0,
+      }))
+      assertNoErrors(t, handle)
+      const keys = handle.outputs.filter((output) => output.type === 'key').map((output) => output.timestamp / 33_333)
+      t.deepEqual(keys, [...wanted], latencyMode)
+      // A chunk marked "key" must really be a place where decoding can start.
+      const from = handle.outputs.findIndex((output) => output.timestamp === 9 * 33_333)
+      const pictures = await decodeOutputs(handle.outputs.slice(from), handle.outputs)
+      t.is(pictures[0].timestamp, 9 * 33_333, latencyMode)
+      t.is(pictures.length, 15, latencyMode)
+    }
+  })
+}
+
+test('quality mode keeps the lookahead and B-frames of x264 and x265', async (t) => {
+  for (const name of ['H.264', 'HEVC'] as const) {
+    const handle = await encodeMovingFrames(configOf(name, { latencyMode: 'quality' }), 40)
+    assertNoErrors(t, handle)
+    const order = handle.outputs.map((output) => output.timestamp)
+    t.notDeepEqual(
+      order,
+      order.toSorted((a, b) => a - b),
+      `${name} reorders frames`,
+    )
+    t.is(typesOf(handle.outputs), `K${'.'.repeat(39)}`, `${name} has no periodic key frames within 40 frames`)
+  }
+})
+
+// ---------------------------------------------------------------------------------------------
+// Rate control
+// ---------------------------------------------------------------------------------------------
+
+test('bitrateMode defaults to variable, and constant is a different, constrained mode', async (t) => {
+  for (const name of CODEC_NAMES) {
+    const run = async (bitrateMode?: 'constant' | 'variable') => {
+      const handle = await encodeMovingFrames(configOf(name, { bitrateMode, latencyMode: 'realtime' }), 24)
+      assertNoErrors(t, handle)
+      return handle.outputs.map((output) => Buffer.from(output.data).toString('base64'))
+    }
+    const [implicit, variable, constant] = [await run(), await run('variable'), await run('constant')]
+    t.deepEqual(implicit, variable, `${name}: the default is variable`)
+    t.notDeepEqual(constant, variable, `${name}: constant is not the same as variable`)
+  }
+})
+
+test('x264 receives the rate control, latency and profile of the config', async (t) => {
+  const settings = async (overrides: Partial<VideoEncoderConfig>) => {
+    const handle = await encodeMovingFrames(configOf('H.264', overrides), 2)
+    assertNoErrors(t, handle)
+    return x264Settings(handle.outputs[0].data)
+  }
+  const constant = await settings({ bitrateMode: 'constant', latencyMode: 'realtime', bitrate: 500_000 })
+  t.is(constant.rc, 'cbr')
+  t.is(constant.bitrate, '500')
+  t.is(constant.vbv_maxrate, '500')
+  t.is(constant.rc_lookahead, '0')
+  t.is(constant.bframes, '0')
+  const variable = await settings({ bitrateMode: 'variable', latencyMode: 'quality', bitrate: 500_000 })
+  t.is(variable.rc, 'abr')
+  t.true(Number(variable.bframes) > 0)
+})
+
+test('a fractional frame rate reaches the encoder', async (t) => {
+  const handle = await encodeMovingFrames(configOf('H.264', { framerate: 29.97 }), 2)
+  assertNoErrors(t, handle)
+  const settings = x264Settings(handle.outputs[0].data)
+  t.is(settings.bitrate, '600')
+  const slow = await encodeMovingFrames(configOf('VP9', { framerate: 0.5 }), 2)
+  assertNoErrors(t, slow)
+  t.is(slow.outputs.length, 2)
+})
+
+// ---------------------------------------------------------------------------------------------
+// Per-frame quantizer
+// ---------------------------------------------------------------------------------------------
+
+const QUANTIZER: Partial<Record<CodecName, { member: 'avc' | 'hevc' | 'vp9' | 'av1'; low: number; high: number }>> = {
+  'H.264': { member: 'avc', low: 18, high: 44 },
+  HEVC: { member: 'hevc', low: 18, high: 44 },
+  VP9: { member: 'vp9', low: 48, high: 220 },
+  AV1: { member: 'av1', low: 48, high: 220 },
+}
+
+for (const name of ['H.264', 'HEVC', 'VP9', 'AV1'] as const) {
+  test(`${name}: bitrateMode quantizer honours the value of every frame`, async (t) => {
+    const config = configOf(name, { bitrateMode: 'quantizer', bitrate: undefined })
+    const { member, low, high } = QUANTIZER[name]!
+    const supported = await supportOf(t, config)
+    t.is(supported, name === 'AV1' ? hasPatchedEncoders() : true)
+    if (!supported) return
+
+    const quantizer = (value: number): VideoEncoderEncodeOptions => ({ [member]: { quantizer: value } })
+    const run = async (optionsOf: (i: number) => VideoEncoderEncodeOptions) => {
+      const handle = await encodeMovingFrames({ ...config, latencyMode: 'realtime' }, 12, optionsOf)
+      assertNoErrors(t, handle)
+      t.is(handle.outputs.length, 12)
+      return handle.outputs
+    }
+    const fine = await run(() => quantizer(low))
+    const coarse = await run(() => quantizer(high))
+    t.true(bytesOf(fine) > 4 * bytesOf(coarse), `${bytesOf(fine)} and ${bytesOf(coarse)} bytes`)
+
+    const luma = WIDTH * HEIGHT
+    const quality = async (outputs: Output[]) =>
+      (await decodeOutputs(outputs)).map((picture) =>
+        samplePsnr(
+          picture.data.subarray(0, luma),
+          planarSamples('I420', WIDTH, HEIGHT, picture.timestamp / 33_333).subarray(0, luma),
+          8,
+        ),
+      )
+    // The value of each frame counts, not only the first one.
+    const mixed = await quality(await run((i) => quantizer(i % 2 === 0 ? low : high)))
+    const [fineQuality, coarseQuality] = [await quality(fine), await quality(coarse)]
+    for (const [i, psnr] of mixed.entries()) {
+      if (i % 2 === 0) t.true(psnr > fineQuality[i] - 3, `frame ${i}: ${psnr} dB, ${fineQuality[i]} dB expected`)
+    }
+    t.true(Math.min(...fineQuality) > Math.max(...coarseQuality) + 5)
+  })
+}
+
+test('VP9: the quantizer of each frame is the q index in the bitstream', async (t) => {
+  const quantizers = [80, 255, 1, 133, 180, 20, 246]
+  const handle = await encodeMovingFrames(
+    configOf('VP9', { bitrateMode: 'quantizer', bitrate: undefined }),
+    quantizers.length,
+    (i) => ({ vp9: { quantizer: quantizers[i] } }),
+  )
+  assertNoErrors(t, handle)
+  const found = handle.outputs.map((output) => parseVp9(output.data).baseQIndex)
+  // libvpx itself has 64 steps, mostly 4 apart. The patched wrapper goes around them.
+  const tolerance = hasPatchedEncoders() ? 0 : 6
+  for (const [i, wanted] of quantizers.entries()) {
+    t.true(Math.abs(found[i] - wanted) <= tolerance, `q index ${found[i]} instead of ${wanted}`)
+  }
+})
+
+test('a per-frame quantizer has no effect outside bitrateMode quantizer', async (t) => {
+  for (const [name, { member }] of Object.entries(QUANTIZER) as [CodecName, { member: string }][]) {
+    const run = async (options?: VideoEncoderEncodeOptions) => {
+      const handle = await encodeMovingFrames(configOf(name, { latencyMode: 'realtime' }), 8, () => options)
+      assertNoErrors(t, handle)
+      return handle.outputs.map((output) => Buffer.from(output.data).toString('base64'))
+    }
+    t.deepEqual(await run({ [member]: { quantizer: 1 } }), await run(), name)
+  }
+})
+
+test('VP8 has no per-frame quantizer in WebCodecs, so bitrateMode quantizer is not supported', async (t) => {
+  t.false(await supportOf(t, configOf('VP8', { bitrateMode: 'quantizer', bitrate: undefined })))
+})
+
+// ---------------------------------------------------------------------------------------------
+// Temporal layers
+// ---------------------------------------------------------------------------------------------
+
+const LAYER_PATTERN = { L1T2: [0, 1, 0, 1], L1T3: [0, 2, 1, 2] } as const
+
+for (const name of CODEC_NAMES) {
+  for (const mode of ['L1T2', 'L1T3'] as const) {
+    test(`${name}: ${mode} layers can be dropped without touching the others`, async (t) => {
+      const config = configOf(name, { scalabilityMode: mode, latencyMode: 'realtime' })
+      const supported = await supportOf(t, config)
+      const expected = name === 'HEVC' ? false : name === 'VP8' || name === 'VP9' ? true : hasPatchedEncoders()
+      t.is(supported, expected)
+      if (!supported) return
+
+      // A forced key frame in the middle of a period restarts the pattern.
+      const restart = 11
+      const handle = await encodeMovingFrames(config, 24, (i) => ({ keyFrame: i === restart }))
+      assertNoErrors(t, handle)
+      const ids = handle.outputs.map((output) => output.metadata?.svc?.temporalLayerId)
+      const wanted = Array.from(
+        { length: 24 },
+        (_, i) => LAYER_PATTERN[mode][(i >= restart ? i - restart : i) % LAYER_PATTERN[mode].length],
+      )
+      t.deepEqual(ids, wanted)
+      t.is(typesOf(handle.outputs), Array.from({ length: 24 }, (_, i) => (i % restart || i > 11 ? '.' : 'K')).join(''))
+
+      const all = await decodeOutputs(handle.outputs)
+      t.is(all.length, 24)
+      const layers = mode === 'L1T2' ? 2 : 3
+      for (let kept = 1; kept < layers; kept++) {
+        const subset = handle.outputs.filter((_, i) => wanted[i] < kept)
+        const pictures = await decodeOutputs(subset, handle.outputs)
+        t.is(pictures.length, subset.length)
+        for (const picture of pictures) {
+          const reference = all.find((entry) => entry.timestamp === picture.timestamp)
+          t.true(
+            Buffer.from(picture.data).equals(reference!.data),
+            `${picture.timestamp} decodes the same without the layers above ${kept - 1}`,
+          )
+        }
+      }
+    })
+  }
+}
+
+test('scalability modes without droppable layers are refused', async (t) => {
+  const modes = ['L1T4', 'L2T1', 'L2T2', 'L2T1_KEY', 'L2T2h', 'L3T3', 'S2T1', 'S3T3', 'L9T9', 'nonsense', '']
+  for (const name of CODEC_NAMES) {
+    for (const scalabilityMode of modes) {
+      t.false(await supportOf(t, configOf(name, { scalabilityMode })), `${name} ${scalabilityMode}`)
+    }
+    t.true(await supportOf(t, configOf(name, { scalabilityMode: 'L1T1' })), `${name} L1T1`)
+  }
+})
+
+// ---------------------------------------------------------------------------------------------
+// configure() and flush() on a running encoder
+// ---------------------------------------------------------------------------------------------
+
+for (const name of CODEC_NAMES) {
+  test(`${name}: configure() on a running encoder loses no frame`, async (t) => {
+    for (const latencyMode of ['quality', 'realtime'] as const) {
+      const configs = [
+        configOf(name, { latencyMode }),
+        configOf(name, { latencyMode, bitrate: 300_000 }),
+        configOf(name, { latencyMode, bitrate: 300_000, width: 160, height: 96 }),
+        configOf(name, { latencyMode }),
+      ]
+      const handle = openEncoder(configs[0])
+      let index = 0
+      for (const [step, config] of configs.entries()) {
+        if (step > 0) handle.encoder.configure(config)
+        for (let i = 0; i < 9; i++, index++) {
+          handle.encode(movingFrame('I420', config.width, config.height, index))
+        }
+      }
+      await handle.encoder.flush()
+      assertNoErrors(t, handle)
+      const label = `${name} ${latencyMode}`
+      t.is(handle.outputs.length, 36, label)
+      // Reordering stays inside the frames of one configuration.
+      for (let step = 0; step < 4; step++) {
+        const group = handle.outputs.slice(step * 9, step * 9 + 9).map((output) => output.timestamp / 33_333)
+        t.deepEqual(
+          group.toSorted((a, b) => a - b),
+          Array.from({ length: 9 }, (_, i) => step * 9 + i),
+          `${label}, configuration ${step}`,
+        )
+      }
+      const sizes = configsOf(handle.outputs).map((config) => `${config.codedWidth}x${config.codedHeight}`)
+      t.deepEqual([...new Set(sizes)], ['320x180', '160x96'], label)
+      const pictures = await decodeOutputs(handle.outputs)
+      t.is(pictures.length, 36, label)
+      handle.encoder.close()
+    }
+  })
+
+  test(`${name}: flush() causes no key frame when nothing is buffered`, async (t) => {
+    const handle = openEncoder(configOf(name, { latencyMode: 'realtime' }))
+    for (let i = 0; i < 20; i++) {
+      handle.encode(movingFrame('I420', WIDTH, HEIGHT, i))
+      if (i % 5 === 4) {
+        await handle.encoder.flush()
+        t.is(handle.outputs.length, i + 1)
+      }
+    }
+    await handle.encoder.flush()
+    assertNoErrors(t, handle)
+    t.is(typesOf(handle.outputs), `K${'.'.repeat(19)}`)
+    t.is(configsOf(handle.outputs).length, 1, 'the decoder config did not change')
+    t.is((await decodeOutputs(handle.outputs)).length, 20)
+    handle.encoder.close()
+  })
+}
+
+test('flush() with buffered frames returns them all and the encoder goes on', async (t) => {
+  for (const name of CODEC_NAMES) {
+    const handle = openEncoder(configOf(name, { latencyMode: 'quality' }))
+    for (let i = 0; i < 18; i++) {
+      handle.encode(movingFrame('I420', WIDTH, HEIGHT, i))
+      if (i % 6 === 5) {
+        await handle.encoder.flush()
+        t.is(handle.outputs.length, i + 1, name)
+      }
+    }
+    assertNoErrors(t, handle)
+    t.is(configsOf(handle.outputs).length, 1, `${name}: the decoder config did not change`)
+    t.is((await decodeOutputs(handle.outputs)).length, 18, name)
+    handle.encoder.close()
+  }
+})
+
+// ---------------------------------------------------------------------------------------------
+// Profile, level, bit depth and chroma
+// ---------------------------------------------------------------------------------------------
+
+interface StreamCase {
+  codec: string
+  input: VideoPixelFormat
+  expected: Pick<StreamParameters, 'profile' | 'bitDepth' | 'chroma'> & { level?: number }
+}
+
+const STREAM_CASES: StreamCase[] = [
+  { codec: 'avc1.42001E', input: 'I420', expected: { profile: 66, level: 30, bitDepth: 8, chroma: '4:2:0' } },
+  { codec: 'avc1.42E01F', input: 'I420', expected: { profile: 66, level: 31, bitDepth: 8, chroma: '4:2:0' } },
+  { codec: 'avc1.4D4028', input: 'I420', expected: { profile: 77, level: 40, bitDepth: 8, chroma: '4:2:0' } },
+  { codec: 'avc1.640033', input: 'I420', expected: { profile: 100, level: 51, bitDepth: 8, chroma: '4:2:0' } },
+  { codec: 'avc1.6E001E', input: 'I420P10', expected: { profile: 110, level: 30, bitDepth: 10, chroma: '4:2:0' } },
+  { codec: 'avc1.7A001E', input: 'I422P10', expected: { profile: 122, level: 30, bitDepth: 10, chroma: '4:2:2' } },
+  { codec: 'avc1.F4001E', input: 'I444', expected: { profile: 244, level: 30, bitDepth: 8, chroma: '4:4:4' } },
+  { codec: 'hvc1.1.6.L93.B0', input: 'I420', expected: { profile: 1, level: 93, bitDepth: 8, chroma: '4:2:0' } },
+  { codec: 'hev1.1.6.L120.90', input: 'I420', expected: { profile: 1, level: 120, bitDepth: 8, chroma: '4:2:0' } },
+  { codec: 'hvc1.2.4.L93.B0', input: 'I420P10', expected: { profile: 2, level: 93, bitDepth: 10, chroma: '4:2:0' } },
+  { codec: 'hvc1.4.10.L93.9E.08', input: 'I444', expected: { profile: 4, bitDepth: 8, chroma: '4:4:4' } },
+  { codec: 'hvc1.4.10.L93.9C.08', input: 'I444P10', expected: { profile: 4, bitDepth: 10, chroma: '4:4:4' } },
+  { codec: 'hvc1.4.10.L93.9D.08', input: 'I422P10', expected: { profile: 4, bitDepth: 10, chroma: '4:2:2' } },
+  { codec: 'vp09.00.21.08', input: 'I420', expected: { profile: 0, bitDepth: 8, chroma: '4:2:0' } },
+  { codec: 'vp09.01.21.08.03', input: 'I444', expected: { profile: 1, bitDepth: 8, chroma: '4:4:4' } },
+  { codec: 'vp09.01.21.08.02', input: 'I422', expected: { profile: 1, bitDepth: 8, chroma: '4:2:2' } },
+  { codec: 'vp09.02.21.10', input: 'I420P10', expected: { profile: 2, bitDepth: 10, chroma: '4:2:0' } },
+  { codec: 'vp09.02.21.12', input: 'I420P12', expected: { profile: 2, bitDepth: 12, chroma: '4:2:0' } },
+  { codec: 'vp09.03.21.10.03', input: 'I444P10', expected: { profile: 3, bitDepth: 10, chroma: '4:4:4' } },
+  { codec: 'av01.0.01M.08', input: 'I420', expected: { profile: 0, bitDepth: 8, chroma: '4:2:0' } },
+  { codec: 'av01.0.01M.10', input: 'I420P10', expected: { profile: 0, bitDepth: 10, chroma: '4:2:0' } },
+  { codec: 'av01.1.01M.08.0.000', input: 'I444', expected: { profile: 1, bitDepth: 8, chroma: '4:4:4' } },
+  { codec: 'av01.1.01M.10.0.000', input: 'I444P10', expected: { profile: 1, bitDepth: 10, chroma: '4:4:4' } },
+]
+
+for (const { codec, input, expected } of STREAM_CASES) {
+  test(`${codec}: the bitstream has this profile and keeps the precision of ${input}`, async (t) => {
+    const config: VideoEncoderConfig = {
+      codec,
+      width: WIDTH,
+      height: HEIGHT,
+      bitrate: 4_000_000,
+      framerate: 30,
+      latencyMode: 'realtime',
+      hardwareAcceleration: 'prefer-software',
+    }
+    t.true((await VideoEncoder.isConfigSupported(config)).supported)
+    const handle = await encodeMovingFrames(config, 3, undefined, input)
+    assertNoErrors(t, handle)
+    t.like(streamParameters(handle.outputs), expected)
+    t.is(handle.outputs[0].metadata?.decoderConfig?.codec, codec)
+
+    const pictures = await decodeOutputs(handle.outputs)
+    t.is(pictures.length, 3)
+    t.is(pictures[2].format, input)
+    const psnr = samplePsnr(pictures[2].data, planarSamples(input, WIDTH, HEIGHT, 2), expected.bitDepth)
+    t.true(psnr > 33, `${psnr.toFixed(1)} dB`)
+  })
+}
+
+test('codec strings the encoders cannot honour are refused', async (t) => {
+  const codecs = [
+    'avc1.58001E', // Extended
+    'avc1.2C001E', // CAVLC 4:4:4 Intra
+    'hvc1.3.E.L93.B0', // Main Still Picture
+    'hvc1.5.10.L93.B0', // High Throughput
+    'vp09.01.21.08.01', // 4:2:0 is not a profile 1 format
+    'vp09.00.21.10', // 10 bits need profile 2
+    'vp09.02.21.08',
+    'vp09.04.21.08',
+    'av01.0.01M.12', // 12 bits need profile 2
+    'av01.1.01M.08.0.110', // 4:2:0 is not a profile 1 format
+    'av01.0.01M.08.1.110', // monochrome
+    'av01.3.01M.08',
+    'avc1.42001',
+    'hvc1.1.6',
+  ]
+  for (const codec of codecs) {
+    t.false(await supportOf(t, configOf('H.264', { codec })), codec)
+  }
+})
+
+test('the frame size has to fit the H.264 level', async (t) => {
+  const at = (codec: string, width: number, height: number) => configOf('H.264', { codec, width, height })
+  t.true(await supportOf(t, at('avc1.42001E', 720, 576)))
+  t.false(await supportOf(t, at('avc1.42001E', 1280, 720)))
+  t.true(await supportOf(t, at('avc1.42001F', 1280, 720)))
+  t.false(await supportOf(t, at('avc1.64001F', 1920, 1080)))
+  t.true(await supportOf(t, at('avc1.640028', 1920, 1080)))
+})
+
+test('odd sizes work where the codec allows them', async (t) => {
+  for (const name of ['VP8', 'VP9', 'AV1'] as const) {
+    t.true(await supportOf(t, configOf(name, { width: 321, height: 181 })), name)
+  }
+  for (const name of ['H.264', 'HEVC'] as const) {
+    t.false(await supportOf(t, configOf(name, { width: 321, height: 180 })), name)
+    t.false(await supportOf(t, configOf(name, { width: 320, height: 181 })), name)
+  }
+})
+
+test('Annex B output carries its parameter sets and has no description', async (t) => {
+  const cases = [
+    { codec: CODECS['H.264'], avc: { format: 'annexb' as const }, parse: parseAvc },
+    { codec: CODECS.HEVC, hevc: { format: 'annexb' as const }, parse: parseHevc },
+  ]
+  for (const { parse, ...overrides } of cases) {
+    const handle = await encodeMovingFrames(configOf('H.264', { ...overrides, latencyMode: 'realtime' }), 6, (i) => ({
+      keyFrame: i === 3,
+    }))
+    assertNoErrors(t, handle)
+    for (const output of handle.outputs) t.true(isAnnexB(output.data))
+    t.is(handle.outputs[0].metadata?.decoderConfig?.description, undefined)
+    for (const index of [0, 3]) t.is(parse(handle.outputs[index].data).bitDepth, 8)
+    t.is((await decodeOutputs(handle.outputs)).length, 6)
+  }
+  const packed = await encodeMovingFrames(configOf('H.264', { latencyMode: 'realtime' }), 2)
+  t.false(isAnnexB(packed.outputs[0].data))
+  t.false(
+    splitNalUnits(packed.outputs[0].data).some((nal) => (nal[0] & 31) === 7),
+    'the SPS is in the description',
+  )
+})
+
+// ---------------------------------------------------------------------------------------------
+// Colour
+// ---------------------------------------------------------------------------------------------
+
+const COLOR_CASES: VideoColorSpaceInit[] = [
+  { primaries: 'bt709', transfer: 'bt709', matrix: 'bt709', fullRange: false },
+  { primaries: 'smpte170m', transfer: 'smpte170m', matrix: 'smpte170m', fullRange: false },
+  { primaries: 'bt709', transfer: 'bt709', matrix: 'bt709', fullRange: true },
+  { primaries: 'bt2020', transfer: 'pq', matrix: 'bt2020-ncl', fullRange: false },
+]
+
+for (const name of ['H.264', 'HEVC', 'VP9', 'AV1'] as const) {
+  test(`${name}: the colour space of the frames is in the bitstream and in the decoder config`, async (t) => {
+    for (const colorSpace of COLOR_CASES) {
+      const handle = await encodeMovingFrames(
+        configOf(name, { latencyMode: 'realtime' }),
+        2,
+        undefined,
+        'I420',
+        { colorSpace },
+      )
+      assertNoErrors(t, handle)
+      t.like(handle.outputs[0].metadata?.decoderConfig?.colorSpace, colorSpace)
+      const coded = colorNames(streamParameters(handle.outputs).color)
+      const { matrix, fullRange } = colorSpace
+      t.deepEqual(
+        coded,
+        name === 'VP9' ? { primaries: undefined, transfer: undefined, matrix, fullRange } : colorSpace,
+      )
+    }
+  })
+
+  test(`${name}: a new colour space starts a new key frame and decoder config`, async (t) => {
+    const handle = openEncoder(configOf(name, { latencyMode: 'realtime' }))
+    for (let i = 0; i < 8; i++) {
+      handle.encode(movingFrame('I420', WIDTH, HEIGHT, i, { colorSpace: COLOR_CASES[i < 4 ? 0 : 1] }))
+    }
+    await handle.encoder.flush()
+    assertNoErrors(t, handle)
+    t.is(typesOf(handle.outputs), 'K...K...')
+    t.deepEqual(
+      configsOf(handle.outputs).map((config) => config.colorSpace?.matrix),
+      ['bt709', 'smpte170m'],
+    )
+    handle.encoder.close()
+  })
+}
+
+test('RGB frames are converted with the BT.709 matrix the decoder config announces', async (t) => {
+  for (const name of CODEC_NAMES) {
+    const handle = openEncoder(configOf(name, { latencyMode: 'realtime' }))
+    handle.encode(solidRgba(WIDTH, HEIGHT, [255, 0, 0]))
+    await handle.encoder.flush()
+    assertNoErrors(t, handle)
+    t.like(handle.outputs[0].metadata?.decoderConfig?.colorSpace, {
+      primaries: 'bt709',
+      transfer: 'iec61966-2-1',
+      matrix: 'bt709',
+      fullRange: false,
+    })
+    const [picture] = await decodeOutputs(handle.outputs)
+    // BT.709 limited range red. BT.601 would give 81, 90, 240.
+    const chroma = WIDTH * HEIGHT
+    const samples = [picture.data[0], picture.data[chroma], picture.data[chroma + chroma / 4]]
+    for (const [i, wanted] of [63, 102, 240].entries()) {
+      t.true(Math.abs(samples[i] - wanted) <= 3, `${name}: ${samples.join()} instead of 63,102,240`)
+    }
+    handle.encoder.close()
+  }
+})
+
+// ---------------------------------------------------------------------------------------------
+// Timestamps
+// ---------------------------------------------------------------------------------------------
+
+for (const name of CODEC_NAMES) {
+  test(`${name}: repeated and falling timestamps keep their frame and duration`, async (t) => {
+    const timestamps = [100_000, 100_000, 40_000, 40_000, 200_000, 200_000, 0, 33_333, 33_333, 50_000]
+    const durations = timestamps.map((_, i) => 1_000 + i)
+    for (const latencyMode of ['realtime', 'quality'] as const) {
+      const handle = openEncoder(configOf(name, { latencyMode }))
+      for (const [i, timestamp] of timestamps.entries()) {
+        handle.encode(movingFrame('I420', WIDTH, HEIGHT, i, { timestamp, duration: durations[i] }))
+      }
+      await handle.encoder.flush()
+      assertNoErrors(t, handle)
+      const pairs = handle.outputs.map((output) => [output.timestamp, output.chunk.duration] as [number, number])
+      t.deepEqual(
+        pairs.toSorted((a, b) => a[1] - b[1]),
+        timestamps.map((timestamp, i) => [timestamp, durations[i]] as [number, number]),
+        latencyMode,
+      )
+      handle.encoder.close()
+    }
+  })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Hardware preference
+// ---------------------------------------------------------------------------------------------
+
+test('prefer-hardware is a hint: every codec still encodes without a hardware encoder', async (t) => {
+  for (const name of CODEC_NAMES) {
+    const handle = await encodeMovingFrames(configOf(name, { hardwareAcceleration: 'prefer-hardware' }), 4)
+    assertNoErrors(t, handle)
+    t.is(handle.outputs.length, 4, name)
+  }
+})
