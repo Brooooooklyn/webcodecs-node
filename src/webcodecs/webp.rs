@@ -1014,7 +1014,7 @@ fn push_chunk_here(out: &mut Vec<u8>, data: &[u8], at: usize) {
 /// Whether a still image's frame can be decoded with the data so far: its image chunk's payload
 /// is here (libwebp's incremental decoder may finish a VP8 frame a little earlier). Data with no
 /// RIFF header too, from the size in its image chunk header. A bare bitstream has no size, so an
-/// open stream waits for its end (`data_complete`, also set for the terminal error refresh).
+/// open stream waits for its end or an error (`data_complete`).
 pub(crate) fn image_complete(data: &[u8], demux: &Demux, data_complete: bool) -> bool {
   let Some(frame) = demux.frames.first() else {
     return false;
