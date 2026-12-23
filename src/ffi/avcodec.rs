@@ -179,6 +179,11 @@ unsafe extern "C" {
   pub fn avcodec_get_type(codec_id: c_int) -> c_int;
 }
 
+unsafe extern "C" {
+  /// Of libx265 itself, as its wrapper does not tell it
+  pub static x265_version_str: *const c_char;
+}
+
 // ============================================================================
 // Helper Functions
 // ============================================================================
