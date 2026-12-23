@@ -715,7 +715,7 @@ mod tests {
   use super::*;
   use crate::ffi::AVPixelFormat;
   use crate::webcodecs::bitstream::NalFraming;
-  use crate::webcodecs::{HardwareAcceleration, VideoDecoderConfig, VideoPixelFormat};
+  use crate::webcodecs::{VideoDecoderConfig, VideoPixelFormat};
 
   const H264: &[u8] = include_bytes!("../../../__test__/fixtures/wpt/h264.annexb");
 
@@ -997,7 +997,7 @@ mod tests {
     ] {
       let plan = DecoderPlan::resolve(&VideoDecoderConfig {
         codec: codec.into(),
-        hardware_acceleration: HardwareAcceleration::PreferHardware,
+        hardware_acceleration: crate::webcodecs::HardwareAcceleration::PreferHardware,
         ..Default::default()
       })
       .unwrap();
