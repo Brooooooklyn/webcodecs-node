@@ -153,7 +153,7 @@ jobs:
         run: |
           vcpkg install --overlay-ports="${{ github.workspace }}/tools/vcpkg-overlays" `
             x264:arm64-windows-static `
-            libvpx:arm64-windows-static `
+            libvpx[highbitdepth]:arm64-windows-static `
             aom:arm64-windows-static `
             dav1d:arm64-windows-static `
             opus:arm64-windows-static `
@@ -623,7 +623,7 @@ jobs:
         run: |
           vcpkg install --overlay-ports="${{ github.workspace }}/tools/vcpkg-overlays" `
             x264:x64-windows-static `
-            libvpx:x64-windows-static `
+            libvpx[highbitdepth]:x64-windows-static `
             dav1d:x64-windows-static `
             opus:x64-windows-static `
             mp3lame:x64-windows-static `
