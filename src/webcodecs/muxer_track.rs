@@ -685,15 +685,14 @@ impl VideoTrack {
       (Some(width @ 1..), Some(height @ 1..)) => (width, height),
       _ => size,
     };
+    let aspect = display.aspect.unwrap_or(coded);
+    let first_aspect = self.display.aspect.unwrap_or(size);
+    // Square pixels stay square in a picture of another size
+    let is_square =
+      is_same_aspect(first_aspect, size, size) && is_same_aspect(aspect, coded, coded);
     let what = if display.orientation != self.display.orientation {
       "rotation or flip"
-    } else if (display.aspect.is_some() || self.display.aspect.is_some())
-      && !is_same_aspect(
-        display.aspect.unwrap_or(coded),
-        self.display.aspect.unwrap_or(size),
-        size,
-      )
-    {
+    } else if !is_square && !is_same_aspect(aspect, first_aspect, size) {
       "display aspect"
     } else {
       return Ok(self.display);

@@ -437,14 +437,43 @@ test('A rotation, flip or aspect ratio that changes is an error, and its chunk l
 })
 
 test('Another size with square pixels is no other aspect ratio', async (t) => {
-  const avc = { format: 'avc' } as const
-  const first = await encodeVideo({ codec: H264, avc }, { timestamps: [0] })
-  const second = await encodeVideo({ codec: H264, avc, width: 320, height: 240 }, { timestamps: [40_000] })
-  const muxer = new Mp4Muxer()
-  muxer.addVideoTrack({ codec: H264, width: WIDTH, height: HEIGHT })
-  for (const { chunk, metadata } of [...first, ...second]) muxer.addVideoChunk(chunk, metadata)
-  t.is((await demuxAll(Mp4Demuxer, muxer.finalize())).video.length, 2)
-  muxer.close()
+  // Matroska cannot hold a second description, which VP8 does not need
+  for (const { Muxer, Demuxer, codec } of [mp4, webm, { ...mkv, codec: 'vp8' }]) {
+    // With and without the size that they are shown in, which the encoder makes the aspect ratio of
+    for (const says of [
+      [false, false],
+      [true, true],
+      [false, true],
+      [true, false],
+    ]) {
+      const label = `${Muxer.name}, says it: ${says.join()}`
+      const muxer = new Muxer()
+      muxer.addVideoTrack({ codec, width: WIDTH, height: HEIGHT })
+      for (const [i, [width, height]] of [
+        [WIDTH, HEIGHT],
+        [320, 240],
+      ].entries()) {
+        const display = says[i] ? { displayWidth: width, displayHeight: height } : {}
+        const config = { codec, width, height, ...display }
+        for (const { chunk, metadata } of await encodeVideo(config, { timestamps: [i * FRAME_DURATION] })) {
+          t.is(metadata?.decoderConfig?.displayAspectWidth, says[i] ? width : undefined, label)
+          t.notThrows(() => muxer.addVideoChunk(chunk, metadata), label)
+        }
+      }
+      const { videoConfig, video } = await demuxAll(Demuxer, muxer.finalize())
+      muxer.close()
+      t.deepEqual(shown(videoConfig!), {}, label)
+      const sizes = (await decode(videoConfig!, video)).map(([width, height]) => [width, height])
+      t.deepEqual(
+        sizes,
+        [
+          [WIDTH, HEIGHT],
+          [320, 240],
+        ],
+        label,
+      )
+    }
+  }
 })
 
 test('Muxers refuse an aspect ratio that means nothing, or that no file can hold', async (t) => {
