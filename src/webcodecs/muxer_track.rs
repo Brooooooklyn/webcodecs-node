@@ -67,19 +67,6 @@ impl Target {
     self.is_mp4() && !self.fragmented
   }
 
-  /// The timestamp for a picture. In a file with an edit list, FFmpeg's demuxer leaves out one
-  /// that starts before zero and shows the next one at zero already, so the whole track is early.
-  /// When a picture is on screen at zero, it starts there. Times that are less than a millisecond
-  /// apart are taken for the same.
-  fn picture_start(self, timestamp: i64, duration: i64) -> i64 {
-    let is_on_screen = timestamp > -1_000 || timestamp.saturating_add(duration) > 1_000;
-    if timestamp < 0 && is_on_screen && self.has_late_header() {
-      0
-    } else {
-      timestamp
-    }
-  }
-
   fn name(self) -> String {
     let fragmented = if self.fragmented { "fragmented " } else { "" };
     format!("{fragmented}{}", self.format.name())
@@ -561,8 +548,13 @@ impl VideoTrack {
     } else {
       self.duration_of_framerate()
     };
+    let start = if target.has_late_header() {
+      times.picture_start(chunk.pts, duration)
+    } else {
+      chunk.pts
+    };
     let fitting = ChunkTimes {
-      pts: target.picture_start(chunk.pts, duration),
+      pts: start,
       dts: chunk.dts.filter(|_| self.reorders()),
       duration,
     };

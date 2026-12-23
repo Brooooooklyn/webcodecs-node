@@ -321,6 +321,42 @@ for (const { name, Muxer, Demuxer } of [
   })
 }
 
+test('Mp4Muxer: a video that starts before zero is not early without durations', async (t) => {
+  // At 10 fps, in the order I P B b b
+  const reordered = await demuxAll(Mp4Demuxer, fixture('wpt/h264_sei.mp4'))
+  const { description } = reordered.videoConfig!
+  const plain = await encodeVideo({ codec: H264 })
+  const plainDescription = plain[0].metadata!.decoderConfig!.description
+  for (const [framesPerSecond, start, expected] of [
+    [30, -40_000, [-40_000, 0, 26_667, 60_000]],
+    [30, -20_000, [0, 13_333, 46_667, 80_000]],
+    // The first picture may last 33 ms, so more than one seems to be on screen at zero
+    [60, -30_000, [0, 0, 3_333, 20_000]],
+    [120, -30_000, [0, 0, 0, 0, 3_333, 11_667]],
+  ] as const) {
+    for (const [chunks, given] of [
+      [plain.map(({ chunk }) => chunk), plainDescription],
+      [reordered.video, description],
+    ] as const) {
+      const muxer = new Mp4Muxer()
+      muxer.addVideoTrack({ codec: H264, ...size, description: given })
+      const order = sorted(timestamps(chunks))
+      for (const chunk of chunks) {
+        const timestamp = Math.round(start + (order.indexOf(chunk.timestamp) * 1e6) / framesPerSecond)
+        muxer.addVideoChunk(new EncodedVideoChunk({ type: chunk.type, timestamp, data: chunkData(chunk) }))
+      }
+      const { video } = await demuxAll(Mp4Demuxer, muxer.finalize())
+      muxer.close()
+      const starts = sorted(timestamps(video)).slice(0, expected.length)
+      // Pictures at the same time are a unit of 11 us apart
+      t.true(
+        starts.every((time, i) => Math.abs(time - expected[i]) <= 40),
+        `${framesPerSecond} fps from ${start}: ${starts.join()}`,
+      )
+    }
+  }
+})
+
 for (const { name, Muxer, Demuxer, options } of LAYOUTS) {
   test(`${name}: a chunk that comes too late for its timestamp is an error, not another time`, async (t) => {
     // Baseline: the description says that pictures are shown in the order they come

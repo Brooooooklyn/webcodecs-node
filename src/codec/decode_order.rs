@@ -163,12 +163,13 @@ fn lead_in(chunks: &[ChunkTimes], least_depth: usize) -> BinaryHeap<Reverse<i64>
     .collect();
   gaps.sort_unstable();
   let duration = chunks.first().map_or(0, |chunk| chunk.duration);
-  // The median, which a jump of the timestamps does not change
+  // The median, which a jump of the timestamps does not change. Those that come in between are not
+  // there yet, so it can be several pictures long.
   let gap = gaps.get(gaps.len() / 2).copied();
   let spacing = if duration > 0 {
     duration
   } else {
-    gap.unwrap_or(DEFAULT_SPACING)
+    gap.map_or(DEFAULT_SPACING, |gap| gap.min(DEFAULT_SPACING))
   };
   let spacing = spacing.clamp(1, MAX_SPACING);
   (1..=depth)
@@ -286,6 +287,9 @@ pub struct TrackTimes {
   /// The time between the last two chunks in units of the stream. One that does not tell its
   /// duration lasts as long.
   step: i64,
+  /// Whether a picture that starts before zero was taken for the one on screen at zero, without
+  /// knowing its duration
+  has_guessed_start: bool,
 }
 
 impl TrackTimes {
@@ -298,6 +302,7 @@ impl TrackTimes {
       order: DecodeOrder::default(),
       timeline: Timeline::new(rules, units(1_000).max(1), units(MAX_LEAD)),
       step: units(usual_duration),
+      has_guessed_start: false,
     }
   }
 
@@ -389,6 +394,30 @@ impl TrackTimes {
   pub fn microseconds(&self, time: i64) -> i64 {
     // SAFETY: only computes
     unsafe { av_rescale_q(time, self.time_base, AVRational::MICROSECONDS) }
+  }
+
+  /// The timestamp for a picture in a file with an edit list. FFmpeg's demuxer leaves out one that
+  /// starts before zero and shows the next one at zero already, so the whole track is early. When a
+  /// picture is on screen at zero, it starts there. Times that are less than a millisecond apart are
+  /// taken for the same. `duration` is 0 if nobody said.
+  pub fn picture_start(&mut self, timestamp: i64, duration: i64) -> i64 {
+    if timestamp >= 0 {
+      return timestamp;
+    }
+    let is_guess = duration == 0;
+    let duration = if is_guess {
+      self.microseconds(self.step)
+    } else {
+      duration
+    };
+    let is_on_screen = timestamp > -1_000 || timestamp.saturating_add(duration) > 1_000;
+    // After a guess that was too long, those that follow it cannot start before it.
+    if is_on_screen || is_guess && self.has_guessed_start {
+      self.has_guessed_start |= is_guess;
+      0
+    } else {
+      timestamp
+    }
   }
 
   /// The longest gap between two chunks in microseconds
@@ -687,6 +716,38 @@ mod tests {
       let paused = durations(&[0, 40, 80, 5000, 5040]);
       assert_eq!(paused, [40, 40, 40, after_pause, 40]);
     }
+  }
+
+  #[test]
+  fn the_picture_on_screen_at_zero_starts_there() {
+    let mut times = track(Some(0));
+    assert_eq!(times.picture_start(-30_000, 20_000), -30_000);
+    assert_eq!(times.picture_start(-10_000, 20_000), 0);
+    assert_eq!(times.picture_start(-10_000, 5_000), -10_000);
+    assert_eq!(times.picture_start(5_000, 0), 5_000);
+    // Without a duration it is a guess of 40 ms. When that is too long, no picture starts before
+    // the one that was moved.
+    assert_eq!(times.picture_start(-50_000, 0), -50_000);
+    assert_eq!(times.picture_start(-30_000, 0), 0);
+    times.step = 10;
+    assert_eq!(times.picture_start(-20_000, 0), 0);
+  }
+
+  #[test]
+  fn decode_times_without_durations_are_not_further_apart_than_pictures() {
+    // I P B b b at 30 fps
+    let pts = [0, 133_333, 66_667, 33_333, 100_000];
+    let mut order = order(Some(2));
+    let mut result = Vec::new();
+    for pts in pts {
+      let duration = 0;
+      result.extend(order.push(ChunkTimes {
+        duration,
+        ..chunk(pts, None)
+      }));
+    }
+    let dts: Vec<i64> = result.iter().map(|packet| packet.dts).collect();
+    assert_eq!(dts, [-66_666, -33_333, 0, 33_333, 66_667]);
   }
 
   #[test]
