@@ -787,6 +787,12 @@ test('ImageDecoder: reset() rejects a waiting GIF decode() with AbortError, and 
 // or close() runs before that await resumes. A close() rejects with "Aborted by failure.", Chrome's message
 // for a close() (its two labels look swapped).
 const fourColors = (ext: string) => new Uint8Array(readFileSync(join(__dirname, `fixtures/wpt/four-colors.${ext}`)))
+/** four-colors.jpg with width 0 in its frame header, which libjpeg refuses */
+const jpegOfWidthZero = () => {
+  const data = fourColors('jpg')
+  const sof = data.findIndex((byte, i) => byte === 0xff && data[i + 1] === 0xc2)
+  return data.fill(0, sof + 7, sof + 9)
+}
 // With the first 8 bytes of the file: the header is not whole yet in any format
 const EVERY_FORMAT: [Uint8Array, string, number][] = [
   [fourColors('png'), 'image/png', 8],
@@ -1073,7 +1079,7 @@ test('ImageDecoder: a decode() and a close() or reset() made while reset() or cl
 // global stays replaced until the first call settles, and is put back in `finally`.
 test.serial('ImageDecoder: a decode() made while a failed decode() makes its error settles after it', async (t) => {
   for (const [label, data, init] of [
-    ['JPEG with a desired size below 1/64', fourColors('jpg'), { type: 'image/jpeg', desiredWidth: 39, desiredHeight: 30 }],
+    ['JPEG with a bad header', jpegOfWidthZero(), { type: 'image/jpeg' }],
     // the only call: its frame's image data does not inflate
     ['PNG with bad image data', readFileSync(join(__dirname, 'fixtures/png-webp/png-bad-body.png')), { type: 'image/png' }],
   ] as const) {
@@ -1364,10 +1370,8 @@ test('ImageDecoder ignores desiredWidth or desiredHeight alone, like Chrome', as
   }
 })
 
-test('ImageDecoder: a JPEG desired size below 1/64 of its area fails the metadata and closes the decoder, like Chrome', async (t) => {
-  // 320x240: 39x30 needs a scale below 1/8
-  const data = readFileSync(join(__dirname, 'fixtures/wpt/four-colors.jpg'))
-  const decoder = new ImageDecoder({ data, type: 'image/jpeg', desiredWidth: 39, desiredHeight: 30 })
+test('ImageDecoder: a JPEG with a bad header fails the metadata and closes the decoder, like Chrome', async (t) => {
+  const decoder = new ImageDecoder({ data: jpegOfWidthZero(), type: 'image/jpeg' })
   // Read and never awaited: like Chrome, its rejection is not reported as unhandled.
   t.true(decoder.tracks.ready instanceof Promise)
   const completed = decoder.completed
@@ -1382,8 +1386,8 @@ test('ImageDecoder: a JPEG desired size below 1/64 of its area fails the metadat
   await t.throwsAsync(decoder.tracks.ready, metadataError)
 })
 
-test('ImageDecoder: a streamed JPEG with a desired size below 1/64 of its area rejects completed, like Chrome', async (t) => {
-  const data = new Uint8Array(readFileSync(join(__dirname, 'fixtures/wpt/four-colors.jpg')))
+test('ImageDecoder: a streamed JPEG with a bad header rejects completed, like Chrome', async (t) => {
+  const data = jpegOfWidthZero()
   // With a COM segment bigger than the scan, cut before SOS, the metadata fails only once the last chunk is in.
   const com = [0xff, 0xfe, 1202 >> 8, 1202 & 0xff, ...new Uint8Array(1200)]
   const withCom = new Uint8Array([...data.subarray(0, 2), ...com, ...data.subarray(2)])
@@ -1405,7 +1409,7 @@ test('ImageDecoder: a streamed JPEG with a desired size below 1/64 of its area r
       // The failed decoder cancels the stream.
       cancel: () => clearTimeout(rest),
     })
-    const decoder = new ImageDecoder({ data: stream, type: 'image/jpeg', desiredWidth: 39, desiredHeight: 30 })
+    const decoder = new ImageDecoder({ data: stream, type: 'image/jpeg' })
     // Read now, awaited after it rejects: like Chrome, the rejection is not reported as unhandled.
     const completed = decoder.completed
     const pending = decoder.decode()
@@ -1417,7 +1421,7 @@ test('ImageDecoder: a streamed JPEG with a desired size below 1/64 of its area r
   }
   // `completed` never read: its rejection is not reported as unhandled either.
   const stream = new ReadableStream<Uint8Array>({ start: (controller) => controller.enqueue(data) })
-  const decoder = new ImageDecoder({ data: stream, type: 'image/jpeg', desiredWidth: 39, desiredHeight: 30 })
+  const decoder = new ImageDecoder({ data: stream, type: 'image/jpeg' })
   await t.throwsAsync(decoder.tracks.ready, { name: 'InvalidStateError' })
   await new Promise((resolve) => setTimeout(resolve, 50))
 })
@@ -1426,9 +1430,6 @@ test('ImageDecoder: a close() in the decode() task or a microtask wins over a fa
   // The worker thread can find the failed metadata before the JS task reaches close(). The close()
   // still wins: like Chrome 155, decode() and ready reject with AbortError "Aborted by failure.",
   // Chrome's message for a close(). completed resolves, as the data is a buffer.
-  const badJpeg = new Uint8Array(readFileSync(join(__dirname, 'fixtures/wpt/four-colors.jpg')))
-  const sof = badJpeg.findIndex((byte, i) => byte === 0xff && badJpeg[i + 1] === 0xc2)
-  badJpeg.fill(0, sof + 7, sof + 9)
   const cases: [string, ImageDecoderInit][] = [
     // 32-bit BI_BITFIELDS, red mask 0x00f0f000 (not contiguous): fails before any FFmpeg work
     [
@@ -1476,18 +1477,7 @@ test('ImageDecoder: a close() in the decode() task or a microtask wins over a fa
         })(),
       },
     ],
-    // M = 0: fails once the header is read, before any decode
-    [
-      'JPEG desired 39x30',
-      {
-        type: 'image/jpeg',
-        data: readFileSync(join(__dirname, 'fixtures/wpt/four-colors.jpg')),
-        desiredWidth: 39,
-        desiredHeight: 30,
-      },
-    ],
-    // SOF width 0: libjpeg-turbo fails the header
-    ['JPEG with a bad header', { type: 'image/jpeg', data: badJpeg }],
+    ['JPEG with a bad header', { type: 'image/jpeg', data: jpegOfWidthZero() }],
   ]
   const busy = (ms: number) => {
     const end = performance.now() + ms

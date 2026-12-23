@@ -938,7 +938,7 @@ test('ImageDecoder: a JPEG with a desired area at least its own decodes at full 
   }
 })
 
-test("ImageDecoder: four-colors.jpg at desired sizes has Chrome's size and bytes, with Chrome's 32-bit math", async (t) => {
+test("ImageDecoder: four-colors.jpg at desired sizes has Chrome's size and bytes", async (t) => {
   const data = wptFixture('four-colors.jpg')
   // sha256 of Chrome's copyTo() bytes (BGRX)
   const full = 'da76d824e943b611eba6c53b51254d65789dc0e2d5722ea3f10469666fce7d8a'
@@ -954,10 +954,13 @@ test("ImageDecoder: four-colors.jpg at desired sizes has Chrome's size and bytes
     [160.9, 120.9, [160, 120], half],
     [319, 239, [280, 210], sevenEighths],
     [40, 30, [40, 30], eighth],
-    // 4 bytes per desired pixel wrap at 2^32 (to 262144 and 18532 bytes)
-    [65536, 16385, [280, 210], sevenEighths],
-    [46341, 46341, [40, 30], eighth],
+    // 1/8 is the smallest that libjpeg can do
+    [39, 30, [40, 30], eighth],
+    [1, 1, [40, 30], eighth],
     [640, 480, [320, 240], full],
+    // Chrome refuses these: their pixels need more than INT_MAX bytes
+    [46341, 46341, [320, 240], full],
+    [65536, 16384, [320, 240], full],
     // 0 (also null), or a side of 2^31 or more (a negative int): no desired size
     [0, 120, [320, 240], full],
     [null, 120, [320, 240], full],
@@ -971,9 +974,6 @@ test("ImageDecoder: four-colors.jpg at desired sizes has Chrome's size and bytes
     t.is(sha256((await rawCopy(image)).bytes), hash, label)
     image.close()
   }
-  // the budget wraps to 0: under 1/64 of the image
-  const decoder = new ImageDecoder({ data, type: 'image/jpeg', desiredWidth: 65536, desiredHeight: 16384 })
-  await t.throwsAsync(decoder.tracks.ready, { name: 'InvalidStateError', message: 'Failed to retrieve track metadata.' })
 })
 
 // ============================================================================
