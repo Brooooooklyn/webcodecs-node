@@ -87,6 +87,8 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: |
           export CC="zig cc -target ${TARGET/-unknown/}" CXX="zig c++ -target ${TARGET/-unknown/}"
+          # The runner does not have the dynamic loader of musl
+          if [[ $TARGET == *-musl ]]; then CXX="$CXX -static"; fi
           ./tools/build-ffmpeg/tests/run.sh "./ffmpeg-$TARGET"
 
       - name: Create tarball
