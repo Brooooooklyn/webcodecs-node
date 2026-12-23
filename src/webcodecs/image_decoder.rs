@@ -356,6 +356,10 @@ impl ImageTrack {
   }
 }
 
+/// Chrome's message for what a close() rejects. A failure closes with "Aborted by close." (see
+/// `StreamEnd`): its two labels look swapped.
+const ABORTED_BY_CLOSE: &str = "Aborted by failure.";
+
 /// Image track list (W3C spec)
 #[napi]
 pub struct ImageTrackList {
@@ -364,6 +368,8 @@ pub struct ImageTrackList {
   ready: Arc<AtomicBool>,
   /// Whether the metadata was rejected: `ready` then rejects (set before `ready`)
   failed: Arc<AtomicBool>,
+  /// Whether close() came before `ready`, which then rejects as well (set before `ready`)
+  aborted: Arc<AtomicBool>,
   /// Notifier for when ready becomes true
   ready_notify: Arc<Notify>,
 }
@@ -374,6 +380,7 @@ impl Clone for ImageTrackList {
       inner: self.inner.clone(),
       ready: self.ready.clone(),
       failed: self.failed.clone(),
+      aborted: self.aborted.clone(),
       ready_notify: self.ready_notify.clone(),
     }
   }
@@ -424,17 +431,20 @@ impl ImageTrackList {
     let tracks = self.clone();
     let wait = async move {
       wait_for_flag(&tracks.ready, &tracks.ready_notify).await;
-      Ok(tracks.failed.load(Ordering::Acquire))
-    };
-    let ready = env.spawn_future_with_callback(wait, |env, failed| {
-      if failed {
-        return Err(native_dom_exception_error(
-          env,
+      Ok(if tracks.failed.load(Ordering::Acquire) {
+        Some((
           DOMExceptionName::InvalidStateError,
           "Failed to retrieve track metadata.",
-        )?);
-      }
-      Ok(())
+        ))
+      } else if tracks.aborted.load(Ordering::Acquire) {
+        Some((DOMExceptionName::AbortError, ABORTED_BY_CLOSE))
+      } else {
+        None
+      })
+    };
+    let ready = env.spawn_future_with_callback(wait, |env, failure| match failure {
+      Some((name, message)) => Err(native_dom_exception_error(env, name, message)?),
+      None => Ok(()),
     })?;
     // Like Chrome, never report a rejection of `ready` as unhandled.
     ready.catch(|_: CallbackContext<Unknown>| Ok(()))?;
@@ -556,6 +566,8 @@ struct ImageDecoderInner {
   decode_notify: Arc<Notify>,
   /// Whether decoder is closed
   closed: bool,
+  /// Whether close() closed it, not a failure
+  close_called: bool,
   /// Cached frames (for animated images, populated on first decode)
   cached_frames: Option<Vec<CachedFrame>>,
   /// The frames Chrome tried and failed to decode. When they are all the frames, Chrome fails
@@ -636,6 +648,18 @@ impl ImageDecoderInner {
     self.tracks.failed.load(Ordering::Acquire) || self.frame_failed.is_some()
   }
 
+  /// Whether the decoder closed on a metadata or frame failure
+  fn closed_on_frame_failure(&self) -> bool {
+    self.closed && (self.failed() || self.frames_failed)
+  }
+
+  /// All the data is decoded, unless close() came first.
+  fn set_complete(&self) {
+    if !self.close_called {
+      self.complete.store(true, Ordering::Release);
+    }
+  }
+
   /// Send an item to the collector of a JPEG stream. Returns whether it is still there.
   fn send_jpeg_item(&self, item: JpegItem) -> bool {
     self
@@ -680,8 +704,10 @@ enum CachedFrame {
 #[napi]
 pub struct ImageDecoder {
   inner: Arc<Mutex<ImageDecoderInner>>,
-  /// Where the promises of its decode() calls wait (`DECODE_CALLS`)
+  /// Where its promises wait (`DECODE_CALLS`, `COMPLETED`)
   id: u64,
+  /// For a ReadableStream
+  stream: Option<StreamHandle>,
 }
 
 /// The `id` of the next ImageDecoder
@@ -694,6 +720,8 @@ impl ImageDecoder {
   /// ReadableStream input is buffered without a fixed size limit.
   #[napi(constructor)]
   pub fn new<'env>(env: &'env Env, mut this: This, init: ImageDecoderInit<'env>) -> Result<Self> {
+    let id = NEXT_DECODER_ID.fetch_add(1, Ordering::Relaxed);
+    let mut stream_handle = None;
     // Parse MIME type to codec ID - accept invalid types (will fail at decode time per W3C spec)
     let codec_id = parse_mime_type(&init.mime_type).ok();
 
@@ -710,7 +738,8 @@ impl ImageDecoder {
     let tracks = ImageTrackList {
       inner: track_list_inner,
       ready: ready.clone(),
-      failed: Arc::new(AtomicBool::new(false)),
+      failed: Arc::default(),
+      aborted: Arc::default(),
       ready_notify: ready_notify.clone(),
     };
 
@@ -743,6 +772,7 @@ impl ImageDecoder {
       tracks: tracks.clone(),
       decode_notify: Arc::new(Notify::new()),
       closed: false,
+      close_called: false,
       cached_frames: None,
       failed_frames: HashSet::new(),
       frames_failed: false,
@@ -825,20 +855,17 @@ impl ImageDecoder {
       // Stream data: append chunks incrementally and probe at geometrically
       // increasing byte thresholds. This avoids O(n^2) reparsing while letting
       // `tracks.ready` and decode() resolve before a delayed stream close.
-      let mut reader = if codec_id == Some(AVCodecID::Mjpeg) {
-        ChunkReader::Jpeg(JpegChunkReader::start(
-          env,
-          unsafe { init.data.cast::<Object>() }?,
-          &inner,
-        )?)
+      let (mut reader, handle) = if codec_id == Some(AVCodecID::Mjpeg) {
+        let stream = unsafe { init.data.cast::<Object>() }?;
+        let reader = JpegChunkReader::start(env, stream, &inner)?;
+        let handle = StreamHandle::Jpeg(Arc::downgrade(&reader.refs));
+        (ChunkReader::Jpeg(reader), handle)
       } else {
-        ChunkReader::Any(stream.read()?)
+        let reader = stream.read()?;
+        let handle = StreamHandle::Any(reader.cancel_handle());
+        (ChunkReader::Any(reader), handle)
       };
-      // For the collector's callback (see `JpegRefs`)
-      let jpeg_refs = match &reader {
-        ChunkReader::Jpeg(reader) => Some(Arc::downgrade(&reader.refs)),
-        ChunkReader::Any(_) => None,
-      };
+      stream_handle = Some(handle.clone());
       let inner_clone = inner.clone();
       if let Ok(mut inner_guard) = inner_clone.lock() {
         inner_guard.data = ImageDecoderData::Vec(Vec::new());
@@ -868,7 +895,10 @@ impl ImageDecoder {
           let item = if watch_failure {
             match select(
               std::pin::pin!(reader.next()),
-              std::pin::pin!(failure_closed(&inner_clone)),
+              std::pin::pin!(wait_until(
+                &inner_clone,
+                ImageDecoderInner::closed_on_frame_failure
+              )),
             )
             .await
             {
@@ -967,7 +997,7 @@ impl ImageDecoder {
                 if pending {
                   inner_guard.end_deferred = true;
                 } else {
-                  inner_guard.complete.store(true, Ordering::Release);
+                  inner_guard.set_complete();
                 }
               }
               signal_tracks_ready(&inner_clone);
@@ -1038,7 +1068,7 @@ impl ImageDecoder {
           if pending {
             inner_guard.end_deferred = true;
           } else {
-            inner_guard.complete.store(true, Ordering::Release);
+            inner_guard.set_complete();
           }
         }
         signal_tracks_ready(&inner_clone);
@@ -1047,32 +1077,53 @@ impl ImageDecoder {
         }
         Ok(StreamEnd::Aborted(false))
       };
-      let end_inner = inner.clone();
-      let collection_promise = env.spawn_future_with_callback(collect, move |env, end| {
-        // The collector is done: let go of its JPEG stream's read() and reactions here, on the JS
-        // thread. A stream error ends the collector without this callback: the JS thread let go
-        // of them as it read the error.
-        if let Some(refs) = jpeg_refs.as_ref().and_then(Weak::upgrade) {
-          release_jpeg_refs(&refs);
+      // close() ends the collector wherever it waits.
+      let close_inner = inner.clone();
+      let collect = async move {
+        let closed = std::pin::pin!(wait_until(&close_inner, |inner| inner.close_called));
+        match select(closed, std::pin::pin!(collect)).await {
+          Either::Left(_) => Ok(StreamEnd::Aborted(true)),
+          Either::Right((end, _)) => end,
         }
-        let aborted = match end {
-          StreamEnd::Aborted(aborted) => aborted,
-          StreamEnd::FrameFailure(error) => match (end_with_frame_failure(&end_inner), error) {
-            (false, Some(error)) => return Err(error),
-            (aborted, _) => aborted,
-          },
-        };
-        if aborted {
-          return Err(native_dom_exception_error(
-            env,
-            DOMExceptionName::AbortError,
-            "Aborted by close.",
-          )?);
+      };
+      let (deferred, completed) = create_call_promise(env)?;
+      let completed = PromiseRaw::<()>::new(env.raw(), completed);
+      push_completed(id, deferred);
+      let end_inner = inner.clone();
+      let collection = env.spawn_future_with_callback(
+        async move { Ok(collect.await) },
+        move |env, end: Result<StreamEnd>| {
+          let aborted = match end {
+            Ok(StreamEnd::Aborted(aborted)) => Ok(aborted),
+            Ok(StreamEnd::FrameFailure(error)) => {
+              match (end_with_frame_failure(&end_inner), error) {
+                (false, Some(error)) => Err(error),
+                (aborted, _) => Ok(aborted),
+              }
+            }
+            Err(error) => Err(error),
+          };
+          match aborted {
+            Ok(false) => settle_completed(env, id, Ok(())),
+            Ok(true) => {
+              settle_completed(env, id, Err(abort_value(env, "Aborted by close.")));
+              handle.cancel(env);
+            }
+            Err(error) => settle_completed(env, id, Err(error_value(env, error))),
+          }
+          handle.release();
+          Ok(())
+        },
+      )?;
+      // The collector's own promise rejects only when its callback never ran (a panic).
+      collection.catch(move |ctx: CallbackContext<Unknown>| {
+        if let Some(deferred) = take_completed(id) {
+          settle_call(&ctx.env, deferred, Err(ctx.value.raw()));
         }
         Ok(())
       })?;
       // Like Chrome, never report a rejection of `completed` as unhandled.
-      collection_promise.catch(|_: CallbackContext<Unknown>| Ok(()))?;
+      completed.catch(|_: CallbackContext<Unknown>| Ok(()))?;
 
       let ready_flag = ready.clone();
       let ready_notifier = ready_notify.clone();
@@ -1085,7 +1136,7 @@ impl ImageDecoder {
       this.define_properties(&[
         Property::new()
           .with_utf8_name(COMPLETED_PROMISE)?
-          .with_value(&collection_promise)
+          .with_value(&completed)
           .with_property_attributes(PropertyAttributes::default()),
         Property::new()
           .with_utf8_name(READY_PROMISE)?
@@ -1098,7 +1149,8 @@ impl ImageDecoder {
 
     Ok(Self {
       inner,
-      id: NEXT_DECODER_ID.fetch_add(1, Ordering::Relaxed),
+      id,
+      stream: stream_handle,
     })
   }
 
@@ -1380,21 +1432,29 @@ impl ImageDecoder {
     Ok(())
   }
 
-  /// Close the decoder
+  /// Close the decoder: what is pending rejects with AbortError, and a ReadableStream that has not
+  /// ended is cancelled.
   #[napi]
   pub fn close(&self, env: Env) -> Result<()> {
-    // Like Chrome (ImageDecoderExternal::close), every decode() call not settled yet rejects
-    // now, in call order, with Chrome's message for a close(): "Aborted by failure." (its two
-    // labels look swapped; a failure closes with "Aborted by close.", see `StreamEnd`). Not when
-    // a failure closed the decoder first: those calls reject with EncodingError on their turns
-    // (`closed_error`).
+    // Like Chrome (ImageDecoderExternal::close), `completed` and then every decode() call not
+    // settled yet reject now, in call order. Not when a failure closed the decoder first: those
+    // calls reject with EncodingError on their turns (`closed_error`).
     if close_decoder(&self.inner)? {
-      let made = self
-        .inner
-        .lock()
-        .map_err(|_| Error::new(Status::GenericFailure, "Lock poisoned"))?
-        .next_decode;
-      reject_calls(&env, self.id, made, "Aborted by failure.");
+      let (complete, made) = {
+        let inner = self
+          .inner
+          .lock()
+          .map_err(|_| Error::new(Status::GenericFailure, "Lock poisoned"))?;
+        (inner.complete.load(Ordering::Acquire), inner.next_decode)
+      };
+      if !complete {
+        settle_completed(&env, self.id, Err(abort_value(&env, ABORTED_BY_CLOSE)));
+      }
+      reject_calls(&env, self.id, made, ABORTED_BY_CLOSE);
+      // Last, as it runs page code
+      if let Some(stream) = &self.stream {
+        stream.cancel(&env);
+      }
     }
     Ok(())
   }
@@ -1452,6 +1512,10 @@ fn close_decoder(inner: &Arc<Mutex<ImageDecoderInner>>) -> Result<bool> {
     inner.frame_failed = None;
     inner.frames_failed = false;
     inner.tracks.failed.store(false, Ordering::Release);
+    inner.close_called = true;
+    if !inner.tracks.ready.load(Ordering::Acquire) {
+      inner.tracks.aborted.store(true, Ordering::Release);
+    }
     if inner.codec_id == Some(AVCodecID::Gif)
       && !inner.tracks.ready.load(Ordering::Acquire)
       && let Ok(mut tracks) = inner.tracks.inner.lock()
@@ -1469,6 +1533,34 @@ thread_local! {
   /// call order, like Chrome's `pending_decodes_`. A decoder has an entry only while it has such
   /// calls.
   static DECODE_CALLS: RefCell<HashMap<u64, Vec<DecodeCall>>> = RefCell::new(HashMap::new());
+}
+
+thread_local! {
+  /// The `completed` promise of each decoder with a stream, until it settles, by decoder
+  /// (`ImageDecoder::id`). For its napi_deferred the same rule holds as for a `DecodeCall`.
+  static COMPLETED: RefCell<HashMap<u64, napi::sys::napi_deferred>> = RefCell::new(HashMap::new());
+}
+
+fn push_completed(id: u64, deferred: napi::sys::napi_deferred) {
+  let _ = COMPLETED.try_with(|completed| completed.borrow_mut().insert(id, deferred));
+}
+
+fn take_completed(id: u64) -> Option<napi::sys::napi_deferred> {
+  COMPLETED
+    .try_with(|completed| completed.borrow_mut().remove(&id))
+    .ok()
+    .flatten()
+}
+
+/// On the JS thread: settle a decoder's `completed`, unless it is settled
+fn settle_completed(env: &Env, id: u64, result: std::result::Result<(), napi::sys::napi_value>) {
+  if let Some(deferred) = take_completed(id) {
+    // SAFETY: on the JS thread, with its env
+    let value = result.and_then(|()| {
+      unsafe { ToNapiValue::to_napi_value(env.raw(), ()) }.map_err(|error| error_value(env, error))
+    });
+    settle_call(env, deferred, value);
+  }
 }
 
 /// A decode() call whose promise is not settled yet: its ticket (see `DecodeTurn`) and the
@@ -1630,6 +1722,13 @@ fn decode_rejection(env: &Env, error: Error) -> napi::sys::napi_value {
   }
 }
 
+/// An AbortError. Page code can run here (a replaced global DOMException).
+fn abort_value(env: &Env, message: &str) -> napi::sys::napi_value {
+  dom_exception_for_rejection(env, abort_error(message))
+    .map(|error| error.raw())
+    .unwrap_or_else(|_| error_value(env, abort_error(message)))
+}
+
 /// On the JS thread, in reset() or close(): reject the decoder's decode() calls made before it
 /// (whose ticket is below `made`, `ImageDecoderInner::next_decode` then) and not settled yet, in
 /// call order, with one AbortError, like Chrome. Made once the decoder's lock is let go: page code
@@ -1641,9 +1740,7 @@ fn reject_calls(env: &Env, id: u64, made: u64, message: &str) {
   if !has_calls(id) {
     return;
   }
-  let error = dom_exception_for_rejection(env, abort_error(message))
-    .map(|error| error.raw())
-    .unwrap_or_else(|_| error_value(env, abort_error(message)));
+  let error = abort_value(env, message);
   for call in take_calls(id, made) {
     settle_call(env, call.deferred, Err(error));
   }
@@ -1653,16 +1750,23 @@ fn reject_calls(env: &Env, id: u64, made: u64, message: &str) {
 /// `epoch`. A reset() or a close() rejects the call at once; a close on a failure leaves it to
 /// its turn (`closed_error`). Either way its work stops waiting for the tracks.
 async fn reset_or_closed(inner: &Arc<Mutex<ImageDecoderInner>>, epoch: u64) {
+  wait_until(inner, |guard| guard.closed || guard.cache_epoch != epoch).await;
+}
+
+/// Wait until `done`, which only a reset() or a close makes true
+async fn wait_until(
+  inner: &Arc<Mutex<ImageDecoderInner>>,
+  done: impl Fn(&ImageDecoderInner) -> bool,
+) {
   let Ok(notify) = inner.lock().map(|guard| guard.decode_notify.clone()) else {
     return;
   };
   loop {
-    // Registered before the check, so a reset() in between still wakes it
+    // Registered before the check, so a change in between still wakes it
     let mut notified = std::pin::pin!(notify.notified());
     notified.as_mut().enable();
-    match inner.lock() {
-      Ok(guard) if !guard.closed && guard.cache_epoch == epoch => {}
-      _ => return,
+    if !inner.lock().is_ok_and(|guard| !done(&guard)) {
+      return;
     }
     notified.await;
   }
@@ -2237,7 +2341,7 @@ fn end_with_frame_failure(inner: &Arc<Mutex<ImageDecoderInner>>) -> bool {
   if guard.closed && guard.failed() {
     return !guard.complete.load(Ordering::Acquire);
   }
-  guard.complete.store(true, Ordering::Release);
+  guard.set_complete();
   drop(guard);
   signal_tracks_ready(inner);
   false
@@ -2628,6 +2732,49 @@ enum StreamItem {
   Failed,
 }
 
+/// What the JS thread needs of a decoder's stream once it reads no more
+#[derive(Clone)]
+enum StreamHandle {
+  Any(ReaderCancelHandle),
+  Jpeg(Weak<Mutex<JpegRefs>>),
+}
+
+/// On the JS thread
+impl StreamHandle {
+  /// Like Chrome, a decoder that closes cancels its stream. Runs the source's cancel(), and does
+  /// nothing once the stream ended.
+  fn cancel(&self, env: &Env) {
+    match self {
+      Self::Any(reader) => {
+        let _ = reader.cancel_on_js_thread(env, None);
+      }
+      Self::Jpeg(refs) => {
+        let cancel = refs
+          .upgrade()
+          .and_then(|refs| refs.lock().ok()?.cancel.take());
+        let cancelled = cancel.map(|cancel| {
+          let promise = cancel.borrow_back(env)?.call(())?;
+          // Nobody waits for a cancel() that fails.
+          promise.catch(|_: CallbackContext<Unknown>| Ok(()))?;
+          Ok::<_, Error>(())
+        });
+        if let Some(Err(_)) = cancelled {
+          clear_pending_exception(env);
+        }
+      }
+    }
+  }
+
+  /// The collector is done.
+  fn release(&self) {
+    if let Self::Jpeg(refs) = self
+      && let Some(refs) = refs.upgrade()
+    {
+      release_jpeg_refs(&refs);
+    }
+  }
+}
+
 /// The chunks of a stream (JPEG: with the decode tries, see `JpegItem`)
 enum ChunkReader {
   Any(Reader<Uint8ArrayCopy>),
@@ -2678,6 +2825,8 @@ struct JpegChunkReader {
 
 type JpegReadFn = FunctionRef<(), PromiseRaw<'static, Object<'static>>>;
 
+type JpegCancelFn = FunctionRef<(), PromiseRaw<'static, Unknown<'static>>>;
+
 /// A JPEG stream's `onRead` and `onReadError`
 type JpegReactions = (FunctionRef<(), ()>, FunctionRef<(), ()>);
 
@@ -2699,6 +2848,8 @@ type JpegReactionFns<'env> = (Function<'env, (), ()>, Function<'env, (), ()>);
 struct JpegRefs {
   /// The reader's read(); None once the JS thread let go of it
   read: Option<JpegReadFn>,
+  /// The reader's cancel(), as long as there is `read`
+  cancel: Option<JpegCancelFn>,
   /// The reactions to every read of the stream, made at its first read. They hold the stream
   /// (`JpegStream`), which holds them, until the JS thread lets go of them with `read`, which
   /// ends that cycle. So while `read` is there, the JS thread keeps the stream, and with it these
@@ -2714,6 +2865,7 @@ impl Drop for JpegRefs {
     // ever be another thread, they leak rather than call napi there: the env frees them.
     if std::thread::current().id() != self.thread {
       std::mem::forget(self.read.take());
+      std::mem::forget(self.cancel.take());
       std::mem::forget(self.reactions.take());
     }
   }
@@ -2739,7 +2891,7 @@ fn release_jpeg_refs(refs: &Mutex<JpegRefs>) {
   let taken = refs
     .lock()
     .ok()
-    .map(|mut refs| (refs.read.take(), refs.reactions.take()));
+    .map(|mut refs| (refs.read.take(), refs.cancel.take(), refs.reactions.take()));
   drop(taken);
 }
 
@@ -2808,15 +2960,16 @@ unsafe extern "C" fn release_jpeg_streams(env: *mut std::ffi::c_void) {
     .flatten()
     .filter_map(|refs| refs.upgrade())
   {
-    let Some((read, reactions)) = refs
+    let Some((read, cancel, reactions)) = refs
       .lock()
       .ok()
-      .map(|mut refs| (refs.read.take(), refs.reactions.take()))
+      .map(|mut refs| (refs.read.take(), refs.cancel.take(), refs.reactions.take()))
     else {
       continue;
     };
     let (on_value, on_error) = reactions.unzip();
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(read)));
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(cancel)));
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(on_value)));
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(on_error)));
   }
@@ -2834,8 +2987,11 @@ impl JpegChunkReader {
     watch_stream_close(env, reader, inner);
     let read: Function<(), PromiseRaw<Object>> = reader.get_named_property("read")?;
     let read: JpegReadFn = read.bind(reader)?.create_ref()?;
+    let cancel: Function<(), PromiseRaw<Unknown>> = reader.get_named_property("cancel")?;
+    let cancel: JpegCancelFn = cancel.bind(reader)?.create_ref()?;
     let refs = Arc::new(Mutex::new(JpegRefs {
       read: Some(read),
+      cancel: Some(cancel),
       reactions: None,
       thread: std::thread::current().id(),
     }));
@@ -3759,27 +3915,11 @@ fn drawing_for(guard: &ImageDecoderInner, epoch: u64) -> bool {
       .is_some_and(|(drawing, _)| drawing == epoch)
 }
 
-/// Ends once the decoder closed on a failure (see `closed_on_frame_failure`)
-async fn failure_closed(inner: &Arc<Mutex<ImageDecoderInner>>) {
-  let Ok(notify) = inner.lock().map(|guard| guard.decode_notify.clone()) else {
-    return;
-  };
-  loop {
-    // Registered before the check: `ImageDecoderInner::close` notifies the waiters
-    let mut notified = std::pin::pin!(notify.notified());
-    notified.as_mut().enable();
-    if closed_on_frame_failure(inner) {
-      return;
-    }
-    notified.await;
-  }
-}
-
 /// Whether the decoder closed on a metadata or frame failure
 fn closed_on_frame_failure(inner: &Arc<Mutex<ImageDecoderInner>>) -> bool {
   inner
     .lock()
-    .is_ok_and(|guard| guard.closed && (guard.failed() || guard.frames_failed))
+    .is_ok_and(|guard| guard.closed_on_frame_failure())
 }
 
 /// What the read of a PNG or a WebP found
@@ -5176,7 +5316,8 @@ mod tests {
         selected_index: Some(0),
       })),
       ready: Arc::new(AtomicBool::new(true)),
-      failed: Arc::new(AtomicBool::new(false)),
+      failed: Arc::default(),
+      aborted: Arc::default(),
       ready_notify: Arc::new(Notify::new()),
     };
     Arc::new(Mutex::new(ImageDecoderInner {
@@ -5207,6 +5348,7 @@ mod tests {
       tracks,
       decode_notify: Arc::new(Notify::new()),
       closed: false,
+      close_called: false,
       cached_frames: None,
       failed_frames: HashSet::new(),
       frames_failed: false,

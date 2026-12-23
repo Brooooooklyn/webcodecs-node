@@ -1,0 +1,168 @@
+/**
+ * What close() does to an ImageDecoder that still reads a ReadableStream. The expected values are
+ * Chrome 155's.
+ */
+
+import { execFile } from 'node:child_process'
+import { readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { promisify } from 'node:util'
+
+import test from 'ava'
+
+import { ImageDecoder } from '../index.js'
+
+const fixtures = join(dirname(fileURLToPath(import.meta.url)), 'fixtures/wpt')
+const files = (['png', 'gif', 'jpeg', 'webp', 'avif'] as const).map((name) => {
+  const extension = name === 'jpeg' ? 'jpg' : name
+  return { type: `image/${name}`, data: new Uint8Array(readFileSync(join(fixtures, `four-colors.${extension}`))) }
+})
+
+interface Source {
+  chunks?: Uint8Array[]
+  ends?: boolean
+  onCancel?: (decoder: ImageDecoder) => void
+}
+
+/** A decoder of a stream, what its promises come to, and what its source's cancel() gets */
+function open(type: string, { chunks = [], ends = false, onCancel }: Source) {
+  const cancelled: unknown[] = []
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (const chunk of chunks) controller.enqueue(chunk)
+      if (ends) controller.close()
+    },
+    cancel(reason) {
+      cancelled.push(reason)
+      onCancel?.(decoder)
+    },
+  })
+  const decoder: ImageDecoder = new ImageDecoder({ data: stream, type })
+  const ready = outcome(decoder.tracks.ready)
+  const completed = outcome(decoder.completed)
+  const decoded = outcome(decoder.decode().then(({ image }) => image.close()))
+  return { decoder, stream, cancelled, ready, completed, decoded }
+}
+
+const outcome = (promise: Promise<unknown>) =>
+  promise.then(
+    () => 'resolved',
+    (error: Error) => (error instanceof DOMException ? `${error.name}: ${error.message}` : `not a DOMException: ${error}`),
+  )
+
+const ABORTED = 'AbortError: Aborted by failure.'
+const turn = () => new Promise((resolve) => setImmediate(resolve))
+
+test('close() cancels an open stream before it returns, and rejects what is pending', async (t) => {
+  for (const { type } of files) {
+    const { decoder, stream, cancelled, ready, completed, decoded } = open(type, {})
+    await turn()
+    decoder.close()
+    t.deepEqual(cancelled, [undefined], type)
+    t.is(await ready, ABORTED, type)
+    t.is(await completed, ABORTED, type)
+    t.is(await decoded, ABORTED, type)
+    t.is(await outcome(decoder.completed), ABORTED, `${type}: completed, read after close()`)
+    t.is(await outcome(decoder.tracks.ready), ABORTED, `${type}: ready, read after close()`)
+    t.false(decoder.complete, type)
+    t.true(stream.locked, type)
+  }
+})
+
+test('close() rejects completed when the whole image is there and its stream is open', async (t) => {
+  for (const { type, data } of files) {
+    const { decoder, cancelled, ready, completed, decoded } = open(type, { chunks: [data] })
+    t.is(await ready, 'resolved', type)
+    t.is(await decoded, 'resolved', type)
+    decoder.close()
+    t.deepEqual(cancelled, [undefined], type)
+    t.is(await completed, ABORTED, type)
+    t.is(await outcome(decoder.tracks.ready), 'resolved', type)
+    t.false(decoder.complete, type)
+  }
+})
+
+test('close() before the end of a stream is read rejects what is pending', async (t) => {
+  for (const { type, data } of files) {
+    const { decoder, ready, completed, decoded } = open(type, { chunks: [data], ends: true })
+    decoder.close()
+    t.deepEqual([await ready, await completed, await decoded], [ABORTED, ABORTED, ABORTED], type)
+    // The work that was going on does not complete the data any more.
+    for (let i = 0; i < 20; i++) await turn()
+    t.false(decoder.complete, type)
+  }
+})
+
+test('close() after the end of a stream leaves completed resolved', async (t) => {
+  for (const { type, data } of files) {
+    const { decoder, cancelled, completed } = open(type, { chunks: [data], ends: true })
+    t.is(await completed, 'resolved', type)
+    decoder.close()
+    t.is(await outcome(decoder.completed), 'resolved', type)
+    t.true(decoder.complete, type)
+    t.deepEqual(cancelled, [], type)
+  }
+})
+
+test('a decoder that fails cancels its stream', async (t) => {
+  for (const { type } of files.slice(0, 3)) {
+    const { decoder, cancelled, ready, completed, decoded } = open(type, { chunks: [new Uint8Array(2000).fill(7)] })
+    t.is(await ready, 'InvalidStateError: Failed to retrieve track metadata.', type)
+    t.is(await decoded, 'EncodingError: Failed to decode frame at index 0', type)
+    t.is(await completed, 'AbortError: Aborted by close.', type)
+    await turn()
+    t.deepEqual(cancelled, [undefined], type)
+    t.true(decoder.closed, type)
+    decoder.close()
+    t.deepEqual(cancelled, [undefined], type)
+  }
+})
+
+test("the source's cancel() can throw, and can call the decoder", async (t) => {
+  for (const { type } of files) {
+    const throwing = open(type, {
+      onCancel: () => {
+        throw new Error('no')
+      },
+    })
+    throwing.decoder.close()
+    t.is(await throwing.completed, ABORTED, type)
+
+    let inner: Promise<string> | undefined
+    const calling = open(type, {
+      onCancel: (decoder) => {
+        decoder.close()
+        t.true(decoder.closed)
+        inner = outcome(decoder.decode())
+      },
+    })
+    calling.decoder.close()
+    t.regex((await inner)!, /^InvalidStateError/, type)
+    t.is(calling.cancelled.length, 1, type)
+    t.is(await calling.decoded, ABORTED, type)
+  }
+  // An unhandled rejection would show by now.
+  await turn()
+})
+
+test('a stream that never ends does not keep the process alive once the decoder is closed', async (t) => {
+  const env = { ...process.env }
+  delete env.WEBCODECS_LOG
+  const script = `
+    const { ImageDecoder } = require('./index.js')
+    const bytes = new Uint8Array(2000).fill(7)
+    const open = (type, chunk) =>
+      new ImageDecoder({ type, data: new ReadableStream({ start: (c) => chunk && c.enqueue(chunk) }) })
+    const decoders = ['png', 'gif', 'jpeg', 'webp', 'avif', 'bmp'].map((name) => open('image/' + name))
+    for (const decoder of decoders) decoder.decode().catch(() => {})
+    // These close themselves, on a failure.
+    for (const name of ['png', 'gif', 'jpeg']) open('image/' + name, bytes)
+    setTimeout(() => {
+      for (const decoder of decoders) decoder.close()
+      console.log('closed')
+    }, 50)
+  `
+  const { stdout } = await promisify(execFile)(process.execPath, ['-e', script], { env, timeout: 60_000 })
+  t.is(stdout, 'closed\n')
+})

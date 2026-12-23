@@ -501,9 +501,9 @@ test('ImageDecoder: a VP8X still WebP split at its image chunk header decodes on
       early.send(data.slice(0, cut))
       await failing.tracks.ready
       t.is(await result(failing.decode()), 'EncodingError: Failed to decode frame at index 0', label)
-      early.send(data.slice(cut))
-      early.close()
       t.is(await settled(failing.completed), 'AbortError: Aborted by close.', label)
+      // The failure cancelled the stream.
+      t.throws(() => early.send(data.slice(cut)), { instanceOf: TypeError }, label)
       t.is(like(await result(failing.decode()), 'InvalidStateError'), 'InvalidStateError', label)
     }
   }
