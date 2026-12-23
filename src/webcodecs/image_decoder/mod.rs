@@ -34,7 +34,3 @@ mod stream;
 mod testing;
 mod tracks;
 mod webp;
-
-pub use decoder::ImageDecoder;
-pub use init::{ImageDecodeOptions, ImageDecodeResult, ImageDecoderInit};
-pub use tracks::{ImageTrack, ImageTrackList};

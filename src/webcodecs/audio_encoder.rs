@@ -43,9 +43,9 @@ pub struct AudioDecoderConfigOutput {
 
 /// Encode options for audio
 #[napi(object)]
-#[derive(Debug, Clone, Default)]
+#[expect(dead_code, reason = "only a type for index.d.ts")]
 pub struct AudioEncoderEncodeOptions {
-  // Currently no options defined in WebCodecs spec for audio
+  // The specification defines none
 }
 
 /// A resolved `configure()` call

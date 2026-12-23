@@ -95,7 +95,7 @@ pub struct EncodedVideoChunkInit {
   /// Duration in microseconds (optional)
   pub duration: Option<i64>,
   /// Encoded data (BufferSource per spec)
-  pub data: Either<Vec<u8>, Packet>,
+  pub(crate) data: Either<Vec<u8>, Packet>,
 }
 
 impl FromDictionary<'_> for EncodedVideoChunkInit {
@@ -307,13 +307,6 @@ impl EncodedVideoChunk {
       destination.write_from_slice(&data)?;
     }
     Ok(())
-  }
-
-  /// Check if this is a key frame
-  pub fn is_key(&self) -> bool {
-    self
-      .with_inner(|inner| Ok(inner.chunk_type == EncodedVideoChunkType::Key))
-      .unwrap_or(false)
   }
 
   /// Get a packet for muxing, using shallow_clone if already a Packet (zero-copy),

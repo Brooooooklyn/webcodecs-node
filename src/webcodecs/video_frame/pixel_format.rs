@@ -8,6 +8,7 @@ use crate::ffi::AVPixelFormat;
 /// Video pixel format (WebCodecs spec)
 #[napi(string_enum)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(clippy::upper_case_acronyms, reason = "the names of the specification")]
 pub enum VideoPixelFormat {
   // 8-bit YUV formats
   /// Planar YUV 4:2:0, 12bpp, (1 Cr & Cb sample per 2x2 Y samples)
@@ -66,7 +67,7 @@ impl VideoPixelFormat {
   /// The WebCodecs format with exactly the memory layout of an FFmpeg pixel format.
   /// Formats without one (rgb24, argb, pal8, gray, ...) return None; decoders convert
   /// those frames (see `decoded_frame`).
-  pub fn from_av_format(format: AVPixelFormat) -> Option<Self> {
+  pub(crate) fn from_av_format(format: AVPixelFormat) -> Option<Self> {
     match format {
       // 8-bit formats
       AVPixelFormat::Yuv420p => Some(VideoPixelFormat::I420),
@@ -95,7 +96,7 @@ impl VideoPixelFormat {
   }
 
   /// Convert to FFmpeg pixel format
-  pub fn to_av_format(&self) -> AVPixelFormat {
+  pub(crate) fn to_av_format(self) -> AVPixelFormat {
     match self {
       // 8-bit formats
       VideoPixelFormat::I420 => AVPixelFormat::Yuv420p,
@@ -125,7 +126,7 @@ impl VideoPixelFormat {
   }
 
   /// Get bytes per sample for this format (1 for 8-bit, 2 for 10/12-bit)
-  pub fn bytes_per_sample(&self) -> usize {
+  pub(crate) fn bytes_per_sample(&self) -> usize {
     match self {
       // 8-bit formats
       VideoPixelFormat::I420
@@ -155,7 +156,7 @@ impl VideoPixelFormat {
   }
 
   /// Returns true if this format has an alpha channel
-  pub fn has_alpha(&self) -> bool {
+  pub(crate) fn has_alpha(&self) -> bool {
     matches!(
       self,
       VideoPixelFormat::I420A
@@ -170,7 +171,7 @@ impl VideoPixelFormat {
   }
 
   /// Returns the equivalent format without alpha, or self if no alpha
-  pub fn without_alpha(&self) -> Self {
+  pub(crate) fn without_alpha(&self) -> Self {
     match self {
       VideoPixelFormat::I420A => VideoPixelFormat::I420,
       VideoPixelFormat::I422A => VideoPixelFormat::I422,
@@ -185,7 +186,7 @@ impl VideoPixelFormat {
   }
 
   /// Returns true for the packed RGB formats (RGBA, RGBX, BGRA, BGRX)
-  pub fn is_rgb(&self) -> bool {
+  pub(crate) fn is_rgb(&self) -> bool {
     matches!(
       self,
       VideoPixelFormat::RGBA
@@ -204,7 +205,7 @@ impl VideoPixelFormat {
   ///
   /// The same format passes here (allocationSize takes it), but copyTo rejects an explicit
   /// non-RGB format, as Chrome does.
-  pub fn can_convert_to(&self, target: VideoPixelFormat) -> bool {
+  pub(crate) fn can_convert_to(&self, target: VideoPixelFormat) -> bool {
     *self == target || target.is_rgb()
   }
 }

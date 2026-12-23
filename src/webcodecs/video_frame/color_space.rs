@@ -212,7 +212,7 @@ impl VideoColorSpace {
   }
 
   /// Convert to VideoColorSpaceInit (plain object version)
-  pub fn to_init(&self) -> VideoColorSpaceInit {
+  pub(crate) fn to_init(&self) -> VideoColorSpaceInit {
     VideoColorSpaceInit {
       primaries: self.primaries,
       transfer: self.transfer,

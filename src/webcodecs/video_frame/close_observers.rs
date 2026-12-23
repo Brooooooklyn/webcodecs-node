@@ -113,6 +113,8 @@ impl Drop for VideoFrame {
   js_name = "registerVideoFrameCloseObserver",
   ts_args_type = "frame: VideoFrame, callback: () => void"
 )]
+// Only napi's registration refers to it, and `cargo test` builds leave that out.
+#[cfg_attr(test, allow(dead_code))]
 pub fn register_video_frame_close_observer(
   env: Env,
   frame: Instance<VideoFrame>,

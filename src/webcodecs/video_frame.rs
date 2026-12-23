@@ -17,19 +17,15 @@ mod resource;
 mod rgba16_float;
 
 pub(crate) use buffer_flags::capture_buffer_flag_getters;
-pub use close_observers::register_video_frame_close_observer;
 pub(crate) use color_space::color_range;
 pub use color_space::{
   VideoColorPrimaries, VideoColorSpace, VideoColorSpaceInit, VideoMatrixCoefficients,
   VideoTransferCharacteristics,
 };
-pub use copy_to::VideoFrameCopyToOptions;
 pub(crate) use dom_rect::try_install_dom_rect_read_only_shape;
-pub use dom_rect::{DOMRectInit, DOMRectReadOnly, VideoFrameRect};
-pub use init::VideoFrameInit;
+pub use dom_rect::{DOMRectInit, DOMRectReadOnly};
 pub use layout::PlaneLayout;
 pub use pixel_format::VideoPixelFormat;
-pub use rgba16_float::{copy_video_frame_rgba16_float, create_video_frame_from_rgba16_float};
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};

@@ -263,7 +263,7 @@ dictionary_arguments!(DOMRectInit);
 
 /// Rectangle for specifying a region
 #[napi(object)]
-#[derive(Debug, Clone)]
+#[expect(dead_code, reason = "only a type for index.d.ts")]
 pub struct VideoFrameRect {
   pub x: u32,
   pub y: u32,

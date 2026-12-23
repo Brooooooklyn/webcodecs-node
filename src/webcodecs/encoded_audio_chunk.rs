@@ -50,7 +50,7 @@ pub struct EncodedAudioChunkInit {
   /// Duration in microseconds (optional)
   pub duration: Option<i64>,
   /// Encoded data (BufferSource per spec)
-  pub data: Either<Vec<u8>, Packet>,
+  pub(crate) data: Either<Vec<u8>, Packet>,
 }
 
 impl FromDictionary<'_> for EncodedAudioChunkInit {
@@ -214,7 +214,7 @@ impl EncodedAudioChunk {
   // ========================================================================
 
   /// Get timestamp for decoder
-  pub fn get_timestamp(&self) -> Result<i64> {
+  pub(crate) fn get_timestamp(&self) -> Result<i64> {
     self.with_inner(|inner| Ok(inner.timestamp_us))
   }
 
@@ -225,7 +225,7 @@ impl EncodedAudioChunk {
   }
 
   /// Check if this is a key frame
-  pub fn is_key(&self) -> bool {
+  pub(crate) fn is_key(&self) -> bool {
     self
       .with_inner(|inner| Ok(inner.chunk_type == EncodedAudioChunkType::Key))
       .unwrap_or(false)
