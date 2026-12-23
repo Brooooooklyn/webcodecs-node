@@ -83,7 +83,7 @@ const CASES: Record<string, VideoEncoderConfig[]> = {
       [{ alpha: 'keep' }],
     ),
   ],
-  'HEVC below 32 samples on one side with high levels and rates': [
+  'HEVC with small coding tree units, high levels and rates': [
     ...configs(
       ['hvc1.1.6.L150.B0', 'hvc1.2.4.H186.B0'],
       [
@@ -91,6 +91,8 @@ const CASES: Record<string, VideoEncoderConfig[]> = {
         [24, 64],
         [320, 24],
         [24, 320],
+        [32, 32],
+        [32, 128],
         [4200, 16],
         [64, 32],
       ],

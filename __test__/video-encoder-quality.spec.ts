@@ -9,7 +9,7 @@ import test from 'ava'
 import { VideoFrame } from '../index.js'
 import type { VideoEncoderConfig } from '../index.js'
 import { decodeOutputs, FRAME_US, openEncoder, samplePsnr } from './helpers/encode.js'
-import { av1Encoder } from './helpers/ffmpeg-archive.js'
+import { av1Encoder, hasPatchedEncoders } from './helpers/ffmpeg-archive.js'
 
 /** Pseudorandom numbers from 0 to 1 */
 const random = (x: number, y: number) => {
@@ -80,14 +80,14 @@ async function encode(config: Config, pictures: Uint8Array[]) {
   return { outputs: handle.outputs, rate: (bytes * 8) / ((bitrate * pictures.length) / 30) }
 }
 
-/** The mean PSNR of the luma as well */
+/** The PSNR of the luma of each picture, and the mean of them, as well */
 async function measure(config: Config, pictures: Uint8Array[]) {
   const { outputs, rate } = await encode(config, pictures)
   const luma = (data: Uint8Array) => data.subarray(0, config.width * config.height)
   const decoded = await decodeOutputs(outputs)
   if (decoded.length !== pictures.length) throw new Error(`${decoded.length} of ${pictures.length} pictures`)
-  const psnr = decoded.map(({ data }, index) => samplePsnr(luma(data), luma(pictures[index]), 8))
-  return { rate, psnr: psnr.reduce((sum, value) => sum + value, 0) / psnr.length }
+  const each = decoded.map(({ data }, index) => samplePsnr(luma(data), luma(pictures[index]), 8))
+  return { rate, each, psnr: each.reduce((sum, value) => sum + value, 0) / each.length }
 }
 
 test('quality mode gives better pictures than realtime at the same rate', async (t) => {
@@ -112,6 +112,30 @@ test('quality mode gives better pictures than realtime at the same rate', async 
       t.log(label)
       t.true(gained > gain - 0.05, label)
       t.true(quality.rate < 1.2, label)
+    }
+  }
+})
+
+test('HEVC pictures that are one coding tree unit wide do not get worse with time', async (t) => {
+  // x265 needs a patch for its smallest unit of 16 samples, and the addon avoids the one of 32
+  const sizes = [[32, 128], [32, 32], ...(hasPatchedEncoders() ? [[16, 128], [16, 16]] : [])]
+  for (const [width, height] of sizes) {
+    // Everything moves to the top left, so the blocks on the right come from beyond the last corner.
+    const [sceneWidth, sceneHeight] = [width + 120, height + 60]
+    const [scene] = landscape(sceneWidth, sceneHeight, 1)
+    const pictures = Array.from({ length: 60 }, (_, index) => {
+      const samples = new Uint8Array((width * height * 3) / 2).fill(128)
+      for (let y = 0; y < height; y++) {
+        const from = (y + index) * sceneWidth + 2 * index
+        samples.set(scene.subarray(from, from + width), y * width)
+      }
+      return samples
+    })
+    const config = { codec: 'hvc1.1.6.L93.B0', width, height, bitrate: 1_000_000 }
+    for (const latencyMode of ['quality', 'realtime'] as const) {
+      const { each } = await measure({ ...config, latencyMode }, pictures)
+      const worst = Math.min(...each)
+      t.true(worst > 38, `${width}x${height} ${latencyMode}: ${worst.toFixed(1)} dB`)
     }
   }
 })

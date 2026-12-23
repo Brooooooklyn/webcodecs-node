@@ -262,6 +262,12 @@ fn x265(options: &mut Options, encoder: &EncoderCandidate, settings: &VideoEncod
   // x265 writes to stderr on its own; errors are the only thing worth that.
   // Its open GOPs start with a CRA picture, which is no key frame for WebCodecs.
   let mut params = vec!["log-level=error".to_string(), "open-gop=0".to_string()];
+  if settings.width == 32 {
+    // x265 without our patches fails to extend the right border of a picture that is one coding tree
+    // unit wide, and what it predicts from there gets worse with every picture. 16 samples have no
+    // smaller unit.
+    params.push("ctu=16".into());
+  }
 
   // One frame thread. More of them save about 10 % of the time on 4 cores, but the first pictures
   // of a clip get 1 to 2 dB worse. x265 can also miss a wakeup then while it drains and wait for
@@ -964,6 +970,17 @@ mod tests {
         let given = Given::new(encoder(backend, STOCK), &settings);
         assert_eq!(given.get(name), expected, "{backend:?}");
       }
+    }
+  }
+
+  #[test]
+  fn x265_has_two_columns_in_a_picture_of_32_samples() {
+    let mut settings = test_settings(VideoCodec::Hevc);
+    for (width, expected) in [(16, false), (32, true), (34, false), (320, false)] {
+      settings.width = width;
+      let given = Given::new(encoder(EncoderBackend::X265, STOCK), &settings);
+      let params = given.get("x265-params").unwrap();
+      assert_eq!(params.contains("ctu=16"), expected, "{width}");
     }
   }
 
