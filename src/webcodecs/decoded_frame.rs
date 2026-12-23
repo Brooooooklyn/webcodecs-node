@@ -44,10 +44,8 @@ pub(crate) enum DecodedSource {
   /// says it:
   /// - `alpha`: the alpha it declares (WebP alpha flag; PNG: see `image_hints`). Chrome labels
   ///   the image BGRA or BGRX by it.
-  /// - `yuv`: whether Chrome decodes the image to YUV planes (AVIF: see `avif_frame`, and
-  ///   FFmpeg's single frame of an AVIF that `avif::parse` declines; WebP: a simple lossy file,
-  ///   whose first chunk is VP8). FFmpeg's AVIF YUV planes stay YUV either way; only planar RGB
-  ///   (gbrp) follows `yuv`.
+  /// - `yuv`: whether Chrome decodes the image to YUV planes (AVIF: see `avif_frame`; WebP: a simple
+  ///   lossy file, whose first chunk is VP8).
   /// - `pixels`: what a PNG header says about pixels FFmpeg decodes differently.
   Image {
     codec: AVCodecID,
@@ -77,6 +75,12 @@ fn describe(raw: i32) -> Result<PixDesc, CodecError> {
     log2_chroma_h: out[3],
     depth: out[4],
   })
+}
+
+/// The pixels, across and down, that share a chroma sample
+pub(crate) fn chroma_sample(frame: &Frame) -> Option<(u32, u32)> {
+  let desc = describe(frame.format_raw()).ok()?;
+  Some((1 << desc.log2_chroma_w, 1 << desc.log2_chroma_h))
 }
 
 /// What to do with a decoded frame.

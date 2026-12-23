@@ -1,19 +1,18 @@
 //! The frames of an AVIF
 
-use super::ffmpeg::{create_image_decoder, decode_av1, read_demuxed};
+use super::ffmpeg::{create_image_decoder, decode_av1};
 use super::frame_cache::DecodedFrame;
 use super::frames::{FrameReader, ImageFrames, Outcome, Work, decode_in_order, timestamps};
+use super::pixels::frame_fits;
 use super::read::{Read, Unread};
 use super::tracks::ImageTrackData;
 use crate::codec::{CodecContext, Frame, Packet};
 use crate::ffi::AVCodecID;
-use crate::webcodecs::avif::{self, Avif, AvifImage, AvifSamples};
+use crate::webcodecs::avif::{self, AvifError, AvifImage, AvifSamples, Grid};
 use crate::webcodecs::bitstream::av1::starts_sequence;
-use crate::webcodecs::decoded_frame::avif_frame;
+use crate::webcodecs::decoded_frame::{avif_frame, chroma_sample};
 use std::sync::Arc;
 
-/// Chrome reads an AVIF with CrabbyAvif, and so does `avif`. FFmpeg's mov demuxer reads what it
-/// declines (a grid, ...).
 pub(super) fn read_avif(
   data: &[u8],
   prefer_animation: Option<bool>,
@@ -27,14 +26,15 @@ pub(super) fn read_avif(
     avif::STREAM_SIZE_HINT
   };
   let image = match avif::parse(data, prefer_animation, size_hint) {
-    Avif::Image(image) => image,
-    Avif::PastSizeHint | Avif::TooLarge => return Err(Unread::Rejected { at_end: false }),
+    Ok(image) => image,
+    Err(AvifError::PastSizeHint | AvifError::Rejected) => {
+      return Err(Unread::Rejected { at_end: false });
+    }
     // Chrome waits for the boxes the brands need, and fails the metadata when the data ends
     // before them. At the end of a stream it marks the data complete first: `completed`
     // resolves.
-    Avif::Incomplete if data_complete => return Err(Unread::Rejected { at_end: true }),
-    Avif::Incomplete => return Err(Unread::Incomplete),
-    Avif::Decline => return read_demuxed(data, data_complete),
+    Err(AvifError::Incomplete) if data_complete => return Err(Unread::Rejected { at_end: true }),
+    Err(AvifError::Incomplete) => return Err(Unread::Incomplete),
   };
   if image
     .samples()
@@ -80,8 +80,9 @@ impl ImageFrames for AvifFrames {
     }
     let starts_at = |i| {
       sequence.image.samples().all(|samples| {
-        let parts = samples.sample(work.data(), i);
-        parts.is_some_and(|parts| parts.first().is_some_and(|sample| starts_sequence(sample)))
+        let tiles = samples.frame(work.data(), i);
+        let start = tiles.as_ref().and_then(|tiles| tiles.first()?.first());
+        start.is_some_and(|start| starts_sequence(start))
       })
     };
     decode_in_order(work, index, starts_at, || {
@@ -107,7 +108,7 @@ impl AvifSequence {
     } else if self.stream
       && !samples.is_track()
       && !samples.is_progressive()
-      && !samples.decode_error_on_truncation(len, i)
+      && !samples.decode_error_on_truncation(len)
     {
       // Chrome's first read of the item is a short one, not one after the data
       Outcome::UnexpectedEnd
@@ -158,22 +159,69 @@ impl FrameReader for AvifReader {
   }
 }
 
-/// The one frame of a sample
+/// The one picture of a sample, or of the tiles of a grid
 fn decode_sample(
   decoder: &mut CodecContext,
   samples: &AvifSamples,
   data: &[u8],
   i: usize,
 ) -> Option<Frame> {
-  let mut packet = Packet::new().ok()?;
-  packet.copy_parts_from(&samples.sample(data, i)?).ok()?;
-  let mut frames = decode_av1(decoder, &packet).ok()?;
-  if !samples.is_track() {
-    // the layers of a progressive item: the last one comes at the end
-    frames.extend(decoder.flush_decoder().ok()?);
+  let mut pictures = samples.frame(data, i)?.into_iter().map(|parts| {
+    let mut packet = Packet::new().ok()?;
+    packet.copy_parts_from(&parts).ok()?;
+    let mut frames = decode_av1(decoder, &packet).ok()?;
+    if !samples.is_track() {
+      // the layers of a progressive item: the last one comes at the end
+      frames.extend(decoder.flush_decoder().ok()?);
+      decoder.flush();
+    }
+    <[Frame; 1]>::try_from(frames).ok().map(|[frame]| frame)
+  });
+  match &samples.grid {
+    Some(grid) => join_tiles(grid, pictures),
+    None => pictures.next()?,
   }
-  match <[Frame; 1]>::try_from(frames) {
-    Ok([frame]) => Some(frame),
-    Err(_) => None,
+}
+
+/// The picture that the tiles of a grid make. Like CrabbyAvif, it fails when they are not alike or do
+/// not cover it as MIAF says. Unlike CrabbyAvif, it does not scale them to the size of their item.
+fn join_tiles(grid: &Grid, mut tiles: impl Iterator<Item = Option<Frame>>) -> Option<Frame> {
+  let first = tiles.next()??;
+  let like = |frame: &Frame| {
+    let size = (frame.width(), frame.height());
+    let color = (
+      frame.colorspace(),
+      frame.color_primaries(),
+      frame.color_trc(),
+    );
+    (size, frame.format_raw(), color, frame.color_range())
+  };
+  let kind = like(&first);
+  let (tile_width, tile_height) = kind.0;
+  let (width, height) = grid.size;
+  let (chroma_width, chroma_height) = chroma_sample(&first)?;
+  let fits = |side: u32, tile: u32, tiles: usize, chroma: u32| {
+    // only the last tile can stick out
+    let covered = u64::from(tile) * tiles as u64;
+    tile >= 64
+      && (covered - u64::from(tile)..covered).contains(&(u64::from(side) - 1))
+      && side.is_multiple_of(chroma)
+      && tile.is_multiple_of(chroma)
+  };
+  if grid.item_size != grid.size
+    || grid.tile_size != kind.0
+    || !fits(width, tile_width, grid.columns, chroma_width)
+    || !fits(height, tile_height, grid.rows, chroma_height)
+    || !frame_fits(width, height)
+  {
+    return None;
   }
+  let mut picture = Frame::new_video(width, height, first.format()).ok()?;
+  picture.copy_props_from(&first).ok()?;
+  for (i, tile) in std::iter::once(Some(first)).chain(tiles).enumerate() {
+    let tile = tile.filter(|tile| like(tile) == kind)?;
+    let (x, y) = ((i % grid.columns) as u32, (i / grid.columns) as u32);
+    picture.draw(&tile, x * tile_width, y * tile_height).ok()?;
+  }
+  Some(picture)
 }

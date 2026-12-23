@@ -1125,7 +1125,7 @@ test("ImageDecoder: an AVIF with the identity matrix and an alpha plane decodes 
 const avifFixture = (name: string) =>
   new Uint8Array(readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'fixtures/avif', name)))
 
-// [fixture (avifenc 1.4.2, 64x48), ImageDecoderInit, then Chrome 155's format, size, frame count
+// [fixture (avifenc 1.4.2, 64x48; grid8_100x90a: tiles of libaom), ImageDecoderInit, then Chrome 155's format, size, frame count
 // and the sha256 of each frame's copyTo() bytes]. Chrome keeps the YUV planes of one image
 // without alpha, unless it is 4:0:0 or YCgCo-Re/Ro. Any other image is BGRA when it has an alpha
 // image (even one whose samples are all 255), else BGRX.
@@ -1157,8 +1157,11 @@ const AVIF_CASES: [string, Record<string, unknown>, VideoPixelFormat, [number, n
   ['cpatch_m1_420a.avif', {}, 'BGRA', [64, 48], 1, ['25fb011f3b3e84b281eef8b8f255aeeea9ccfd4e7a68015786c0c661c5768696']],
   // a8_420 with iloc v2 and the colour item in 'idat', as 2 extents in reverse order
   ['idat8_420a.avif', {}, 'BGRA', [64, 48], 1, ['e9ea7a5738019e824d3a4048bfebf4a1b2d5f66a497b6b444df1667b8f6fcc66']],
-  // avifenc --progressive: an item in 2 extents, which FFmpeg's mov demuxer cannot read
+  // avifenc --progressive: an item in 2 extents
   ['prog8_420.avif', {}, 'I420', [64, 48], 1, ['381aafb402b14a233d14a58489c086c48ec0de61f4bcc00313a8b8c11906803f']],
+  // four 64x64 tiles, and four that stick out of the picture, each with its own alpha item
+  ['grid8_420.avif', {}, 'I420', [128, 128], 1, ['bb3ecf30875be831274210fd24ac23e46642d2e700cf67ef6a32ed62d16b024a']],
+  ['grid8_100x90a.avif', {}, 'BGRA', [100, 90], 1, ['bb0be6fedd7125cdd27d10c97f6a8c06b8bab6c3fb6ef444baed1f6ccf7fb2a2']],
   // no alpha, but 4:0:0 or YCgCo-Re
   ['s10_400.avif', {}, 'BGRX', [64, 48], 1, ['94364978ed150d6a3974f676af44f5204964fef827681bc558658f4495591e29']],
   ['nm16_444_10.avif', {}, 'BGRX', [64, 48], 1, ['188a34848b8092799c3e054c8d828cc9c1066ae7aedbc511353e23276f5810f8']],
@@ -1707,6 +1710,13 @@ test('ImageDecoder: reset() keeps terminal-stream rules for a truncated AVIF ite
       'Failed to decode frame at index 0',
       true,
     ],
+    [
+      'last tile of a grid',
+      avifFixture('grid8_420.avif').slice(0, -100),
+      'EncodingError',
+      'Failed to decode frame at index 0',
+      true,
+    ],
   ] as const
   for (const [cut, data, name, message, closes] of cuts) {
     for (const [end, stream] of [
@@ -1790,12 +1800,36 @@ test("ImageDecoder: a streamed AVIF whose samples pass Chrome's 256 MB size hint
   await t.throwsAsync(whole.tracks.ready, metadataError)
 })
 
-test('ImageDecoder: a grid AVIF still decodes with FFmpeg, to its first tile', async (t) => {
-  // Chrome 155 decodes all 4 tiles (I420 128x128); grids are not read like CrabbyAvif yet
-  const image = await decodeImage(avifFixture('grid8_420.avif'), 'image/avif')
-  t.is(image.format, 'I420')
-  t.deepEqual([image.codedWidth, image.codedHeight], [64, 64])
-  image.close()
+/** An AVIF fixture with other bytes after the first `box` */
+function patchedAvif(name: string, box: string, offset: number, bytes: number[]) {
+  const data = avifFixture(name)
+  data.set(bytes, Buffer.from(data).indexOf(box) + 4 + offset)
+  return data
+}
+
+test('ImageDecoder: a grid AVIF whose tiles do not make its picture fails, like Chrome', async (t) => {
+  // four tiles of 64x64. 'mdat' starts with version, flags, rows - 1, columns - 1, width, height
+  const layout = (rows: number, columns: number, width: number, height: number) =>
+    patchedAvif('grid8_420.avif', 'mdat', 0, [0, 0, rows - 1, columns - 1, 0, width, 0, height])
+  const metadataError = { name: 'InvalidStateError', message: 'Failed to retrieve track metadata.' }
+  const decodeError = { name: 'EncodingError', message: 'Failed to decode frame at index 0' }
+  for (const [label, data] of [
+    ['3 rows', layout(3, 2, 128, 128)],
+    ['no width', layout(2, 2, 0, 128)],
+    ['version 1', patchedAvif('grid8_420.avif', 'mdat', 0, [1])],
+  ] as const) {
+    const decoder = new ImageDecoder({ data, type: 'image/avif' })
+    await t.throwsAsync(decoder.tracks.ready, metadataError, label)
+  }
+  for (const [label, data] of [
+    ['wider than its tiles', layout(2, 2, 130, 128)],
+    ['a column outside', layout(1, 4, 128, 64)],
+    ['another size than its item', layout(2, 2, 126, 128)],
+  ] as const) {
+    const decoder = new ImageDecoder({ data, type: 'image/avif' })
+    await decoder.tracks.ready
+    await t.throwsAsync(decoder.decode(), decodeError, label)
+  }
 })
 
 // ============================================================================

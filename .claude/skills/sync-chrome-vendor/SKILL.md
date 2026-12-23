@@ -74,7 +74,8 @@ table below follows one Chrome stable version: the `chrome:` line of
      and `decode_frame` in `decode.rs` there
    - AVIF: CrabbyAvif (at the revision in DEPS), `src/parser/mp4box.rs`, `src/decoder/mod.rs` and
      `src/decoder/item.rs`: which item or track is decoded, and the limits for sizes and counts,
-     in `src/webcodecs/avif.rs`
+     in `src/webcodecs/avif.rs`; how the tiles of a grid make a picture, in `join_tiles` of
+     `src/webcodecs/image_decoder/avif.rs`
    - the libjpeg-turbo `BUILD.gn` (in the vendored revision): the `defines` of `libjpeg`,
      `libjpeg12`, `libjpeg16`, `simd` and `libjpeg_simd_config`, and the `simd_asm` flags.
      `build.rs` copies them by hand: `NO_GETENV` and `NO_PUTENV` on the decoder files,
@@ -283,9 +284,12 @@ table below follows one Chrome stable version: the `chrome:` line of
   frame fails.
 - Frames that are kept: 64 MiB of them (`FrameCache`), and the one that the next frame is drawn on.
   A frame that is gone is decoded again, with the same pixels.
-- AVIF: a grid gives its first tile here (FFmpeg's demuxer), the whole picture in Chrome. A picture
-  whose size is not the one of its `ispe` is scaled to it in Chrome, and keeps its size here. An
-  AVIF on an open stream is read again only when its data has doubled, and at the end.
+- AVIF: a picture whose size is not the one of its `ispe` is scaled to it in Chrome, and keeps its
+  size here; a grid with such tiles fails. An alpha grid of another size than its picture fails
+  here. With `preferAnimation: true`, Chrome rejects a file without a track, and it gives its still
+  picture here, as the specification says. Some malformed boxes that Chrome rejects are read here
+  (reserved fields of `hdlr`, items that are not used). An AVIF on an open stream is read again only
+  when its data has doubled, and at the end.
 - JPEG XL (Chrome has it behind the `JXLImageFormat` feature): a file that is cut short fails here
   with EncodingError, which closes the decoder; in Chrome a still one that has its header rejects
   with RangeError, and the decoder stays open.

@@ -190,6 +190,7 @@ const { ImageDecoder } = require('./index.js');
 })();`
 
 test('ImageDecoder: a small file that declares a huge image, or too many, fails before it takes the memory, like Chrome', async (t) => {
+  t.timeout(110_000)
   const ispe = GRAY_AVIF.indexOf('ispe') + 8
   // the sequence header OBU: 16 bits for each side
   const sequence = GRAY_AVIF.indexOf(Buffer.from([0x0a, 8, 0x1f, 0xff, 0xc0, 0x3f, 0xc0, 0x3f, 0xe0])) + 4
@@ -199,6 +200,16 @@ test('ImageDecoder: a small file that declares a huge image, or too many, fails 
   // over Chrome's limit for the size of an AVIF
   const rejected = ['InvalidStateError', 'InvalidStateError']
   const wholeFrame = { x: 0, y: 0, width: 16000, height: 16000, indices: [1] }
+  // a box of the version that has 32 bits for the count of its entries, which are at `count`
+  const entries = (box: string, version: number, count: number) =>
+    avifWith((data) => {
+      const start = data.indexOf(box) + 4
+      data[start] = version
+      data.writeUInt16BE(0x0fff, start + count)
+    })
+  // the first property of the tiles is their size: the two of the first row get another one
+  const emptyTiles = Buffer.from(file('avif/grid8_420.avif'))
+  for (const property of [21, 28]) emptyTiles[emptyTiles.indexOf('ipma') + property] = 2
   const cases: [string, string, Uint8Array, string[]][] = [
     ['PNG', 'image/png', png(16000, 16000, 6, 16, [[0]]), failed],
     ['interlaced PNG', 'image/png', interlaced(png(16000, 16000, 6, 16, [[0]])), failed],
@@ -210,18 +221,19 @@ test('ImageDecoder: a small file that declares a huge image, or too many, fails 
     // over the limit for its images, which take 70 bytes each
     ['AVIF of 20000000 images', 'image/avif', avifWithSamples(20_000_000), rejected],
     ['AV1 of 65536x65536', 'image/avif', avifWith((data) => data.fill(0xff, sequence, sequence + 4)), failed],
+    // FFmpeg's mov demuxer takes 2 GiB for each of these two, and never ends with the third
+    ["AVIF with 2^28 'infe' boxes", 'image/avif', entries('iinf', 1, 4), rejected],
+    ["AVIF with 2^28 'iloc' entries", 'image/avif', entries('iloc', 2, 6), rejected],
+    ['AVIF grid with tiles of no size', 'image/avif', emptyTiles, rejected],
   ]
-  const { stdout } = await promisify(execFile)(process.execPath, [
-    '-e',
-    HUGE,
-    ...cases.map(([, type, data]) => `${type},${Buffer.from(data).toString('base64')}`),
-  ])
+  const files = cases.map(([, type, data]) => `${type},${Buffer.from(data).toString('base64')}`)
+  const { stdout } = await promisify(execFile)(process.execPath, ['-e', HUGE, ...files], { timeout: 100_000 })
   const line = stdout.split('\n').find((l) => l.startsWith('RESULT '))!
   const seen = JSON.parse(line.slice('RESULT '.length)) as [string, string, number][]
   t.is(seen.length, cases.length)
   for (const [i, [ready, decoded, grown]] of seen.entries()) {
     const [name, , data, expected] = cases[i]
-    t.true(data.length < 2000, name)
+    t.true(data.length < 5000, name)
     t.deepEqual([ready, decoded], expected, name)
     t.true(grown < 150, `${name}: ${grown} MiB`)
   }

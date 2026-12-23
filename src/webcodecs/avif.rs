@@ -1,13 +1,12 @@
 //! A reader for the AVIF boxes that Chrome's AVIF decoder (CrabbyAvif) uses to choose
-//! what to decode: the primary item or a track, its alpha auxiliary image, 'prem', and
-//! the bytes and durations of every AV1 sample. FFmpeg's mov demuxer reads neither
-//! 'auxl' nor 'prem', and fails on an item stored in several extents.
+//! what to decode: the primary item or a track, the tiles of a grid, the alpha auxiliary image,
+//! 'prem', and the bytes and durations of every AV1 sample.
 //!
-//! The rules follow CrabbyAvif as Chrome 155 ships it. A structure this reader does not
-//! handle (grid and other derived items, 'mini', ...), and most that Chrome rejects,
-//! give `Avif::Decline`: the caller then decodes with FFmpeg as before.
+//! The rules follow CrabbyAvif as Chrome 155 ships it. What it rejects is `AvifError::Rejected`. A file
+//! gets to no other reader: FFmpeg's mov demuxer takes gigabytes, or never ends, for some files of a
+//! few hundred bytes that Chrome rejects.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 /// CrabbyAvif's limits for the sides and the pixels of an image
@@ -19,28 +18,27 @@ const MAX_IMAGE_COUNT: usize = 12 * 3600 * 60;
 /// Once all the data is in, it is the data length. See `AvifSamples::past_size_hint`.
 pub(crate) const STREAM_SIZE_HINT: u64 = 0x1000_0000;
 /// Limit for every list read from the boxes (items, extents, properties, references,
-/// tracks). An image without a grid has a few dozen entries.
-const MAX_ENTRIES: usize = 1 << 16;
+/// tracks). An image has a few dozen entries, or a few for each tile of a grid, which has 65536 at
+/// most.
+const MAX_ENTRIES: usize = 1 << 18;
 /// The auxC / auxi types of an alpha auxiliary image
 const ALPHA_URNS: [&[u8]; 2] = [
   b"urn:mpeg:mpegB:cicp:systems:auxiliary:alpha",
   b"urn:mpeg:hevc:2015:auxid:1",
 ];
 
-/// What `parse` found
-pub(crate) enum Avif {
-  Image(AvifImage),
+/// Why `parse` gives no image
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AvifError {
   /// The bytes end before a box the image needs ('ftyp', 'meta' or 'moov'). With all
   /// the bytes in, the file is cut short and Chrome rejects it.
   Incomplete,
-  /// A structure this reader does not handle, or that Chrome rejects
-  Decline,
+  /// CrabbyAvif fails the metadata: a box is malformed, the image is over its limits, or it is of
+  /// a kind that it does not decode
+  Rejected,
   /// A track sample ends past the size hint. CrabbyAvif fails the metadata there
   /// (Tile::create_from_track), before it builds the samples after it.
   PastSizeHint,
-  /// An item or a track is larger than CrabbyAvif's limits, or has more images. That fails the
-  /// metadata.
-  TooLarge,
 }
 
 /// What Chrome decodes from an AVIF file
@@ -75,18 +73,31 @@ pub(crate) struct Nclx {
   pub full_range: bool,
 }
 
-/// The AV1 samples of an item (one sample, maybe in several extents) or of a track
+/// The AV1 samples of an item (one, or one for each tile of a grid) or of a track
 pub(crate) struct AvifSamples {
   /// The AV1CodecConfigurationRecord ('av1C')
   pub config: Vec<u8>,
-  /// 'a1lx': a progressive item (a selected layer, 'lsel', is declined here)
+  /// 'a1lx': a progressive item
   progressive: bool,
+  /// The tiles of the one frame make a picture of this size
+  pub grid: Option<Grid>,
   samples: Samples,
 }
 
+/// What a 'grid' item holds. The tiles come row by row; the last column and row can stick out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Grid {
+  pub rows: usize,
+  pub columns: usize,
+  pub size: (u32, u32),
+  /// What the 'ispe' of the grid says, and that of its first tile
+  pub item_size: (u32, u32),
+  pub tile_size: (u32, u32),
+}
+
 enum Samples {
-  /// File byte ranges that together make the only sample
-  Item(Vec<Range<u64>>),
+  /// The tiles of the only frame: one, or those of a grid
+  Item(Vec<Extents>),
   Track(Vec<TrackSample>),
 }
 
@@ -97,7 +108,33 @@ struct TrackSample {
   duration: u32,
 }
 
+/// The file byte ranges that together make an item. They can overlap, and be far larger than the
+/// data.
+struct Extents(Vec<Range<u64>>);
+
+impl Extents {
+  /// The sum of the lengths, None when it overflows (CrabbyAvif's checked item.size)
+  fn size(&self) -> Option<u64> {
+    self.0.iter().try_fold(0u64, |size, extent| {
+      size.checked_add(extent.end - extent.start)
+    })
+  }
+
+  /// See `AvifSamples::arrived`
+  fn arrived(&self, len: u64) -> bool {
+    self
+      .size()
+      .is_some_and(|size| size <= STREAM_SIZE_HINT.max(len))
+      && self.0.iter().all(|extent| extent.end <= len)
+  }
+
+  fn parts<'d>(&self, data: &'d [u8]) -> Option<Vec<&'d [u8]>> {
+    self.0.iter().map(|range| slice(data, range)).collect()
+  }
+}
+
 impl AvifSamples {
+  /// How many frames there are
   pub fn len(&self) -> usize {
     match &self.samples {
       Samples::Item(_) => 1,
@@ -111,56 +148,55 @@ impl AvifSamples {
   }
 
   /// Whether a missing read is a hard decode error: merging several extents uses read_exact
-  /// and fails on truncation, while a single extent fails only when its first missing read
-  /// starts after the data.
-  pub fn decode_error_on_truncation(&self, len: usize, index: usize) -> bool {
+  /// and fails on truncation, and so does a grid, while a single extent fails only when its first
+  /// missing read starts after the data.
+  pub fn decode_error_on_truncation(&self, len: usize) -> bool {
+    let len = len as u64;
     match &self.samples {
-      Samples::Item(extents) if index == 0 => {
-        extents.len() > 1
-          || extents
-            .iter()
-            .find(|e| e.end > len as u64)
-            .is_some_and(|e| e.start > len as u64)
-      }
-      _ => false,
+      Samples::Item(tiles) => tiles.iter().any(|tile| {
+        !tile.arrived(len)
+          && (self.grid.is_some()
+            || tile.0.len() > 1
+            || tile.0.iter().any(|extent| extent.start > len))
+      }),
+      Samples::Track(_) => false,
     }
   }
 
-  /// Whether all the bytes of sample `index` are in the first `len` bytes. False for an item
-  /// larger than both `len` and `STREAM_SIZE_HINT`, which Chrome rejects (see
-  /// `past_size_hint`). It only compares ranges: the extents of an item can overlap, and the
-  /// item can be far larger than the data.
+  /// Whether all the bytes of frame `index` are in the first `len` bytes. False for an item (all
+  /// its tiles) larger than both `len` and `STREAM_SIZE_HINT`. Chrome rejects it too (see
+  /// `past_size_hint`), if it is one tile that is so large.
   pub fn arrived(&self, len: usize, index: usize) -> bool {
     let len = len as u64;
     match &self.samples {
-      Samples::Item(extents) if index == 0 => {
-        item_size(extents).is_some_and(|size| size <= STREAM_SIZE_HINT.max(len))
-          && extents.iter().all(|extent| extent.end <= len)
+      Samples::Item(tiles) => {
+        // The tiles of a small file can share its bytes, and take gigabytes together
+        let size = tiles
+          .iter()
+          .try_fold(0u64, |size, tile| size.checked_add(tile.size()?));
+        index == 0
+          && size.is_some_and(|size| size <= STREAM_SIZE_HINT.max(len))
+          && tiles.iter().all(|tile| tile.arrived(len))
       }
-      Samples::Item(_) => false,
       Samples::Track(samples) => samples
         .get(index)
         .is_some_and(|sample| sample.offset.saturating_add(sample.size.into()) <= len),
     }
   }
 
-  /// The parts of sample `index` in `data`, in order: the extents of an item, which can overlap,
-  /// or the one range of a track sample. None until it has `arrived`. The caller copies them
-  /// once, into the packet (see `Packet::copy_parts_from`).
-  pub fn sample<'d>(&self, data: &'d [u8], index: usize) -> Option<Vec<&'d [u8]>> {
+  /// The samples that make frame `index`: one, or one for each tile of a grid. Each is its parts in
+  /// `data`, in order: the extents of an item or the one range of a track sample. None until all
+  /// have `arrived`. The caller copies them once, into the packet (see `Packet::copy_parts_from`).
+  pub fn frame<'d>(&self, data: &'d [u8], index: usize) -> Option<Vec<Vec<&'d [u8]>>> {
     if !self.arrived(data.len(), index) {
       return None;
     }
-    let bytes = |range: &Range<u64>| {
-      data.get(usize::try_from(range.start).ok()?..usize::try_from(range.end).ok()?)
-    };
     match &self.samples {
-      Samples::Item(extents) => extents.iter().map(bytes).collect(),
+      Samples::Item(tiles) => tiles.iter().map(|tile| tile.parts(data)).collect(),
       Samples::Track(samples) => {
         let sample = samples.get(index)?;
-        Some(vec![bytes(
-          &(sample.offset..sample.offset + u64::from(sample.size)),
-        )?])
+        let range = sample.offset..sample.offset + u64::from(sample.size);
+        Some(vec![vec![slice(data, &range)?]])
       }
     }
   }
@@ -172,7 +208,9 @@ impl AvifSamples {
   /// larger but ends past the data fails to decode instead.
   pub fn past_size_hint(&self, size_hint: u64) -> bool {
     match &self.samples {
-      Samples::Item(extents) => item_size(extents).is_none_or(|size| size > size_hint),
+      Samples::Item(tiles) => tiles
+        .iter()
+        .any(|tile| tile.size().is_none_or(|size| size > size_hint)),
       Samples::Track(samples) => samples
         .iter()
         .any(|sample| sample.offset.saturating_add(sample.size.into()) > size_hint),
@@ -198,7 +236,11 @@ impl AvifSamples {
 /// unset follows the major brand ('avis' track, 'avif' item, else a track if any).
 /// `size_hint` is CrabbyAvif's size hint (see `STREAM_SIZE_HINT`): the track samples are
 /// checked against it while they are built.
-pub(crate) fn parse(data: &[u8], prefer_animation: Option<bool>, size_hint: u64) -> Avif {
+pub(crate) fn parse(
+  data: &[u8],
+  prefer_animation: Option<bool>,
+  size_hint: u64,
+) -> Result<AvifImage, AvifError> {
   let mut file = Reader {
     data,
     pos: 0,
@@ -210,7 +252,7 @@ pub(crate) fn parse(data: &[u8], prefer_animation: Option<bool>, size_hint: u64)
   let ftyp = loop {
     let start = file.pos;
     let Some((kind, size)) = file.header() else {
-      return Avif::Incomplete;
+      return Err(AvifError::Incomplete);
     };
     // size 0: the box runs to the end of the file
     let end = match size {
@@ -221,19 +263,19 @@ pub(crate) fn parse(data: &[u8], prefer_animation: Option<bool>, size_hint: u64)
         .filter(|&end| end >= file.pos)
       {
         Some(end) => Some(end),
-        None => return Avif::Decline,
+        None => return Err(AvifError::Rejected),
       },
     };
     if let b"ftyp" | b"meta" | b"moov" | b"mini" = &kind {
       // ftyp comes before the others
       if ftyp.is_none() && &kind != b"ftyp" {
-        return Avif::Decline;
+        return Err(AvifError::Rejected);
       }
       let Some(end) = end else {
-        return Avif::Decline;
+        return Err(AvifError::Rejected);
       };
       if end > data.len() {
-        return Avif::Incomplete;
+        return Err(AvifError::Incomplete);
       }
       let body = Reader {
         pos: file.pos,
@@ -244,11 +286,11 @@ pub(crate) fn parse(data: &[u8], prefer_animation: Option<bool>, size_hint: u64)
         b"ftyp" => parse_ftyp(body).map(|f| ftyp = Some(f)),
         b"meta" => parse_meta(body).map(|m| meta = Some(m)),
         b"moov" => parse_moov(body).map(|t| tracks = Some(t)),
-        // MinimizedImageBox
+        // MinimizedImageBox, which Chrome does not read
         _ => None,
       };
       if parsed.is_none() {
-        return Avif::Decline;
+        return Err(AvifError::Rejected);
       }
       if let Some(ftyp) =
         ftyp.take_if(|f| (!f.avif || meta.is_some()) && (!f.avis || tracks.is_some()))
@@ -258,7 +300,7 @@ pub(crate) fn parse(data: &[u8], prefer_animation: Option<bool>, size_hint: u64)
     }
     match end {
       Some(end) if end < data.len() => file.pos = end,
-      _ => return Avif::Incomplete,
+      _ => return Err(AvifError::Incomplete),
     }
   };
   if meta.as_ref().is_some_and(Meta::too_large)
@@ -267,22 +309,19 @@ pub(crate) fn parse(data: &[u8], prefer_animation: Option<bool>, size_hint: u64)
       .flatten()
       .any(|track: &Track| track.is_video() && too_large(track.width, track.height))
   {
-    return Avif::TooLarge;
+    return Err(AvifError::Rejected);
   }
   let from_tracks = prefer_animation.unwrap_or(match &ftyp.major {
     b"avis" => true,
     b"avif" => false,
     _ => tracks.is_some(),
   });
-  if from_tracks {
-    return tracks
-      .as_deref()
-      .map_or(Avif::Decline, |tracks| track_image(tracks, size_hint));
+  // Chrome rejects an image without tracks when `prefer_animation` is true. This gives the item.
+  match (&tracks, &meta) {
+    (Some(tracks), _) if from_tracks => track_image(tracks, size_hint),
+    (_, Some(meta)) => item_image(meta, data),
+    _ => Err(AvifError::Rejected),
   }
-  meta
-    .as_ref()
-    .and_then(item_image)
-    .map_or(Avif::Decline, Avif::Image)
 }
 
 fn too_large(width: u32, height: u32) -> bool {
@@ -331,11 +370,10 @@ enum Property<'a> {
   /// auxC (item) or auxi (track) type
   Aux(&'a [u8]),
   Nclx(Nclx),
-  /// 'a1lx': a progressive image when no layer is selected ('lsel' is declined here)
+  /// 'a1lx': a progressive image
   A1lx,
-  /// An operating point or layer selection ('a1op', 'lsel'), not handled here
-  Unsupported,
-  /// Known to CrabbyAvif and not used here (ICC 'colr', 'clap', 'irot', ...)
+  /// Known to CrabbyAvif and not used here (ICC 'colr', 'clap', 'irot', the choice of a layer or an
+  /// operating point, ...)
   Ignored,
   /// Unknown to CrabbyAvif: an item with such an essential property is skipped
   Unknown,
@@ -372,7 +410,7 @@ fn parse_property<'a>(kind: [u8; 4], mut r: Reader<'a>, track: bool) -> Option<P
       }
       // extended pixi (channel types and subsampling)
       if flags & 1 != 0 {
-        return Some(Property::Unsupported);
+        return Some(Property::Ignored);
       }
       let channels = r.u8()?;
       let depths = r.bytes(channels.into())?;
@@ -400,9 +438,10 @@ fn parse_property<'a>(kind: [u8; 4], mut r: Reader<'a>, track: bool) -> Option<P
       b"rICC" | b"prof" if r.remaining() == 0 => return None,
       _ => Property::Ignored,
     },
-    b"a1op" | b"lsel" => Property::Unsupported,
     b"a1lx" => Property::A1lx,
-    b"alpi" | b"pasp" | b"clap" | b"irot" | b"imir" | b"clli" => Property::Ignored,
+    b"a1op" | b"lsel" | b"alpi" | b"pasp" | b"clap" | b"irot" | b"imir" | b"clli" => {
+      Property::Ignored
+    }
     _ => Property::Unknown,
   })
 }
@@ -438,8 +477,6 @@ struct Meta<'a> {
   associations: HashMap<u32, (&'a [u8], usize)>,
   /// (type, from item id, to item id)
   references: Vec<([u8; 4], u32, u32)>,
-  /// Ids in the 'altr' (alternatives) entity groups
-  alternatives: Vec<u32>,
 }
 
 /// An 'iloc' entry
@@ -482,7 +519,7 @@ fn parse_meta(mut r: Reader) -> Option<Meta> {
       b"idat" => return None,
       b"iprp" => parse_iprp(body, &mut meta)?,
       b"iref" => parse_iref(body, &mut meta)?,
-      b"grpl" => parse_grpl(body, &mut meta)?,
+      b"grpl" => parse_grpl(body)?,
       _ => {}
     }
   }
@@ -645,28 +682,30 @@ fn parse_iref(mut r: Reader, meta: &mut Meta) -> Option<()> {
     0 => r.u16().map(u32::from),
     _ => r.u32(),
   };
+  let mut tiles = HashSet::new();
   while r.remaining() > 0 {
     let (kind, mut refs) = r.child()?;
     let from = id(&mut refs).filter(|&id| id != 0)?;
     for _ in 0..refs.u16()? {
       let to = id(&mut refs).filter(|&id| id != 0)?;
+      // An item is part of another once
+      if &kind == b"dimg" && !tiles.insert((from, to)) {
+        return None;
+      }
       push(&mut meta.references, (kind, from, to))?;
     }
   }
   Some(())
 }
 
-fn parse_grpl(mut r: Reader, meta: &mut Meta) -> Option<()> {
+/// The groups of items, which are not used here
+fn parse_grpl(mut r: Reader) -> Option<()> {
   while r.remaining() > 0 {
-    let (kind, mut group) = r.child()?;
+    let (_, mut group) = r.child()?;
     // version and flags, group id
     group.skip(8)?;
-    for _ in 0..group.u32()? {
-      let id = group.u32()?;
-      if &kind == b"altr" {
-        push(&mut meta.alternatives, id)?;
-      }
-    }
+    let count = group.u32()?;
+    group.skip(usize::try_from(count).ok()?.checked_mul(4)?)?;
   }
   Some(())
 }
@@ -713,6 +752,12 @@ impl<'a> Meta<'a> {
       })
   }
 
+  fn positive_size(&self, item: u32) -> Option<(u32, u32)> {
+    self
+      .size(item)
+      .filter(|&(width, height)| width > 0 && height > 0)
+  }
+
   /// CrabbyAvif checks every item that it does not skip, not only the ones it decodes
   /// (Item::harvest_ispe)
   fn too_large(&self) -> bool {
@@ -734,39 +779,22 @@ impl<'a> Meta<'a> {
     aux.is_some_and(|aux| ALPHA_URNS.contains(&aux)) && &self.item_type(item) != b"sato"
   }
 
-  /// The sample of an AV1 item, with its 'av1C'
-  fn samples(&self, item: u32) -> Option<AvifSamples> {
-    if &self.item_type(item) != b"av01" || self.skipped(item) {
-      return None;
+  /// The alpha auxiliary item of each item that has one: the lowest id of several
+  fn alpha_items(&self) -> HashMap<u32, u32> {
+    let mut items = HashMap::new();
+    for &(kind, from, to) in &self.references {
+      if &kind == b"auxl" && !self.skipped(from) && self.is_alpha(from) {
+        let item = items.entry(to).or_insert(from);
+        *item = from.min(*item);
+      }
     }
-    let properties: Vec<_> = self
-      .properties(item)
-      .map(|(property, _)| property)
-      .collect();
-    if properties
-      .iter()
-      .any(|p| matches!(p, Property::Unsupported))
-    {
-      return None;
-    }
-    self
-      .size(item)
-      .filter(|&(width, height)| width > 0 && height > 0)?;
-    let (config, depth) = properties.iter().find_map(|p| match p {
-      Property::Av1C { config, depth } => Some((*config, *depth)),
-      _ => None,
-    })?;
-    let pixi = properties.iter().find_map(|p| match p {
-      Property::Pixi(depth) => Some(*depth),
-      _ => None,
-    });
-    if pixi.is_some_and(|pixi| pixi != depth) {
-      return None;
-    }
-    let progressive = properties.iter().any(|p| matches!(p, Property::A1lx));
+    items
+  }
+
+  fn extents(&self, item: u32) -> Option<Extents> {
     let location = self.locations.get(&item)?;
-    let extents = match (&self.idat, location.in_idat) {
-      (Some(idat), true) => location
+    let extents = match &self.idat {
+      Some(idat) if location.in_idat => location
         .extents
         .iter()
         .map(|extent| {
@@ -777,47 +805,163 @@ impl<'a> Meta<'a> {
       // without 'idat', CrabbyAvif reads construction method 1 from the file
       _ => location.extents.clone(),
     };
-    Some(AvifSamples {
-      config: config.to_vec(),
-      progressive,
-      samples: Samples::Item(extents),
-    })
+    Some(Extents(extents))
+  }
+
+  /// The tiles of a grid
+  fn tiles(&self, grid: u32) -> impl Iterator<Item = u32> {
+    let tile = move |&(kind, from, to): &([u8; 4], u32, u32)| {
+      (&kind == b"dimg" && from == grid).then_some(to)
+    };
+    self.references.iter().filter_map(tile)
+  }
+
+  /// What the 'av1C' of an AV1 item holds, and the bit depth it says. None when CrabbyAvif rejects
+  /// the item.
+  fn config(&self, item: u32) -> Option<(&'a [u8], u8)> {
+    if &self.item_type(item) != b"av01" || self.skipped(item) {
+      return None;
+    }
+    self.positive_size(item)?;
+    self
+      .properties(item)
+      .find_map(|(property, _)| match property {
+        Property::Av1C { config, depth } => Some((*config, *depth)),
+        _ => None,
+      })
+  }
+
+  /// Whether the 'pixi' of an item, if it has one, says this bit depth
+  fn has_depth(&self, item: u32, depth: u8) -> bool {
+    let pixi = self
+      .properties(item)
+      .find_map(|(property, _)| match property {
+        Property::Pixi(depth) => Some(*depth),
+        _ => None,
+      });
+    pixi.is_none_or(|pixi| pixi == depth)
+  }
+
+  /// The sample of an AV1 item, or those of the tiles of a grid
+  fn samples(&self, item: u32, data: &[u8]) -> Result<AvifSamples, AvifError> {
+    if &self.item_type(item) == b"grid" && !self.skipped(item) {
+      return self.grid_samples(item, self.tiles(item), data);
+    }
+    let progressive = |(property, _): (&Property, bool)| matches!(property, Property::A1lx);
+    let samples = || {
+      let (config, depth) = self.config(item)?;
+      self.has_depth(item, depth).then_some(AvifSamples {
+        config: config.to_vec(),
+        progressive: self.properties(item).any(progressive),
+        grid: None,
+        samples: Samples::Item(vec![self.extents(item)?]),
+      })
+    };
+    samples().ok_or(AvifError::Rejected)
+  }
+
+  /// The samples of `tiles`, which make a picture as `grid` says
+  fn grid_samples(
+    &self,
+    grid: u32,
+    tiles: impl Iterator<Item = u32>,
+    data: &[u8],
+  ) -> Result<AvifSamples, AvifError> {
+    // The layout takes 8 or 12 bytes
+    let layout = self
+      .extents(grid)
+      .filter(|layout| layout.size().is_some_and(|size| size <= 12))
+      .ok_or(AvifError::Rejected)?;
+    if !layout.arrived(data.len() as u64) {
+      return Err(AvifError::Incomplete);
+    }
+    let samples = || {
+      let layout = layout.parts(data)?.concat();
+      let mut tiles = tiles.peekable();
+      let first = *tiles.peek()?;
+      let (config, depth) = self.config(first)?;
+      let mut configs = HashSet::new();
+      let mut extent_count = 0;
+      let mut samples = Vec::new();
+      for tile in tiles {
+        // The tiles have the same 'av1C'. It can be large: one that several have is compared once.
+        let (tile_config, _) = self.config(tile)?;
+        if configs.insert(tile_config.as_ptr()) && tile_config != config {
+          return None;
+        }
+        // Tiles can share an alpha item
+        let extents = self.extents(tile)?;
+        extent_count += extents.0.len();
+        if extent_count > MAX_ENTRIES {
+          return None;
+        }
+        samples.push(extents);
+      }
+      let grid = parse_grid(&layout, self.positive_size(grid)?, self.size(first)?)
+        .filter(|_| self.has_depth(grid, depth))?;
+      (samples.len() == grid.rows * grid.columns).then_some(AvifSamples {
+        config: config.to_vec(),
+        progressive: false,
+        grid: Some(grid),
+        samples: Samples::Item(samples),
+      })
+    };
+    samples().ok_or(AvifError::Rejected)
   }
 }
 
+fn parse_grid(data: &[u8], item_size: (u32, u32), tile_size: (u32, u32)) -> Option<Grid> {
+  let mut r = Reader {
+    data,
+    pos: 0,
+    end: data.len(),
+  };
+  let [version, flags, rows, columns] = r.array()?;
+  let mut side = || match flags & 1 {
+    0 => r.u16().map(u32::from),
+    _ => r.u32(),
+  };
+  let (width, height) = (side()?, side()?);
+  (version == 0 && r.remaining() == 0 && width > 0 && height > 0 && !too_large(width, height))
+    .then_some(Grid {
+      rows: usize::from(rows) + 1,
+      columns: usize::from(columns) + 1,
+      size: (width, height),
+      item_size,
+      tile_size,
+    })
+}
+
 /// The primary item, its alpha item and their 'prem' link
-fn item_image(meta: &Meta) -> Option<AvifImage> {
-  // Chrome may decode an alternative to the primary item (a 'sato' derived image)
-  if meta.alternatives.contains(&meta.primary) {
-    return None;
-  }
-  let color = meta.samples(meta.primary)?;
-  // the lowest item id that is an alpha 'auxl' of the colour item
-  let alpha = meta
-    .references
-    .iter()
-    .filter(|&&(kind, from, to)| &kind == b"auxl" && to == meta.primary && !meta.skipped(from))
-    .map(|&(_, from, _)| from)
-    .filter(|&item| meta.is_alpha(item))
-    .min();
+fn item_image(meta: &Meta, data: &[u8]) -> Result<AvifImage, AvifError> {
+  let primary = meta.primary;
+  let color = meta.samples(primary, data)?;
+  let alphas = meta.alpha_items();
+  let alpha = alphas.get(&primary).copied();
+  let alpha_samples = match alpha {
+    Some(alpha) => Some(meta.samples(alpha, data)?),
+    // or each tile of a grid has an alpha item: all of them, or none
+    None if color.grid.is_some() && meta.tiles(primary).any(|tile| alphas.contains_key(&tile)) => {
+      let tiles = meta.tiles(primary).map(|tile| alphas.get(&tile).copied());
+      let tiles: Vec<_> = tiles.collect::<Option<_>>().ok_or(AvifError::Rejected)?;
+      Some(meta.grid_samples(primary, tiles.into_iter(), data)?)
+    }
+    None => None,
+  };
   let mut nclx = meta
-    .properties(meta.primary)
+    .properties(primary)
     .filter_map(|(property, _)| match property {
       Property::Nclx(nclx) => Some(*nclx),
       _ => None,
     });
   let (nclx, second_nclx) = (nclx.next(), nclx.next());
   if second_nclx.is_some() {
-    return None;
+    return Err(AvifError::Rejected);
   }
-  Some(AvifImage {
+  Ok(AvifImage {
     color,
-    alpha: match alpha {
-      Some(alpha) => Some(meta.samples(alpha)?),
-      None => None,
-    },
-    premultiplied: alpha
-      .is_some_and(|alpha| meta.references.contains(&(*b"prem", meta.primary, alpha))),
+    alpha: alpha_samples,
+    premultiplied: alpha.is_some_and(|alpha| meta.references.contains(&(*b"prem", primary, alpha))),
     nclx,
     timescale: 0,
     repetition: 0.0,
@@ -1097,7 +1241,7 @@ impl<'a> Track<'a> {
 
   /// The samples, or why there are none: this reader does not handle them, or one ends past
   /// `size_hint` (the first one, like CrabbyAvif)
-  fn samples(&self, size_hint: u64) -> Result<AvifSamples, NoSamples> {
+  fn samples(&self, size_hint: u64) -> Result<AvifSamples, AvifError> {
     let config = self
       .av01()
       .and_then(|properties| {
@@ -1106,9 +1250,9 @@ impl<'a> Track<'a> {
           _ => None,
         })
       })
-      .ok_or(NoSamples::Decline)?;
-    let table = self.table.as_ref().ok_or(NoSamples::Decline)?;
-    let (offsets, width) = table.chunk_offsets.ok_or(NoSamples::Decline)?;
+      .ok_or(AvifError::Rejected)?;
+    let table = self.table.as_ref().ok_or(AvifError::Rejected)?;
+    let (offsets, width) = table.chunk_offsets.ok_or(AvifError::Rejected)?;
     let (size, sizes) = table.sample_sizes.unwrap_or_default();
     let mut sample_to_chunk = table
       .sample_to_chunk
@@ -1125,33 +1269,30 @@ impl<'a> Track<'a> {
         per_chunk = be32(&entry[4..8]) as usize;
         next_entry = sample_to_chunk.next();
       }
-      if per_chunk == 0 {
-        return Err(NoSamples::Decline);
-      }
-      if per_chunk > MAX_IMAGE_COUNT - samples.len() {
-        return Err(NoSamples::TooMany);
+      if per_chunk == 0 || per_chunk > MAX_IMAGE_COUNT - samples.len() {
+        return Err(AvifError::Rejected);
       }
       let mut offset = match width {
         4 => be32(offset).into(),
-        _ => u64::from_be_bytes(offset.try_into().map_err(|_| NoSamples::Decline)?),
+        _ => u64::from_be_bytes(offset.try_into().map_err(|_| AvifError::Rejected)?),
       };
       for _ in 0..per_chunk {
         let size = match size {
           0 => be32(
             sizes
               .get(samples.len() * 4..samples.len() * 4 + 4)
-              .ok_or(NoSamples::Decline)?,
+              .ok_or(AvifError::Rejected)?,
           ),
           size => size,
         };
         if size == 0 {
-          return Err(NoSamples::Decline);
+          return Err(AvifError::Rejected);
         }
         // checked before the sample is kept: a complete file stops at the first sample past
         // its end, not after millions of them
         let end = offset.saturating_add(size.into());
         if end > size_hint {
-          return Err(NoSamples::PastSizeHint);
+          return Err(AvifError::PastSizeHint);
         }
         samples.push(TrackSample {
           offset,
@@ -1179,6 +1320,7 @@ impl<'a> Track<'a> {
       sample.duration = delta;
     }
     Ok(AvifSamples {
+      grid: None,
       config: config.to_vec(),
       progressive: false,
       samples: Samples::Track(samples),
@@ -1186,48 +1328,25 @@ impl<'a> Track<'a> {
   }
 }
 
-/// Why `Track::samples` gives none
-enum NoSamples {
-  /// `Avif::Decline`
-  Decline,
-  /// `Avif::PastSizeHint`
-  PastSizeHint,
-  /// `Avif::TooLarge`
-  TooMany,
-}
-
 /// The first colour track, its alpha track and their 'prem' link
-fn track_image(tracks: &[Track], size_hint: u64) -> Avif {
-  let Some(color) = tracks
+fn track_image(tracks: &[Track], size_hint: u64) -> Result<AvifImage, AvifError> {
+  let color = tracks
     .iter()
     .find(|t| t.av01().is_some() && t.aux_for.is_none())
-  else {
-    return Avif::Decline;
-  };
+    .ok_or(AvifError::Rejected)?;
   let alpha = tracks
     .iter()
     .find(|t| t.av01().is_some() && t.aux_for == Some(color.id) && t.is_alpha());
   // CrabbyAvif builds the colour samples, then the alpha samples, then compares their counts
-  let samples = color.samples(size_hint).and_then(|color_samples| {
-    Ok((
-      color_samples,
-      alpha.map(|a| a.samples(size_hint)).transpose()?,
-    ))
-  });
-  let (color_samples, alpha_samples) = match samples {
-    Ok(samples) => samples,
-    Err(NoSamples::Decline) => return Avif::Decline,
-    Err(NoSamples::PastSizeHint) => return Avif::PastSizeHint,
-    Err(NoSamples::TooMany) => return Avif::TooLarge,
-  };
-  // Chrome rejects an alpha track with another sample count
+  let color_samples = color.samples(size_hint)?;
+  let alpha_samples = alpha.map(|a| a.samples(size_hint)).transpose()?;
   if alpha_samples
     .as_ref()
     .is_some_and(|a| a.len() != color_samples.len())
   {
-    return Avif::Decline;
+    return Err(AvifError::Rejected);
   }
-  Avif::Image(AvifImage {
+  Ok(AvifImage {
     alpha: alpha_samples,
     color: color_samples,
     premultiplied: alpha.is_some_and(|alpha| color.prem_by == Some(alpha.id)),
@@ -1342,12 +1461,8 @@ impl<'a> Reader<'a> {
   }
 }
 
-/// The size of an item: the sum of its extent lengths, None when it overflows (CrabbyAvif's
-/// checked item.size)
-fn item_size(extents: &[Range<u64>]) -> Option<u64> {
-  extents.iter().try_fold(0u64, |size, extent| {
-    size.checked_add(extent.end - extent.start)
-  })
+fn slice<'d>(data: &'d [u8], range: &Range<u64>) -> Option<&'d [u8]> {
+  data.get(usize::try_from(range.start).ok()?..usize::try_from(range.end).ok()?)
 }
 
 fn be32(bytes: &[u8]) -> u32 {
@@ -1361,9 +1476,10 @@ fn push<T>(list: &mut Vec<T>, value: T) -> Option<()> {
 #[cfg(test)]
 mod tests {
   use super::{
-    ALPHA_URNS, Avif, AvifImage, AvifSamples, Nclx, Reader, STREAM_SIZE_HINT, Samples, association,
-    be32, item_size, parse, parse_meta, parse_moov,
+    ALPHA_URNS, AvifError, AvifImage, AvifSamples, Extents, Grid, Nclx, Reader, STREAM_SIZE_HINT,
+    Samples, association, be32, parse, parse_meta, parse_moov,
   };
+  use std::ops::Range;
 
   /// AVIF files from the Chrome 155 comparison (avifenc 1.4.2, MP4Box), and two of them
   /// rewritten. Each test says what Chrome decodes from them.
@@ -1377,24 +1493,24 @@ mod tests {
 
   fn outcome(data: &[u8], prefer_animation: Option<bool>) -> &'static str {
     match parse(data, prefer_animation, STREAM_SIZE_HINT) {
-      Avif::Image(_) => "image",
-      Avif::Incomplete => "incomplete",
-      Avif::Decline => "decline",
-      Avif::PastSizeHint => "past size hint",
-      Avif::TooLarge => "too large",
+      Ok(_) => "image",
+      Err(AvifError::Incomplete) => "incomplete",
+      Err(AvifError::PastSizeHint) => "past size hint",
+      Err(AvifError::Rejected) => "rejected",
     }
   }
 
   fn parsed(data: &[u8], prefer_animation: Option<bool>) -> AvifImage {
     match parse(data, prefer_animation, STREAM_SIZE_HINT) {
-      Avif::Image(image) => image,
+      Ok(image) => image,
       _ => panic!("{}", outcome(data, prefer_animation)),
     }
   }
 
   fn samples(data: &[u8], samples: &AvifSamples) -> Vec<Vec<u8>> {
     (0..samples.len())
-      .map(|i| samples.sample(data, i).expect("sample bytes").concat())
+      .flat_map(|i| samples.frame(data, i).expect("sample bytes"))
+      .map(|parts| parts.concat())
       .collect()
   }
 
@@ -1433,7 +1549,7 @@ mod tests {
   }
 
   fn without_alpha(data: &[u8]) -> bool {
-    matches!(parse(data, None, STREAM_SIZE_HINT), Avif::Image(image) if image.alpha.is_none())
+    matches!(parse(data, None, STREAM_SIZE_HINT), Ok(image) if image.alpha.is_none())
   }
 
   #[test]
@@ -1445,10 +1561,10 @@ mod tests {
     assert_eq!(color.config, [0x81, 0x00, 0x0c, 0x00]);
     assert_eq!(samples(&data, color), bytes(&data, &[(275, 854)]));
     assert!(!color.is_progressive());
-    assert!(color.decode_error_on_truncation(274, 0));
-    assert!(!color.decode_error_on_truncation(275, 0));
+    assert!(color.decode_error_on_truncation(274));
+    assert!(!color.decode_error_on_truncation(275));
     assert_eq!(color.duration(0), 0);
-    assert!(color.sample(&data, 1).is_none());
+    assert!(color.frame(&data, 1).is_none());
     assert!(image.alpha.is_none() && !image.premultiplied);
     let nclx = Nclx {
       primaries: 1,
@@ -1467,8 +1583,8 @@ mod tests {
     let image = parsed(&data, None);
     let alpha = image.alpha.as_ref().expect("alpha");
     assert_eq!(samples(&data, &image.color), bytes(&data, &[(852, 854)]));
-    assert!(image.color.decode_error_on_truncation(530, 0));
-    assert!(!image.color.decode_error_on_truncation(852, 0));
+    assert!(image.color.decode_error_on_truncation(530));
+    assert!(!image.color.decode_error_on_truncation(852));
     assert_eq!(samples(&data, alpha), bytes(&data, &[(430, 422)]));
     assert_eq!(alpha.config, [0x81, 0x00, 0x1c, 0x00]);
     assert!(!image.premultiplied);
@@ -1505,22 +1621,20 @@ mod tests {
     );
 
     // Merging multiple extents is a hard error when truncated, regardless of a1lx.
-    let multi = AvifSamples {
+    let item = |extents: Vec<Range<u64>>| AvifSamples {
       config: Vec::new(),
       progressive: false,
-      samples: Samples::Item(vec![0..10, 20..30]),
+      grid: None,
+      samples: Samples::Item(vec![Extents(extents)]),
     };
-    assert!(multi.decode_error_on_truncation(5, 0));
-    assert!(multi.decode_error_on_truncation(15, 0));
-    assert!(multi.decode_error_on_truncation(25, 0));
-    let single = AvifSamples {
-      config: Vec::new(),
-      progressive: false,
-      samples: Samples::Item(std::iter::once(20..30).collect()),
-    };
-    assert!(!single.decode_error_on_truncation(25, 0));
-    assert!(single.decode_error_on_truncation(19, 0));
-    assert!(!single.decode_error_on_truncation(30, 0));
+    let multi = item(vec![0..10, 20..30]);
+    assert!(multi.decode_error_on_truncation(5));
+    assert!(multi.decode_error_on_truncation(15));
+    assert!(multi.decode_error_on_truncation(25));
+    let single = item(std::iter::once(20..30).collect());
+    assert!(!single.decode_error_on_truncation(25));
+    assert!(single.decode_error_on_truncation(19));
+    assert!(!single.decode_error_on_truncation(30));
 
     // a8_420.avif with iloc v2 (and index fields): the colour item in 'idat' as two
     // extents in reverse order, the alpha item in mdat. Chrome: the same BGRA bytes.
@@ -1568,7 +1682,7 @@ mod tests {
     let len = data.len() as u64;
     assert_eq!(outcome_with(&data, len), "past size hint");
     // The same bytes while they stream in (256 MB size hint): all 2,592,000, like Chrome
-    let Avif::Image(image) = parse(&data, None, STREAM_SIZE_HINT) else {
+    let Ok(image) = parse(&data, None, STREAM_SIZE_HINT) else {
       panic!("{}", outcome_with(&data, STREAM_SIZE_HINT));
     };
     assert_eq!(image.color.len(), 2_592_000);
@@ -1585,7 +1699,7 @@ mod tests {
     let data = patch(&data, alpha_size, &1u32.to_be_bytes());
     assert_eq!(outcome_with(&data, data.len() as u64), "past size hint");
     // while it streams in, the sample counts differ (3 and 2,592,000): Chrome rejects it
-    assert_eq!(outcome_with(&data, STREAM_SIZE_HINT), "decline");
+    assert_eq!(outcome_with(&data, STREAM_SIZE_HINT), "rejected");
   }
 
   #[test]
@@ -1600,10 +1714,10 @@ mod tests {
     assert_eq!(still(32768, 8192), "image");
     assert_eq!(still(8192, 32768), "image");
     assert_eq!(still(32768, 1), "image");
-    assert_eq!(still(16384, 16385), "too large");
-    assert_eq!(still(32769, 1), "too large");
-    assert_eq!(still(1, 32769), "too large");
-    assert_eq!(still(u32::MAX, u32::MAX), "too large");
+    assert_eq!(still(16384, 16385), "rejected");
+    assert_eq!(still(32769, 1), "rejected");
+    assert_eq!(still(1, 32769), "rejected");
+    assert_eq!(still(u32::MAX, u32::MAX), "rejected");
     // the size of a track, at the end of its 'tkhd'
     let data = fixture("avis1_8_420.avif");
     let end = box_at(&data, b"tkhd") + 92;
@@ -1612,16 +1726,15 @@ mod tests {
       outcome(&patch(&data, end - 8, &size), None)
     };
     assert_eq!(track(16384, 16384), "image");
-    assert_eq!(track(16384, 16385), "too large");
+    assert_eq!(track(16384, 16385), "rejected");
   }
 
   fn outcome_with(data: &[u8], size_hint: u64) -> &'static str {
     match parse(data, None, size_hint) {
-      Avif::Image(_) => "image",
-      Avif::Incomplete => "incomplete",
-      Avif::Decline => "decline",
-      Avif::PastSizeHint => "past size hint",
-      Avif::TooLarge => "too large",
+      Ok(_) => "image",
+      Err(AvifError::Incomplete) => "incomplete",
+      Err(AvifError::PastSizeHint) => "past size hint",
+      Err(AvifError::Rejected) => "rejected",
     }
   }
 
@@ -1683,7 +1796,7 @@ mod tests {
     let color = parsed(&data, None).color;
     assert!(color.past_size_hint(STREAM_SIZE_HINT));
     assert!(!color.arrived(data.len(), 0));
-    assert!(color.sample(&data, 0).is_none());
+    assert!(color.frame(&data, 0).is_none());
     // 65535 extents of the first 4096 bytes: 268,431,360 bytes, just under the stream size
     // hint. Whether it has arrived needs only the data length, and its parts borrow the data:
     // the item is built once, into the packet.
@@ -1693,7 +1806,9 @@ mod tests {
     assert!(color.arrived(data.len(), 0));
     assert!(color.arrived(4096, 0));
     assert!(!color.arrived(4095, 0));
-    let parts = color.sample(&data, 0).expect("sample parts");
+    let [parts] = &color.frame(&data, 0).expect("sample parts")[..] else {
+      panic!("one sample");
+    };
     assert_eq!(parts.len(), 65535);
     assert!(
       parts
@@ -1709,10 +1824,10 @@ mod tests {
     let data = s8_with_extents(&[(275, 0x900_0000), (275, 0x900_0000)]);
     let color = parsed(&data, None).color;
     assert!(color.past_size_hint(STREAM_SIZE_HINT));
-    assert!(color.sample(&data, 0).is_none());
+    assert!(color.frame(&data, 0).is_none());
     // a size that overflows is past every size hint
-    assert_eq!(item_size(&[0..u64::MAX, 0..1]), None);
-    assert_eq!(item_size(&[0..u64::MAX, 5..5]), Some(u64::MAX));
+    assert_eq!(Extents(vec![0..u64::MAX, 0..1]).size(), None);
+    assert_eq!(Extents(vec![0..u64::MAX, 5..5]).size(), Some(u64::MAX));
   }
 
   #[test]
@@ -1731,7 +1846,7 @@ mod tests {
       (0..3).map(|i| color.duration(i)).collect::<Vec<_>>(),
       [1; 3]
     );
-    assert!(color.sample(&data, 3).is_none());
+    assert!(color.frame(&data, 3).is_none());
     assert!(image.alpha.is_none() && image.nclx.is_none());
 
     // An alpha track and 'prem'. Chrome: BGRA x3, un-premultiplied.
@@ -1780,7 +1895,7 @@ mod tests {
     // 2 alpha samples for 3 colour samples. Chrome rejects it.
     let per_chunk = find(&data, b"stsc")[1] + 16;
     let alpha2 = patch(&data, per_chunk, &2u32.to_be_bytes());
-    assert_eq!(outcome(&alpha2, None), "decline");
+    assert_eq!(outcome(&alpha2, None), "rejected");
 
     // MP4Box: one frame, 'stsz' with one size for all samples. Chrome: I420.
     let data = fixture("avis1_8_420.avif");
@@ -1791,7 +1906,7 @@ mod tests {
 
   #[test]
   fn chooses_the_source_like_chrome() {
-    // (file, preferAnimation, Chrome frame count or 0 when Chrome rejects the file)
+    // (file, preferAnimation, Chrome frame count)
     let anim = fixture("anim8_420.avif");
     let a8 = fixture("a8_420.avif");
     let s8 = fixture("s8_420.avif");
@@ -1808,14 +1923,13 @@ mod tests {
       (patch(&anim, 8, b"mif1"), Some(false), 1),
       // major brand 'mif1', 'avif' compatible, no moov
       (patch(&a8, 8, b"mif1"), None, 1),
-      (patch(&a8, 8, b"mif1"), Some(true), 0),
-      (s8.clone(), Some(true), 0),
+      // Chrome rejects the last two, where there is no animation to prefer
+      (patch(&a8, 8, b"mif1"), Some(true), 1),
+      (s8.clone(), Some(true), 1),
     ];
     for (i, (data, prefer_animation, frames)) in cases.iter().enumerate() {
-      match parse(data, *prefer_animation, STREAM_SIZE_HINT) {
-        Avif::Image(image) => assert_eq!(image.color.len(), *frames, "case {i}"),
-        _ => assert_eq!(*frames, 0, "case {i}"),
-      }
+      let image = parsed(data, *prefer_animation);
+      assert_eq!(image.color.len(), *frames, "case {i}");
     }
     // the primary item of an 'avis' file: the first track sample here, with alpha
     let item = parsed(&anim, Some(false));
@@ -1838,27 +1952,117 @@ mod tests {
         "incomplete"
       );
       let no_brand = patch(&patch(&s8, 8, b"mif1"), 16, b"mif1");
-      assert_eq!(outcome(&no_brand, prefer_animation), "decline");
+      assert_eq!(outcome(&no_brand, prefer_animation), "rejected");
       assert_eq!(
         outcome(&patch(&s8, 8, b"mif3avif"), prefer_animation),
-        "decline"
+        "rejected"
       );
     }
   }
 
   #[test]
-  fn declines_grids() {
+  fn reads_the_tiles_of_a_grid() {
     // Chrome: I420 128x128 from four tiles
     let data = fixture("grid8_420.avif");
-    for prefer_animation in [None, Some(false), Some(true)] {
-      assert_eq!(outcome(&data, prefer_animation), "decline");
+    let image = parsed(&data, None);
+    let grid = Grid {
+      rows: 2,
+      columns: 2,
+      size: (128, 128),
+      item_size: (128, 128),
+      tile_size: (64, 64),
+    };
+    assert_eq!(image.color.grid, Some(grid));
+    assert_eq!(image.color.len(), 1);
+    assert!(image.alpha.is_none());
+    // 'mdat' has the layout of the grid, then items 2 to 5
+    let tiles = samples(&data, &image.color);
+    assert_eq!(tiles.len(), 4);
+    let mdat = box_at(&data, b"mdat") + 8;
+    assert_eq!(tiles.concat(), data[mdat + 8..]);
+
+    // The tiles stick out of the picture, and each has an alpha item
+    let data = fixture("grid8_100x90a.avif");
+    let image = parsed(&data, None);
+    let grid = Grid {
+      size: (100, 90),
+      item_size: (100, 90),
+      ..grid
+    };
+    assert_eq!(image.color.grid, Some(grid));
+    let alpha = image.alpha.as_ref().expect("alpha");
+    assert_eq!(alpha.grid, Some(grid));
+    assert_eq!(samples(&data, alpha).len(), 4);
+    assert!(!image.premultiplied);
+  }
+
+  #[test]
+  fn rejects_a_grid_whose_items_do_not_fit() {
+    // Chrome rejects all of these
+    let data = fixture("grid8_420.avif");
+    let changed = |name: &[u8], offset: usize, bytes: &[u8]| {
+      outcome(&patch(&data, box_at(&data, name) + offset, bytes), None)
+    };
+    // the type of the last tile
+    let last_tile = find(&data, b"infe")[4] + 4;
+    assert_eq!(
+      outcome(&patch(&data, last_tile + 8, b"hvc1"), None),
+      "rejected"
+    );
+    // an item without its size, an empty tile, and another bit depth than the tiles
+    let ispe = find(&data, b"ispe");
+    for size in ispe {
+      let no_height = patch(&data, size + 12, &[0; 4]);
+      assert_eq!(outcome(&no_height, None), "rejected");
     }
+    assert_eq!(changed(b"pixi", 13, &[10, 10, 10]), "rejected");
+    // 'dimg' of item 1: count, then the items
+    assert_eq!(changed(b"dimg", 10, &[0, 3]), "rejected");
+    assert_eq!(changed(b"dimg", 12, &[0, 3]), "rejected");
+    // a tile twice
+    assert_eq!(changed(b"dimg", 18, &[0, 2]), "rejected");
+    // a size over CrabbyAvif's limits
+    assert_eq!(changed(b"mdat", 12, &[0xFF; 4]), "rejected");
+  }
+
+  #[test]
+  fn tiles_that_share_a_large_item_do_not_multiply_it() {
+    // One alpha item can belong to every tile. Its extents are copied for each of them.
+    let data = fixture("grid8_420.avif");
+    let body = Reader {
+      data: &data,
+      pos: box_at(&data, b"meta") + 8,
+      end: box_at(&data, b"mdat"),
+    };
+    let mut meta = parse_meta(body).expect("meta");
+    let tile = meta.locations.get_mut(&2).expect("item 2");
+    tile.extents = vec![0..1; 65535];
+    let samples = |tiles| meta.grid_samples(1, std::iter::repeat_n(2, tiles), &data);
+    assert!(samples(4).is_ok());
+    assert!(matches!(samples(5), Err(AvifError::Rejected)));
+
+    // 64 MiB for each tile, all from the same 4096 bytes
+    let grid = |tiles| AvifSamples {
+      config: Vec::new(),
+      progressive: false,
+      grid: None,
+      samples: Samples::Item(
+        std::iter::repeat_with(|| Extents(vec![0..4096; 16384]))
+          .take(tiles)
+          .collect(),
+      ),
+    };
+    assert!(grid(4).arrived(4096, 0));
+    assert!(!grid(5).arrived(4096, 0));
   }
 
   /// End of the bytes of sample `index`
   fn sample_end(samples: &AvifSamples, index: usize) -> u64 {
     match &samples.samples {
-      Samples::Item(extents) => extents.iter().map(|e| e.end).max().unwrap(),
+      Samples::Item(tiles) => {
+        let extents = tiles.iter().flat_map(|Extents(extents)| extents);
+        extents.map(|extent| extent.end).max().unwrap()
+      }
       Samples::Track(samples) => samples[index].offset + u64::from(samples[index].size),
     }
   }
@@ -1879,15 +2083,16 @@ mod tests {
       "grid8_420.avif",
     ] {
       let data = fixture(name);
-      // the boxes the brands need ('meta', also 'moov' for 'avis') come before 'mdat'
-      let needed = box_at(&data, b"mdat");
+      // the boxes the brands need ('meta', also 'moov' for 'avis') come before 'mdat', which
+      // starts with the layout of the grid
+      let layout = if name.starts_with("grid") { 16 } else { 0 };
+      let needed = box_at(&data, b"mdat") + layout;
       let full = parse(&data, None, STREAM_SIZE_HINT);
       for length in 0..=data.len() {
         let prefix = &data[..length];
         match (parse(prefix, None, STREAM_SIZE_HINT), &full) {
-          (Avif::Incomplete, _) => assert!(length < needed, "{name} {length}"),
-          (Avif::Decline, Avif::Decline) => assert!(length >= needed, "{name} {length}"),
-          (Avif::Image(image), Avif::Image(full)) => {
+          (Err(AvifError::Incomplete), _) => assert!(length < needed, "{name} {length}"),
+          (Ok(image), Ok(full)) => {
             assert!(length >= needed, "{name} {length}");
             assert_eq!(image.color.len(), full.color.len());
             assert_eq!(image.alpha.is_some(), full.alpha.is_some());
@@ -1898,9 +2103,9 @@ mod tests {
               for i in 0..part.len() {
                 let arrived = sample_end(part, i) <= length as u64;
                 assert_eq!(part.arrived(length, i), arrived, "{name} {length}");
-                assert_eq!(part.sample(prefix, i).is_some(), arrived, "{name} {length}");
+                assert_eq!(part.frame(prefix, i).is_some(), arrived, "{name} {length}");
                 if arrived {
-                  assert_eq!(part.sample(prefix, i), full_part.sample(&data, i));
+                  assert_eq!(part.frame(prefix, i), full_part.frame(&data, i));
                 }
               }
             }
@@ -1919,32 +2124,32 @@ mod tests {
     let per_chunk = box_at(&data, b"stsc") + 20;
     let image = parsed(&patch(&data, per_chunk, &3u32.to_be_bytes()), None);
     assert_eq!(image.color.len(), 3);
-    assert!(image.color.sample(&data, 1).is_none());
+    assert!(image.color.frame(&data, 1).is_none());
     // more samples than CrabbyAvif allows: Chrome rejects it
     assert_eq!(
       outcome(&patch(&data, per_chunk, &2_592_001u32.to_be_bytes()), None),
-      "too large"
+      "rejected"
     );
     // more chunk offsets than the box holds
     let count = box_at(&data, b"stco") + 12;
-    assert_eq!(outcome(&patch(&data, count, &[0xFF; 4]), None), "decline");
+    assert_eq!(outcome(&patch(&data, count, &[0xFF; 4]), None), "rejected");
 
     let s8 = fixture("s8_420.avif");
     // 'meta' smaller than its header, a child bigger than 'meta', a 64-bit size overflow
     assert_eq!(
       outcome(&patch(&s8, 32, &4u32.to_be_bytes()), None),
-      "decline"
+      "rejected"
     );
     let iinf = box_at(&s8, b"iinf");
     assert_eq!(
       outcome(&patch(&s8, iinf, &[0, 0, 0xFF, 0xFF]), None),
-      "decline"
+      "rejected"
     );
     let mut huge = s8[..32].to_vec();
     huge.extend_from_slice(b"\0\0\0\x01meta\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF");
-    assert_eq!(outcome(&huge, None), "decline");
+    assert_eq!(outcome(&huge, None), "rejected");
 
-    // 'iloc' extents of 0 bytes each: 65535 of them for one item, more for two
+    // 'iloc' extents of 0 bytes each: 65535 of them for one item
     let meta = |items: u16| {
       let mut iloc = vec![0; 6];
       iloc.extend_from_slice(&items.to_be_bytes());
@@ -1968,8 +2173,8 @@ mod tests {
       })
       .is_some()
     };
-    assert!(read(&meta(1)));
-    assert!(!read(&meta(2)));
+    assert!(read(&meta(4)));
+    assert!(!read(&meta(5)));
   }
 
   /// s8_420.avif with `count` 'ipma' entries (version 0, `flags`) in place of its own, and
@@ -2011,7 +2216,7 @@ mod tests {
     same_image(&s8_with_ipma(1, 1, &[0, 1, 4, 0, 1, 0, 2, 0x80, 3, 0, 4]));
     for extra in [[0x80, 0], [0, 5]] {
       let entries = [&[0, 1, 5, 0, 1, 0, 2, 0x80, 3, 0, 4][..], &extra].concat();
-      assert_eq!(outcome(&s8_with_ipma(1, 1, &entries), None), "decline");
+      assert_eq!(outcome(&s8_with_ipma(1, 1, &entries), None), "rejected");
     }
     assert_eq!(association(&[0x83]), (3, true));
     assert_eq!(association(&[0x7F]), (127, false));
@@ -2112,7 +2317,7 @@ mod tests {
     };
     let exercise = |data: &[u8]| {
       for prefer_animation in [None, Some(false), Some(true)] {
-        if let Avif::Image(image) = parse(data, prefer_animation, STREAM_SIZE_HINT) {
+        if let Ok(image) = parse(data, prefer_animation, STREAM_SIZE_HINT) {
           for part in [Some(&image.color), image.alpha.as_ref()]
             .into_iter()
             .flatten()
@@ -2120,11 +2325,11 @@ mod tests {
             for i in 0..part.len().min(4) {
               let _ = (
                 part.arrived(data.len(), i),
-                part.sample(data, i),
+                part.frame(data, i),
                 part.duration(i),
               );
             }
-            assert!(part.sample(data, part.len()).is_none());
+            assert!(part.frame(data, part.len()).is_none());
           }
         }
       }
