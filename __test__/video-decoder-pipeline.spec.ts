@@ -3,15 +3,18 @@
  * and none is held back longer than the stream needs.
  */
 
+import { createHash } from 'node:crypto'
+import { readFileSync } from 'node:fs'
+
 import test from 'ava'
 
-import { VideoDecoder, VideoFrame } from '../index.js'
-import type { EncodedVideoChunk } from '../index.js'
+import { EncodedVideoChunk, VideoDecoder, VideoFrame } from '../index.js'
 import { waitFor } from './helpers/index.js'
 import {
   chunkData,
   collectingDecoder,
   copyChunk,
+  decodeVideo,
   encodeVideo,
   numberedFrame,
   planeAverages,
@@ -120,6 +123,68 @@ test('a flush() before configure() resolves after its frames, one after it with 
   t.deepEqual((await flushed).slice(0, 6), ms(0, 6))
   t.deepEqual(timestamps(), ms(0, 12))
   t.deepEqual(errors, [])
+  close()
+})
+
+// ============================================================================
+// One frame per chunk
+// ============================================================================
+
+/** VP9 specification, annex B: the frames, then their sizes between two equal markers. */
+function superframe(frames: Uint8Array[]): Uint8Array {
+  const marker = 0b110_11_000 | (frames.length - 1)
+  const sizes = Uint32Array.from(frames, (frame) => frame.length)
+  return Buffer.concat([...frames, [marker], new Uint8Array(sizes.buffer), [marker]].map((part) => Buffer.from(part)))
+}
+
+for (const optimizeForLatency of [false, true]) {
+  test(`vp9: a chunk with several visible frames gives the last (optimizeForLatency ${optimizeForLatency})`, async (t) => {
+    const { config, chunks } = await encodeVideo(videoCodecs.vp9, 12)
+    const { decoder, frames, errors, timestamps, close } = collectingDecoder()
+    decoder.configure({ ...config, optimizeForLatency })
+    // One, two and three frames per chunk, and one that is followed by itself: show_existing_frame
+    // of the first reference slot, which the encoder writes to in every frame.
+    const again = new Uint8Array([0b10_00_1_000])
+    const groups = [[0], [1, 2], [3, 4, 5], [6, 7, 8]].map((group) => group.map((i) => chunkData(chunks[i])))
+    groups.push([chunkData(chunks[9]), again])
+    for (const [i, group] of groups.entries()) {
+      const data = group.length > 1 ? superframe(group) : group[0]
+      decoder.decode(new EncodedVideoChunk({ type: i === 0 ? 'key' : 'delta', timestamp: i * 1000, data }))
+    }
+    await decoder.flush()
+    t.deepEqual(errors, [])
+    t.deepEqual(timestamps(), ms(0, 5))
+    const averages = async (list: VideoFrame[]) => Promise.all(list.map(async (frame) => planeAverages(frame)))
+    const single = await decodeVideo({ config, chunks })
+    const last = [0, 2, 5, 8, 9]
+    t.deepEqual(await averages(frames), await averages(last.map((i) => single[i])))
+    for (const frame of single) frame.close()
+    close()
+  })
+}
+
+test('vp9: spatial layers give one frame per chunk, the one Chrome gives', async (t) => {
+  const fixture = JSON.parse(
+    readFileSync(new URL('./fixtures/vp9-spatial-layers.json', import.meta.url), 'utf8'),
+  ) as { chunks: string[]; frames: { width: number; height: number; sha256: string }[] }
+  const { decoder, frames, errors, timestamps, close } = collectingDecoder()
+  decoder.configure({ codec: 'vp09.00.10.08', hardwareAcceleration: 'prefer-software' })
+  for (const [i, data] of fixture.chunks.entries()) {
+    const type = i === 0 ? 'key' : 'delta'
+    decoder.decode(new EncodedVideoChunk({ type, timestamp: i * 1000, data: Buffer.from(data, 'base64') }))
+  }
+  await decoder.flush()
+  t.deepEqual(errors, [])
+  t.deepEqual(timestamps(), ms(0, fixture.chunks.length))
+  const actual = await Promise.all(
+    frames.map(async (frame) => {
+      const data = new Uint8Array(frame.allocationSize())
+      await frame.copyTo(data)
+      const { width, height } = frame.visibleRect!
+      return { width, height, sha256: createHash('sha256').update(data).digest('hex').slice(0, 16) }
+    }),
+  )
+  t.deepEqual(actual, fixture.frames)
   close()
 })
 

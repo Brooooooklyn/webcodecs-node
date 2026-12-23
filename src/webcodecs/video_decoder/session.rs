@@ -111,7 +111,7 @@ fn open_context(
 struct ChunkMeta {
   timestamp: i64,
   duration: Option<i64>,
-  /// Frames the chunk will still give. A VP9 superframe gives one per visible constituent, all
+  /// Frames FFmpeg will still give for the chunk: one per visible frame of a VP9 superframe, all
   /// with the chunk's number.
   remaining: u32,
 }
@@ -517,6 +517,14 @@ impl DecoderSession {
     }
     for frame in frames {
       let origin = self.pending.origin_of(&frame);
+      // One VideoFrame per chunk: the visible frames of a VP9 superframe are the spatial layers of
+      // one picture, and the last is the finest. libvpx, and so Chrome, gives only that one.
+      if origin
+        .seq
+        .is_some_and(|seq| self.pending.0.contains_key(&seq))
+      {
+        continue;
+      }
       let mut frame = if frame.format().is_hardware() {
         download_hw_frame(&frame)
           .map_err(|error| format!("Failed to download hardware frame: {error}"))?

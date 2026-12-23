@@ -567,7 +567,7 @@ async function assertRepeatedFrames(
   expected: Array<{ ts: number; duration: number | undefined }>,
 ) {
   t.is(errors.length, 0, `No decoder errors, got: ${errors.map((e) => e.message).join(', ')}`)
-  t.is(frames.length, expected.length, 'One output frame per display event')
+  t.is(frames.length, expected.length, 'One output frame per display chunk')
 
   for (const [i, frame] of frames.entries()) {
     t.is(frame.timestamp, expected[i].ts, `frame ${i} timestamp`)
@@ -698,25 +698,21 @@ test('decoder keeps metadata for superframes packing an invisible frame before a
   }
 })
 
-// Multiple visible constituents in one superframe share the chunk's opaque
-// tag and timestamp; the chunk's metadata must cover every output, not just
-// the first.
+// Several visible constituents of one superframe are the spatial layers of one
+// picture. The last is output, as in Chrome, with the chunk's metadata.
 
-test('decoder attributes every visible superframe constituent to the chunk', async (t) => {
+test('decoder outputs one frame for a superframe of visible constituents', async (t) => {
   const keyframe = await encodeSingleVp9Keyframe(t)
 
   for (const duration of DURATION_VARIANTS) {
     const { frames, errors } = await decodeChunkSpecs([
       { type: 'key', timestamp: 500, ...(duration !== undefined ? { duration } : {}), data: makeSuperframe(keyframe, keyframe) },
     ])
-    await assertRepeatedFrames(t, frames, errors, [
-      { ts: 500, duration },
-      { ts: 500, duration },
-    ])
+    await assertRepeatedFrames(t, frames, errors, [{ ts: 500, duration }])
   }
 })
 
-test('decoder attributes a visible plus show_existing superframe to the chunk', async (t) => {
+test('decoder outputs one frame for a visible plus show_existing superframe', async (t) => {
   const keyframe = await encodeSingleVp9Keyframe(t)
   const showExisting = showExistingPacket()
 
@@ -724,14 +720,11 @@ test('decoder attributes a visible plus show_existing superframe to the chunk', 
     const { frames, errors } = await decodeChunkSpecs([
       { type: 'key', timestamp: 600, ...(duration !== undefined ? { duration } : {}), data: makeSuperframe(keyframe, showExisting) },
     ])
-    await assertRepeatedFrames(t, frames, errors, [
-      { ts: 600, duration },
-      { ts: 600, duration },
-    ])
+    await assertRepeatedFrames(t, frames, errors, [{ ts: 600, duration }])
   }
 })
 
-test('decoder does not let extra superframe outputs steal a following chunk’s metadata', async (t) => {
+test('decoder does not let extra superframe constituents steal a following chunk’s metadata', async (t) => {
   const keyframe = await encodeSingleVp9Keyframe(t)
 
   const { frames, errors } = await decodeChunkSpecs([
@@ -740,7 +733,6 @@ test('decoder does not let extra superframe outputs steal a following chunk’s 
   ])
 
   await assertRepeatedFrames(t, frames, errors, [
-    { ts: 500, duration: 777 },
     { ts: 500, duration: 777 },
     { ts: 500, duration: 999 },
   ])
