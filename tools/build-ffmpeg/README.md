@@ -57,6 +57,8 @@ Other changes to FFmpeg:
 - Broken input ends with an error, where a decoder waited for ever or a small file cost gigabytes or minutes: HEVC pictures
   that refer to themselves, truncated JPEG XL files or ones with a huge Exif box, and MP4 files with broken track IDs, edit
   lists or indexes.
+- The HEVC decoder ignores bits in a PPS that only mean something in the profiles for screen content. Conformance stream
+  `PS_A_VIDYO_3` has such bits, and no picture of it was decoded.
 - The MP4 demuxer does not read the images of HEIF and AVIF files, which the addon does itself. It finds only the movie of
   an animated AVIF.
 - The MP4 demuxer keeps the timestamps of fragments that have negative composition offsets. The MP4 muxer returns an error
@@ -66,6 +68,8 @@ Changes to x265:
 
 - It builds with CMake 4 and with the clang of Apple.
 - The field `m_bframeDelayTime` is initialized.
+- Pictures that are one CTU wide get their right border. Without it they were predicted from memory that nothing had written,
+  and got worse with every picture.
 
 ### Change a patch
 
