@@ -720,6 +720,7 @@ test('loadBuffer keeps its argument check and its rejection for every demuxer', 
     const demuxer = new Demuxer({ videoOutput: () => {}, error: () => {} })
     // Not a Uint8Array: a synchronous throw, as before.
     t.throws(() => demuxer.loadBuffer(new Uint16Array(4) as unknown as Uint8Array), {
+      instanceOf: TypeError,
       message: 'Expected a Uint8Array',
     })
     await demuxer.loadBuffer(bytes)

@@ -16,7 +16,9 @@ use crate::webcodecs::encoded_audio_chunk::{
   EncodedAudioChunk, EncodedAudioChunkInit, EncodedAudioChunkType,
 };
 use crate::webcodecs::encoded_video_chunk::{EncodedVideoChunk, EncodedVideoChunkType};
+use crate::webcodecs::error::{throw_as_native_error, type_error};
 use crate::webcodecs::video_frame::VideoColorSpaceInit;
+use crate::webcodecs::webidl::{Dictionary, FromDictionary, dictionary_arguments, nullable};
 use futures::FutureExt;
 use futures::executor::block_on;
 use futures::future::{self, BoxFuture, select};
@@ -63,7 +65,7 @@ impl FromNapiValue for OutputResult {
 // ============================================================================
 
 /// Demuxer state machine
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DemuxerState {
   /// Initial state - not yet loaded
   Unloaded,
@@ -73,6 +75,8 @@ pub enum DemuxerState {
   Demuxing,
   /// All packets read
   EndOfStream,
+  /// FFmpeg could not read on, for this reason. It is not asked again.
+  Failed(String),
   /// Closed
   Closed,
 }
@@ -85,6 +89,7 @@ impl DemuxerState {
       DemuxerState::Ready => "ready",
       DemuxerState::Demuxing => "demuxing",
       DemuxerState::EndOfStream => "ended",
+      DemuxerState::Failed(_) => "failed",
       DemuxerState::Closed => "closed",
     }
   }
@@ -207,12 +212,15 @@ pub struct DemuxerInit {
 }
 
 /// A thread-safe handle to a callback. It does not keep the process alive.
-fn thread_safe<T, Return>(callback: Function<T, Return>) -> Result<Callback<T, Return>>
+fn thread_safe<T, Return>(callback: Unknown) -> Result<Callback<T, Return>>
 where
   T: ToNapiValue + JsValuesTupleIntoVec + 'static,
   Return: FromNapiValue + 'static,
 {
-  callback
+  if callback.get_type()? != ValueType::Function {
+    return Err(type_error("The provided value is not a function."));
+  }
+  unsafe { callback.cast::<Function<T, Return>>() }?
     .build_threadsafe_function()
     .callee_handled::<false>()
     .weak::<true>()
@@ -221,38 +229,23 @@ where
     .map(Arc::new)
 }
 
-impl FromNapiValue for DemuxerInit {
-  unsafe fn from_napi_value(
-    env: napi::sys::napi_env,
-    value: napi::sys::napi_value,
-  ) -> Result<Self> {
-    let init = unsafe { Object::from_napi_value(env, value)? };
+impl FromDictionary<'_> for DemuxerInit {
+  const NAME: &'static str = "DemuxerInit";
 
-    // A value that is not a function counts as no callback
-    let video_output = init
-      .get_named_property::<Option<Function<EncodedVideoChunk, OutputResult>>>("videoOutput")
-      .unwrap_or_default()
-      .map(thread_safe)
-      .transpose()?;
-    let audio_output = init
-      .get_named_property::<Option<Function<EncodedAudioChunk, OutputResult>>>("audioOutput")
-      .unwrap_or_default()
-      .map(thread_safe)
-      .transpose()?;
-
-    let Ok(error) = init.get_named_property::<Function<Error, UnknownReturnValue>>("error") else {
-      let message = "error callback is required";
-      Env::from_raw(env).throw_type_error(message, None)?;
-      return Err(Error::new(Status::InvalidArg, message));
-    };
-
+  fn read(init: &Dictionary) -> Result<Self> {
+    // Chunks without a callback are dropped
+    let audio_output = init.get("audioOutput", nullable(thread_safe))?;
+    let error = init.require("error", thread_safe)?;
+    let video_output = init.get("videoOutput", nullable(thread_safe))?;
     Ok(Self {
-      video_output,
-      audio_output,
-      error: thread_safe(error)?,
+      video_output: video_output.flatten(),
+      audio_output: audio_output.flatten(),
+      error,
     })
   }
 }
+
+dictionary_arguments!(DemuxerInit);
 
 // ============================================================================
 // DemuxerInner - Shared demuxer implementation
@@ -294,30 +287,37 @@ struct DemuxerStatus {
 }
 
 impl DemuxerStatus {
+  /// Why FFmpeg cannot be asked for anything in this state.
+  fn check_loaded(&self) -> Result<()> {
+    match &self.state {
+      DemuxerState::Unloaded => Err(failed("Demuxer is not ready. Call load() first.")),
+      DemuxerState::Failed(reason) => Err(failed(reason)),
+      DemuxerState::Closed => Err(closed_error()),
+      _ => Ok(()),
+    }
+  }
+
   /// Why no packet can be read in this state.
   fn check_readable(&self) -> Result<()> {
-    let reason = match self.state {
-      DemuxerState::Ready | DemuxerState::Demuxing => return Ok(()),
-      DemuxerState::Unloaded => "Demuxer is not ready. Call load() first.",
-      DemuxerState::EndOfStream => {
-        "Demuxer is at the end of the stream. Call seek() to read again."
-      }
-      DemuxerState::Closed => return Err(closed_error()),
-    };
-    Err(failed(reason))
+    self.check_loaded()?;
+    if self.state == DemuxerState::EndOfStream {
+      return Err(failed(
+        "Demuxer is at the end of the stream. Call seek() to read again.",
+      ));
+    }
+    Ok(())
+  }
+
+  /// FFmpeg failed, which may have left anything in its context. Remember why.
+  fn fail(&mut self, reason: String) -> Error {
+    if self.state != DemuxerState::Closed {
+      self.state = DemuxerState::Failed(reason.clone());
+    }
+    failed(reason)
   }
 
   fn stream(&self, index: Option<i32>) -> Option<&StreamInfo> {
     self.streams.iter().find(|s| Some(s.index) == index)
-  }
-
-  /// Check that a track can be selected as `media_type`.
-  fn check_track(&self, index: i32, media_type: MediaType, name: &str) -> Result<()> {
-    match self.stream(Some(index)) {
-      Some(stream) if stream.media_type == media_type => Ok(()),
-      Some(_) => Err(failed(format!("Track {index} is not {name} track"))),
-      None => Err(failed(format!("Track {index} not found"))),
-    }
   }
 }
 
@@ -333,11 +333,9 @@ impl Source {
   /// Read the next chunk of a selected track, or `None` at the end.
   fn next_chunk(&mut self, status: &Mutex<DemuxerStatus>) -> Result<Option<DemuxerChunk>> {
     loop {
-      let Some((mut packet, stream_index)) = self
-        .demuxer
-        .read_packet()
-        .map_err(|e| failed(format!("Demuxer error: {e}")))?
-      else {
+      let packet = self.demuxer.read_packet();
+      let packet = packet.map_err(|e| status.lock().fail(format!("Demuxer error: {e}")))?;
+      let Some((mut packet, stream_index)) = packet else {
         return Ok(None);
       };
       // A stream that appeared after the header, and that no track stands for
@@ -371,7 +369,11 @@ impl Source {
   }
 
   /// Seek to the last key frame before `timestamp`, in microseconds.
-  fn seek(&mut self, video_track: Option<i32>, timestamp: i64) -> Result<()> {
+  fn seek(
+    &mut self,
+    video_track: Option<i32>,
+    timestamp: i64,
+  ) -> std::result::Result<(), CodecError> {
     let stream_index = video_track.unwrap_or(-1);
     // FFmpeg takes a time in the stream's time base, or in microseconds when no
     // stream is named
@@ -382,10 +384,7 @@ impl Source {
       }
       _ => timestamp,
     };
-    self
-      .demuxer
-      .seek(stream_index, timestamp, true)
-      .map_err(|e| failed(format!("Seek failed: {e}")))
+    self.demuxer.seek(stream_index, timestamp, true)
   }
 }
 
@@ -412,16 +411,18 @@ impl DemuxerInner {
   /// Run `f` with the source, once no other thread reads it.
   fn with_source<T>(&self, f: impl FnOnce(&mut Option<Source>) -> T) -> T {
     let result = f(&mut self.source.lock());
-    self.drop_closed_source();
+    self.drop_unused_source();
     result
   }
 
-  /// Release the input of a closed demuxer. While another thread reads it, this
+  /// Release the input of a demuxer that is closed or broken. While another thread reads it, this
   /// is left to that thread, which gets here when it is done.
-  fn drop_closed_source(&self) {
-    if self.status.lock().state == DemuxerState::Closed
-      && let Some(mut source) = self.source.try_lock()
-    {
+  fn drop_unused_source(&self) {
+    let is_used = !matches!(
+      self.status.lock().state,
+      DemuxerState::Closed | DemuxerState::Failed(_)
+    );
+    if !is_used && let Some(mut source) = self.source.try_lock() {
       *source = None;
     }
   }
@@ -481,9 +482,9 @@ impl DemuxerInner {
     env: &'env Env,
     data: Unknown,
   ) -> Result<PromiseRaw<'env, ()>> {
-    // Throws for a value that is not a Uint8Array.
     // SAFETY: `data` is an argument of the current native call.
-    let source = unsafe { buffer_source::inspect_uint8_array(env.raw(), data.raw())? };
+    let source = unsafe { buffer_source::inspect_uint8_array(env.raw(), data.raw()) };
+    let source = source.map_err(|error| throw_as_native_error(env, type_error(&error.reason)))?;
     if !self.begin_load() {
       return env.spawn_future(async { Err::<(), _>(already_loaded_error()) });
     }
@@ -590,19 +591,20 @@ impl DemuxerInner {
     })
   }
 
-  /// Select a video track by index
-  pub fn select_video_track(&self, index: i32) -> Result<()> {
+  /// Select the track of a type by index
+  pub fn select_track(&self, index: u32, media_type: MediaType) -> Result<()> {
     let mut status = self.status.lock();
-    status.check_track(index, MediaType::Video, "a video")?;
-    status.selected_video_track = Some(index);
-    Ok(())
-  }
-
-  /// Select an audio track by index
-  pub fn select_audio_track(&self, index: i32) -> Result<()> {
-    let mut status = self.status.lock();
-    status.check_track(index, MediaType::Audio, "an audio")?;
-    status.selected_audio_track = Some(index);
+    let status = &mut *status;
+    let (selected, name) = match media_type {
+      MediaType::Audio => (&mut status.selected_audio_track, "an audio"),
+      _ => (&mut status.selected_video_track, "a video"),
+    };
+    let mut streams = status.streams.iter();
+    match streams.find(|stream| i64::from(stream.index) == i64::from(index)) {
+      Some(stream) if stream.media_type == media_type => *selected = Some(stream.index),
+      Some(_) => return Err(failed(format!("Track {index} is not {name} track"))),
+      None => return Err(failed(format!("Track {index} not found"))),
+    }
     Ok(())
   }
 
@@ -624,12 +626,24 @@ impl DemuxerInner {
       let _ = block_on(last_read);
     }
     self.with_source(|source| {
-      let source = source
-        .as_mut()
-        .ok_or_else(|| failed("Demuxer not loaded"))?;
-      let video_track = self.status.lock().selected_video_track;
-      source.seek(video_track, timestamp)?;
+      let video_track = {
+        let status = self.status.lock();
+        status.check_loaded()?;
+        status.selected_video_track
+      };
+      let sought = match source {
+        Some(source) => source.seek(video_track, timestamp),
+        None => return Err(closed_error()),
+      };
       let mut status = self.status.lock();
+      sought.map_err(|error| {
+        let reason = format!("Seek failed: {error}");
+        match error {
+          // Nothing broke, there is only nothing to seek to
+          CodecError::Container(_) => failed(reason),
+          _ => status.fail(reason),
+        }
+      })?;
       if status.state == DemuxerState::EndOfStream {
         status.state = DemuxerState::Ready;
       }
@@ -649,7 +663,7 @@ impl DemuxerInner {
       status.selected_audio_track = None;
     }
     self.closed.send_replace(true);
-    self.drop_closed_source();
+    self.drop_unused_source();
   }
 
   // ------------------------------------------------------------------------
@@ -672,7 +686,7 @@ impl DemuxerInner {
         None => Ok(None),
       };
       let mut status = self.status.lock();
-      match (&result, status.state) {
+      match (&result, &status.state) {
         // The read gave up for that reason
         (Err(_), DemuxerState::Closed) => status.check_readable()?,
         (Ok(None), DemuxerState::Demuxing) => status.state = DemuxerState::EndOfStream,
@@ -742,7 +756,7 @@ impl DemuxerInner {
       }
       status.callbacks.clone()
     };
-    self.drop_closed_source();
+    self.drop_unused_source();
 
     let Some(callbacks) = callbacks else {
       // close() ended the session, which is not a failure to report
@@ -893,9 +907,13 @@ macro_rules! demuxer_members {
       /// Load a file
       ///
       /// `path` is always the name of a local file. It is never read as a URL.
-      #[napi(ts_return_type = "Promise<void>")]
-      pub fn load<'env>(&self, env: &'env Env, path: String) -> Result<PromiseRaw<'env, ()>> {
-        self.inner.load_file(env, path)
+      #[napi(ts_args_type = "path: string", ts_return_type = "Promise<void>")]
+      pub fn load<'env>(
+        &self,
+        env: &'env Env,
+        path: webidl::StrictString,
+      ) -> Result<PromiseRaw<'env, ()>> {
+        self.inner.load_file(env, path.0)
       }
 
       /// Load a file that is already in memory
@@ -936,15 +954,15 @@ macro_rules! demuxer_members {
       }
 
       /// Select a video track by index
-      #[napi]
-      pub fn select_video_track(&self, track_index: i32) -> Result<()> {
-        self.inner.select_video_track(track_index)
+      #[napi(ts_args_type = "trackIndex: number")]
+      pub fn select_video_track(&self, track_index: webidl::UnsignedLong) -> Result<()> {
+        self.inner.select_track(track_index.0, MediaType::Video)
       }
 
       /// Select an audio track by index
-      #[napi]
-      pub fn select_audio_track(&self, track_index: i32) -> Result<()> {
-        self.inner.select_audio_track(track_index)
+      #[napi(ts_args_type = "trackIndex: number")]
+      pub fn select_audio_track(&self, track_index: webidl::UnsignedLong) -> Result<()> {
+        self.inner.select_track(track_index.0, MediaType::Audio)
       }
 
       /// Start demuxing packets
@@ -956,9 +974,9 @@ macro_rules! demuxer_members {
       /// before. A callback that needs longer can return a promise: when 64 of
       /// them are pending, no more chunks are read until one is settled. A
       /// promise that is rejected ends demuxing with an error, like an exception.
-      #[napi]
-      pub fn demux(&self, env: &Env, count: Option<u32>) -> Result<()> {
-        let session = self.inner.demux(count)?;
+      #[napi(ts_args_type = "count?: number | undefined | null")]
+      pub fn demux(&self, env: &Env, count: Option<webidl::UnsignedLong>) -> Result<()> {
+        let session = self.inner.demux(count.map(|count| count.0))?;
         // The promise that nobody gets keeps the process alive until the end
         env.spawn_future(async move {
           // The error callback has already been told of any failure
@@ -980,20 +998,23 @@ macro_rules! demuxer_members {
       ///
       /// Note: For streaming use cases, prefer the async iterator pattern:
       /// `for await (const chunk of demuxer) { ... }`
-      #[napi(ts_return_type = "Promise<void>")]
+      #[napi(
+        ts_args_type = "count?: number | undefined | null",
+        ts_return_type = "Promise<void>"
+      )]
       pub fn demux_async<'env>(
         &self,
         env: &'env Env,
-        count: Option<u32>,
+        count: Option<webidl::UnsignedLong>,
       ) -> Result<PromiseRaw<'env, ()>> {
-        let session = self.inner.demux(count);
+        let session = self.inner.demux(count.map(|count| count.0));
         env.spawn_future(async move { session?.await })
       }
 
       /// Seek to a timestamp in microseconds
-      #[napi]
-      pub fn seek(&self, timestamp_us: i64) -> Result<()> {
-        self.inner.seek(timestamp_us)
+      #[napi(ts_args_type = "timestampUs: number")]
+      pub fn seek(&self, timestamp_us: webidl::LongLong) -> Result<()> {
+        self.inner.seek(timestamp_us.0)
       }
 
       /// Close the demuxer and release resources
@@ -1003,7 +1024,10 @@ macro_rules! demuxer_members {
         Ok(())
       }
 
-      /// Get the current state of the demuxer
+      /// The state: `"unloaded"`, `"ready"`, `"demuxing"`, `"ended"`, `"failed"` or `"closed"`
+      ///
+      /// After an error of FFmpeg it is `"failed"`: `demux()`, `demuxAsync()`, `seek()` and the
+      /// async iterator report that error again, and only `close()` is of use.
       #[napi(getter)]
       pub fn state(&self) -> Result<String> {
         Ok(self.inner.state_string().to_string())

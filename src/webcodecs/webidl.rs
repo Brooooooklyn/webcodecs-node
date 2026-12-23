@@ -157,6 +157,40 @@ impl<T> std::ops::Deref for Instance<'_, T> {
   }
 }
 
+/// Arguments of a primitive type, for napi-rs to convert: its own numbers are modulo 2^32, and
+/// another type is an Error to it.
+macro_rules! primitive_arguments {
+  ($($(#[$doc:meta])* $name:ident($type:ty) = $convert:expr;)*) => {
+    $($(#[$doc])*
+    pub struct $name(pub $type);
+
+    impl FromNapiValue for $name {
+      unsafe fn from_napi_value(
+        env: napi::sys::napi_env,
+        value: napi::sys::napi_value,
+      ) -> Result<Self> {
+        let value = unsafe { Unknown::from_raw_unchecked(env, value) };
+        let converted: Result<$type> = $convert(value);
+        converted
+          .map(Self)
+          .map_err(|error| throw_as_native_error(&Env::from_raw(env), error))
+      }
+    })*
+  };
+}
+
+primitive_arguments! {
+  /// `[EnforceRange] unsigned long`
+  UnsignedLong(u32) = enforced_unsigned_long;
+  /// `[EnforceRange] long long`
+  LongLong(i64) = enforced_long_long;
+  /// A string, and nothing that could be converted to one
+  StrictString(String) = |value: Unknown| match value.get_type()? {
+    ValueType::String => string(value),
+    _ => Err(type_error("The provided value is not a string.")),
+  };
+}
+
 /// The body of a method that returns a promise. All its errors reject the promise, also those of
 /// converting its arguments.
 pub(crate) fn promise<'env, T: ToNapiValue>(

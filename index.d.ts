@@ -52,10 +52,10 @@ export interface CanvasLike {
 // ============================================================================
 
 /** Demuxer state */
-export type DemuxerState = 'unloaded' | 'ready' | 'demuxing' | 'ended' | 'closed'
+export type DemuxerState = 'unloaded' | 'ready' | 'demuxing' | 'ended' | 'failed' | 'closed'
 
 /** Muxer state */
-export type MuxerState = 'configuring' | 'muxing' | 'finalized' | 'closed'
+export type MuxerState = 'configuring' | 'muxing' | 'finalized' | 'failed' | 'closed'
 
 /** Init options for Mp4Demuxer */
 export interface Mp4DemuxerInit {
@@ -673,7 +673,12 @@ export declare class MkvDemuxer {
   seek(timestampUs: number): void
   /** Close the demuxer and release resources */
   close(): void
-  /** Get the current state of the demuxer */
+  /**
+   * The state: `"unloaded"`, `"ready"`, `"demuxing"`, `"ended"`, `"failed"` or `"closed"`
+   *
+   * After an error of FFmpeg it is `"failed"`: `demux()`, `demuxAsync()`, `seek()` and the
+   * async iterator report that error again, and only `close()` is of use.
+   */
   get state(): string
 }
 
@@ -865,7 +870,12 @@ export declare class Mp4Demuxer {
   seek(timestampUs: number): void
   /** Close the demuxer and release resources */
   close(): void
-  /** Get the current state of the demuxer */
+  /**
+   * The state: `"unloaded"`, `"ready"`, `"demuxing"`, `"ended"`, `"failed"` or `"closed"`
+   *
+   * After an error of FFmpeg it is `"failed"`: `demux()`, `demuxAsync()`, `seek()` and the
+   * async iterator report that error again, and only `close()` is of use.
+   */
   get state(): string
 }
 
@@ -1337,7 +1347,12 @@ export declare class WebMDemuxer {
   seek(timestampUs: number): void
   /** Close the demuxer and release resources */
   close(): void
-  /** Get the current state of the demuxer */
+  /**
+   * The state: `"unloaded"`, `"ready"`, `"demuxing"`, `"ended"`, `"failed"` or `"closed"`
+   *
+   * After an error of FFmpeg it is `"failed"`: `demux()`, `demuxAsync()`, `seek()` and the
+   * async iterator report that error again, and only `close()` is of use.
+   */
   get state(): string
 }
 
