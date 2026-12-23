@@ -20,6 +20,10 @@ pub use encoder::{
 };
 pub use opus::OpusHead;
 
+/// The rates of configurations and of the audio itself: Chrome's limits (media/base/limits.h).
+/// Far below them a few samples last for hours.
+pub const SAMPLE_RATES: std::ops::RangeInclusive<u32> = 3_000..=768_000;
+
 /// The length of `samples` in microseconds, rounded down like Chrome's
 /// AudioTimestampHelper
 fn samples_to_us(samples: i64, sample_rate: u32) -> i64 {

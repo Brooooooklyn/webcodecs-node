@@ -10,6 +10,7 @@ use crate::ffi::{
     swr_set_matrix,
   },
 };
+use std::ops::Range;
 use std::ptr::NonNull;
 
 use super::{CodecError, CodecResult, Frame};
@@ -101,17 +102,23 @@ impl Resampler {
     self.source
   }
 
-  /// Convert a frame with the source spec. Rate conversion holds samples back
-  /// until more arrive, so the result can be shorter, even empty.
-  pub fn convert(&mut self, frame: &Frame) -> CodecResult<Frame> {
-    if AudioSpec::of_frame(frame) != self.source {
+  /// Convert the samples `range` of a frame with the source spec. Rate conversion
+  /// holds samples back until more arrive, so the result can be shorter, even empty.
+  pub fn convert(&mut self, frame: &Frame, range: Range<usize>) -> CodecResult<Frame> {
+    if AudioSpec::of_frame(frame) != self.source || range.end > frame.nb_samples() as usize {
       return Err(CodecError::InvalidConfig(format!(
-        "resampler for {:?} fed with {:?}",
+        "resampler for {:?} fed with samples {range:?} of {} of {:?}",
         self.source,
+        frame.nb_samples(),
         AudioSpec::of_frame(frame)
       )));
     }
-    self.run(Some(frame))
+    let stride = self.source.format.bytes_per_sample()
+      * (self.source.channels as usize / plane_count(self.source));
+    let planes: Vec<*const u8> = (0..plane_count(self.source))
+      .map(|plane| frame.audio_data(plane).wrapping_add(range.start * stride))
+      .collect();
+    self.run(planes.as_ptr(), range.len() as i32)
   }
 
   /// The samples held back, so that all of the audio has come out. The resampler
@@ -129,13 +136,14 @@ impl Resampler {
     if source != target && self.received < filter {
       ffi::check_error(unsafe { swr_inject_silence(self.ptr.as_ptr(), filter as i32) })?;
     }
-    let mut rest = self.run(None)?;
+    let mut rest = self.run(std::ptr::null(), 0)?;
     rest.set_nb_samples(missing.min(rest.nb_samples() as u64) as u32);
     Ok(rest)
   }
 
-  fn run(&mut self, frame: Option<&Frame>) -> CodecResult<Frame> {
-    let input_samples = frame.map_or(0, |frame| frame.nb_samples()) as i32;
+  /// `input_planes` points to one pointer per source plane with `input_samples` samples each. It
+  /// is null to ask for the held samples.
+  fn run(&mut self, input_planes: *const *const u8, input_samples: i32) -> CodecResult<Frame> {
     let capacity = unsafe { swr_get_out_samples(self.ptr.as_ptr(), input_samples) };
     ffi::check_error(capacity)?;
     let mut output = Frame::new_audio(
@@ -146,24 +154,17 @@ impl Resampler {
       self.target.format,
     )?;
 
-    let input_planes: Option<Vec<*const u8>> = frame.map(|frame| {
-      (0..plane_count(self.source))
-        .map(|plane| frame.audio_data(plane))
-        .collect()
-    });
     let mut output_planes: Vec<*mut u8> = (0..plane_count(self.target))
       .map(|plane| output.audio_data_mut(plane))
       .collect();
-    // SAFETY: both arrays hold one pointer per plane, the output planes have
-    // room for `capacity` samples, and a null input asks for the held samples.
+    // SAFETY: both arrays hold one pointer per plane, the callers checked the
+    // length of the input, and the output planes have room for `capacity` samples.
     let converted = unsafe {
       swr_convert(
         self.ptr.as_ptr(),
         output_planes.as_mut_ptr(),
         capacity,
-        input_planes
-          .as_ref()
-          .map_or(std::ptr::null(), |planes| planes.as_ptr()),
+        input_planes,
         input_samples,
       )
     };
@@ -247,6 +248,10 @@ mod tests {
     frame
   }
 
+  fn convert_all(resampler: &mut Resampler, input: &Frame) -> CodecResult<Frame> {
+    resampler.convert(input, 0..input.nb_samples() as usize)
+  }
+
   #[test]
   fn rate_conversion_loses_nothing() {
     let source = spec(2, 44_100, AVSampleFormat::Fltp);
@@ -254,7 +259,8 @@ mod tests {
     let mut resampler = Resampler::new(source, target, None).unwrap();
     let mut samples = 0;
     for _ in 0..10 {
-      samples += resampler.convert(&frame(source, 441)).unwrap().nb_samples();
+      let input = frame(source, 441);
+      samples += convert_all(&mut resampler, &input).unwrap().nb_samples();
     }
     assert!(samples < 4800);
     samples += resampler.drain().unwrap().nb_samples();
@@ -272,7 +278,7 @@ mod tests {
           bytes.copy_from_slice(&0.5f32.to_ne_bytes());
         }
         let mut resampler = Resampler::new(source, target, None).unwrap();
-        let converted = resampler.convert(&input).unwrap().nb_samples();
+        let converted = convert_all(&mut resampler, &input).unwrap().nb_samples();
         let rest = resampler.drain().unwrap();
         let expected = received as f64 * to as f64 / from as f64;
         let samples = (converted + rest.nb_samples()) as f64;
@@ -303,7 +309,7 @@ mod tests {
           bytes.copy_from_slice(&0.75f32.to_ne_bytes());
         }
         let mut resampler = Resampler::new(source, target, None).unwrap();
-        let output = resampler.convert(&input).unwrap();
+        let output = convert_all(&mut resampler, &input).unwrap();
         let data = output.audio_channel_data(0).unwrap();
         for bytes in data.chunks_exact(format.bytes_per_sample()) {
           let sample = match *bytes {
@@ -332,7 +338,7 @@ mod tests {
       input.audio_channel_data_mut(channel).unwrap()[..4].copy_from_slice(&value);
     }
     let mut resampler = Resampler::new(source, target, Some(QUAD)).unwrap();
-    let output = resampler.convert(&input).unwrap();
+    let output = convert_all(&mut resampler, &input).unwrap();
     let samples: Vec<f32> = output.audio_channel_data(0).unwrap()[..16]
       .chunks_exact(4)
       .map(|bytes| f32::from_ne_bytes(bytes.try_into().unwrap()))
@@ -345,10 +351,38 @@ mod tests {
     let source = spec(2, 44_100, AVSampleFormat::S16);
     let target = spec(2, 48_000, AVSampleFormat::S16);
     let mut resampler = Resampler::new(source, target, None).unwrap();
-    assert!(
-      resampler
-        .convert(&frame(spec(1, 44_100, AVSampleFormat::S16), 10))
-        .is_err()
-    );
+    let mono = frame(spec(1, 44_100, AVSampleFormat::S16), 10);
+    assert!(convert_all(&mut resampler, &mono).is_err());
+    assert!(resampler.convert(&frame(source, 10), 5..11).is_err());
+  }
+
+  #[test]
+  fn a_frame_in_pieces_gives_the_same_samples() {
+    for format in [AVSampleFormat::S16, AVSampleFormat::S16p] {
+      let source = spec(2, 44_100, format);
+      let target = spec(2, 48_000, AVSampleFormat::S16);
+      let mut input = frame(source, 5_000);
+      for plane in 0..plane_count(source) {
+        let bytes = input.audio_channel_data_mut(plane).unwrap();
+        for (i, byte) in bytes.iter_mut().enumerate() {
+          *byte = (i * 7 + plane) as u8;
+        }
+      }
+      let convert = |pieces: usize| {
+        let mut resampler = Resampler::new(source, target, None).unwrap();
+        let mut bytes = Vec::new();
+        for start in (0..5_000).step_by(pieces) {
+          let end = (start + pieces).min(5_000);
+          let output = resampler.convert(&input, start..end).unwrap();
+          let length = output.nb_samples() as usize * 4;
+          bytes.extend_from_slice(&output.audio_channel_data(0).unwrap()[..length]);
+        }
+        let rest = resampler.drain().unwrap();
+        let length = rest.nb_samples() as usize * 4;
+        bytes.extend_from_slice(&rest.audio_channel_data(0).unwrap()[..length]);
+        bytes
+      };
+      assert!(convert(5_000) == convert(333), "{format:?}");
+    }
   }
 }

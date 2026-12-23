@@ -1,8 +1,10 @@
 //! Audio encoding session
 
+use std::ops::Range;
+
 use super::aac::AdtsHeader;
 use super::options::{OptionValue, has_option, set_option};
-use super::{layout, opus, samples_to_us};
+use super::{SAMPLE_RATES, layout, opus, samples_to_us};
 use crate::codec::resampler::{AudioSpec, Resampler};
 use crate::codec::{AudioSampleBuffer, CodecContext, CodecError, CodecResult, Frame, Packet, Sink};
 use crate::ffi::{
@@ -87,6 +89,15 @@ pub enum OpusSignal {
   Auto,
   Voice,
   Music,
+}
+
+/// How many samples to convert from `source_rate` to `target_rate` in one go, so that neither they
+/// nor the result are many. The memory a frame needs then depends neither on its length nor on
+/// the ratio of the rates.
+fn slice_length(source_rate: u32, target_rate: u32) -> usize {
+  const MOST: u64 = 65_536;
+  let slice = MOST * u64::from(source_rate) / u64::from(target_rate);
+  slice.clamp(1, MOST) as usize
 }
 
 /// Highest bitrate per channel libopus takes
@@ -417,6 +428,14 @@ impl AudioEncoderSession {
     }
 
     let source = AudioSpec::of_frame(frame);
+    if !SAMPLE_RATES.contains(&source.sample_rate) {
+      return Err(CodecError::InvalidConfig(format!(
+        "the audio has a sampleRate of {} Hz, not {} to {} Hz",
+        source.sample_rate,
+        SAMPLE_RATES.start(),
+        SAMPLE_RATES.end()
+      )));
+    }
     if self
       .converter
       .as_ref()
@@ -424,19 +443,36 @@ impl AudioEncoderSession {
     {
       self.drain_converter(output)?;
     }
-    if source == self.settings.encoder_input() {
-      return self.encode_converted(frame, output);
+    let samples = frame.nb_samples() as usize;
+    let slice = match self.encoder()?.frame_size {
+      // Encoders without frames make one chunk of what they get, so it has to be all
+      0 => samples,
+      _ => slice_length(
+        source.sample_rate,
+        self.settings.encoder_input().sample_rate,
+      ),
+    };
+    for start in (0..samples).step_by(slice) {
+      let range = start..(start + slice).min(samples);
+      if source == self.settings.encoder_input() {
+        self.encode_converted(frame, range, output)?;
+      } else {
+        let converted = self.converter(source)?.convert(frame, range)?;
+        self.encode_converted(&converted, 0..converted.nb_samples() as usize, output)?;
+      }
     }
-    let converter = match &mut self.converter {
-      Some(converter) => converter,
-      none => none.insert(Resampler::new(
+    Ok(())
+  }
+
+  fn converter(&mut self, source: AudioSpec) -> CodecResult<&mut Resampler> {
+    match &mut self.converter {
+      Some(converter) => Ok(converter),
+      none => Ok(none.insert(Resampler::new(
         source,
         self.settings.encoder_input(),
         self.settings.channel_layout(),
-      )?),
-    };
-    let converted = converter.convert(frame)?;
-    self.encode_converted(&converted, output)
+      )?)),
+    }
   }
 
   /// Encode everything given so far. The session accepts more frames afterwards.
@@ -456,7 +492,10 @@ impl AudioEncoderSession {
   /// The converter holds samples back; encode them and drop it
   fn drain_converter(&mut self, output: &mut dyn Sink<EncodedAudio>) -> CodecResult<()> {
     match self.converter.take() {
-      Some(converter) => self.encode_converted(&converter.drain()?, output),
+      Some(converter) => {
+        let rest = converter.drain()?;
+        self.encode_converted(&rest, 0..rest.nb_samples() as usize, output)
+      }
       None => Ok(()),
     }
   }
@@ -490,15 +529,21 @@ impl AudioEncoderSession {
     Ok(())
   }
 
+  /// Encode the samples `range` of a frame that is what the encoder takes
   fn encode_converted(
     &mut self,
     frame: &Frame,
+    range: Range<usize>,
     output: &mut dyn Sink<EncodedAudio>,
   ) -> CodecResult<()> {
     let samples = frame.nb_samples() as usize;
     let frame_size = self.encoder()?.frame_size;
     // A frame of just the right size needs no copy
-    if self.buffer.is_empty() && samples > 0 && (frame_size == 0 || samples == frame_size) {
+    if self.buffer.is_empty()
+      && samples > 0
+      && range == (0..samples)
+      && (frame_size == 0 || samples == frame_size)
+    {
       let mut frame = frame.shallow_clone()?;
       match self.settings.channel_layout() {
         Some(mask) => frame.set_channel_layout(mask),
@@ -506,7 +551,7 @@ impl AudioEncoderSession {
       }
       return self.encode_frame(frame, output);
     }
-    self.buffer.push(frame)?;
+    self.buffer.push(frame, range)?;
     self.encode_full_frames(output)
   }
 
@@ -837,6 +882,41 @@ mod tests {
         // Nothing new, so nothing to encode
         session.flush(&mut Vec::new()).unwrap();
       }
+    }
+  }
+
+  #[test]
+  fn long_audio_needs_little_more_memory_than_itself() {
+    let mut settings = settings(AudioEncoderCodec::Flac {
+      block_size: None,
+      compression_level: 0,
+    });
+    settings.channels = 1;
+    // 20 s, as many samples as the encoder gets of them, and more than that from the start
+    for (sample_rate, samples) in [(3_000, 60_000), (48_000, 960_000), (96_000, 1_920_000)] {
+      let mut session = AudioEncoderSession::open(settings.clone()).unwrap();
+      let mut frame = Frame::new_audio(samples, 1, sample_rate, AVSampleFormat::U8).unwrap();
+      frame.audio_channel_data_mut(0).unwrap().fill(0x80);
+      let mut output = Vec::new();
+      session.encode(&frame, 0, &mut output).unwrap();
+      let allocated = session.buffer.allocated_samples();
+      assert!(allocated < 200_000, "{sample_rate} Hz: {allocated}");
+      session.flush(&mut output).unwrap();
+      let end = output.last().map(|chunk| chunk.timestamp + chunk.duration);
+      assert!(
+        end.is_some_and(|end| (19_999_900..=20_000_100).contains(&end)),
+        "{sample_rate} Hz: {end:?}"
+      );
+    }
+  }
+
+  #[test]
+  fn absurd_sample_rates_are_refused() {
+    let mut session = AudioEncoderSession::open(settings(AudioEncoderCodec::Mp3)).unwrap();
+    for (sample_rate, accepted) in [(1, false), (2_999, false), (3_000, true), (768_001, false)] {
+      let frame = tone(sample_rate, 2, 0, 100);
+      let result = session.encode(&frame, 0, &mut Vec::new());
+      assert_eq!(result.is_ok(), accepted, "{sample_rate} Hz: {result:?}");
     }
   }
 

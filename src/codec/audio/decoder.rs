@@ -2,7 +2,7 @@
 
 use super::mp3;
 use super::options::{OptionValue, set_option};
-use super::{opus::OpusHead, samples_to_us};
+use super::{SAMPLE_RATES, opus::OpusHead, samples_to_us};
 use crate::codec::{CodecContext, CodecError, CodecResult, Frame, Packet, Sink};
 use crate::ffi::{
   self, AV_NOPTS_VALUE, AVCodecID,
@@ -135,8 +135,16 @@ impl AudioDecoderSession {
     while let Some(frame) = self.context.receive_frame()? {
       let samples = frame.nb_samples();
       let sample_rate = frame.sample_rate();
-      if samples == 0 || sample_rate == 0 {
+      if samples == 0 {
         continue;
+      }
+      // Some streams repeat the rate in every frame, whatever the configuration says
+      if !SAMPLE_RATES.contains(&sample_rate) {
+        return Err(CodecError::InvalidState(format!(
+          "the stream has a sample rate of {sample_rate} Hz, not {} to {} Hz",
+          SAMPLE_RATES.start(),
+          SAMPLE_RATES.end()
+        )));
       }
       let timestamp = self.timeline.advance(frame.pts(), samples, sample_rate);
       let discarded = if std::mem::take(&mut self.skip_frame) {
