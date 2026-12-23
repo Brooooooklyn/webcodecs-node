@@ -70,6 +70,12 @@ unsafe extern "C" fn ffmpeg_log_callback(
     return;
   }
 
+  let level = if ffi::log::QuietLog::is_active() {
+    level.max(ffi::avutil::log_level::VERBOSE)
+  } else {
+    level
+  };
+
   // Dispatch to appropriate tracing level
   // FFmpeg log levels: QUIET=-8, PANIC=0, FATAL=8, ERROR=16, WARNING=24, INFO=32, VERBOSE=40, DEBUG=48, TRACE=56
   match level {
@@ -196,3 +202,76 @@ pub use webcodecs::{
   is_hardware_accelerator_available,
   reset_hardware_fallback_state,
 };
+
+#[cfg(test)]
+mod tests {
+  use std::io::Write;
+  use std::sync::{Arc, Mutex};
+
+  use super::*;
+
+  #[derive(Clone, Default)]
+  struct Log(Arc<Mutex<Vec<u8>>>);
+
+  impl Write for Log {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+      self.0.lock().unwrap().extend_from_slice(bytes);
+      Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+      Ok(())
+    }
+  }
+
+  /// What is logged at info level and above while `run` runs.
+  fn log_of(run: impl FnOnce()) -> String {
+    let log = Log::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+      .with_max_level(tracing::Level::INFO)
+      .with_writer(move || writer.clone())
+      .finish();
+    tracing::subscriber::with_default(subscriber, run);
+    String::from_utf8(log.0.lock().unwrap().clone()).unwrap()
+  }
+
+  #[test]
+  fn looking_for_hardware_is_silent() {
+    unsafe {
+      ffi::avutil::av_log_set_callback(Some(ffmpeg_log_callback));
+    }
+    // Hardware of another platform is missing everywhere.
+    let missing = if cfg!(target_os = "macos") {
+      ffi::AVHWDeviceType::Cuda
+    } else {
+      ffi::AVHWDeviceType::Videotoolbox
+    };
+    let log = log_of(|| assert!(!codec::HwDeviceContext::is_available(missing)));
+    assert_eq!(log, "");
+    // A CUDA device that does not exist is an error of FFmpeg, unless nobody expects it to.
+    let open = || {
+      let mut device = std::ptr::null_mut();
+      let result = unsafe {
+        ffi::hwaccel::av_hwdevice_ctx_create(
+          &mut device,
+          ffi::AVHWDeviceType::Cuda.as_raw(),
+          c"99".as_ptr(),
+          std::ptr::null_mut(),
+          0,
+        )
+      };
+      assert!(result < 0);
+    };
+    let next_type = |previous| unsafe { ffi::hwaccel::av_hwdevice_iterate_types(previous) };
+    let mut types =
+      std::iter::successors(Some(next_type(0)), |previous| Some(next_type(*previous)))
+        .take_while(|device_type| *device_type != 0);
+    let built = types.any(|device_type| device_type == ffi::AVHWDeviceType::Cuda.as_raw());
+    assert_eq!(log_of(open).contains("ERROR ffmpeg"), built);
+    let quiet = log_of(|| {
+      let _quiet = ffi::log::QuietLog::start();
+      open();
+    });
+    assert_eq!(quiet, "");
+  }
+}

@@ -5,10 +5,12 @@
 use crate::ffi::{
   self, AVBufferRef, AVHWDeviceType,
   avutil::av_buffer_unref,
-  hwaccel::{av_hwdevice_ctx_create, av_hwdevice_get_type_name, av_hwdevice_iterate_types},
+  hwaccel::{av_hwdevice_ctx_create, av_hwdevice_get_type_name},
+  log::QuietLog,
 };
 use std::ffi::CStr;
 use std::ptr::NonNull;
+use std::sync::{Mutex, PoisonError};
 
 use super::{CodecError, CodecResult};
 
@@ -42,45 +44,6 @@ impl HwDeviceContext {
       ))
   }
 
-  /// Try to create the best available hardware device for the current platform
-  pub fn new_best_available() -> Option<Self> {
-    // Platform-specific priority
-    #[cfg(target_os = "macos")]
-    {
-      if let Ok(ctx) = Self::new(AVHWDeviceType::Videotoolbox) {
-        return Some(ctx);
-      }
-    }
-
-    // NVIDIA CUDA
-    if let Ok(ctx) = Self::new(AVHWDeviceType::Cuda) {
-      return Some(ctx);
-    }
-
-    // Linux VAAPI
-    #[cfg(target_os = "linux")]
-    {
-      if let Ok(ctx) = Self::new(AVHWDeviceType::Vaapi) {
-        return Some(ctx);
-      }
-    }
-
-    // Windows D3D11VA
-    #[cfg(target_os = "windows")]
-    {
-      if let Ok(ctx) = Self::new(AVHWDeviceType::D3d11va) {
-        return Some(ctx);
-      }
-    }
-
-    // Intel Quick Sync
-    if let Ok(ctx) = Self::new(AVHWDeviceType::Qsv) {
-      return Some(ctx);
-    }
-
-    None
-  }
-
   /// Get the raw pointer
   #[inline]
   pub fn as_ptr(&self) -> *mut AVBufferRef {
@@ -105,44 +68,57 @@ impl HwDeviceContext {
     }
   }
 
-  /// Check if a hardware device type is available
+  /// Whether a device of this type opens now. One that did not open before counts as missing until
+  /// `forget_missing_devices()`.
   pub fn is_available(device_type: AVHWDeviceType) -> bool {
-    // Try to create and immediately drop
-    Self::new(device_type).is_ok()
+    KNOWN_DEVICES.check(device_type, true, || Self::opens(device_type))
   }
 
-  /// Get all available hardware device types
-  pub fn available_types() -> Vec<AVHWDeviceType> {
-    let mut types = Vec::new();
-    let mut current = unsafe { av_hwdevice_iterate_types(0) };
+  /// The same, but a device that has opened once is not opened again to find out.
+  pub fn is_present(device_type: AVHWDeviceType) -> bool {
+    KNOWN_DEVICES.check(device_type, false, || Self::opens(device_type))
+  }
 
-    while current != 0 {
-      let device_type = match current {
-        1 => Some(AVHWDeviceType::Vdpau),
-        2 => Some(AVHWDeviceType::Cuda),
-        3 => Some(AVHWDeviceType::Vaapi),
-        4 => Some(AVHWDeviceType::Dxva2),
-        5 => Some(AVHWDeviceType::Qsv),
-        6 => Some(AVHWDeviceType::Videotoolbox),
-        7 => Some(AVHWDeviceType::D3d11va),
-        8 => Some(AVHWDeviceType::Drm),
-        9 => Some(AVHWDeviceType::Opencl),
-        10 => Some(AVHWDeviceType::Mediacodec),
-        11 => Some(AVHWDeviceType::Vulkan),
-        _ => None,
-      };
+  fn opens(device_type: AVHWDeviceType) -> bool {
+    // A missing device is the normal case, not an error to report.
+    let _quiet = QuietLog::start();
+    Self::new(device_type)
+      .inspect_err(|error| {
+        tracing::debug!(target: "webcodecs", ?device_type, %error, "No such hardware device");
+      })
+      .is_ok()
+  }
+}
 
-      if let Some(dt) = device_type {
-        // Only include if actually available (can create context)
-        if Self::is_available(dt) {
-          types.push(dt);
-        }
+/// Look for missing hardware devices again the next time they are asked for.
+pub fn forget_missing_devices() {
+  KNOWN_DEVICES
+    .0
+    .lock()
+    .unwrap_or_else(PoisonError::into_inner)
+    .retain(|(_, present)| *present);
+}
+
+/// Which devices this process has looked for, and whether they opened. Looking takes a driver
+/// library up to a few hundred milliseconds, also when there is no device behind it.
+struct KnownDevices(Mutex<Vec<(AVHWDeviceType, bool)>>);
+
+static KNOWN_DEVICES: KnownDevices = KnownDevices(Mutex::new(Vec::new()));
+
+impl KnownDevices {
+  /// `opens` runs when nothing is known, and with `again` also for a device that opened before.
+  fn check(&self, device_type: AVHWDeviceType, again: bool, opens: impl FnOnce() -> bool) -> bool {
+    // Held while looking, so that two threads do not start the same driver at once.
+    let mut known = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+    match known.iter().find(|(known, _)| *known == device_type) {
+      Some((_, true)) if again => opens(),
+      Some((_, present)) => *present,
+      None => {
+        let present = opens();
+        known.push((device_type, present));
+        present
       }
-
-      current = unsafe { av_hwdevice_iterate_types(current) };
     }
-
-    types
   }
 }
 
@@ -173,10 +149,29 @@ mod tests {
   use super::*;
 
   #[test]
-  fn test_available_types() {
-    let types = HwDeviceContext::available_types();
-    println!("Available hardware device types: {:?}", types);
-    // Don't assert on specific types as they're platform-dependent
+  fn a_missing_device_is_looked_for_once() {
+    let known = KnownDevices(Mutex::new(Vec::new()));
+    let mut looked = 0;
+    for again in [false, true, false] {
+      assert!(!known.check(AVHWDeviceType::Cuda, again, || {
+        looked += 1;
+        false
+      }));
+    }
+    assert_eq!(looked, 1);
+    // Every type has its own answer.
+    assert!(known.check(AVHWDeviceType::Vaapi, false, || true));
+    assert!(!known.check(AVHWDeviceType::Cuda, false, || true));
+  }
+
+  #[test]
+  fn a_present_device_is_only_opened_again_to_report_it() {
+    let known = KnownDevices(Mutex::new(Vec::new()));
+    assert!(known.check(AVHWDeviceType::Cuda, false, || true));
+    assert!(known.check(AVHWDeviceType::Cuda, false, || unreachable!()));
+    assert!(!known.check(AVHWDeviceType::Cuda, true, || false));
+    // It was there, so an encoder may still try it.
+    assert!(known.check(AVHWDeviceType::Cuda, false, || unreachable!()));
   }
 
   #[test]

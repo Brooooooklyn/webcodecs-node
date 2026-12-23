@@ -10,10 +10,11 @@ use crate::ffi::accessors::{
   ffctx_set_framerate, ffctx_set_height, ffctx_set_pix_fmt, ffctx_set_qmax, ffctx_set_time_base,
   ffctx_set_width,
 };
+use crate::ffi::log::QuietLog;
 use crate::ffi::{AVHWDeviceType, AVPictureType, AVPixelFormat, AVRational};
 
 use super::backend::{EncoderBackend, EncoderCandidate, FrameQuantizer, TemporalLayers};
-use super::options::{self, DEFAULT_Q_INDEX, DEFAULT_QP, ROI_BASE_QP};
+use super::options::{self, DEFAULT_Q_INDEX, DEFAULT_QP, EncoderOption, ROI_BASE_QP};
 use super::picture::{PictureConverter, is_rgb};
 use super::settings::{ColorTags, FrameParams, RateControl, VideoCodec, VideoEncoderSettings};
 use super::timeline::Timeline;
@@ -23,17 +24,22 @@ pub type HardwarePermit = Box<dyn Send>;
 
 /// Decides about the use of hardware encoders and learns how they do.
 pub trait HardwareGate: Send + Sync {
-  /// `None` when hardware must not be used now.
-  fn admit(&self) -> Option<HardwarePermit>;
-  fn succeeded(&self);
-  fn failed(&self);
+  /// `None` when `encoder` must not be used now.
+  fn admit(&self, encoder: &EncoderCandidate) -> Option<HardwarePermit>;
+  /// It did not open, which often is about the configuration and not about the hardware.
+  fn refused(&self, encoder: &EncoderCandidate, error: &CodecError);
+  /// It returned its first packet.
+  fn succeeded(&self, encoder: &EncoderCandidate);
+  /// It opened and then returned an error or nothing at all.
+  fn failed(&self, encoder: &EncoderCandidate);
 }
 
 #[derive(Clone)]
 pub struct HardwarePlan {
-  pub encoder: EncoderCandidate,
+  /// In the order to try them.
+  pub encoders: Vec<EncoderCandidate>,
   pub gate: Arc<dyn HardwareGate>,
-  /// When the encoder fails before its first packet, encode everything again in software.
+  /// When an encoder fails before its first packet, encode everything again with the next one.
   /// Otherwise that is an error.
   pub replay: bool,
 }
@@ -43,20 +49,20 @@ pub struct HardwarePlan {
 pub struct EncoderPlan {
   pub settings: VideoEncoderSettings,
   pub software: EncoderCandidate,
-  /// Tried before `software`.
+  /// Tried before `software`, which is always the last resort.
   pub hardware: Option<HardwarePlan>,
 }
 
 impl EncoderPlan {
   /// Whether an encoder opened for `self` only needs new rates to serve `next`.
   fn differs_only_in_rate(&self, next: &Self) -> bool {
-    let device = |plan: &Self| {
-      let hardware = plan.hardware.as_ref()?;
-      Some((hardware.encoder, hardware.replay))
+    let same_hardware = match (&self.hardware, &next.hardware) {
+      (Some(old), Some(new)) => old.encoders == new.encoders && old.replay == new.replay,
+      (old, new) => old.is_none() && new.is_none(),
     };
     self.settings.differs_only_in_rate(&next.settings)
       && self.software == next.software
-      && device(self) == device(next)
+      && same_hardware
   }
 }
 
@@ -104,8 +110,8 @@ pub struct EncoderSession {
   open: Option<OpenEncoder>,
   timeline: Timeline,
   converter: PictureConverter,
-  /// The hardware of this plan has failed; stay with software.
-  hardware_failed: bool,
+  /// How many of the plan's hardware encoders are out: they refused its settings or failed.
+  hardware_out: usize,
 }
 
 impl EncoderSession {
@@ -116,7 +122,7 @@ impl EncoderSession {
       open: None,
       timeline: Timeline::default(),
       converter: PictureConverter::default(),
-      hardware_failed: false,
+      hardware_out: 0,
     }
   }
 
@@ -168,7 +174,9 @@ impl EncoderSession {
   ) -> Result<(), SessionError> {
     if self.plan.differs_only_in_rate(&plan)
       && let Some(open) = &mut self.open
-      && open.encoder.takes_live_rate(&plan.settings)
+      && open
+        .encoder
+        .takes_live_rate(&self.plan.settings, &plan.settings)
     {
       open.set_rate(&plan.settings)?;
       self.plan = plan;
@@ -176,7 +184,7 @@ impl EncoderSession {
     }
     self.finish(out)?;
     self.plan = plan;
-    self.hardware_failed = false;
+    self.hardware_out = 0;
     Ok(())
   }
 
@@ -243,60 +251,93 @@ impl EncoderSession {
     Ok(())
   }
 
-  /// If a hardware encoder failed without a single packet, do its work again in software.
+  /// If a hardware encoder failed without a single packet, do its work again with the next one,
+  /// and in the end in software.
   fn recover(
     &mut self,
     result: Result<(), SessionError>,
     out: &mut Vec<EncodedPacket>,
   ) -> Result<(), SessionError> {
-    let Err(error) = result else {
+    let Err(mut error) = result else {
       return Ok(());
     };
-    let trial = self.open.as_mut().and_then(|open| open.trial.take());
-    self.close();
-    let (Some(trial), Some(hardware)) = (trial, &self.plan.hardware) else {
-      return Err(error);
-    };
-    hardware.gate.failed();
-    if !hardware.replay {
-      return Err(error);
+    // Everything the first encoder was given. Those after it get the same, in one go.
+    let mut work: Option<(Vec<(Frame, FrameParams)>, bool)> = None;
+    loop {
+      let failed = self.open.take();
+      self.close();
+      let Some((encoder, trial)) = failed.and_then(OpenEncoder::end_trial) else {
+        return Err(error);
+      };
+      let Some(hardware) = &self.plan.hardware else {
+        return Err(error);
+      };
+      hardware.gate.failed(&encoder);
+      if !hardware.replay {
+        return Err(error);
+      }
+      tracing::warn!(target: "webcodecs", "Encoding again with another encoder: {error}");
+      self.hardware_out = trial.position + 1;
+      let (frames, draining) = work.get_or_insert((trial.frames, trial.draining));
+      match self.replay(frames, *draining, out) {
+        Ok(()) => return Ok(()),
+        Err(next) => error = next,
+      }
     }
-    tracing::warn!(target: "webcodecs", "Continuing in software: {error}");
-    self.hardware_failed = true;
-    for (frame, params) in trial.frames {
-      self.submit(&frame, params, out)?;
+  }
+
+  fn replay(
+    &mut self,
+    frames: &[(Frame, FrameParams)],
+    draining: bool,
+    out: &mut Vec<EncodedPacket>,
+  ) -> Result<(), SessionError> {
+    for (frame, params) in frames {
+      self.submit(frame, *params, out)?;
     }
-    if trial.draining {
-      self.drain(out)?;
-    }
-    Ok(())
+    if draining { self.drain(out) } else { Ok(()) }
   }
 
   fn open_encoder(
-    &self,
+    &mut self,
     format: AVPixelFormat,
     color: ColorTags,
   ) -> Result<OpenEncoder, SessionError> {
-    if let Some(hardware) = &self.plan.hardware
-      && !self.hardware_failed
-      && let Some(permit) = hardware.gate.admit()
-    {
-      match OpenEncoder::open(hardware.encoder, &self.plan.settings, format, color) {
-        Ok(mut open) => {
-          open.trial = Some(Trial {
-            gate: hardware.gate.clone(),
-            frames: Vec::new(),
-            draining: false,
-          });
-          open.permit = Some(permit);
-          return Ok(open);
+    let settings = &self.plan.settings;
+    if let Some(hardware) = &self.plan.hardware {
+      for (position, encoder) in hardware.encoders.iter().enumerate() {
+        if position < self.hardware_out {
+          continue;
         }
-        // Hardware is a preference, not a demand, and nothing is lost yet. The gate does not
-        // hear of it: a refusal is often about the configuration, not the hardware.
-        Err(error) => tracing::info!(target: "webcodecs", "Using software: {error}"),
+        let Some(permit) = hardware.gate.admit(encoder) else {
+          continue;
+        };
+        match OpenEncoder::try_open(*encoder, settings, format, color) {
+          Ok(mut open) => {
+            open.trial = Some(Trial {
+              gate: hardware.gate.clone(),
+              position,
+              frames: Vec::new(),
+              draining: false,
+            });
+            open.permit = Some(permit);
+            return Ok(open);
+          }
+          // Hardware is a preference, not a demand, and nothing is lost yet. The settings are the
+          // same the next time, so it is not asked again.
+          Err(error) => {
+            tracing::info!(target: "webcodecs", "{} does not open: {error}", encoder.name);
+            hardware.gate.refused(encoder, &error);
+            self.hardware_out = position + 1;
+          }
+        }
       }
     }
-    OpenEncoder::open(self.plan.software, &self.plan.settings, format, color)
+    let software = self.plan.software;
+    OpenEncoder::try_open(software, settings, format, color).map_err(|error| SessionError::Open {
+      encoder: software.name,
+      error,
+    })
   }
 }
 
@@ -313,22 +354,26 @@ impl EncoderCandidate {
     self.backend != EncoderBackend::Rav1e
   }
 
-  /// The rates inside `ts-parameters` are only read when the encoder is opened.
-  fn takes_live_rate(&self, settings: &VideoEncoderSettings) -> bool {
+  /// Whether the encoder can go from the rates of `old` to those of `new` between two frames.
+  fn takes_live_rate(&self, old: &VideoEncoderSettings, new: &VideoEncoderSettings) -> bool {
     self.capabilities.live_rate
-      && (settings.temporal_layers == 1
+      && (self.capabilities.live_frame_rate
+        || old.encoder_frame_rate() == new.encoder_frame_rate())
+      // The rates inside `ts-parameters` are only read when the encoder is opened.
+      && (new.temporal_layers == 1
         || self.capabilities.temporal_layers == TemporalLayers::Native)
   }
 
   /// Frames a working hardware encoder may hold back before its first packet.
   fn longest_silence(&self, settings: &VideoEncoderSettings) -> usize {
-    if settings.realtime {
-      return 5;
-    }
-    match self.backend {
-      // The lookahead plus all surfaces in flight.
-      EncoderBackend::Nvenc | EncoderBackend::Qsv => 64,
-      _ => 16,
+    match (self.backend, settings.realtime) {
+      // Packets come when they are ready, not with their frame, and an application may hand over
+      // a burst of frames before the first one is.
+      (EncoderBackend::MediaFoundation, true) => 16,
+      (_, true) => 5,
+      // Up to 25 surfaces in flight for the lookahead of NVENC, 16 in the queue of AMF.
+      (EncoderBackend::Nvenc | EncoderBackend::Amf | EncoderBackend::MediaFoundation, false) => 32,
+      (_, false) => 16,
     }
   }
 }
@@ -337,6 +382,8 @@ impl EncoderCandidate {
 /// then never return anything.
 struct Trial {
   gate: Arc<dyn HardwareGate>,
+  /// The place of the encoder in the plan.
+  position: usize,
   /// Everything it was given.
   frames: Vec<(Frame, FrameParams)>,
   draining: bool,
@@ -357,16 +404,9 @@ struct OpenEncoder {
 }
 
 impl OpenEncoder {
-  fn open(
-    encoder: EncoderCandidate,
-    settings: &VideoEncoderSettings,
-    format: AVPixelFormat,
-    color: ColorTags,
-  ) -> Result<Self, SessionError> {
-    Self::try_open(encoder, settings, format, color).map_err(|error| SessionError::Open {
-      encoder: encoder.name,
-      error,
-    })
+  /// The encoder of a trial that is still on.
+  fn end_trial(self) -> Option<(EncoderCandidate, Trial)> {
+    Some((self.encoder, self.trial?))
   }
 
   fn try_open(
@@ -375,12 +415,24 @@ impl OpenEncoder {
     format: AVPixelFormat,
     color: ColorTags,
   ) -> CodecResult<Self> {
-    let planar = settings.pixel_format();
-    // NV12 and I420 hold the same samples. Hardware wants the first; software that reads
-    // both gets what comes in.
-    let nv12 = planar == AVPixelFormat::Yuv420p
-      && (encoder.device.is_some() || (encoder.takes_nv12 && format == AVPixelFormat::Nv12));
-    let input_format = if nv12 { AVPixelFormat::Nv12 } else { planar };
+    // There is another encoder to try when this one does not open.
+    let _quiet = encoder.backend.is_hardware().then(QuietLog::start);
+    let result = Self::try_open_with(encoder, settings, format, color, None);
+    if result.is_err() && encoder.backend == EncoderBackend::Vaapi {
+      let low_power = Some(options::vaapi_low_power());
+      return Self::try_open_with(encoder, settings, format, color, low_power);
+    }
+    result
+  }
+
+  fn try_open_with(
+    encoder: EncoderCandidate,
+    settings: &VideoEncoderSettings,
+    format: AVPixelFormat,
+    color: ColorTags,
+    more: Option<EncoderOption>,
+  ) -> CodecResult<Self> {
+    let input_format = encoder.input_format(settings.pixel_format(), format);
 
     let mut context = CodecContext::new_encoder_by_name(encoder.name)?;
     let rate = settings.encoder_frame_rate();
@@ -394,11 +446,13 @@ impl OpenEncoder {
       ffctx_set_time_base(ctx, num, den);
     }
     let cores = std::thread::available_parallelism().map_or(1, usize::from);
-    let given = options::options(&encoder, settings, color, cores);
+    let mut given = options::options(&encoder, settings, color, cores);
+    given.extend(more);
     options::apply(&mut context, &encoder, &given)?;
-    let frames = match encoder.device {
-      Some(device) => attach_device(&mut context, &encoder, device, settings)?,
-      None => None,
+    let frames = if encoder.backend == EncoderBackend::Vaapi {
+      Some(attach_surfaces(&mut context, settings)?)
+    } else {
+      None
     };
     context.open()?;
     tracing::debug!(
@@ -571,7 +625,7 @@ impl OpenEncoder {
     out: &mut Vec<EncodedPacket>,
   ) {
     if let Some(trial) = self.trial.take() {
-      trial.gate.succeeded();
+      trial.gate.succeeded(&self.encoder);
     }
     let Some(times) = timeline.take(packet.pts(), packet.dts()) else {
       tracing::warn!(target: "webcodecs", "{} returned a packet without a frame", self.encoder.name);
@@ -635,39 +689,33 @@ fn vp9_quantizer_for_q_index(q_index: i32) -> i32 {
   }
 }
 
-/// Give a hardware encoder its device and, where possible, a pool of device frames to upload
-/// into. Without the pool only encoders that read NV12 from memory work.
-fn attach_device(
+/// Give a VAAPI encoder, which only reads surfaces of its device, a pool of them to upload into.
+/// The other encoders copy frames from memory to their device themselves, so a pool would add a
+/// second copy.
+fn attach_surfaces(
   context: &mut CodecContext,
-  encoder: &EncoderCandidate,
-  device_type: AVHWDeviceType,
   settings: &VideoEncoderSettings,
-) -> CodecResult<Option<HwFrameContext>> {
-  let device = HwDeviceContext::new(device_type)?;
-  let config = HwFrameConfig {
-    width: settings.width,
-    height: settings.height,
-    sw_format: AVPixelFormat::Nv12,
-    hw_format: None,
-    pool_size: 20,
-  };
-  let frames = match HwFrameContext::new(&device, config) {
-    Ok(frames) => {
-      context.set_hw_frames(frames.clone());
-      Some(frames)
-    }
-    Err(error) if encoder.takes_nv12 => {
-      tracing::debug!(target: "webcodecs", "{} gets its frames from memory: {error}", encoder.name);
-      None
-    }
-    Err(error) => return Err(error),
-  };
+) -> CodecResult<HwFrameContext> {
+  let device = HwDeviceContext::new(AVHWDeviceType::Vaapi)?;
+  let frames = HwFrameContext::new(
+    &device,
+    HwFrameConfig {
+      width: settings.width,
+      height: settings.height,
+      sw_format: AVPixelFormat::Nv12,
+      hw_format: None,
+      // Grows with the surfaces the encoder holds.
+      pool_size: 0,
+    },
+  )?;
+  context.set_hw_frames(frames.clone());
   context.set_hw_device(device);
   Ok(frames)
 }
 
 #[cfg(test)]
 mod tests {
+  use std::sync::Mutex;
   use std::sync::atomic::{AtomicUsize, Ordering};
 
   use super::*;
@@ -913,8 +961,11 @@ mod tests {
   struct CountingGate {
     permits: Arc<AtomicUsize>,
     succeeded: AtomicUsize,
+    refused: AtomicUsize,
     failed: AtomicUsize,
     closed: bool,
+    /// The names of the encoders that were admitted.
+    admitted: Mutex<Vec<&'static str>>,
   }
 
   struct CountedPermit(Arc<AtomicUsize>);
@@ -926,17 +977,23 @@ mod tests {
   }
 
   impl HardwareGate for CountingGate {
-    fn admit(&self) -> Option<HardwarePermit> {
+    fn admit(&self, encoder: &EncoderCandidate) -> Option<HardwarePermit> {
       if self.closed {
         return None;
       }
+      self.admitted.lock().unwrap().push(encoder.name);
+      // One at a time: a slot has to be free again before the next encoder is tried.
+      assert_eq!(count(&self.permits), 0);
       self.permits.fetch_add(1, Ordering::SeqCst);
       Some(Box::new(CountedPermit(self.permits.clone())))
     }
-    fn succeeded(&self) {
+    fn refused(&self, _: &EncoderCandidate, _: &CodecError) {
+      self.refused.fetch_add(1, Ordering::SeqCst);
+    }
+    fn succeeded(&self, _: &EncoderCandidate) {
       self.succeeded.fetch_add(1, Ordering::SeqCst);
     }
-    fn failed(&self) {
+    fn failed(&self, _: &EncoderCandidate) {
       self.failed.fetch_add(1, Ordering::SeqCst);
     }
   }
@@ -952,7 +1009,7 @@ mod tests {
     encoder.backend = EncoderBackend::V4l2m2m;
     encoder.capabilities.live_rate = false;
     plan.hardware = Some(HardwarePlan {
-      encoder,
+      encoders: vec![encoder],
       gate: gate.clone(),
       replay,
     });
@@ -1024,11 +1081,131 @@ mod tests {
       });
       let hardware = plan.hardware.as_mut().unwrap();
       hardware.gate = gate.clone();
-      hardware.encoder.name = "no_such_encoder";
+      hardware.encoders[0].name = "no_such_encoder";
       let mut session = EncoderSession::new(plan);
       let out = encode_all(&mut session, 0..2);
       assert_eq!(timestamps(&out), [0, 1]);
       assert_eq!((count(&gate.permits), count(&gate.failed)), (0, 0));
+      assert_eq!(count(&gate.refused), usize::from(!closed));
     }
+  }
+
+  /// Three candidates: one that does not open, one that stays silent, one that works.
+  fn three_encoders() -> (EncoderPlan, Arc<CountingGate>) {
+    let (mut plan, gate) = silent_hardware(true, true);
+    let hardware = plan.hardware.as_mut().unwrap();
+    let silent = hardware.encoders[0];
+    let mut missing = silent;
+    missing.name = "no_such_encoder";
+    // With the options for x264 it is as fast as the software encoder it is.
+    let working = plan.software;
+    hardware.encoders = vec![missing, silent, working];
+    (plan, gate)
+  }
+
+  #[test]
+  fn each_encoder_that_fails_makes_room_for_the_next() {
+    let (plan, gate) = three_encoders();
+    let mut session = EncoderSession::new(plan);
+    let mut out = Vec::new();
+    for index in 0..4 {
+      let mut params = at(index);
+      params.key_frame = index == 2;
+      session.encode(&picture(index), params, &mut out).unwrap();
+    }
+    assert!(out.is_empty());
+    assert_eq!(count(&gate.permits), 1);
+    out = encode_all(&mut session, 4..6);
+    assert_eq!(timestamps(&out), [0, 1, 2, 3, 4, 5]);
+    assert_eq!(keys(&out), [0, 2]);
+    assert_eq!(
+      *gate.admitted.lock().unwrap(),
+      ["no_such_encoder", "libx264", "libx264"]
+    );
+    assert_eq!(count(&gate.refused), 1);
+    assert_eq!((count(&gate.failed), count(&gate.succeeded)), (1, 1));
+    // The third one still is hardware and keeps its slot until it is closed.
+    assert_eq!(count(&gate.permits), 1);
+    session.finish(&mut out).unwrap();
+    assert_eq!(count(&gate.permits), 0);
+
+    // What failed is not tried again, until the configuration changes.
+    encode_all(&mut session, 6..7);
+    assert_eq!(gate.admitted.lock().unwrap().len(), 4);
+    let (mut plan, _) = three_encoders();
+    plan.hardware.as_mut().unwrap().gate = gate.clone();
+    plan.settings.width = 160;
+    session.reconfigure(plan, &mut out).unwrap();
+    encode_all(&mut session, 7..8);
+    assert_eq!(gate.admitted.lock().unwrap().len(), 6);
+  }
+
+  #[test]
+  fn no_frame_is_lost_when_an_encoder_fails_during_the_replay() {
+    let (mut plan, gate) = silent_hardware(false, true);
+    let hardware = plan.hardware.as_mut().unwrap();
+    // The first may be silent for 32 frames and the second for 16, so that one fails in the
+    // middle of the replay.
+    let mut patient = hardware.encoders[0];
+    patient.backend = EncoderBackend::Amf;
+    hardware.encoders.insert(0, patient);
+    let mut session = EncoderSession::new(plan);
+    let out = encode_all(&mut session, 0..32);
+    assert_eq!(timestamps(&out), (0..32).collect::<Vec<_>>());
+    assert_eq!(keys(&out), [0]);
+    assert_eq!((count(&gate.permits), count(&gate.failed)), (0, 2));
+  }
+
+  #[test]
+  fn a_dropped_session_gives_its_slot_back() {
+    let (plan, gate) = silent_hardware(true, true);
+    let mut session = EncoderSession::new(plan);
+    encode_all(&mut session, 0..2);
+    assert_eq!(count(&gate.permits), 1);
+    drop(session);
+    assert_eq!(count(&gate.permits), 0);
+    assert_eq!((count(&gate.succeeded), count(&gate.failed)), (0, 0));
+  }
+
+  #[test]
+  fn nvenc_takes_a_bitrate_but_no_frame_rate_between_two_frames() {
+    let old = test_settings(VideoCodec::H264);
+    let mut bitrate = old.clone();
+    bitrate.rate_control = RateControl::Variable(100_000);
+    let mut frame_rate = bitrate.clone();
+    frame_rate.frame_rate = Some(AVRational::new(60, 1));
+    let mut encoder = EncoderCandidate::software(&old).unwrap();
+    encoder.capabilities.live_frame_rate = false;
+    assert!(encoder.takes_live_rate(&old, &bitrate));
+    assert!(!encoder.takes_live_rate(&old, &frame_rate));
+    encoder.capabilities.live_frame_rate = true;
+    assert!(encoder.takes_live_rate(&old, &frame_rate));
+  }
+
+  /// An uploaded frame is a new one that has nothing but samples.
+  #[test]
+  fn an_uploaded_frame_gets_everything_encode_asked_for() {
+    let settings = test_settings(VideoCodec::H264);
+    let software = EncoderCandidate::software(&settings).unwrap();
+    let color = ColorTags {
+      primaries: AVColorPrimaries::Bt709,
+      transfer: AVColorTransferCharacteristic::Bt709,
+      matrix: AVColorSpace::Bt709,
+      range: AVColorRange::Mpeg,
+    };
+    let mut open =
+      OpenEncoder::try_open(software, &settings, AVPixelFormat::Yuv420p, color).unwrap();
+    let mut uploaded = picture(0);
+    let params = FrameParams {
+      key_frame: true,
+      color,
+      ..at(0)
+    };
+    open.prepare(&mut uploaded, &params, &settings).unwrap();
+    assert_eq!(uploaded.pict_type(), AVPictureType::I);
+    assert_eq!(uploaded.color_primaries(), color.primaries);
+    assert_eq!(uploaded.color_trc(), color.transfer);
+    assert_eq!(uploaded.colorspace(), color.matrix);
+    assert_eq!(uploaded.color_range(), color.range);
   }
 }

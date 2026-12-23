@@ -560,6 +560,15 @@ fn hardware(options: &mut Options, backend: EncoderBackend, settings: &VideoEnco
   }
 }
 
+/// Newer Intel chips have nothing but the low power entry point of VAAPI, where the FFmpeg encoder
+/// only looks when it is told to.
+pub fn vaapi_low_power() -> EncoderOption {
+  EncoderOption {
+    name: "low_power",
+    value: "1".into(),
+  }
+}
+
 /// VP9 and AV1 encoders derive the profile from the pixel format.
 fn hardware_profile(
   options: &mut Options,
@@ -622,12 +631,11 @@ mod tests {
   use super::*;
   use crate::codec::encoder::backend::EncoderCapabilities;
   use crate::codec::encoder::settings::test_settings;
-  use crate::ffi::{
-    AVColorPrimaries, AVColorRange, AVColorSpace, AVColorTransferCharacteristic, AVHWDeviceType,
-  };
+  use crate::ffi::{AVColorPrimaries, AVColorRange, AVColorSpace, AVColorTransferCharacteristic};
 
   const PATCHED: EncoderCapabilities = EncoderCapabilities {
     live_rate: true,
+    live_frame_rate: true,
     live_rate_option: true,
     frame_quantizer: FrameQuantizer::FrameQp,
     temporal_layers: TemporalLayers::Native,
@@ -637,6 +645,7 @@ mod tests {
 
   const STOCK: EncoderCapabilities = EncoderCapabilities {
     live_rate: false,
+    live_frame_rate: false,
     live_rate_option: false,
     frame_quantizer: FrameQuantizer::Unsupported,
     temporal_layers: TemporalLayers::Unsupported,
@@ -649,7 +658,6 @@ mod tests {
       name: "test",
       backend,
       capabilities,
-      device: None,
       takes_nv12: false,
     }
   }
@@ -958,7 +966,6 @@ mod tests {
               let Ok(encoder) = EncoderCandidate::software(&settings) else {
                 continue;
               };
-              assert_eq!(encoder.device, None::<AVHWDeviceType>);
               let mut context = CodecContext::new_encoder_by_name(encoder.name).unwrap();
               let given = options(&encoder, &settings, ColorTags::default(), 4);
               apply(&mut context, &encoder, &given).unwrap();
