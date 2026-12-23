@@ -88,7 +88,7 @@ pub(super) fn parse_visible_rect(
 ///
 /// Same steps as Chromium's media::VideoTransformation(double, bool): flooring first keeps every
 /// step exact, so huge values and negative ties (-315 -> 90) round like the spec says.
-pub(super) fn parse_rotation(rotation: f64) -> f64 {
+pub(crate) fn parse_rotation(rotation: f64) -> f64 {
   // An integer in (-360, 360); `%` on f64 is C fmod. Non-finite input (the VideoFrame
   // constructors reject it) gives NaN, which the cast turns into 0, so rotation 0.
   let bounded = rotation.floor() % 360.0;
@@ -163,4 +163,10 @@ pub(super) fn natural_size_for_display_aspect(
     return None;
   }
   Some((width, height))
+}
+
+/// Whether a VideoFrame whose visible size is `size` can be shown with this ratio.
+pub(crate) fn is_display_aspect_within_limits(size: (u32, u32), aspect: (u32, u32)) -> bool {
+  natural_size_for_display_aspect(size.0, size.1, aspect.0, aspect.1)
+    .is_some_and(|(width, height)| is_display_size_within_limits(width, height))
 }

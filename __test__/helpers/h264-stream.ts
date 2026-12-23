@@ -35,6 +35,10 @@ interface H264StreamOptions {
   profile?: number
   /** max_num_ref_frames */
   refs: number
+  /** Rows of the 16 that are cropped off at the bottom, an even number */
+  crop?: number
+  /** aspect_ratio_idc, for example 14: pixels of 4:3 */
+  pixelAspect?: number
 }
 
 /** The gray value of picture `n` */
@@ -44,7 +48,10 @@ const pictureLuma = (n: number): number => 20 + n * 4
  * One Annex B chunk per entry of `pocs`: a 16x16 intra picture with that picture order count, whose
  * timestamp is `poc * 1000`. All refer to nothing, but are kept as references.
  */
-export function h264Stream(pocs: number[], { profile = 77, refs }: H264StreamOptions): EncodedVideoChunk[] {
+export function h264Stream(
+  pocs: number[],
+  { profile = 77, refs, crop = 0, pixelAspect = 0 }: H264StreamOptions,
+): EncodedVideoChunk[] {
   const sps = new Bits()
     .u(profile, 8)
     .u(0, 8)
@@ -57,8 +64,18 @@ export function h264Stream(pocs: number[], { profile = 77, refs }: H264StreamOpt
     .u(0, 1)
     .ue(0)
     .ue(0)
-    .u(0b1100, 4) // frames only, direct_8x8_inference, no cropping, no VUI
-    .nal(0x67)
+    .u(0b11, 2) // frames only, direct_8x8_inference
+    .u(crop ? 1 : 0, 1)
+  if (crop)
+    sps
+      .ue(0)
+      .ue(0)
+      .ue(0)
+      .ue(crop / 2)
+  sps.u(pixelAspect ? 1 : 0, 1)
+  // The VUI has only the shape of a pixel
+  if (pixelAspect) sps.u(1, 1).u(pixelAspect, 8).u(0, 8)
+  const spsNal = sps.nal(0x67)
   const pps = new Bits().ue(0).ue(0).u(0, 2).ue(0).ue(0).ue(0).u(0, 3).ue(0).ue(0).ue(0).u(0, 3).nal(0x68)
 
   return pocs.map((poc, n) => {
@@ -73,7 +90,7 @@ export function h264Stream(pocs: number[], { profile = 77, refs }: H264StreamOpt
     return new EncodedVideoChunk({
       type: idr ? 'key' : 'delta',
       timestamp: poc * 1000,
-      data: idr ? Buffer.concat([sps, pps, data]) : data,
+      data: idr ? Buffer.concat([spsNal, pps, data]) : data,
     })
   })
 }

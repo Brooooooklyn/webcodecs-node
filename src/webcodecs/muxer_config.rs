@@ -9,7 +9,7 @@ use crate::webcodecs::error::failed;
 use crate::webcodecs::hevc_sample_entry::HevcSampleEntry;
 use crate::webcodecs::video_frame::VideoColorSpaceInit;
 use crate::webcodecs::webidl::{
-  Dictionary, FromDictionary, dictionary_arguments, enforced_unsigned_long, string,
+  Dictionary, FromDictionary, boolean, dictionary_arguments, double, enforced_unsigned_long, string,
 };
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
@@ -91,6 +91,16 @@ pub struct VideoDecoderConfigJs {
   pub coded_height: Option<u32>,
   /// Colour space, written into the container when this comes with the first chunk
   pub color_space: Option<VideoColorSpaceInit>,
+  /// With displayAspectHeight the ratio in which the pictures are shown, before they are rotated.
+  /// Written into the container when this comes with the first chunk.
+  pub display_aspect_width: Option<u32>,
+  /// See displayAspectWidth
+  pub display_aspect_height: Option<u32>,
+  /// Clockwise rotation in degrees (0, 90, 180, 270) that the pictures are shown with, written into
+  /// the container when this comes with the first chunk
+  pub rotation: Option<f64>,
+  /// Whether the pictures are shown mirrored, after the rotation. Written like that.
+  pub flip: Option<bool>,
 }
 
 muxer_dictionary!(VideoDecoderConfigJs as "VideoDecoderConfig" {
@@ -99,6 +109,10 @@ muxer_dictionary!(VideoDecoderConfigJs as "VideoDecoderConfig" {
   "codedWidth" => coded_width: optional enforced_unsigned_long,
   "colorSpace" => color_space: optional VideoColorSpaceInit::convert,
   "description" => description: optional description,
+  "displayAspectHeight" => display_aspect_height: optional enforced_unsigned_long,
+  "displayAspectWidth" => display_aspect_width: optional enforced_unsigned_long,
+  "flip" => flip: optional boolean,
+  "rotation" => rotation: optional double,
 });
 
 /// JavaScript-facing SVC metadata
@@ -235,6 +249,8 @@ pub fn audio_codec_id(format: ContainerFormat, codec: &str) -> Result<AVCodecID>
     "pcm-s24" => Some(AVCodecID::PcmS24le),
     "pcm-s32" => Some(AVCodecID::PcmS32le),
     "pcm-f32" => Some(AVCodecID::PcmF32le),
+    "ulaw" => Some(AVCodecID::PcmMulaw),
+    "alaw" => Some(AVCodecID::PcmAlaw),
     _ => None,
   };
   match (format, codec_id) {
@@ -257,7 +273,7 @@ pub fn audio_codec_id(format: ContainerFormat, codec: &str) -> Result<AVCodecID>
       "Unsupported WebM audio codec: {codec}. WebM supports Opus and Vorbis."
     ))),
     (ContainerFormat::Mkv, None) => Err(failed(format!(
-      "Unsupported MKV audio codec: {codec}. MKV supports AAC, Opus, MP3, FLAC, Vorbis, ALAC, AC-3, and PCM."
+      "Unsupported MKV audio codec: {codec}. MKV supports AAC, Opus, MP3, FLAC, Vorbis, ALAC, AC-3, and PCM with ulaw and alaw."
     ))),
   }
 }
@@ -348,6 +364,8 @@ mod tests {
       ("pcm-s24", AVCodecID::PcmS24le, [false, false, true]),
       ("pcm-s32", AVCodecID::PcmS32le, [false, false, true]),
       ("pcm-f32", AVCodecID::PcmF32le, [false, false, true]),
+      ("ulaw", AVCodecID::PcmMulaw, [false, false, true]),
+      ("alaw", AVCodecID::PcmAlaw, [false, false, true]),
     ];
     for (codec, codec_id, supported) in cases {
       for (format, supported) in [Mp4, WebM, Mkv].into_iter().zip(supported) {

@@ -489,14 +489,27 @@ for (const Muxer of [Mp4Muxer, WebMMuxer, MkvMuxer]) {
     expectReads(['codec', 'description', 'numberOfChannels', 'sampleRate'])
     const metadata = {
       svc: spy({ temporalLayerId: 0 }, 'svc.'),
-      decoderConfig: spy({ description, colorSpace: null, codec }, 'decoderConfig.'),
+      decoderConfig: spy(
+        {
+          rotation: null,
+          flip: null,
+          displayAspectWidth: null,
+          displayAspectHeight: null,
+          description,
+          colorSpace: null,
+          codec,
+        },
+        'decoderConfig.',
+      ),
       alphaSideData: null,
     }
     muxer.addVideoChunk(video(0, slice(true)), spy(metadata) as unknown as EncodedVideoChunkMetadataJs)
     expectReads([
       'alphaSideData',
       'decoderConfig',
-      ...['codec', 'colorSpace', 'description'].map((key) => `decoderConfig.${key}`),
+      ...['codec', 'colorSpace', 'description', 'displayAspectHeight', 'displayAspectWidth', 'flip', 'rotation'].map(
+        (key) => `decoderConfig.${key}`,
+      ),
       'svc',
       'svc.temporalLayerId',
     ])

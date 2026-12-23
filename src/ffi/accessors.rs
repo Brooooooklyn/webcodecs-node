@@ -261,6 +261,7 @@ unsafe extern "C" {
   pub fn ffstream_set_time_base(stream: *mut AVStream, num: c_int, den: c_int);
   pub fn ffstream_get_avg_frame_rate(stream: *const AVStream, num: *mut c_int, den: *mut c_int);
   pub fn ffstream_set_avg_frame_rate(stream: *mut AVStream, num: c_int, den: c_int);
+  pub fn ffstream_set_sample_aspect_ratio(stream: *mut AVStream, num: c_int, den: c_int);
   pub fn ffstream_get_disposition(stream: *const AVStream) -> c_int;
   pub fn ffstream_get_duration(stream: *const AVStream) -> i64;
 
@@ -302,6 +303,14 @@ unsafe extern "C" {
   pub fn ffcodecpar_set_color_space(par: *mut AVCodecParameters, color_space: c_int);
   pub fn ffcodecpar_get_color_range(par: *const AVCodecParameters) -> c_int;
   pub fn ffcodecpar_set_color_range(par: *mut AVCodecParameters, color_range: c_int);
+  pub fn ffcodecpar_get_display_matrix(
+    par: *const AVCodecParameters,
+    matrix: *mut [i32; 9],
+  ) -> c_int;
+  pub fn ffcodecpar_set_display_matrix(
+    par: *mut AVCodecParameters,
+    matrix: *const [i32; 9],
+  ) -> c_int;
   pub fn ffcodecpar_get_profile(par: *const AVCodecParameters) -> c_int;
   pub fn ffcodecpar_get_level(par: *const AVCodecParameters) -> c_int;
 

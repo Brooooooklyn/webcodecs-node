@@ -1,5 +1,5 @@
-//! WebCodecs codec strings, descriptions and colour spaces for the streams of
-//! a container.
+//! WebCodecs codec strings, descriptions, colour spaces and display ratios for
+//! the streams of a container.
 //!
 //! FFmpeg describes a stream with numbers and with "extradata" whose form
 //! differs per codec. WebCodecs wants an RFC 6381 string and the description
@@ -10,6 +10,7 @@ use crate::codec::demuxer::{StreamColor, StreamInfo};
 use crate::ffi::accessors::ffpixfmt_describe;
 use crate::ffi::{
   AVCodecID, AVColorPrimaries, AVColorRange, AVColorSpace, AVColorTransferCharacteristic,
+  AVRational,
 };
 use crate::webcodecs::bitstream;
 use crate::webcodecs::bitstream::av1::Av1Config;
@@ -20,7 +21,7 @@ use crate::webcodecs::bitstream::h264::is_avcc;
 use crate::webcodecs::bitstream::hevc::is_hvcc;
 use crate::webcodecs::video_frame::{
   VideoColorPrimaries, VideoColorSpaceInit, VideoMatrixCoefficients, VideoTransferCharacteristics,
-  color_range,
+  color_range, is_display_aspect_within_limits,
 };
 
 /// Length of the FLAC STREAMINFO block, which is FFmpeg's FLAC extradata.
@@ -51,6 +52,8 @@ pub fn codec_string(stream: &StreamInfo) -> String {
     AVCodecID::PcmS24le => "pcm-s24".to_string(),
     AVCodecID::PcmS32le => "pcm-s32".to_string(),
     AVCodecID::PcmF32le => "pcm-f32".to_string(),
+    AVCodecID::PcmMulaw => "ulaw".to_string(),
+    AVCodecID::PcmAlaw => "alaw".to_string(),
     // No WebCodecs name: only tells the caller what the track is
     codec_id => format!("{codec_id:?}").to_lowercase(),
   }
@@ -291,6 +294,28 @@ impl StreamColor {
   }
 }
 
+// ============================================================================
+// Shape
+// ============================================================================
+
+/// `displayAspectWidth` and `displayAspectHeight` of a stream whose pixels are
+/// not square. A ratio that no VideoFrame can be shown with is left out.
+pub fn display_aspect(stream: &StreamInfo) -> Option<(u32, u32)> {
+  let size = stream.width.zip(stream.height)?;
+  let AVRational { num, den } = stream.display_aspect?;
+  let aspect = (num.try_into().ok()?, den.try_into().ok()?);
+  let is_square = is_same_aspect(aspect, size, size);
+  (!is_square && is_display_aspect_within_limits(size, aspect)).then_some(aspect)
+}
+
+/// Whether two ratios of width to height give a picture of `size` the same
+/// shape. A row or column more or less is the same shape: the display size in
+/// Matroska is rounded to pixels.
+pub fn is_same_aspect(a: (u32, u32), b: (u32, u32), size: (u32, u32)) -> bool {
+  let relation = f64::from(a.0) * f64::from(b.1) / (f64::from(a.1) * f64::from(b.0));
+  (relation - 1.0).abs() * f64::from(size.0.min(size.1)) < 1.0
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -315,6 +340,8 @@ mod tests {
       level: -99,
       frame_rate: (0, 0),
       color: StreamColor::default(),
+      display_matrix: None,
+      display_aspect: None,
       attached_picture: false,
     }
   }
@@ -402,6 +429,42 @@ mod tests {
     // USAC: escape, then 42 - 32 in six bits
     assert_eq!(codec(AVCodecID::Aac, &[0xF9, 0x40]), "mp4a.40.42");
     assert_eq!(codec(AVCodecID::Aac, &[]), "mp4a.40.2");
+  }
+
+  #[test]
+  fn display_aspects() {
+    let mut video = stream(AVCodecID::H264, None);
+    assert_eq!(display_aspect(&video), None);
+    for (width, height, (num, den), expected) in [
+      (320, 240, (16, 9), Some((16, 9))),
+      (1440, 1080, (16, 9), Some((16, 9))),
+      (320, 240, (4, 3), None),
+      // Rounded to whole pixels: 853.3 wide, and 480.4 high
+      (854, 480, (16, 9), None),
+      (854, 480, (853, 480), None),
+      (480, 854, (479, 854), None),
+      (16, 16, (17, 16), Some((17, 16))),
+      // More than a VideoFrame can have
+      (320, 240, (1, 1_000_000_000), None),
+      (320, 240, (i32::MAX, 1), None),
+      (320, 240, (136, 1), Some((136, 1))),
+      (320, 240, (137, 1), None),
+      (32_767, 16, (1, 1), None),
+      // Broken
+      (320, 240, (0, 1), None),
+      (320, 240, (-16, 9), None),
+    ] {
+      (video.width, video.height) = (Some(width), Some(height));
+      video.display_aspect = Some(AVRational::new(num, den));
+      assert_eq!(
+        display_aspect(&video),
+        expected,
+        "{num}:{den} for {width}x{height}"
+      );
+    }
+    (video.width, video.height) = (None, None);
+    video.display_aspect = Some(AVRational::new(16, 9));
+    assert_eq!(display_aspect(&video), None);
   }
 
   #[test]

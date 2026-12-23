@@ -13,7 +13,7 @@ import { fileURLToPath } from 'node:url'
 
 import test from 'ava'
 
-import { MkvDemuxer, MkvMuxer, Mp4Demuxer, Mp4Muxer, WebMDemuxer, WebMMuxer } from '../index.js'
+import { MkvDemuxer, MkvMuxer, Mp4Demuxer, Mp4Muxer, VideoDecoder, WebMDemuxer, WebMMuxer } from '../index.js'
 import {
   type Demuxed,
   type DemuxerClass,
@@ -40,7 +40,7 @@ function remux(Muxer: MuxerClass, options: object, video: Demuxed | undefined, a
   try {
     if (video?.videoConfig) {
       const { codec, codedWidth, codedHeight, description } = video.videoConfig
-      muxer.addVideoTrack({ codec, width: codedWidth, height: codedHeight, description })
+      muxer.addVideoTrack({ codec, width: codedWidth ?? 0, height: codedHeight ?? 0, description })
     }
     if (audio?.audioConfig) muxer.addAudioTrack(audio.audioConfig)
     for (const chunk of video?.video ?? []) muxer.addVideoChunk(chunk)
@@ -293,7 +293,8 @@ test('tracks without parameters', async (t) => {
   t.is(audio.audio.length, 1)
 
   const unknown = await demuxAll(MkvDemuxer, file({ number: 1, type: 'video', codec: 'V_NOTHING' }))
-  t.like(unknown.videoConfig, { codec: 'none', codedWidth: 0, codedHeight: 0 })
+  t.deepEqual(unknown.videoConfig, { codec: 'none' })
+  t.deepEqual(unknown.tracks, [{ index: 0, trackType: 'video', codec: 'none' }])
 
   // Without its avcC, the length of the NAL unit lengths is not known
   const h264: MatroskaTrack = { ...VP8, codec: 'V_MPEG4/ISO/AVC' }
@@ -304,6 +305,21 @@ test('tracks without parameters', async (t) => {
   t.deepEqual([noTrack.tracks, noTrack.videoConfig, noTrack.audioConfig, noTrack.video], [[], null, null, []])
   const noEntry = replaceBox(mp4, 'moov/trak/mdia/minf/stbl/stsd', box('stsd', Buffer.alloc(8)))
   await t.throwsAsync(demuxAll(Mp4Demuxer, noEntry), { message: /^Failed to open buffer: .*Invalid data/ })
+})
+
+test('MP4 video of a codec that is not supported is no config that throws', async (t) => {
+  // FFmpeg leaves the size of MPEG-4 Part 2 to its decoder, which is not asked
+  const file = Buffer.from(fixture('wpt/h264.mp4'))
+  file.write('mp4v', file.indexOf('avc1', findBox(file, 'moov')!.start), 'latin1')
+  const { videoConfig, tracks } = await demuxAll(Mp4Demuxer, file)
+  t.deepEqual(Object.keys(videoConfig!), ['codec', 'description'])
+  t.deepEqual(Object.keys(tracks[0]).sort(), ['codec', 'duration', 'index', 'trackType'])
+  t.false((await VideoDecoder.isConfigSupported(videoConfig!)).supported)
+  const error = await new Promise<Error>((resolve) => {
+    const decoder = new VideoDecoder({ output: () => t.fail(), error: resolve })
+    decoder.configure(videoConfig!)
+  })
+  t.is(error.name, 'NotSupportedError')
 })
 
 test('seek() past the end goes to the last key frame, and back again', async (t) => {

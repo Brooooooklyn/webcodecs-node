@@ -13,11 +13,14 @@ import {
   AudioDecoder,
   AudioEncoder,
   EncodedAudioChunk,
+  EncodedVideoChunk,
+  type EncodedVideoChunkMetadataJs,
   ImageDecoder,
   Mp4Muxer,
   VideoEncoder,
   VideoFrame,
   type VideoFrameBufferInit,
+  WebMMuxer,
 } from '../index.js'
 
 /** A SharedArrayBuffer itself, which the specification allows next to views on one. */
@@ -50,6 +53,17 @@ test('VideoFrameBufferInit has rotation and flip', (t) => {
   const frame = new VideoFrame(new Uint8Array(6), init)
   t.deepEqual([frame.rotation, frame.flip], [90, true])
   frame.close()
+})
+
+test('the decoderConfig of a chunk for a muxer has what the pictures are shown with', (t) => {
+  const muxer = new WebMMuxer()
+  muxer.addVideoTrack({ codec: 'vp8', width: 320, height: 240 })
+  const chunk = new EncodedVideoChunk({ type: 'key', timestamp: 0, data: Uint8Array.of(0) })
+  const metadata: EncodedVideoChunkMetadataJs = {
+    decoderConfig: { displayAspectWidth: 16, displayAspectHeight: 9, rotation: 90, flip: true },
+  }
+  t.notThrows(() => muxer.addVideoChunk(chunk, metadata))
+  muxer.close()
 })
 
 test('audio chunks, descriptions and images may come in shared memory', async (t) => {

@@ -281,6 +281,14 @@ unsafe extern "C" {
     flags: c_int,
   ) -> c_int;
 
+  /// The shape of a pixel: what the container says of it, else the bitstream, else 0/1.
+  /// `frame` may be null.
+  pub fn av_guess_sample_aspect_ratio(
+    format: *mut AVFormatContext,
+    stream: *mut AVStream,
+    frame: *mut AVFrame,
+  ) -> AVRational;
+
   // ========================================================================
   // Custom I/O
   // ========================================================================

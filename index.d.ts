@@ -1609,9 +1609,9 @@ export interface DemuxerTrackInfo {
   codec: string
   /** Duration in microseconds */
   duration?: number
-  /** Coded width (video only) */
+  /** Coded width (video only, and only when it is known) */
   codedWidth?: number
-  /** Coded height (video only) */
+  /** Coded height (video only, and only when it is known) */
   codedHeight?: number
   /** Sample rate (audio only) */
   sampleRate?: number
@@ -1623,14 +1623,28 @@ export interface DemuxerTrackInfo {
 export interface DemuxerVideoDecoderConfig {
   /** Codec string */
   codec: string
-  /** Coded width */
-  codedWidth: number
+  /**
+   * Coded width. Missing, like codedHeight, when nothing tells the size: that is the case for
+   * some codecs that VideoDecoder does not support.
+   */
+  codedWidth?: number
   /** Coded height */
-  codedHeight: number
+  codedHeight?: number
   /** Codec-specific description data (avcC/hvcC) */
   description?: Uint8Array
   /** Colour space, when the container or the bitstream says it */
   colorSpace?: VideoColorSpaceInit
+  /**
+   * With displayAspectHeight the ratio in which a picture is shown, before it is rotated. Only
+   * there when the pixels are not square.
+   */
+  displayAspectWidth?: number
+  /** See displayAspectWidth */
+  displayAspectHeight?: number
+  /** Clockwise rotation in degrees that the pictures are shown with: 90, 180 or 270 */
+  rotation?: number
+  /** `true` when the pictures are shown mirrored, after the rotation */
+  flip?: boolean
 }
 
 /** DOMRectInit for specifying regions */
@@ -1973,6 +1987,20 @@ export interface VideoDecoderConfigJs {
   codedHeight?: number
   /** Colour space, written into the container when this comes with the first chunk */
   colorSpace?: VideoColorSpaceInit
+  /**
+   * With displayAspectHeight the ratio in which the pictures are shown, before they are rotated.
+   * Written into the container when this comes with the first chunk.
+   */
+  displayAspectWidth?: number
+  /** See displayAspectWidth */
+  displayAspectHeight?: number
+  /**
+   * Clockwise rotation in degrees (0, 90, 180, 270) that the pictures are shown with, written into
+   * the container when this comes with the first chunk
+   */
+  rotation?: number
+  /** Whether the pictures are shown mirrored, after the rotation. Written like that. */
+  flip?: boolean
 }
 
 /** Decoder configuration output (for passing to decoder) */

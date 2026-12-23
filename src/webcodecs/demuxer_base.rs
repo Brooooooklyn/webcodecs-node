@@ -11,7 +11,7 @@ use crate::ffi::avutil::av_rescale_q;
 use crate::ffi::{AV_NOPTS_VALUE, AVRational};
 use crate::webcodecs::bitstream::change::LaterDescription;
 use crate::webcodecs::buffer_source;
-use crate::webcodecs::container_codec::{codec_string, description};
+use crate::webcodecs::container_codec::{codec_string, description, display_aspect};
 pub use crate::webcodecs::demuxer_object::DemuxerInit;
 use crate::webcodecs::demuxer_object::{Calls, DemuxerObject, PendingOutput, Working};
 use crate::webcodecs::encoded_audio_chunk::{
@@ -22,6 +22,7 @@ use crate::webcodecs::encoded_video_chunk::{
 };
 use crate::webcodecs::error::{codec_error, failed, throw_as_native_error, type_error};
 use crate::webcodecs::external_memory::Reporting;
+use crate::webcodecs::orientation::Orientation;
 use crate::webcodecs::video_frame::VideoColorSpaceInit;
 use futures::FutureExt;
 use futures::future::{Either, pending, select};
@@ -125,9 +126,9 @@ pub struct DemuxerTrackInfo {
   pub codec: String,
   /// Duration in microseconds
   pub duration: Option<i64>,
-  /// Coded width (video only)
+  /// Coded width (video only, and only when it is known)
   pub coded_width: Option<u32>,
-  /// Coded height (video only)
+  /// Coded height (video only, and only when it is known)
   pub coded_height: Option<u32>,
   /// Sample rate (audio only)
   pub sample_rate: Option<u32>,
@@ -140,14 +141,24 @@ pub struct DemuxerTrackInfo {
 pub struct DemuxerVideoDecoderConfig {
   /// Codec string
   pub codec: String,
-  /// Coded width
-  pub coded_width: u32,
+  /// Coded width. Missing, like codedHeight, when nothing tells the size: that is the case for
+  /// some codecs that VideoDecoder does not support.
+  pub coded_width: Option<u32>,
   /// Coded height
-  pub coded_height: u32,
+  pub coded_height: Option<u32>,
   /// Codec-specific description data (avcC/hvcC)
   pub description: Option<Uint8Array>,
   /// Colour space, when the container or the bitstream says it
   pub color_space: Option<VideoColorSpaceInit>,
+  /// With displayAspectHeight the ratio in which a picture is shown, before it is rotated. Only
+  /// there when the pixels are not square.
+  pub display_aspect_width: Option<u32>,
+  /// See displayAspectWidth
+  pub display_aspect_height: Option<u32>,
+  /// Clockwise rotation in degrees that the pictures are shown with: 90, 180 or 270
+  pub rotation: Option<u32>,
+  /// `true` when the pictures are shown mirrored, after the rotation
+  pub flip: Option<bool>,
 }
 
 /// Audio decoder configuration exposed to JavaScript
@@ -594,12 +605,21 @@ impl DemuxerInner {
   pub fn video_decoder_config(&self) -> Option<DemuxerVideoDecoderConfig> {
     let status = self.status.lock();
     let stream = status.stream(status.selected_video_track)?;
+    let (display_aspect_width, display_aspect_height) = display_aspect(stream).unzip();
+    let matrix = stream.display_matrix.as_ref();
+    let Orientation { rotation, flip } = matrix
+      .map(Orientation::from_display_matrix)
+      .unwrap_or_default();
     Some(DemuxerVideoDecoderConfig {
       codec: codec_string(stream),
-      coded_width: stream.width.unwrap_or(0),
-      coded_height: stream.height.unwrap_or(0),
+      coded_width: stream.width,
+      coded_height: stream.height,
       description: description(stream).map(Uint8Array::new),
       color_space: stream.color.to_webcodecs(),
+      display_aspect_width,
+      display_aspect_height,
+      rotation: (rotation != 0).then_some(rotation.into()),
+      flip: flip.then_some(true),
     })
   }
 

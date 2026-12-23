@@ -125,6 +125,10 @@ unsafe extern "C" {
   /// Rescale a 64-bit integer by 2 rational numbers
   pub fn av_rescale_q(a: i64, bq: AVRational, cq: AVRational) -> i64;
 
+  /// Reduce a fraction to one whose parts are `max` at most. Returns whether that was exact.
+  pub fn av_reduce(dst_num: *mut c_int, dst_den: *mut c_int, num: i64, den: i64, max: i64)
+  -> c_int;
+
   // ========================================================================
   // Pixel Formats
   // ========================================================================

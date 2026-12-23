@@ -1021,8 +1021,8 @@ test('Mp4Muxer: rejects mid-stream HEVC description changes under hvc1', async (
   const muxer = new Mp4Muxer()
   muxer.addVideoTrack({
     codec: config.codec,
-    width: config.codedWidth,
-    height: config.codedHeight,
+    width: config.codedWidth!,
+    height: config.codedHeight!,
     framerate: 30,
     description: config.description,
   })
@@ -1074,8 +1074,8 @@ test('Mp4Muxer: hvc1 strip preserves edit-list trimming of discarded tail sample
     const muxer = new Mp4Muxer()
     muxer.addVideoTrack({
       codec: config.codec,
-      width: config.codedWidth,
-      height: config.codedHeight,
+      width: config.codedWidth!,
+      height: config.codedHeight!,
       framerate: 30,
       description,
     })
@@ -1122,8 +1122,8 @@ test('Mp4Muxer: hvc1 strip preserves edit-list trimming of a discarded keyframe'
     const muxer = new Mp4Muxer()
     muxer.addVideoTrack({
       codec: config.codec,
-      width: config.codedWidth,
-      height: config.codedHeight,
+      width: config.codedWidth!,
+      height: config.codedHeight!,
       framerate: 30,
       description,
     })
