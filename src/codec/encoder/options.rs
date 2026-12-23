@@ -252,12 +252,11 @@ fn x265(options: &mut Options, encoder: &EncoderCandidate, settings: &VideoEncod
   // Its open GOPs start with a CRA picture, which is no key frame for WebCodecs.
   let mut params = vec!["log-level=error".to_string(), "open-gop=0".to_string()];
 
-  options.set("preset", "ultrafast");
+  // With more frame threads, x265 can miss a wakeup while it drains and wait for ever, once in
+  // some thousand flushes. Wavefronts still use the other cores.
+  options.set("preset", "ultrafast").set("threads", 1);
   if settings.is_low_delay() {
-    // Frame threads each hold back one picture. Wavefronts still use the other cores.
-    options.set("tune", "zerolatency").set("threads", 1);
-  } else {
-    options.set("threads", 0);
+    options.set("tune", "zerolatency");
   }
   options.set("forced-idr", 1);
   key_frame_interval(options, settings);
@@ -934,11 +933,20 @@ mod tests {
     let given = Given::new(encoder(EncoderBackend::X265, STOCK), &settings);
     let params = given.get("x265-params").unwrap();
     assert!(params.contains("level-idc=41:high-tier=1"));
-    assert_eq!(given.get("threads"), Some("1"));
+    assert_eq!(given.get("tune"), Some("zerolatency"));
     settings.realtime = false;
     let given = Given::new(encoder(EncoderBackend::X265, STOCK), &settings);
-    assert_eq!(given.get("threads"), Some("0"));
     assert_eq!(given.get("tune"), None);
+  }
+
+  #[test]
+  fn x265_has_no_frame_threads_that_could_wait_for_ever() {
+    let mut settings = test_settings(VideoCodec::Hevc);
+    for realtime in [true, false] {
+      settings.realtime = realtime;
+      let given = Given::new(encoder(EncoderBackend::X265, STOCK), &settings);
+      assert_eq!(given.get("threads"), Some("1"));
+    }
   }
 
   #[test]
