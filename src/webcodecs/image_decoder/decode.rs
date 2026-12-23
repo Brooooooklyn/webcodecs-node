@@ -156,7 +156,7 @@ fn decode_result(guard: &ImageDecoderInner, frame: DecodedFrame) -> ImageDecodeR
   // Per Chromium behavior: "default" extracts color space, "none" ignores it.
   let extract_color_space = guard.color_space_conversion == ColorSpaceConversion::Default;
   ImageDecodeResult {
-    image: VideoFrame::from_internal_arc_with_color_space(
+    image: VideoFrame::from_shared(
       frame.frame,
       frame.format,
       timestamp,

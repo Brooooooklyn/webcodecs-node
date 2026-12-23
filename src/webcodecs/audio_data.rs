@@ -204,7 +204,7 @@ fn compute_copy_plan(
         "planeIndex {} is out of bounds (numberOfPlanes is {})",
         options.plane_index, num_planes
       ),
-    )?);
+    ));
   }
 
   let frame_count = frame.nb_samples();
@@ -216,7 +216,7 @@ fn compute_copy_plan(
         "frameOffset {} is out of bounds (numberOfFrames is {})",
         frame_offset, frame_count
       ),
-    )?);
+    ));
   }
   let mut copy_frames = frame_count - frame_offset;
   if let Some(frame_count_opt) = options.frame_count {
@@ -227,7 +227,7 @@ fn compute_copy_plan(
           "frameCount {} exceeds the {} frames available after frameOffset",
           frame_count_opt, copy_frames
         ),
-      )?);
+      ));
     }
     copy_frames = frame_count_opt;
   }
@@ -527,7 +527,7 @@ impl AudioData {
         "destination buffer too small: need {copy_size} bytes, got {}",
         destination.len()
       );
-      return Err(native_range_error(&env, &message)?);
+      return Err(native_range_error(&env, &message));
     }
 
     let write_samples = |dest: &mut [u8]| {

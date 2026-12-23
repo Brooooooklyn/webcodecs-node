@@ -151,20 +151,19 @@ impl VideoFrame {
       transfer.detach(&env)?;
     }
 
-    Ok(Self::from_inner(VideoFrameInner {
+    let inner = VideoFrameInner {
       resource: VideoFrameResource::Software {
         frame: Arc::new(frame),
         format,
       },
-      timestamp_us: timestamp,
-      duration_us: init.duration,
       visible,
       display_width,
       display_height,
       rotation: parse_rotation(init.rotation.unwrap_or(0.0)),
       flip: init.flip.unwrap_or(false),
       color_space,
-    }))
+    };
+    Ok(Self::from_inner(timestamp, init.duration, inner))
   }
 
   /// `new VideoFrame(canvas, init)`, whose pixels canvas.data() returns as RGBA. As the
@@ -266,8 +265,6 @@ impl VideoFrame {
 
       Ok(VideoFrameInner {
         resource,
-        timestamp_us: init.timestamp.unwrap_or(source.timestamp_us),
-        duration_us: init.duration.or(source.duration_us),
         visible,
         display_width,
         display_height,
@@ -276,7 +273,11 @@ impl VideoFrame {
         color_space: source.color_space.clone(),
       })
     })?;
-    Ok(Self::from_inner(inner))
+    Ok(Self::from_inner(
+      init.timestamp.unwrap_or(source.timestamp_us),
+      init.duration.or(source.duration_us),
+      inner,
+    ))
   }
 
   /// A frame from a decoder, with the colour space of `frame`. `format` must describe the memory of
@@ -290,22 +291,17 @@ impl VideoFrame {
     flip: bool,
   ) -> Self {
     let color_space = color_space_from_frame(&frame);
-    Self::from_inner(VideoFrameInner {
+    let inner = VideoFrameInner {
       rotation: parse_rotation(rotation),
       flip,
-      ..VideoFrameInner::of_frame(
-        Arc::new(frame),
-        format,
-        timestamp_us,
-        duration_us,
-        color_space,
-      )
-    })
+      ..VideoFrameInner::of_frame(Arc::new(frame), format, color_space)
+    };
+    Self::from_inner(timestamp_us, duration_us, inner)
   }
 
   /// Like `from_decoded`, for a frame that others have too (the cache of ImageDecoder). Without
   /// `has_color_space` its colour space is unknown.
-  pub(crate) fn from_internal_arc_with_color_space(
+  pub(crate) fn from_shared(
     frame: Arc<Frame>,
     format: VideoPixelFormat,
     timestamp_us: i64,
@@ -317,31 +313,18 @@ impl VideoFrame {
     } else {
       VideoColorSpace::default()
     };
-    Self::from_inner(VideoFrameInner::of_frame(
-      frame,
-      format,
-      timestamp_us,
-      duration_us,
-      color_space,
-    ))
+    let inner = VideoFrameInner::of_frame(frame, format, color_space);
+    Self::from_inner(timestamp_us, duration_us, inner)
   }
 }
 
 impl VideoFrameInner {
   /// All of `frame`, upright and in its own size.
-  fn of_frame(
-    frame: Arc<Frame>,
-    format: VideoPixelFormat,
-    timestamp_us: i64,
-    duration_us: Option<i64>,
-    color_space: VideoColorSpace,
-  ) -> Self {
+  fn of_frame(frame: Arc<Frame>, format: VideoPixelFormat, color_space: VideoColorSpace) -> Self {
     let resource = VideoFrameResource::Software { frame, format };
     let (width, height) = resource.dimensions();
     Self {
       resource,
-      timestamp_us,
-      duration_us,
       visible: Rect::of_size((width, height)),
       display_width: width,
       display_height: height,

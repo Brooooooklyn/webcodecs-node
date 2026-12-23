@@ -260,17 +260,16 @@ impl VideoDecoder {
     event_type: String,
     callback: FunctionRef<Unknown<'static>, UnknownReturnValue>,
     options: EventListenerOptions,
-  ) -> Result<()> {
+  ) {
     self
       .codec
       .remove_event_listener(&env, &event_type, &callback, options);
-    Ok(())
   }
 
   /// Dispatch an event to all registered listeners
   #[napi(catch_unwind)]
-  pub fn dispatch_event(&self, env: Env, event_type: String) -> Result<bool> {
+  pub fn dispatch_event(&self, env: Env, event_type: String) -> bool {
     self.codec.dispatch_event(&env, &event_type);
-    Ok(true) // Event was not cancelled
+    true // Event was not cancelled
   }
 }

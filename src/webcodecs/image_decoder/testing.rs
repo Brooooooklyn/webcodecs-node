@@ -78,7 +78,7 @@ pub(super) fn reset(inner: &Arc<Mutex<ImageDecoderInner>>) {
 
 /// What `ImageDecoder::close` does to the decoder (the method needs an Env)
 pub(super) fn close(inner: &Arc<Mutex<ImageDecoderInner>>) {
-  close_decoder(inner).unwrap();
+  close_decoder(inner);
 }
 
 /// A JPEG that decodes

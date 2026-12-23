@@ -100,17 +100,16 @@ impl VideoFrame {
       Some(color) => VideoColorSpace::from_init(Some(color)),
       None => VideoColorSpace::srgb(),
     };
-    Ok(Self::from_inner(VideoFrameInner {
+    let inner = VideoFrameInner {
       resource,
-      timestamp_us: timestamp,
-      duration_us: init.duration,
       visible,
       display_width,
       display_height,
       rotation: parse_rotation(init.rotation.unwrap_or(0.)),
       flip: init.flip.unwrap_or(false),
       color_space,
-    }))
+    };
+    Ok(Self::from_inner(timestamp, init.duration, inner))
   }
 
   /// Native consumer interop; returns an independent copy without changing public copyTo.

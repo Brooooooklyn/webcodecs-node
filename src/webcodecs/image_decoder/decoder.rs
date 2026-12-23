@@ -491,7 +491,7 @@ impl ImageDecoder {
     // Like Chrome (ImageDecoderExternal::close), `completed` and then every decode() call not
     // settled yet reject now, in call order. Not when a failure closed the decoder first: those
     // calls reject with EncodingError on their turns (`closed_error`).
-    if close_decoder(&self.inner)? {
+    if close_decoder(&self.inner) {
       let (complete, made) = {
         let inner = self.inner.lock();
         (inner.complete.load(Ordering::Acquire), inner.next_decode)

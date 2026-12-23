@@ -383,7 +383,7 @@ impl Source {
       }
       _ => timestamp,
     };
-    self.demuxer.seek(stream_index, timestamp, true)
+    self.demuxer.seek(stream_index, timestamp)
   }
 }
 

@@ -14,7 +14,7 @@ pub(super) const ABORTED_BY_CLOSE: &str = "Aborted by failure.";
 
 pub(super) fn native_image_decode_error(env: &Env, error: Error) -> Result<Error> {
   if let Some(message) = error.reason.strip_prefix("RangeError:") {
-    return native_range_error(env, message.trim());
+    return Ok(native_range_error(env, message.trim()));
   }
   if let Some(message) = error.reason.strip_prefix("InvalidStateError:") {
     return native_dom_exception_error(env, DOMExceptionName::InvalidStateError, message.trim());

@@ -8,7 +8,6 @@ use super::tracks::{ImageTrackData, ImageTrackList};
 use super::webp::WebpState;
 use crate::ffi::AVCodecID;
 use crate::webcodecs::apng::CrcMemo;
-use napi::bindgen_prelude::*;
 use napi::tokio::sync::Notify;
 use napi::tokio::sync::mpsc::WeakUnboundedSender;
 use parking_lot::Mutex;
@@ -195,7 +194,7 @@ impl ImageDecoderInner {
 }
 
 /// What close() does to the decoder's state. Returns whether it was open.
-pub(super) fn close_decoder(inner: &Arc<Mutex<ImageDecoderInner>>) -> Result<bool> {
+pub(super) fn close_decoder(inner: &Arc<Mutex<ImageDecoderInner>>) -> bool {
   let mut inner = inner.lock();
   // A metadata failure counts once `close_if_metadata_failed` has closed the decoder. A close()
   // that comes first wins, also when a worker thread already found the failure
@@ -223,7 +222,7 @@ pub(super) fn close_decoder(inner: &Arc<Mutex<ImageDecoderInner>>) -> Result<boo
     }
   }
   inner.close();
-  Ok(open)
+  open
 }
 
 /// Ends once a reset() or a close() came after the decode() call made when `cache_epoch` was

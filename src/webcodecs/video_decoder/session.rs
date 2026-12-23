@@ -767,10 +767,7 @@ mod tests {
   }
 
   fn timestamps(frames: &[VideoFrame]) -> Vec<i64> {
-    frames
-      .iter()
-      .map(|frame| frame.timestamp().unwrap())
-      .collect()
+    frames.iter().map(|frame| frame.timestamp()).collect()
   }
 
   fn expected(count: i64) -> Vec<i64> {
@@ -822,7 +819,7 @@ mod tests {
       let mut frames = Vec::new();
       session.decode(chunk, &mut frames).unwrap();
       assert_eq!(timestamps(&frames), [i as i64 * 1000]);
-      assert_eq!(frames[0].duration().unwrap(), Some(1000));
+      assert_eq!(frames[0].duration(), Some(1000));
     }
   }
 
@@ -1049,7 +1046,7 @@ mod tests {
     picture.set_pts(70);
     let mut frames = Vec::new();
     session.finish_frames(vec![picture], &mut frames).unwrap();
-    assert_eq!(frames[0].format().unwrap(), Some(VideoPixelFormat::I420A));
+    assert_eq!(frames[0].format(), Some(VideoPixelFormat::I420A));
     assert_eq!(timestamps(&frames), [70]);
   }
 

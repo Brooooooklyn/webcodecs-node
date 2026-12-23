@@ -120,7 +120,7 @@ pub fn register_video_frame_close_observer(
   frame: Instance<VideoFrame>,
   callback: FunctionRef<(), UnknownReturnValue>,
 ) -> Result<()> {
-  if frame.closed()? {
+  if frame.closed() {
     return throw_invalid_state_error(&env, "VideoFrame is closed");
   }
   let callback = callback.borrow_back(&env)?;
@@ -153,7 +153,7 @@ pub fn register_video_frame_close_observer(
   let holder = anchor.map(|anchor| anchor.holder);
   let reference = event_target::anchor_callback(&env, holder, id, callback.raw())?;
   // JS that ran while linking may have closed the frame.
-  if frame.closed()? {
+  if frame.closed() {
     event_target::release_callback(&env, holder, id, reference);
     return throw_invalid_state_error(&env, "VideoFrame is closed");
   }

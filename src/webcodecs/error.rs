@@ -87,9 +87,8 @@ pub fn native_dom_exception_error(
 }
 
 /// Create a native JavaScript RangeError as a napi Error without throwing it.
-pub fn native_range_error(env: &Env, message: &str) -> Result<Error> {
-  let error = napi::JsRangeError::from(Error::from_reason(message)).into_unknown(*env);
-  Ok(Error::from(error))
+pub fn native_range_error(env: &Env, message: &str) -> Error {
+  Error::from(napi::JsRangeError::from(Error::from_reason(message)).into_unknown(*env))
 }
 
 /// A native JS TypeError. `Env::throw_type_error` and `napi_throw_type_error` take the message as a

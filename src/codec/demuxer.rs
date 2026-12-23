@@ -283,9 +283,8 @@ impl DemuxerContext {
 
       // Get codec type
       let codec_type_raw = unsafe { ffcodecpar_get_codec_type(codecpar) };
-      let media_type = match MediaType::from_ffmpeg(codec_type_raw) {
-        Some(t) => t,
-        None => continue, // Skip unknown stream types
+      let Some(media_type) = MediaType::from_ffmpeg(codec_type_raw) else {
+        continue; // Skip unknown stream types
       };
 
       // Get basic info
@@ -410,21 +409,16 @@ impl DemuxerContext {
     Ok(Some((packet, stream_index)))
   }
 
-  /// Seek to a timestamp in the stream
-  ///
-  /// # Arguments
-  /// * `stream_index` - Stream index to seek (-1 for default)
-  /// * `timestamp` - Timestamp in stream time base units
-  /// * `backward` - If true, seek to keyframe before timestamp
-  pub fn seek(
-    &mut self,
-    stream_index: i32,
-    timestamp: i64,
-    backward: bool,
-  ) -> Result<(), CodecError> {
-    let flags = if backward { seek_flag::BACKWARD } else { 0 };
-
-    let ret = unsafe { av_seek_frame(self.ptr.as_ptr(), stream_index, timestamp, flags) };
+  /// Seek to the last keyframe at or before `timestamp`, which is in the time base of the stream
+  pub fn seek(&mut self, stream_index: i32, timestamp: i64) -> Result<(), CodecError> {
+    let ret = unsafe {
+      av_seek_frame(
+        self.ptr.as_ptr(),
+        stream_index,
+        timestamp,
+        seek_flag::BACKWARD,
+      )
+    };
 
     match ret {
       0.. => Ok(()),

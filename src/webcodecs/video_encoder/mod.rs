@@ -151,15 +151,12 @@ impl VideoEncoder {
     options: Option<VideoEncoderEncodeOptions>,
   ) -> Result<()> {
     // W3C spec: throw TypeError if frame is closed
-    if frame.closed()? {
-      return throw_type_error(&env, "Cannot encode a closed VideoFrame");
-    }
-    let Some(rect) = frame.visible_rect()? else {
+    let Some(rect) = frame.visible_rect() else {
       return throw_type_error(&env, "Cannot encode a closed VideoFrame");
     };
     let orientation = Orientation {
-      rotation: frame.rotation()?,
-      flip: frame.flip()?,
+      rotation: frame.rotation(),
+      flip: frame.flip(),
     };
 
     self.codec.check_configured(&env, "encode")?;
@@ -177,15 +174,15 @@ impl VideoEncoder {
     let request = EncodeRequest {
       frame: frame.frame_arc(),
       is_padded_rgb: matches!(
-        frame.format()?,
+        frame.format(),
         Some(VideoPixelFormat::RGBX | VideoPixelFormat::BGRX)
       ),
       visible_rect: [rect.x(), rect.y(), rect.width(), rect.height()].map(|value| value as u32),
-      timestamp: frame.timestamp()?,
-      duration: frame.duration()?,
+      timestamp: frame.timestamp(),
+      duration: frame.duration(),
       options: options.unwrap_or_default(),
       orientation,
-      color_space: frame.color_space()?.to_init(),
+      color_space: frame.color_space().to_init(),
     };
     self.codec.process(&env, request)
   }
@@ -241,18 +238,17 @@ impl VideoEncoder {
     event_type: String,
     callback: FunctionRef<Unknown<'static>, UnknownReturnValue>,
     options: EventListenerOptions,
-  ) -> Result<()> {
+  ) {
     self
       .codec
       .remove_event_listener(&env, &event_type, &callback, options);
-    Ok(())
   }
 
   /// Dispatch an event to all registered listeners
   #[napi(catch_unwind)]
-  pub fn dispatch_event(&self, env: Env, event_type: String) -> Result<bool> {
+  pub fn dispatch_event(&self, env: Env, event_type: String) -> bool {
     self.codec.dispatch_event(&env, &event_type);
-    Ok(true) // Event was not cancelled
+    true // Event was not cancelled
   }
 
   /// Check if a configuration is supported
