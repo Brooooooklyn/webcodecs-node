@@ -16,7 +16,14 @@ const fixture = (file) => join(__dirname, '../fixtures', file)
 const ignore = () => {}
 const turn = () => new Promise((resolve) => setImmediate(resolve))
 
-/** Each calls `run` once, at the nth chance. Returns what ends that. */
+/** `replace` makes the new property of the old value. Returns what undoes it. */
+function patchPromise(key, replace) {
+  const old = Object.getOwnPropertyDescriptor(Promise.prototype, key)
+  Object.defineProperty(Promise.prototype, key, { configurable: true, ...replace(old.value) })
+  return () => Object.defineProperty(Promise.prototype, key, old)
+}
+
+/** Each calls `run` whenever JS can run in that way. Returns what ends that. */
 const ways = {
   'a promise is made': (run) => {
     const hook = createHook({ init: run }).enable()
@@ -26,23 +33,20 @@ const ways = {
     const hook = createHook({ init: ignore, promiseResolve: run }).enable()
     return () => hook.disable()
   },
-  'then() is called': (run) => {
-    const { then } = Promise.prototype
-    Promise.prototype.then = function (...args) {
-      run()
-      return then.apply(this, args)
-    }
-    return () => (Promise.prototype.then = then)
-  },
-  'the constructor is read': (run) => {
-    const descriptor = Object.getOwnPropertyDescriptor(Promise.prototype, 'constructor')
-    const get = () => {
-      run()
-      return Promise
-    }
-    Object.defineProperty(Promise.prototype, 'constructor', { configurable: true, get })
-    return () => Object.defineProperty(Promise.prototype, 'constructor', descriptor)
-  },
+  'then() is called': (run) =>
+    patchPromise('then', (then) => ({
+      value(...args) {
+        run()
+        return then.apply(this, args)
+      },
+    })),
+  'the constructor is read': (run) =>
+    patchPromise('constructor', (constructor) => ({
+      get() {
+        run()
+        return constructor
+      },
+    })),
 }
 
 const videoFrame = () =>
@@ -186,14 +190,13 @@ async function main() {
   await codecs[name]?.prepare?.()
   const subject =
     name in codecs ? codecSubject(codecs[name]) : name === 'ImageDecoder' ? imageSubject() : demuxerSubject()
-  const { make, methods, end } = subject
   let ran = 0
   for (const [when, install] of Object.entries(ways)) {
-    for (const [outer, outerMethod] of Object.entries(methods)) {
-      for (const [inner, innerMethod] of Object.entries(methods)) {
+    for (const [outer, outerMethod] of Object.entries(subject.methods)) {
+      for (const [inner, innerMethod] of Object.entries(subject.methods)) {
         for (const nth of [1, 2, 4]) {
           writeSync(2, `${inner} inside ${outer}, when ${when} for time ${nth}\n`)
-          const object = await make()
+          const object = await subject.make()
           let chances = 0
           const uninstall = install(() => {
             if (++chances !== nth) return
@@ -211,7 +214,7 @@ async function main() {
           }
           await turn()
           uninstall()
-          await end(object)
+          await subject.end(object)
         }
       }
     }
@@ -219,7 +222,7 @@ async function main() {
   console.log(ran)
 }
 
-main().catch((error) => {
+void main().catch((error) => {
   console.error(error)
   process.exit(1)
 })

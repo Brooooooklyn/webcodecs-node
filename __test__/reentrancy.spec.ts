@@ -19,7 +19,7 @@ for (const name of ['VideoEncoder', 'VideoDecoder', 'AudioEncoder', 'AudioDecode
       { env, encoding: 'utf8', timeout: 90_000, killSignal: 'SIGKILL' },
     )
     t.is(status, 0, `${signal}, the last of: ${stderr.slice(-1000)}`)
-    // Many methods make no promise.
-    t.true(Number(stdout) > 50, stdout)
+    // The rest of the methods make no promise. Bun tells async_hooks of none, so it has fewer.
+    t.true(Number(stdout) > 20, stdout)
   })
 }

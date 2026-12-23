@@ -165,5 +165,5 @@ async function main() {
 if (where === 'worker' && isMainThread) {
   new Worker(__filename, { argv: [name, scenario] }).on('exit', (code) => (process.exitCode = code))
 } else {
-  main()
+  void main()
 }
