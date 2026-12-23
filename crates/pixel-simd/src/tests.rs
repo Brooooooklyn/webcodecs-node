@@ -5,6 +5,7 @@
 
 use crate::isa::{Isa, Level};
 use crate::webp::{Plane, Yuva420, yuva420_to_bgra_with};
+use crate::yuv420::{ChromaRow, RgbToYuv, fourth_bytes};
 use crate::*;
 
 /// splitmix64
@@ -1258,6 +1259,39 @@ fn avif_matrix_rows_fenced_match_scalar() {
   }
 }
 
+/// The rows of copyTo(): with 8-bit luma those of `yuv8_to_bgra`, to either order of bytes, and
+/// with any expanded luma like the scalar code
+#[test]
+fn expanded_rows_match_scalar_and_8_bit_rows() {
+  let (scalar, simd) = levels();
+  let sets = constant_sets();
+  let mut rng = Rng(31);
+  for w in row_widths() {
+    let k = sets[rng.below(6)];
+    let [y, u, v, a] = [0; 4].map(|_| rng.bytes(w));
+    let y16: Vec<u16> = y.iter().map(|&y| y as u16 * 0x0101).collect();
+    let (mut want, mut got) = (vec![0; 4 * w], vec![0; 4 * w]);
+    avif::yuv8_to_bgra_with(scalar, &y, &u, &v, Some(&a), &k, &mut want);
+    avif::expanded_to_bgra(&y16, &u, &v, &a, &k, &mut got);
+    assert_bytes(&got, &want, format_args!("{w} px"));
+    avif::expanded_to_rgba(&y16, &u, &v, &a, &k, &mut got);
+    edit_bgra(&mut got, true, Alpha::Keep);
+    assert_bytes(&got, &want, format_args!("{w} px to RGBA"));
+
+    let y16 = words(&mut rng, w, 16);
+    avif::expanded_to_bgra_with(scalar, &y16, &u, &v, &a, &k, &mut want);
+    for &isa in &simd {
+      let bufs: [&[u8]; 5] = [&word_bytes(&y16), &u, &v, &a, &vec![7; 4 * w]];
+      let got = fenced_at(&bufs, 2, &mut rng, |b| {
+        let [y16, u, v, a, d] = b else { unreachable!() };
+        let (y16, u, v) = (y16.words(), u.bytes(), v.bytes());
+        avif::expanded_to_bgra_with(isa, y16, u, v, a.bytes(), &k, d.bytes());
+      });
+      assert_bytes(&got[4], &want, format_args!("{isa:?} {w} px"));
+    }
+  }
+}
+
 /// The upsampling: every pair of 8-bit samples next to 64 others; rows of every width, fenced,
 /// with one chroma row or two, at every depth with samples above it; and 16-bit rows of the
 /// largest sums
@@ -1676,5 +1710,183 @@ fn avif_rgb_impl_matches_scalar() {
         }
       }
     }
+  }
+}
+
+// RGB to 4:2:0
+
+/// The weights of red and blue in the luma of BT.601, BT.709 and BT.2020
+const LUMA_WEIGHTS: [(f64, f64); 3] = [(0.299, 0.114), (0.2126, 0.0722), (0.2627, 0.0593)];
+
+/// Y, U and V of a color from 0 to 255, in real numbers
+fn yuv([r, g, b]: [f64; 3], (kr, kb): (f64, f64), full_range: bool) -> [f64; 3] {
+  let y = kr * r + (1.0 - kr - kb) * g + kb * b;
+  let (u, v) = ((b - y) / (1.0 - kb) / 2.0, (r - y) / (1.0 - kr) / 2.0);
+  if full_range {
+    [y, u + 128.0, v + 128.0]
+  } else {
+    let chroma = 224.0 / 255.0;
+    [
+      y * 219.0 / 255.0 + 16.0,
+      u * chroma + 128.0,
+      v * chroma + 128.0,
+    ]
+  }
+}
+
+/// How far `got` is from the real number, which only full-range chroma can exceed.
+fn error(got: u8, want: f64) -> f64 {
+  (f64::from(got) - want.min(255.0)).abs()
+}
+
+/// Colors over the whole cube, as rows of 256 pixels with every value of the first byte
+fn colors() -> impl Iterator<Item = Vec<u8>> {
+  let steps = || (0..=255).step_by(15);
+  steps().flat_map(move |g| {
+    steps().map(move |b| {
+      let row = (0..=255).flat_map(move |r| [r, g as u8, b as u8, r ^ 0x55]);
+      row.collect()
+    })
+  })
+}
+
+#[test]
+fn yuv420_of_a_color_is_the_rounded_matrix() {
+  let isa = Isa::best();
+  for weights in LUMA_WEIGHTS {
+    for full_range in [false, true] {
+      let [rgb, bgr] =
+        [false, true].map(|bgr| RgbToYuv::new(weights.0, weights.1, full_range, bgr));
+      for row in colors() {
+        let (mut y, mut uv) = ([0; 256], [0; 256]);
+        rgb.luma_with(isa, &row, &mut y);
+        for (i, px) in row.as_chunks::<4>().0.iter().enumerate() {
+          let real = [px[0], px[1], px[2]].map(f64::from);
+          let want = yuv(real, weights, full_range);
+          assert!(error(y[i], want[0]) < 0.52, "{px:?}: {} {want:?}", y[i]);
+        }
+        // 2x2 pixels of two colors
+        rgb.chroma_with(isa, [&row, &row], 256, ChromaRow::Interleaved(&mut uv));
+        for (i, pair) in row.as_chunks::<8>().0.iter().enumerate() {
+          let mean = [0, 1, 2].map(|c| (f64::from(pair[c]) + f64::from(pair[c + 4])) / 2.0);
+          let want = yuv(mean, weights, full_range);
+          for c in 0..2 {
+            let got = uv[2 * i + c];
+            assert!(error(got, want[c + 1]) < 0.52, "{pair:?}: {got} {want:?}");
+          }
+        }
+        // The same colors with red and blue the other way round
+        let (mut other, mut y2, mut uv2) = (row.clone(), [0; 256], [0; 256]);
+        edit_bgra_with(isa, &mut other, true, Alpha::Keep);
+        bgr.luma_with(isa, &other, &mut y2);
+        bgr.chroma_with(isa, [&other, &other], 256, ChromaRow::Interleaved(&mut uv2));
+        assert_eq!((y, uv), (y2, uv2));
+      }
+      // Gray has no color, and black and white are the ends of the range.
+      let gray: Vec<u8> = (0..=255).flat_map(|v| [v; 4]).collect();
+      let (mut y, mut uv) = ([0; 256], [0; 256]);
+      rgb.luma_with(isa, &gray, &mut y);
+      rgb.chroma_with(isa, [&gray, &gray], 256, ChromaRow::Interleaved(&mut uv));
+      assert_eq!(
+        [y[0], y[255]],
+        if full_range { [0, 255] } else { [16, 235] }
+      );
+      assert_eq!(uv, [128; 256]);
+    }
+  }
+}
+
+#[test]
+fn yuv420_takes_the_mean_of_2x2_pixels() {
+  let matrix = RgbToYuv::new(0.0, 1.0 / 3.0, true, false);
+  // With these weights U is blue / 2 - green / 2 + 128.
+  let row = |blue: [u8; 5]| -> Vec<u8> { blue.iter().flat_map(|&b| [9, 0, b, 77]).collect() };
+  let (top, bottom) = (row([0, 200, 100, 100, 40]), row([0, 0, 104, 104, 80]));
+  let u = |rows: [&[u8]; 2], width: usize| {
+    let (mut u, mut v) = (vec![0; width.div_ceil(2)], vec![0; width.div_ceil(2)]);
+    matrix.chroma(rows, width, ChromaRow::Planar(&mut u, &mut v));
+    u
+  };
+  assert_eq!(u([&top, &bottom], 5), [128 + 25, 128 + 51, 128 + 30]);
+  assert_eq!(
+    u([&top, &top], 5),
+    [128 + 50, 128 + 50, 128 + 20],
+    "last row"
+  );
+  assert_eq!(u([&bottom, &bottom], 1), [128]);
+  assert_eq!(u([&top, &bottom], 0), []);
+}
+
+#[test]
+fn yuv420_matches_scalar() {
+  let (scalar, simd) = levels();
+  let mut rng = Rng(60);
+  for width in row_widths() {
+    let (kr, kb) = LUMA_WEIGHTS[rng.below(3)];
+    let matrix = RgbToYuv::new(kr, kb, rng.below(2) == 0, rng.below(2) == 0);
+    let rows = [0; 2].map(|_| rng.bytes(4 * width));
+    let chroma = width.div_ceil(2);
+    let mut want = [
+      vec![0; width],
+      vec![0; chroma],
+      vec![0; chroma],
+      vec![0; 2 * chroma],
+    ];
+    let run = |isa, rows: [&[u8]; 2], [y, u, v, uv]: [&mut [u8]; 4]| {
+      matrix.luma_with(isa, rows[0], y);
+      matrix.chroma_with(isa, rows, width, ChromaRow::Planar(u, v));
+      matrix.chroma_with(isa, rows, width, ChromaRow::Interleaved(uv));
+    };
+    run(
+      scalar,
+      rows.each_ref().map(Vec::as_slice),
+      want.each_mut().map(Vec::as_mut_slice),
+    );
+    let pairs: Vec<u8> = want[1]
+      .iter()
+      .zip(&want[2])
+      .flat_map(|(u, v)| [*u, *v])
+      .collect();
+    assert_eq!(want[3], pairs);
+    let [top, bottom] = &rows;
+    let out = [0; 4].map(|_| vec![7; 2 * chroma]);
+    let bufs = [
+      top,
+      bottom,
+      &out[0][..width],
+      &out[1][..chroma],
+      &out[2][..chroma],
+      &out[3],
+    ];
+    for &isa in &simd {
+      let got = fenced(&bufs, &mut rng, |b| {
+        let [top, bottom, y, u, v, uv] = b else {
+          unreachable!()
+        };
+        let out = [y, u, v, uv].map(Fenced::bytes);
+        run(isa, [top.bytes(), bottom.bytes()], out);
+      });
+      for (plane, (got, want)) in got[2..].iter().zip(&want).enumerate() {
+        assert_bytes(
+          got,
+          want,
+          format_args!("{isa:?} {width} px, buffer {plane}"),
+        );
+      }
+    }
+  }
+}
+
+#[test]
+fn fourth_bytes_are_the_alpha() {
+  let mut rng = Rng(61);
+  for width in widths() {
+    let pixels = rng.bytes(4 * width);
+    let want: Vec<u8> = pixels.chunks(4).map(|px| px[3]).collect();
+    let got = fenced(&[&pixels, &vec![1; width]], &mut rng, |b| {
+      let (pixels, out) = b.split_at_mut(1);
+      fourth_bytes(pixels[0].bytes(), out[0].bytes());
+    });
+    assert_eq!(got[1], want, "{width} px");
   }
 }

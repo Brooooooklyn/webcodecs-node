@@ -213,9 +213,7 @@ impl VideoFrame {
     // alpha value (255)."
     let format = if init.alpha == Some(AlphaOption::Discard) {
       pixels.write_with(pixels.len(), |pixels| {
-        for alpha in pixels.iter_mut().skip(3).step_by(4) {
-          *alpha = 255;
-        }
+        pixel_simd::edit_bgra(pixels, false, pixel_simd::Alpha::Opaque);
         Ok(())
       })?;
       VideoPixelFormat::RGBX

@@ -13,6 +13,40 @@ use std::ptr::NonNull;
 
 use super::{CodecError, CodecResult, Frame};
 
+/// The YUV to RGB step of `copy_rect_to_rgb`, see `YuvMatrixRow`.
+unsafe extern "C" fn yuv_matrix_row(
+  y16: *const u16,
+  u: *const u8,
+  v: *const u8,
+  a: *const u8,
+  dst: *mut u8,
+  pixels: i32,
+  constants: i32,
+  bgr: i32,
+) {
+  use pixel_simd::avif::{Constants, Matrix, expanded_to_bgra, expanded_to_rgba};
+  let matrix = match constants / 2 {
+    0 => Matrix::Bt601,
+    1 => Matrix::Bt709,
+    _ => Matrix::Bt2020,
+  };
+  let constants = Constants::new(matrix, constants % 2 == 1);
+  let pixels = pixels as usize;
+  // SAFETY: the caller has this many samples in buffers of its own, and room for the pixels.
+  let (y16, [u, v, a], dst) = unsafe {
+    (
+      std::slice::from_raw_parts(y16, pixels),
+      [u, v, a].map(|samples| std::slice::from_raw_parts(samples, pixels)),
+      std::slice::from_raw_parts_mut(dst, 4 * pixels),
+    )
+  };
+  if bgr != 0 {
+    expanded_to_bgra(y16, u, v, a, &constants, dst);
+  } else {
+    expanded_to_rgba(y16, u, v, a, &constants, dst);
+  }
+}
+
 /// Safe wrapper around SwsContext for pixel format conversion and scaling
 pub struct Scaler {
   ptr: NonNull<SwsContext>,
@@ -66,6 +100,7 @@ impl Scaler {
         bgr as i32,
         same_format as i32,
         src_x as i32,
+        yuv_matrix_row,
         dst.as_mut_ptr(),
         stride as isize,
       )
@@ -355,6 +390,59 @@ mod tests {
       }
       for px in dst[16..].chunks(4) {
         assert_eq!(px, [0, 0, 0, 255]);
+      }
+    }
+  }
+
+  /// A rect gives the bytes that the whole picture has there: at odd positions, where the first
+  /// pixel shares its chroma with one outside, and across the chunks that the rows are read in.
+  #[test]
+  fn copy_rect_to_rgb_starts_anywhere() {
+    const SIZE: (usize, usize) = (620, 5);
+    for name in [
+      "yuv420p",
+      "nv12",
+      "yuva422p",
+      "yuv444p",
+      "yuv411p",
+      "yuv420p10le",
+      "yuva444p12le",
+    ] {
+      let mut frame = Frame::new_video_named(SIZE.0 as u32, SIZE.1 as u32, name);
+      let mut noise = 1u32;
+      for plane in 0..4 {
+        for byte in frame.plane_data_mut(plane).unwrap_or_default() {
+          noise = noise.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+          *byte = (noise >> 16) as u8;
+        }
+      }
+      let copy = |rect: (u32, u32, u32, u32)| {
+        let stride = 4 * rect.2 as usize;
+        let mut dst = vec![0; stride * rect.3 as usize];
+        Scaler::copy_rect_to_rgb(
+          &frame,
+          rect,
+          BT709_LIMITED,
+          false,
+          false,
+          false,
+          false,
+          &mut dst,
+          stride,
+        )
+        .unwrap();
+        dst
+      };
+      let whole = copy((0, 0, SIZE.0 as u32, SIZE.1 as u32));
+      for x in [1, 2, 3, 255, 256, 257] {
+        for width in [1, 2, 3, 255, 256, 257, 300] {
+          let rows = copy((x, 1, width, 3));
+          for (row, got) in rows.chunks(4 * width as usize).enumerate() {
+            let at = 4 * ((row + 1) * SIZE.0 + x as usize);
+            let same = got == &whole[at..at + got.len()];
+            assert!(same, "{name}, {width} pixels at {x}, row {row}");
+          }
+        }
       }
     }
   }

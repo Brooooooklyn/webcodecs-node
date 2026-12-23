@@ -556,29 +556,6 @@ mod tests {
     assert_eq!(names.map(pix_fmt_named), FORMATS);
   }
 
-  /// The rows take libyuv's constants from `pixel_simd::avif`, copyTo from accessors.c kRcYuv:
-  /// the same numbers, in the same order.
-  #[test]
-  fn libyuv_constants_match_copy_to() {
-    let c = include_str!("../ffi/accessors.c");
-    let (_, table) = c.split_once("kRcYuv[6][6] = {").unwrap();
-    let (table, _) = table.split_once("};").unwrap();
-    let rows: Vec<String> = table
-      .lines()
-      .filter_map(|line| {
-        Some(format!(
-          "Constants([{}])",
-          line.split_once('{')?.1.split_once('}')?.0
-        ))
-      })
-      .collect();
-    let ours: Vec<String> = [Matrix::Bt601, Matrix::Bt709, Matrix::Bt2020]
-      .into_iter()
-      .flat_map(|m| [false, true].map(|full| format!("{:?}", Constants::new(m, full))))
-      .collect();
-    assert_eq!(rows, ours);
-  }
-
   #[test]
   fn avif_to_bgra_fails_where_chrome_does() {
     let [libyuv, .., f32_bilinear, ycgco_re] = CASES else {

@@ -10,7 +10,8 @@
 //! The matrix, upsampling, Convert16To8 and f32 rows have SIMD paths that give the bytes of their
 //! scalar code: each does whole vectors from the start and the scalar code does the rest, and the
 //! edge pixels of a row. The f32 rows of YCgCo-Re or limited-range alpha, the alpha rows and
-//! ARGBUnattenuate have only their scalar code, and so does the 4:0:0 row on wasm32.
+//! ARGBUnattenuate have only their scalar code, and so do the 4:0:0 row and `expanded_to_bgra` on
+//! wasm32.
 
 use std::ops::Range;
 
@@ -112,6 +113,48 @@ pub(crate) fn yuv8_to_bgra_with(
   {
     let [b, g, r] = yuv_pixel(u16::from(y[i]) * 0x0101, u[i], v[i], k);
     *px = [b, g, r, a.map_or(255, |a| a[i])];
+  }
+}
+
+/// libyuv's YuvPixel after its input stage, which is what the YUV rows of all depths and layouts
+/// have in common: Y expanded to 16 bits, 8-bit U and V, and alpha, one of each per pixel, to the
+/// BGRA pixels of `dst`. VideoFrame.copyTo() uses it, not the image decoder.
+pub fn expanded_to_bgra(y16: &[u16], u: &[u8], v: &[u8], a: &[u8], k: &Constants, dst: &mut [u8]) {
+  expanded_to_bgra_with(Isa::best(), y16, u, v, a, k, dst)
+}
+
+/// The same to RGBA pixels, like libyuv: with U and V, and their constants, swapped.
+pub fn expanded_to_rgba(y16: &[u16], u: &[u8], v: &[u8], a: &[u8], k: &Constants, dst: &mut [u8]) {
+  let [yg, yb, ub, ug, vg, vr] = k.0;
+  let k = Constants([yg, yb, vr, vg, ug, ub]);
+  expanded_to_bgra_with(Isa::best(), y16, v, u, a, &k, dst)
+}
+
+pub(crate) fn expanded_to_bgra_with(
+  isa: Isa,
+  y16: &[u16],
+  u: &[u8],
+  v: &[u8],
+  a: &[u8],
+  k: &Constants,
+  dst: &mut [u8],
+) {
+  let done = match isa.level() {
+    Level::Scalar => 0,
+    #[cfg(target_arch = "x86_64")]
+    Level::Sse2 | Level::Ssse3 => unsafe { x86::expanded_sse2(y16, u, v, a, k, dst) },
+    #[cfg(target_arch = "x86_64")]
+    Level::Avx2 => unsafe { x86::expanded_avx2(y16, u, v, a, k, dst) },
+    #[cfg(target_arch = "aarch64")]
+    Level::Neon => unsafe { neon::expanded(y16, u, v, a, k, dst) },
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    Level::Simd128 => 0,
+  };
+  let (y16, u, v, a) = (&y16[done..], &u[done..], &v[done..], &a[done..]);
+  let pixels = dst[4 * done..].as_chunks_mut::<4>().0;
+  for (i, px) in pixels.iter_mut().enumerate() {
+    let [b, g, r] = yuv_pixel(y16[i], u[i], v[i], k);
+    *px = [b, g, r, a[i]];
   }
 }
 

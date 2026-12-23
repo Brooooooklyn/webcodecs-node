@@ -11,9 +11,24 @@ use std::os::raw::{c_char, c_int, c_uint, c_void};
 /// AVCodecContext.get_buffer2
 pub type GetBuffer = unsafe extern "C" fn(*mut AVCodecContext, *mut AVFrame, c_int) -> c_int;
 
+/// `RcMatrixRow` in accessors.c: `pixels` samples of 16-bit luma and of 8-bit U, V and alpha to
+/// RGBA or BGRA pixels. `constants` is 0, 2 or 4 for BT.601, BT.709 or BT.2020, plus 1 for full
+/// range.
+pub type YuvMatrixRow = unsafe extern "C" fn(
+  y16: *const u16,
+  u: *const u8,
+  v: *const u8,
+  a: *const u8,
+  dst: *mut u8,
+  pixels: c_int,
+  constants: c_int,
+  bgr: c_int,
+);
+
 unsafe extern "C" {
   /// Convert a rect of `src` to RGBA (dst_bgr = 0) or BGRA. Tags are AVCOL_* values; -1 = use src's.
   /// same_format: the target format is the VideoFrame's own; src_x: the VideoFrame is RGBX/BGRX.
+  /// matrix_row does the YUV to RGB step of a row.
   pub fn ffframe_copy_rect_to_rgb(
     src: *const AVFrame,
     x: c_int,
@@ -28,6 +43,7 @@ unsafe extern "C" {
     dst_bgr: c_int,
     same_format: c_int,
     src_x: c_int,
+    matrix_row: YuvMatrixRow,
     dst: *mut u8,
     dst_stride: isize,
   ) -> c_int;

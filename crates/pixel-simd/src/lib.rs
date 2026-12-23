@@ -1,6 +1,7 @@
-//! The pixel loops of the addon's image decoding (PNG, BMP, lossy WebP and AVIF to BGRA, with
-//! Chrome's bytes). Each has SIMD paths that give exactly the bytes of its scalar code, on every
-//! input (for the AVIF rows, `avif` lists the few with only their scalar code):
+//! The pixel loops of the addon: its image decoding (PNG, BMP, lossy WebP and AVIF to BGRA, with
+//! Chrome's bytes) and the RGB input of its video encoders (`yuv420`). Each has SIMD paths that
+//! give exactly the bytes of its scalar code, on every input (for the AVIF rows, `avif` lists the
+//! few with only their scalar code; `yuv420` has none for wasm32):
 //!
 //! - x86_64: SSE2 (part of the target), plus SSSE3 and AVX2 when the CPU has them
 //! - aarch64: NEON (part of the target)
@@ -27,6 +28,7 @@ mod wasm;
 mod webp;
 #[cfg(target_arch = "x86_64")]
 mod x86;
+pub mod yuv420;
 
 #[doc(hidden)]
 pub mod bench;

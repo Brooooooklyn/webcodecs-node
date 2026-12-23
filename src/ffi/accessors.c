@@ -783,6 +783,11 @@ int ff_codec_get_hw_pix_fmt(const AVCodec* codec, int device_type) {
 enum { RC_CURVE_SRGB, RC_CURVE_LINEAR, RC_CURVE_G22, RC_CURVE_G28, RC_CURVE_PQ, RC_CURVE_HLG };
 enum { RC_IDENTITY, RC_LUT8, RC_MATRIX, RC_PQ, RC_HLG };
 
+// libyuv's integer matrix: n pixels of 16-bit luma and 8-bit chroma and alpha to RGBA or BGRA. yuv
+// is 0, 2 or 4 for BT.601, BT.709 or BT.2020, plus 1 for full range.
+typedef void (*RcMatrixRow)(const uint16_t *y16, const uint8_t *u8, const uint8_t *v8,
+                            const uint8_t *a8, uint8_t *o, int n, int yuv, int bgr);
+
 typedef struct RcState {
   int cls;
   int curve;        // RC_CURVE_* of the source, for the alpha path's computed decode
@@ -795,16 +800,6 @@ typedef struct RcState {
   struct { float t; int32_t k; } enc[4097]; // bucket [i/4096, (i+1)/4096): code k, k+1 from t on
   uint8_t lut8[256];
 } RcState;
-
-// libyuv YuvConstants (row_common.cc, LIBYUV_UNLIMITED_* off): YG, YB, UB, UG, VG, VR
-static const int32_t kRcYuv[6][6] = {
-  {18997, -1160, 128, 25, 52, 102}, // I601
-  {16320, 32, 113, 22, 46, 90},     // JPEG
-  {18997, -1160, 128, 14, 34, 115}, // H709
-  {16320, 32, 119, 12, 30, 101},    // F709
-  {19003, -1160, 128, 12, 42, 107}, // 2020
-  {16320, 32, 120, 11, 37, 94},     // V2020
-};
 
 // AGTM RWTMO control points for frames without HDR metadata (x, log2 gain, slope)
 static const double kRcTm[8][3] = {
@@ -889,7 +884,7 @@ static inline uint8_t rc_enc(const RcState *t, float l) {
   return (uint8_t)(t->enc[i].k + (l >= t->enc[i].t));
 }
 
-// Colour tags -> class (RC_IDENTITY ...). Returns the YUV table index for YUV sources.
+// Colour tags -> class (RC_IDENTITY ...). Returns the `yuv` of the RcMatrixRow for YUV sources.
 static int rc_setup(RcState *t, int pri, int trc, int mat, int range, int target_p3) {
   int missing = pri == AVCOL_PRI_RESERVED0 || pri == AVCOL_PRI_UNSPECIFIED ||
                 pri == AVCOL_PRI_RESERVED || trc == AVCOL_TRC_RESERVED0 ||
@@ -1117,85 +1112,62 @@ static av_always_inline int rc_opaque_run(const uint8_t *p, int n) {
   return i;
 }
 
-static inline int32_t rc_clamp6(int32_t z) {
-  z = z < 0 ? 0 : z >> 6;
-  return z > 255 ? 255 : z;
-}
-
 #define RC_CHUNK 256
-// Stage 1 for a chunk: 16-bit expanded luma + 8-bit chroma/alpha, nearest chroma (libyuv
-// YuvPixel / YuvPixel10_16 input stage). Stage 2: libyuv integer matrix, unit stride.
+// Stage 1 for a chunk: 16-bit expanded luma + 8-bit chroma/alpha, a chroma sample for every
+// (1 << hs)th pixel (libyuv YuvPixel / YuvPixel10_16 input stage).
 static av_always_inline void rc_yuv_stage(const uint8_t *ys, const uint8_t *us, const uint8_t *vs,
-                                          const uint8_t *as, int n, int xo, int hs, int cstep,
-                                          int depth, int shift, uint16_t *y16, uint8_t *u8,
-                                          uint8_t *v8, uint8_t *a8) {
-  uint8_t cu[RC_CHUNK + 1], cv[RC_CHUNK + 1];
-  int nc = ((n - 1 + xo) >> hs) + 1;
+                                          const uint8_t *as, int n, int nc, int cstep, int depth,
+                                          int shift, uint16_t *y16, uint8_t *cu, uint8_t *cv,
+                                          uint8_t *a8) {
   if (depth == 8) {
     for (int i = 0; i < n; i++) y16[i] = (uint16_t)(ys[i] * 0x0101);
     for (int j = 0; j < nc; j++) { cu[j] = us[j * cstep]; cv[j] = vs[j * cstep]; }
     if (as) memcpy(a8, as, (size_t)n);
-  } else {
-    const uint16_t *y2 = (const uint16_t *)ys, *u2 = (const uint16_t *)us, *v2 = (const uint16_t *)vs;
-    const uint32_t mx = (1u << depth) - 1; // out-of-range samples saturate, like chroma below
-    for (int i = 0; i < n; i++) {
-      uint32_t v = (uint32_t)(y2[i] >> shift);
-      v = v > mx ? mx : v;
-      y16[i] = (uint16_t)((v << (16 - depth)) | (v >> (2 * depth - 16)));
-    }
-    for (int j = 0; j < nc; j++) {
-      int u = (u2[j * cstep] >> shift) >> (depth - 8), v = (v2[j * cstep] >> shift) >> (depth - 8);
-      cu[j] = (uint8_t)(u > 255 ? 255 : u); cv[j] = (uint8_t)(v > 255 ? 255 : v);
-    }
-    if (as)
-      for (int i = 0; i < n; i++) {
-        uint32_t a = (uint32_t)(((const uint16_t *)as)[i] >> shift);
-        a8[i] = (uint8_t)((a > mx ? mx : a) >> (depth - 8));
-      }
+    return;
   }
-  if (hs == 0) {
-    memcpy(u8, cu, (size_t)n); memcpy(v8, cv, (size_t)n);
-  } else if (hs == 1) { // 2:1 nearest chroma as a pair loop so it vectorises
-    int pairs = (n - xo) >> 1, j;
-    if (xo) { u8[0] = cu[0]; v8[0] = cv[0]; }
-    for (j = 0; j < pairs; j++) {
-      u8[xo + 2 * j] = u8[xo + 2 * j + 1] = cu[xo + j];
-      v8[xo + 2 * j] = v8[xo + 2 * j + 1] = cv[xo + j];
-    }
-    if (xo + 2 * pairs < n) { u8[n - 1] = cu[xo + j]; v8[n - 1] = cv[xo + j]; }
-  } else {
-    for (int i = 0; i < n; i++) { u8[i] = cu[(i + xo) >> hs]; v8[i] = cv[(i + xo) >> hs]; }
-  }
-}
-
-static av_always_inline void rc_yuv_matrix(const uint16_t *y16, const uint8_t *u8, const uint8_t *v8,
-                                           const uint8_t *a8, uint8_t *o, int n, const int32_t *k,
-                                           int ri, int bi) {
-  const uint32_t yg = (uint32_t)k[0];
-  const int32_t yb = k[1], ub = k[2], ug = k[3], vg = k[4], vr = k[5];
-  const int32_t rb = vr * 128 - yb, gb = ug * 128 + vg * 128 + yb, bb = ub * 128 - yb;
+  const uint16_t *y2 = (const uint16_t *)ys, *u2 = (const uint16_t *)us, *v2 = (const uint16_t *)vs;
+  const uint32_t mx = (1u << depth) - 1; // out-of-range samples saturate, like chroma below
   for (int i = 0; i < n; i++) {
-    int32_t y1 = (int32_t)((y16[i] * yg) >> 16), u = u8[i], v = v8[i];
-    o[4 * i + ri] = (uint8_t)rc_clamp6(y1 + v * vr - rb);
-    o[4 * i + 1] = (uint8_t)rc_clamp6(y1 + gb - (u * ug + v * vg));
-    o[4 * i + bi] = (uint8_t)rc_clamp6(y1 + u * ub - bb);
-    o[4 * i + 3] = a8[i];
+    uint32_t v = (uint32_t)(y2[i] >> shift);
+    v = v > mx ? mx : v;
+    y16[i] = (uint16_t)((v << (16 - depth)) | (v >> (2 * depth - 16)));
   }
+  for (int j = 0; j < nc; j++) {
+    int u = (u2[j * cstep] >> shift) >> (depth - 8), v = (v2[j * cstep] >> shift) >> (depth - 8);
+    cu[j] = (uint8_t)(u > 255 ? 255 : u); cv[j] = (uint8_t)(v > 255 ? 255 : v);
+  }
+  if (as)
+    for (int i = 0; i < n; i++) {
+      uint32_t a = (uint32_t)(((const uint16_t *)as)[i] >> shift);
+      a8[i] = (uint8_t)((a > mx ? mx : a) >> (depth - 8));
+    }
 }
 
+// Stage 2 for a chunk gives every pixel the chroma sample nearest to it, stage 3 is the matrix.
 static av_always_inline void rc_yuv_row(const uint8_t *ys, const uint8_t *us, const uint8_t *vs,
                                         const uint8_t *as, uint8_t *o, int n, int xo, int hs,
-                                        int cstep, int depth, int shift, const int32_t *k, int ri,
-                                        int bi) {
-  uint16_t y16[RC_CHUNK];
-  uint8_t u8[RC_CHUNK], v8[RC_CHUNK], a8[RC_CHUNK];
+                                        int cstep, int depth, int shift, RcMatrixRow matrix, int yuv,
+                                        int bgr) {
+  uint16_t y16[RC_CHUNK], u2[RC_CHUNK / 2 + 1], v2[RC_CHUNK / 2 + 1];
+  uint8_t cu[RC_CHUNK + 1], cv[RC_CHUNK + 1], u8[RC_CHUNK], v8[RC_CHUNK], a8[RC_CHUNK];
   int bps = depth > 8 ? 2 : 1;
   if (!as) memset(a8, 255, sizeof(a8));
   for (int i = 0; i < n; i += RC_CHUNK) { // chunks start at even pixels, so chroma stays aligned
     int m = n - i < RC_CHUNK ? n - i : RC_CHUNK, c = ((i + xo) >> hs) * cstep * bps;
-    rc_yuv_stage(ys + i * bps, us + c, vs + c, as ? as + i * bps : NULL, m, xo, hs, cstep, depth,
-                 shift, y16, u8, v8, a8);
-    rc_yuv_matrix(y16, u8, v8, a8, o + 4 * i, m, k, ri, bi);
+    int nc = ((m - 1 + xo) >> hs) + 1;
+    const uint8_t *u = cu, *v = cv;
+    rc_yuv_stage(ys + i * bps, us + c, vs + c, as ? as + i * bps : NULL, m, nc, cstep, depth, shift,
+                 y16, cu, cv, a8);
+    if (hs == 1) { // both bytes of a word: compilers make vectors of this, not of two bytes
+      for (int j = 0; j < nc; j++) {
+        u2[j] = (uint16_t)(cu[j] * 0x0101); v2[j] = (uint16_t)(cv[j] * 0x0101);
+      }
+      u = (const uint8_t *)u2 + xo; v = (const uint8_t *)v2 + xo;
+    } else if (hs > 1) {
+      for (int j = 0; j < m; j++) { u8[j] = cu[(j + xo) >> hs]; v8[j] = cv[(j + xo) >> hs]; }
+      u = u8; v = v8;
+    }
+    matrix(y16, u, v, a8, o + 4 * i, m, yuv, bgr);
   }
 }
 
@@ -1208,7 +1180,8 @@ static av_always_inline void rc_rgb_row(const uint8_t *s, uint8_t *o, int n,
 
 // Front end for one row: source -> 8-bit R'G'B'A in destination byte order.
 static av_always_inline void rc_front_row(const AVFrame *f, const AVPixFmtDescriptor *d, int x,
-                                          int y, int n, const int32_t *k, uint8_t *o, int ri, int bi) {
+                                          int y, int n, RcMatrixRow matrix, int yuv, uint8_t *o,
+                                          int ri, int bi) {
   if (d->flags & AV_PIX_FMT_FLAG_RGB) {
     const uint8_t *s = f->data[0] + (ptrdiff_t)y * f->linesize[0];
     int step = d->comp[0].step, sa = d->nb_components == 4 ? d->comp[3].offset : -1;
@@ -1233,20 +1206,21 @@ static av_always_inline void rc_front_row(const AVFrame *f, const AVPixFmtDescri
   }
   const uint8_t *a = d->nb_components == 4 ? p[3] : NULL;
   int xo = x & ((1 << hs) - 1), sh = d->comp[0].shift;
-  if (depth == 8 && hs == 1 && cstep == 1) rc_yuv_row(p[0], p[1], p[2], a, o, n, xo, 1, 1, 8, 0, k, ri, bi);
-  else if (depth == 8 && hs == 1 && cstep == 2) rc_yuv_row(p[0], p[1], p[2], a, o, n, xo, 1, 2, 8, 0, k, ri, bi);
-  else if (depth == 8) rc_yuv_row(p[0], p[1], p[2], a, o, n, xo, hs, cstep, 8, 0, k, ri, bi);
-  else if (depth == 10 && hs == 1 && cstep == 1) rc_yuv_row(p[0], p[1], p[2], a, o, n, xo, 1, 1, 10, 0, k, ri, bi);
-  else rc_yuv_row(p[0], p[1], p[2], a, o, n, xo, hs, cstep, depth, sh, k, ri, bi);
+  if (depth == 8 && hs == 1 && cstep == 1) rc_yuv_row(p[0], p[1], p[2], a, o, n, xo, 1, 1, 8, 0, matrix, yuv, ri == 2);
+  else if (depth == 8 && hs == 1 && cstep == 2) rc_yuv_row(p[0], p[1], p[2], a, o, n, xo, 1, 2, 8, 0, matrix, yuv, ri == 2);
+  else if (depth == 8 && hs == 0 && cstep == 1) rc_yuv_row(p[0], p[1], p[2], a, o, n, 0, 0, 1, 8, 0, matrix, yuv, ri == 2);
+  else if (depth == 8) rc_yuv_row(p[0], p[1], p[2], a, o, n, xo, hs, cstep, 8, 0, matrix, yuv, ri == 2);
+  else if (depth == 10 && hs == 1 && cstep == 1) rc_yuv_row(p[0], p[1], p[2], a, o, n, xo, 1, 1, 10, 0, matrix, yuv, ri == 2);
+  else rc_yuv_row(p[0], p[1], p[2], a, o, n, xo, hs, cstep, depth, sh, matrix, yuv, ri == 2);
 }
 
 // ri/bi are literals at both call sites so every row loop is specialised per byte order.
 static av_always_inline void rc_rows(const RcState *t, const AVFrame *f, const AVPixFmtDescriptor *d,
-                                     int x, int y, int w, int h, const int32_t *k, RcAlpha *al,
-                                     uint8_t *dst, ptrdiff_t dst_stride, int ri, int bi) {
+                                     int x, int y, int w, int h, RcMatrixRow matrix, int yuv,
+                                     RcAlpha *al, uint8_t *dst, ptrdiff_t dst_stride, int ri, int bi) {
   for (int r = 0; r < h; r++) {
     uint8_t *o = dst + (ptrdiff_t)r * dst_stride;
-    rc_front_row(f, d, x, y + r, w, k, o, ri, bi);
+    rc_front_row(f, d, x, y + r, w, matrix, yuv, o, ri, bi);
     if (!al->pm) {
       if (t->cls != RC_IDENTITY) rc_color_row(t, o, w, ri, bi);
       continue;
@@ -1274,7 +1248,7 @@ static int rc_direct(const AVPixFmtDescriptor *d) {
 
 int ffframe_copy_rect_to_rgb(const AVFrame *src, int x, int y, int w, int h, int pri, int trc,
                              int mat, int range, int target_p3, int dst_bgr, int same_format,
-                             int src_x, uint8_t *dst, ptrdiff_t dst_stride) {
+                             int src_x, RcMatrixRow matrix, uint8_t *dst, ptrdiff_t dst_stride) {
   if (!src || !dst || x < 0 || y < 0 || w <= 0 || h <= 0 || x > src->width - w ||
       y > src->height - h || dst_stride < (ptrdiff_t)w * 4)
     return AVERROR(EINVAL);
@@ -1338,8 +1312,8 @@ int ffframe_copy_rect_to_rgb(const AVFrame *src, int x, int y, int w, int h, int
     if (!(al.lin = av_malloc(256 * 256 * sizeof(float)))) ret = AVERROR(ENOMEM);
   }
   if (ret < 0) goto end;
-  if (!dst_bgr) rc_rows(t, f, d, x, y, w, h, kRcYuv[yuv], &al, dst, dst_stride, 0, 2);
-  else rc_rows(t, f, d, x, y, w, h, kRcYuv[yuv], &al, dst, dst_stride, 2, 0);
+  if (!dst_bgr) rc_rows(t, f, d, x, y, w, h, matrix, yuv, &al, dst, dst_stride, 0, 2);
+  else rc_rows(t, f, d, x, y, w, h, matrix, yuv, &al, dst, dst_stride, 2, 0);
 end:
   av_frame_free(&tmp);
   av_free(al.out);
