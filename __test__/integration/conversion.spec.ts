@@ -26,6 +26,9 @@ import {
   AudioSampleSink,
 } from 'mediabunny'
 
+// mediabunny uses the WebCodecs classes of the global scope.
+import '../../polyfill.js'
+
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = dirname(__filename)
 const fixturesPath = join(__dirname, '..', 'fixtures')
@@ -35,12 +38,7 @@ const filePath = join(fixturesPath, 'small_buck_bunny.mp4')
 // Video Conversion Tests
 // ============================================================================
 
-// SKIPPED: mediabunny library bug - Conversion.execute() fails with
-// "Due to discarded tracks, this conversion cannot be executed" when
-// video/audio tracks are discarded. This is a mediabunny issue, not our
-// WebCodecs implementation. Enable once mediabunny fixes the issue.
-// See: mediabunny/dist/modules/src/conversion.js:391
-test.skip('Conversion: encode and decode AVC', async (t) => {
+test('Conversion: encode and decode AVC', async (t) => {
   t.timeout(30_000)
 
   const input = new Input({
@@ -94,8 +92,7 @@ test.skip('Conversion: encode and decode AVC', async (t) => {
   newInput[Symbol.dispose]()
 })
 
-// SKIPPED: mediabunny library bug (see AVC test comment above)
-test.skip('Conversion: encode and decode HEVC', async (t) => {
+test('Conversion: encode and decode HEVC', async (t) => {
   t.timeout(30_000)
 
   const input = new Input({
@@ -149,8 +146,7 @@ test.skip('Conversion: encode and decode HEVC', async (t) => {
   newInput[Symbol.dispose]()
 })
 
-// SKIPPED: mediabunny library bug (see AVC test comment above)
-test.skip('Conversion: encode and decode VP8', async (t) => {
+test('Conversion: encode and decode VP8', async (t) => {
   t.timeout(30_000)
 
   const input = new Input({
@@ -204,8 +200,7 @@ test.skip('Conversion: encode and decode VP8', async (t) => {
   newInput[Symbol.dispose]()
 })
 
-// SKIPPED: mediabunny library bug (see AVC test comment above)
-test.skip('Conversion: encode and decode VP9', async (t) => {
+test('Conversion: encode and decode VP9', async (t) => {
   t.timeout(30_000)
 
   const input = new Input({
@@ -259,8 +254,7 @@ test.skip('Conversion: encode and decode VP9', async (t) => {
   newInput[Symbol.dispose]()
 })
 
-// SKIPPED: mediabunny library bug (see AVC test comment above)
-test.skip('Conversion: encode and decode AV1', async (t) => {
+test('Conversion: encode and decode AV1', async (t) => {
   t.timeout(60_000) // AV1 is slower
 
   const input = new Input({
@@ -318,8 +312,7 @@ test.skip('Conversion: encode and decode AV1', async (t) => {
 // Audio Conversion Tests
 // ============================================================================
 
-// SKIPPED: mediabunny library bug (see AVC test comment above)
-test.skip('Conversion: encode and decode AAC', async (t) => {
+test('Conversion: encode and decode AAC', async (t) => {
   t.timeout(30_000)
 
   const input = new Input({
@@ -372,8 +365,7 @@ test.skip('Conversion: encode and decode AAC', async (t) => {
   newInput[Symbol.dispose]()
 })
 
-// SKIPPED: mediabunny library bug (see AVC test comment above)
-test.skip('Conversion: encode and decode Opus', async (t) => {
+test('Conversion: encode and decode Opus', async (t) => {
   t.timeout(60_000)
 
   const input = new Input({
@@ -426,8 +418,7 @@ test.skip('Conversion: encode and decode Opus', async (t) => {
   newInput[Symbol.dispose]()
 })
 
-// SKIPPED: mediabunny library bug (see AVC test comment above)
-test.skip('Conversion: encode and decode FLAC', async (t) => {
+test('Conversion: encode and decode FLAC', async (t) => {
   t.timeout(60_000)
 
   const input = new Input({
@@ -480,7 +471,8 @@ test.skip('Conversion: encode and decode FLAC', async (t) => {
   newInput[Symbol.dispose]()
 })
 
-// SKIPPED: mediabunny library bug (see AVC test comment above)
+// SKIPPED: the fixture has 5.1 channels. AudioEncoder.isConfigSupported() accepts them for MP3, but
+// the encoder fails, so mediabunny does not mix them down.
 test.skip('Conversion: encode and decode MP3', async (t) => {
   t.timeout(60_000)
 
