@@ -532,7 +532,7 @@ test('VideoDecoder and AudioDecoder reject a description detached by a later get
           detach(videoDescription.buffer as ArrayBuffer)
           return 0
         },
-      } as VideoDecoderConfigWithRotation),
+      }),
     { instanceOf: TypeError, message: 'Invalid config, description is detached.' },
   )
   t.is(videoDecoder.state, 'unconfigured')
@@ -561,8 +561,6 @@ test('VideoDecoder and AudioDecoder reject a description detached by a later get
   )
   audioDecoder.close()
 })
-
-type VideoDecoderConfigWithRotation = Parameters<VideoDecoder['configure']>[0] & { rotation?: number }
 
 test('AudioDecoder rejects description: null with a TypeError, like Chrome', async (t) => {
   const config = { codec: 'opus', sampleRate: 48000, numberOfChannels: 2 }
