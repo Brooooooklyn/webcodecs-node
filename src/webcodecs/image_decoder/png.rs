@@ -4,7 +4,7 @@ use super::ffmpeg::decode_still;
 use super::frame_cache::DecodedFrame;
 use super::frames::{Base, Drawn, ImageFrames, Outcome, Work, decode_drawn, timestamps};
 use super::pixels::{bgra_format, canvas, rows, tag_rgb, tag_srgb};
-use super::read::{Read, Unread};
+use super::read::{Read, Unread, one_track};
 use super::tracks::ImageTrackData;
 use crate::codec::Frame;
 use crate::ffi::{AVCodecID, AVPixelFormat};
@@ -49,7 +49,7 @@ pub(super) fn read_png(
     layout,
   };
   let track = ImageTrackData::new(frames.links.len(), repetition);
-  Ok((track, Box::new(frames)))
+  Ok(one_track(track, frames))
 }
 
 struct PngFrames {

@@ -92,8 +92,8 @@ impl Tracks {
   }
 
   #[cfg(test)]
-  pub(super) fn first(&self) -> ImageTrackData {
-    self.tracks[0].data.clone()
+  pub(super) fn selected_data(&self) -> ImageTrackData {
+    self.tracks[self.selected().unwrap()].data.clone()
   }
 
   fn listed(&self) -> &[Track] {

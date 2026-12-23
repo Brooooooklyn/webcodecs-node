@@ -188,6 +188,97 @@ test('ImageTrack: without a selected track, decode() rejects', async (t) => {
   }
 })
 
+const describe = ({ animated, frameCount, repetitionCount, selected }: ImageTrack) =>
+  `${animated ? 'animated' : 'still'}, ${frameCount}, ${repetitionCount}${selected ? ', selected' : ''}`
+
+/** The time and the duration of a frame */
+const timing = async (decoder: ImageDecoder, frameIndex = 0) => {
+  const { image } = await decoder.decode({ frameIndex })
+  const { timestamp, duration } = image
+  image.close()
+  return [timestamp, duration]
+}
+
+test('ImageTrackList: an animated AVIF has a still picture and an animation', async (t) => {
+  const animated = fixture('avif/panim8_420a.avif')
+  const oneFrame = fixture('avif/avis1_8_420.avif')
+  // The major brand decides when preferAnimation does not
+  const stillFirst = animated.slice()
+  stillFirst.set(new TextEncoder().encode('avif'), 8)
+  for (const [label, data, preferAnimation, expected] of [
+    ['avis', animated, undefined, ['still, 1, 0', 'animated, 3, Infinity, selected']],
+    ['avis', animated, true, ['still, 1, 0', 'animated, 3, Infinity, selected']],
+    ['avis', animated, false, ['still, 1, 0, selected', 'animated, 3, Infinity']],
+    // Chrome selects the second track here, decodes the still picture, and reports two of those
+    ['avif', stillFirst, undefined, ['still, 1, 0, selected', 'animated, 3, Infinity']],
+    ['avif', stillFirst, true, ['still, 1, 0', 'animated, 3, Infinity, selected']],
+    ['one frame', oneFrame, undefined, ['still, 1, 0', 'still, 1, 0, selected']],
+  ] as const) {
+    for (const source of [data, new Response(data).body!]) {
+      const message = `${label}, preferAnimation ${preferAnimation}, ${source === data ? 'buffer' : 'stream'}`
+      const decoder = new ImageDecoder({ type: 'image/avif', data: source, preferAnimation })
+      await decoder.tracks.ready
+      t.deepEqual([...decoder.tracks].map(describe), expected, message)
+      t.is(decoder.tracks.selectedIndex, expected.findIndex((track) => track.endsWith('selected')), message)
+      t.is(decoder.tracks.selectedTrack, decoder.tracks[decoder.tracks.selectedIndex], message)
+      const still = expected[0].endsWith('selected') || data === oneFrame
+      t.deepEqual(await timing(decoder), [0, still ? null : 33333], message)
+      decoder.close()
+    }
+  }
+})
+
+test('ImageTrack: selected switches between the tracks of an AVIF', async (t) => {
+  const data = fixture('avif/panim8_420a.avif')
+  const decoder = new ImageDecoder({ type: 'image/avif', data })
+  await decoder.completed
+  await decoder.tracks.ready
+  const [still, animation] = decoder.tracks
+  t.deepEqual(await timing(decoder, 2), [66666, 33333])
+
+  const settled: string[] = []
+  const pending = [0, 1].map((frameIndex) =>
+    outcome(decoder.decode({ frameIndex })).then((result) => settled.push(`${frameIndex} ${result}`)),
+  )
+  still.selected = true
+  t.is(decoder.tracks.selectedTrack, still)
+  t.is(decoder.tracks.selectedIndex, 0)
+  t.false(animation.selected)
+  const [first, second] = [timing(decoder), outcome(decoder.decode({ frameIndex: 1 }))]
+  await Promise.all(pending)
+  t.deepEqual(settled, ['0 AbortError: Aborted by track change', '1 AbortError: Aborted by track change'])
+  t.deepEqual(await first, [0, null])
+  t.regex(await second, /^RangeError/)
+
+  animation.selected = true
+  t.false(still.selected)
+  t.deepEqual(await timing(decoder, 1), [33333, 33333])
+  // Not the selected one
+  still.selected = false
+  t.true(animation.selected)
+  t.deepEqual(await timing(decoder), [0, 33333])
+  decoder.close()
+  t.is(decoder.tracks.length, 0)
+})
+
+test('ImageTrack: a track that cannot be decoded fails the decoder only once it is selected', async (t) => {
+  // The primary item is one that the file does not have
+  const data = fixture('avif/panim8_420a.avif')
+  const pitm = Buffer.from(data).indexOf('pitm')
+  data[pitm + 9] = 99
+  const decoder = new ImageDecoder({ type: 'image/avif', data })
+  await decoder.tracks.ready
+  t.deepEqual([...decoder.tracks].map(describe), ['still, 0, 0', 'animated, 3, Infinity, selected'])
+  t.deepEqual(await timing(decoder), [0, 33333])
+  decoder.tracks[0].selected = true
+  t.is(await decodes(decoder), 'EncodingError: Failed to decode frame at index 0')
+  t.true(decoder.closed)
+  t.is(decoder.tracks.length, 0)
+
+  const preferred = new ImageDecoder({ type: 'image/avif', data, preferAnimation: false })
+  t.is(await outcome(preferred.tracks.ready), 'InvalidStateError: Failed to retrieve track metadata.')
+})
+
 test('ImageDecoder: what a call settles is settled in one order', async (t) => {
   const aborted = 'AbortError: Aborted by failure.'
   const reset = 'AbortError: Aborted by reset.'

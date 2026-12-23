@@ -106,8 +106,8 @@ pub(super) struct ImageDecoderInner {
   /// decode() of the current epoch: the JS thread then decides how `completed` settles
   /// (`StreamEnd::FrameFailure`).
   pub(super) end_deferred: bool,
-  /// What the reads of the data found
-  pub(super) image: Option<Arc<Image>>,
+  /// What the reads of the data found, for each of `tracks`
+  pub(super) images: Vec<Arc<Image>>,
   /// What the reads of a PNG (the CRC checks made so far) and of a WebP keep for the next one. A
   /// reset() leaves them, like Chrome's decoder.
   pub(super) crc: CrcMemo,
@@ -185,7 +185,7 @@ impl ImageDecoderInner {
 
   pub(super) fn close(&mut self) {
     self.drop_frames();
-    self.image = None;
+    self.images.clear();
     self.data = Arc::default();
     self.closed = true;
 
@@ -217,6 +217,11 @@ impl ImageDecoderInner {
     self.frame_failed = None;
     self.failed_frames.clear();
     self.frames_failed = false;
+  }
+
+  pub(super) fn selected_image(&self) -> Option<Arc<Image>> {
+    let selected = self.tracks.lock().selected()?;
+    self.images.get(selected).cloned()
   }
 
   /// The constructor takes every type, as the specification says. One that nothing decodes rejects

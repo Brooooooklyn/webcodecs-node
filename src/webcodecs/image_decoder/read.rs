@@ -43,8 +43,16 @@ pub(super) enum FrameCall {
 /// Why there is nothing to decode when an image has no complete header
 pub(super) const INCOMPLETE: &str = "Incomplete image data";
 
-/// What a read found
-pub(super) type Read = (ImageTrackData, Box<dyn ImageFrames>);
+/// A track that a read found. Without frames: Chrome does not decode it.
+pub(super) type ReadTrack = (ImageTrackData, Option<Box<dyn ImageFrames>>);
+
+/// What a read found: the tracks, and the one that is selected at first
+pub(super) type Read = (Vec<ReadTrack>, usize);
+
+/// The only track of an image
+pub(super) fn one_track(track: ImageTrackData, frames: impl ImageFrames + 'static) -> Read {
+  (vec![(track, Some(Box::new(frames)))], 0)
+}
 
 /// Why a read found no image
 pub(super) enum Unread {
@@ -117,11 +125,11 @@ pub(super) fn read_data(
   }
   guard.crc = crc;
   guard.webp = webp;
-  let (track, frames) = match read {
+  let (tracks, selected) = match read {
     Ok(read) => read,
     Err(Unread::Unchanged) => return Ok(()),
     Err(Unread::Lost) => {
-      guard.image = None;
+      guard.images.clear();
       return Ok(());
     }
     Err(Unread::DecoderFailed) => {
@@ -137,11 +145,18 @@ pub(super) fn read_data(
     }
     Err(Unread::Incomplete) => return Err(Error::from_reason(INCOMPLETE)),
   };
-  guard.image = Some(Arc::new(Image {
-    data_len: data.len(),
-    frame_count: track.frame_count as usize,
-    frames,
-  }));
-  guard.tracks.lock().update(vec![track], 0);
+  let (tracks, images) = tracks
+    .into_iter()
+    .map(|(track, frames)| {
+      let image = Image {
+        data_len: data.len(),
+        frame_count: track.frame_count as usize,
+        frames,
+      };
+      (track, Arc::new(image))
+    })
+    .unzip();
+  guard.images = images;
+  guard.tracks.lock().update(tracks, selected);
   Ok(())
 }

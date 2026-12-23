@@ -4,7 +4,7 @@ use super::ffmpeg::decode_still;
 use super::frame_cache::DecodedFrame;
 use super::frames::{Base, Drawn, ImageFrames, Outcome, Work, decode_drawn, timestamps};
 use super::pixels::{bgra_format, canvas, rows, tag_rgb, tag_srgb};
-use super::read::{Read, Unread};
+use super::read::{Read, Unread, one_track};
 use super::tracks::ImageTrackData;
 use crate::codec::Frame;
 use crate::ffi::{AVCodecID, AVColorSpace};
@@ -109,7 +109,7 @@ pub(super) fn read_webp(
       header,
       truncated,
     };
-    return Ok((track, Box::new(still)));
+    return Ok(one_track(track, still));
   }
   let frames = WebpAnimation {
     links: webp::links(&demux, header.flags),
@@ -117,7 +117,7 @@ pub(super) fn read_webp(
     demux,
     truncated,
   };
-  Ok((track, Box::new(frames)))
+  Ok(one_track(track, frames))
 }
 
 /// None where Chrome fails the metadata

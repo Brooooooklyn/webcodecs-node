@@ -52,7 +52,7 @@ pub(super) fn decode_frame(
       drop(guard);
       return decode_jpeg(inner, frame_index, epoch, complete);
     }
-    let Some(image) = guard.image.clone() else {
+    let Some(image) = guard.selected_image() else {
       if !complete {
         return Ok(None);
       }
@@ -60,7 +60,7 @@ pub(super) fn decode_frame(
       let error = Error::from_reason(INCOMPLETE);
       return Err(decode_failure(inner, epoch, frame_index, error));
     };
-    if frame_index >= image.frame_count {
+    if frame_index >= image.frame_count && image.frames.is_some() {
       return if complete {
         Err(frame_index_error(frame_index, image.frame_count))
       } else {
@@ -73,7 +73,10 @@ pub(super) fn decode_frame(
     let work = Work::new(inner, &guard, &image, complete);
     (image, work, complete)
   };
-  let outcome = image.frames.decode(&work, frame_index);
+  let outcome = match &image.frames {
+    Some(frames) => frames.decode(&work, frame_index),
+    None => Outcome::FrameFailed,
+  };
   let mut guard = inner.lock();
   if guard.closed {
     return Err(closed_error(&guard, frame_index));

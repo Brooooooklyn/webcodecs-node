@@ -4,7 +4,7 @@ use super::ffmpeg::{create_image_decoder, decode_av1};
 use super::frame_cache::DecodedFrame;
 use super::frames::{FrameReader, ImageFrames, Outcome, Work, decode_in_order, timestamps};
 use super::pixels::frame_fits;
-use super::read::{Read, Unread};
+use super::read::{Read, ReadTrack, Unread};
 use super::tracks::ImageTrackData;
 use crate::codec::{CodecContext, Frame, Packet};
 use crate::ffi::AVCodecID;
@@ -13,6 +13,8 @@ use crate::webcodecs::bitstream::av1::starts_sequence;
 use crate::webcodecs::decoded_frame::{avif_frame, chroma_sample};
 use std::sync::Arc;
 
+/// The still picture, and the animation when there is one, like Chrome. (While Chrome has not
+/// decoded the animation, it lists it as a still picture, or without frames.)
 pub(super) fn read_avif(
   data: &[u8],
   prefer_animation: Option<bool>,
@@ -25,8 +27,8 @@ pub(super) fn read_avif(
   } else {
     avif::STREAM_SIZE_HINT
   };
-  let image = match avif::parse(data, prefer_animation, size_hint) {
-    Ok(image) => image,
+  let file = match avif::parse(data, prefer_animation, size_hint) {
+    Ok(file) => file,
     Err(AvifError::PastSizeHint | AvifError::Rejected) => {
       return Err(Unread::Rejected { at_end: false });
     }
@@ -36,12 +38,23 @@ pub(super) fn read_avif(
     Err(AvifError::Incomplete) if data_complete => return Err(Unread::Rejected { at_end: true }),
     Err(AvifError::Incomplete) => return Err(Unread::Incomplete),
   };
-  if image
-    .samples()
-    .any(|samples| samples.past_size_hint(size_hint))
-  {
+  let stream = stream_ended || !data_complete;
+  let fits = |image: &AvifImage| {
+    let mut samples = image.samples();
+    !samples.any(|samples| samples.past_size_hint(size_hint))
+  };
+  let track = |image: Option<AvifImage>| {
+    let image = image.filter(fits);
+    image.map_or_else(ReadTrack::default, |image| read_track(image, stream))
+  };
+  let tracks: Vec<ReadTrack> = file.images.into_iter().map(track).collect();
+  if tracks[file.selected].1.is_none() {
     return Err(Unread::Rejected { at_end: false });
   }
+  Ok((tracks, file.selected))
+}
+
+fn read_track(image: AvifImage, stream: bool) -> ReadTrack {
   let count = image.color.len();
   let track = ImageTrackData::new(count, (count > 1).then_some(image.repetition));
   // Chrome's timing: CrabbyAvif's image_timing gives ticks / timescale seconds as an f64, or 0
@@ -56,10 +69,10 @@ pub(super) fn read_avif(
   let frames = AvifFrames(Arc::new(AvifSequence {
     timestamps: timestamps(ticks.clone()).into_iter().map(micros).collect(),
     durations: ticks.map(micros).collect(),
-    stream: stream_ended || !data_complete,
+    stream,
     image,
   }));
-  Ok((track, Box::new(frames)))
+  (track, Some(Box::new(frames)))
 }
 
 struct AvifSequence {

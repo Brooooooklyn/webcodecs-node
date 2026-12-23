@@ -3,7 +3,7 @@
 use super::frame_cache::DecodedFrame;
 use super::frames::{Base, Drawn, ImageFrames, Outcome, Work, decode_drawn, timestamps};
 use super::pixels::{bgra_format, canvas, frame_fits, tag_rgb, tag_srgb};
-use super::read::{Read, Unread};
+use super::read::{Read, Unread, one_track};
 use super::tracks::ImageTrackData;
 use crate::webcodecs::gif_decoder::{self, GifDecoder};
 
@@ -23,7 +23,7 @@ pub(super) fn read_gif(data: &[u8], data_complete: bool) -> Result<Read, Unread>
   }
   let track = ImageTrackData::new(count, Some(gif.repetition_count()));
   let timestamps = timestamps((0..count).map(|i| duration(&gif, i)));
-  Ok((track, Box::new(GifFrames { gif, timestamps })))
+  Ok(one_track(track, GifFrames { gif, timestamps }))
 }
 
 /// Like Chrome, a frame lasts its Graphic Control delay

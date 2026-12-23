@@ -42,6 +42,15 @@ pub(crate) enum AvifError {
   PastSizeHint,
 }
 
+/// What Chrome lists as the tracks of an AVIF file
+pub(crate) struct AvifFile {
+  /// The primary item, and, when the file has any tracks, the animation. None: Chrome does not
+  /// decode it. That fails the file only for the selected one.
+  pub images: Vec<Option<AvifImage>>,
+  /// The one that is decoded first
+  pub selected: usize,
+}
+
 /// What Chrome decodes from an AVIF file
 pub(crate) struct AvifImage {
   /// The colour image. Its sample count is the frame count.
@@ -235,7 +244,7 @@ impl AvifSamples {
 }
 
 /// Read an AVIF file, or as much of it as has arrived. `prefer_animation` is the
-/// ImageDecoderInit option: true decodes the track, false the primary item, and
+/// ImageDecoderInit option: true selects the track, false the primary item, and
 /// unset follows the major brand ('avis' track, 'avif' item, else a track if any).
 /// `size_hint` is CrabbyAvif's size hint (see `STREAM_SIZE_HINT`): the track samples are
 /// checked against it while they are built.
@@ -243,7 +252,7 @@ pub(crate) fn parse(
   data: &[u8],
   prefer_animation: Option<bool>,
   size_hint: u64,
-) -> Result<AvifImage, AvifError> {
+) -> Result<AvifFile, AvifError> {
   let mut file = Reader {
     data,
     pos: 0,
@@ -319,12 +328,26 @@ pub(crate) fn parse(
     b"avif" => false,
     _ => tracks.is_some(),
   });
-  // Chrome rejects an image without tracks when `prefer_animation` is true. This gives the item.
-  match (&tracks, &meta) {
-    (Some(tracks), _) if from_tracks => track_image(tracks, size_hint),
-    (_, Some(meta)) => item_image(meta, data),
-    _ => Err(AvifError::Rejected),
-  }
+  let item = match &meta {
+    Some(meta) => item_image(meta, data),
+    None => Err(AvifError::Rejected),
+  };
+  let animation = tracks.map(|tracks| track_image(&tracks, size_hint));
+  Ok(match animation {
+    // Chrome rejects an image without tracks when `prefer_animation` is true. This gives the item.
+    None => AvifFile {
+      images: vec![Some(item?)],
+      selected: 0,
+    },
+    Some(animation) if from_tracks => AvifFile {
+      images: vec![item.ok(), Some(animation?)],
+      selected: 1,
+    },
+    Some(animation) => AvifFile {
+      images: vec![Some(item?), animation.ok()],
+      selected: 0,
+    },
+  })
 }
 
 fn too_large(width: u32, height: u32) -> bool {
@@ -1558,7 +1581,7 @@ fn push<T>(list: &mut Vec<T>, value: T) -> Option<()> {
 mod tests {
   use super::{
     ALPHA_URNS, AvifError, AvifImage, AvifSamples, Extents, Grid, Nclx, Reader, STREAM_SIZE_HINT,
-    Samples, association, be32, parse, parse_meta, parse_moov,
+    Samples, association, be32, parse_meta, parse_moov,
   };
   use crate::webcodecs::orientation::Orientation;
   use std::ops::Range;
@@ -1571,6 +1594,16 @@ mod tests {
       env!("CARGO_MANIFEST_DIR")
     );
     std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"))
+  }
+
+  /// The image that is decoded first
+  fn parse(
+    data: &[u8],
+    prefer_animation: Option<bool>,
+    size_hint: u64,
+  ) -> Result<AvifImage, AvifError> {
+    let mut file = super::parse(data, prefer_animation, size_hint)?;
+    Ok(file.images.swap_remove(file.selected).unwrap())
   }
 
   fn outcome(data: &[u8], prefer_animation: Option<bool>) -> &'static str {
