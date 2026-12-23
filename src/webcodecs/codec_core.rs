@@ -241,7 +241,7 @@ impl<W: CodecWork> Codec<W> {
     self.check_open(env, "close")?;
     self.js.stop();
     self.js.object.close(env);
-    // Wait for the worker, so that its FFmpeg state is gone before the next codec is made.
+    // So that its FFmpeg state is gone before the next codec is made. A call that hangs is left alone.
     if let Some(worker) = self.worker.take() {
       env_workers::join(env, worker);
     }
