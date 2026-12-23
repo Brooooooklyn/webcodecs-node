@@ -31,7 +31,6 @@ use napi_derive::napi;
 use parking_lot::Mutex;
 use std::any::Any;
 use std::collections::{HashMap, VecDeque};
-use std::io;
 use std::ops::Deref;
 use std::pin::pin;
 use std::rc::Rc;
@@ -82,6 +81,28 @@ fn already_loaded_error() -> Error {
 
 fn closed_error() -> Error {
   failed("Demuxer is closed")
+}
+
+/// What to do with a URL, for the error of a file that could not be opened. A file may have such a
+/// name.
+fn url_advice(path: &str) -> &'static str {
+  let is_scheme = |scheme: &str| {
+    // One letter is a drive of Windows
+    scheme.len() > 1
+      && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+      && scheme
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "+.-".contains(c))
+  };
+  match path.split_once("://") {
+    Some((scheme, _)) if scheme.eq_ignore_ascii_case("file") => {
+      ". load() takes file names only, fileURLToPath() turns a file: URL into one"
+    }
+    Some((scheme, _)) if is_scheme(scheme) => {
+      ". load() takes file names only, use loadBuffer() for downloaded data"
+    }
+    _ => "",
+  }
 }
 
 fn closed_while_loading_error() -> Error {
@@ -438,7 +459,9 @@ impl DemuxerInner {
     if !self.begin_load() {
       return env.spawn_future(async { Err::<(), _>(already_loaded_error()) });
     }
-    self.spawn_load(env, "file", move || FileInput::open(&path))
+    self.spawn_load(env, format!("'{path}'"), move || {
+      FileInput::open(&path).map_err(|error| format!("{error}{}", url_advice(&path)))
+    })
   }
 
   /// `loadBuffer(data)`
@@ -461,7 +484,7 @@ impl DemuxerInner {
     match source.to_vec() {
       Ok(bytes) => {
         object.report_input(bytes.len());
-        self.spawn_load(env, "buffer", move || Ok(BufferInput::new(bytes)))
+        self.spawn_load(env, "buffer".into(), move || Ok(BufferInput::new(bytes)))
       }
       Err(error) => {
         self.status.lock().loading = false;
@@ -475,13 +498,13 @@ impl DemuxerInner {
   fn spawn_load<'env, I: InputStream + 'static>(
     self: &Arc<Self>,
     env: &'env Env,
-    source: &'static str,
-    open: impl FnOnce() -> io::Result<I> + Send + 'static,
+    source: String,
+    open: impl FnOnce() -> std::result::Result<I, String> + Send + 'static,
   ) -> Result<PromiseRaw<'env, ()>> {
     let load = self.clone().run_until_closed(move |inner| {
       let closed = inner.closed.subscribe();
       let opened = open()
-        .map_err(|e| CodecError::Container(e.to_string()))
+        .map_err(CodecError::Container)
         .and_then(|input| {
           let input = Cancellable::new(input, move || *closed.borrow());
           Source::open(input, inner.container)

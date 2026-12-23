@@ -14,7 +14,6 @@ use std::os::raw::c_int;
 pub const AVERROR_EOF: c_int = fferrtag(b'E', b'O', b'F', b' ');
 
 /// Invalid data found
-#[cfg(test)]
 pub const AVERROR_INVALIDDATA: c_int = fferrtag(b'I', b'N', b'D', b'A');
 
 /// Option not found

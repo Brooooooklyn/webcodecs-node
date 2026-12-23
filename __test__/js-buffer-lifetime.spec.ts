@@ -745,7 +745,7 @@ test('load and loadBuffer take one load at a time, and a failed load lets a late
     [WebMDemuxer, mkvPath],
   ] as const) {
     const demuxer = new Demuxer({ videoOutput: () => {}, error: () => {} })
-    await t.throwsAsync(demuxer.load('/nonexistent/file.mp4'), { message: /^Failed to open file/ })
+    await t.throwsAsync(demuxer.load('/nonexistent/file.mp4'), { message: /^Failed to open '\/nonexistent\/file\.mp4': / })
     await t.throwsAsync(demuxer.loadBuffer(new Uint8Array(16)), { message: /^Failed to open buffer/ })
     t.is(demuxer.state, 'unloaded', Demuxer.name)
     // A second call while the first still runs is rejected.
