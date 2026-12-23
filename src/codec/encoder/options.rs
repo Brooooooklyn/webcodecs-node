@@ -353,6 +353,7 @@ fn vpx9(
     .set("row-mt", 1)
     .set("threads", settings.thread_count(cores))
     .set("tile-columns", tile_columns)
+    .set("max-intra-rate", 600)
     .set("profile", settings.profile)
     .set(
       "lag-in-frames",
@@ -820,6 +821,7 @@ mod tests {
       settings.width = width;
       let given = Given::new(encoder(EncoderBackend::Vpx9, STOCK), &settings);
       assert_eq!(given.get("tile-columns"), Some(columns), "{width}");
+      assert_eq!(given.get("max-intra-rate"), Some("600"));
     }
   }
 
