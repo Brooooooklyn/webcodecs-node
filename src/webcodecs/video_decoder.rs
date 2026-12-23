@@ -200,24 +200,15 @@ impl VideoDecoderInner {
     CodecEventState::dequeue_all(event_state, &mut self.decode_queue_size);
   }
 
-  /// JS thread: close the decoder. `failure` is the error that closed it: pending
-  /// flushes reject with it, or with AbortError when close() ran.
-  fn close_codec(
-    &mut self,
-    env: &Env,
-    event_state: &Arc<RwLock<CodecEventState>>,
-    failure: Option<DOMExceptionName>,
-  ) {
-    match failure {
-      Some(name) => self.flushes.fail_all(name),
-      None => self.flushes.abort_all(),
-    }
+  /// JS thread: close() ran.
+  fn close_codec(&mut self, env: &Env, event_state: &Arc<RwLock<CodecEventState>>) {
+    self.flushes.abort_all();
     if let Some(worker) = self.worker.upgrade() {
       let _ = worker.send(WorkerCommand::Release);
     }
     self.chunk_format = None;
     self.state = CodecState::Closed;
-    self.failure_name = failure;
+    self.failure_name = None;
     let cleared_queue = self.decode_queue_size as usize;
     self.decode_queue_size = 0;
     CodecEventState::clear_queue(event_state, env, cleared_queue);
@@ -265,18 +256,9 @@ impl VideoDecoderInner {
     )
   }
 
-  /// Report an error via callback and close the decoder
+  /// Close the decoder and queue its error callback. close() and reset() drop an error whose
+  /// callback has not run yet.
   fn report_error(&mut self, error_msg: &str) {
-    self.report_error_from(error_msg, ErrorOrigin::Work);
-  }
-
-  /// Report an error configure() found on the JS thread
-  fn report_configure_error(&mut self, error_msg: &str) {
-    self.report_error_from(error_msg, ErrorOrigin::of_configure_error(error_msg));
-  }
-
-  /// Report an error; `origin` decides whether reset() drops it
-  fn report_error_from(&mut self, error_msg: &str, origin: ErrorOrigin) {
     // A worker cancelled by close()/reset() leaves the codec to them.
     if self.is_stale() {
       return;
@@ -299,7 +281,7 @@ impl VideoDecoderInner {
       &self.output_callback,
       &self.event_state,
       self.generation,
-      origin,
+      ErrorOrigin::Work,
       error,
     );
     // A flush issued before the error callback runs fails with this same error.
@@ -405,14 +387,6 @@ impl VideoDecoder {
     };
 
     let inner = Arc::new(Mutex::new(inner));
-
-    // An unsupported config that configure() reported still closes the decoder
-    // when its error reaches JS after reset(), as in Chrome.
-    init
-      .epoch
-      .set_close_on_error(&inner, &event_state, |inner, env, events, name| {
-        inner.close_codec(env, events, Some(name));
-      });
 
     let cancel = init.epoch.token();
     let mut decoder = Self {
@@ -539,12 +513,11 @@ impl VideoDecoder {
     if inner.state == CodecState::Closed {
       return throw_invalid_state_error(&env, "Decoder is closed");
     }
-    // Nothing to drain: like Chrome, the error is on its way when configure() returns, and reset()
-    // does not stop it.
+    // Nothing to drain: like Chrome, the error is on its way when configure() returns.
     if inner.state == CodecState::Unconfigured
       && let Err(message) = &plan
     {
-      inner.report_configure_error(&format!("NotSupportedError: {message}"));
+      inner.report_error(&format!("NotSupportedError: {message}"));
       return Ok(());
     }
     // W3C spec: configure() requires a key chunk from now on, not from when the worker gets to it.
@@ -848,7 +821,7 @@ impl VideoDecoder {
 
     // Aborts the flush promises too, even when their deferred send microtask
     // lost the command sender above.
-    inner.close_codec(&env, &self.event_state, None);
+    inner.close_codec(&env, &self.event_state);
 
     Ok(())
   }
