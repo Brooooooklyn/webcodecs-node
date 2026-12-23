@@ -8,6 +8,7 @@ import type { ExecutionContext } from 'ava'
 
 import { EncodedVideoChunk, VideoDecoder, WebMDemuxer, WebMMuxer } from '../index.js'
 import type { VideoDecoderConfig } from '../index.js'
+import { hasPatchedEncoders } from './helpers/ffmpeg-archive.js'
 import { h264Stream } from './helpers/h264-stream.js'
 import { chunkData, collectingDecoder, copyChunk, encodeVideo, planeAverages, videoCodecs } from './helpers/video-chunks.js'
 
@@ -190,9 +191,25 @@ test('hevc: a picture that the decoder leaves out because it is damaged is an er
   }
 })
 
-test('hevc: screen content coding is refused', async (t) => {
-  // pps_scc_extension() with pps_curr_pic_ref_enabled_flag: the pictures may refer to themselves.
-  const { config, chunks } = await hevcWithPps((bits) => bits.replace(/0$/, '1' + '0001' + '0000' + '1000'))
+test('hevc: a picture parameter set for screen content coding in a stream of another profile', async (t) => {
+  const decodesAll = async (config: VideoDecoderConfig, chunks: EncodedVideoChunk[]) => {
+    const { decoder, errors, timestamps, close } = collectingDecoder()
+    decoder.configure(config)
+    for (const chunk of chunks) decoder.decode(chunk)
+    await decoder.flush()
+    t.deepEqual(errors, [])
+    t.deepEqual(timestamps(), [0, 1000, 2000])
+    close()
+  }
+  // pps_scc_extension(), whose first bit is pps_curr_pic_ref_enabled_flag
+  const withExtension = (scc: string) => hevcWithPps((bits) => bits.replace(/0$/, '1' + '0001' + '0000' + scc))
+  const harmless = await withExtension('0000')
+  await decodesAll(harmless.config, harmless.chunks)
+
+  // The pictures may refer to themselves. An FFmpeg without our patches does not ignore that, although
+  // the profile does not have it, and would wait for ever.
+  const { config, chunks } = await withExtension('1000')
+  if (hasPatchedEncoders()) return decodesAll(config, chunks)
   const refused = /screen content coding is not supported/
   await assertFails(t, config, chunks, { name: 'EncodingError', message: refused })
 
