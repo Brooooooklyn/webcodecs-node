@@ -7,7 +7,7 @@ use core::arch::x86_64::*;
 
 use super::simd::Rgb;
 use super::{Constants, RgbImpl, Sample, Samples};
-use crate::x86::{load, store};
+use crate::x86::{load, load32, store, store32};
 
 /// The first 8 words of `src`.
 #[inline]
@@ -391,15 +391,6 @@ pub(super) fn rgb_impl_sse2<T: Sample>(
   i
 }
 
-/// The first 32 bytes of `src`.
-#[inline]
-#[target_feature(enable = "avx2")]
-fn load32(src: &[u8]) -> __m256i {
-  let src = &src[..32];
-  // SAFETY: 32 bytes; loadu takes any alignment.
-  unsafe { _mm256_loadu_si256(src.as_ptr().cast()) }
-}
-
 /// The first 16 words of `src`.
 #[inline]
 #[target_feature(enable = "avx2")]
@@ -407,15 +398,6 @@ fn load32w(src: &[u16]) -> __m256i {
   let src = &src[..16];
   // SAFETY: 32 bytes; loadu takes any alignment.
   unsafe { _mm256_loadu_si256(src.as_ptr().cast()) }
-}
-
-/// `v` to the first 32 bytes of `dst`.
-#[inline]
-#[target_feature(enable = "avx2")]
-fn store32(dst: &mut [u8], v: __m256i) {
-  let dst = &mut dst[..32];
-  // SAFETY: 32 bytes; storeu takes any alignment.
-  unsafe { _mm256_storeu_si256(dst.as_mut_ptr().cast(), v) }
 }
 
 /// `v` to the first 16 words of `dst`.
