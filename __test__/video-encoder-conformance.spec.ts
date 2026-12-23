@@ -271,8 +271,8 @@ for (const name of ['H.264', 'HEVC', 'VP9', 'AV1'] as const) {
   })
 }
 
-// The alpha picture has an encoder of its own. Only our patches tell it the quantizer.
-for (const name of ['VP9'] as const) {
+// The encoders keep the alpha picture apart. Only our patches give it the quantizer.
+for (const name of ['VP9', 'HEVC'] as const) {
   test(`${name}: the quantizer of a frame counts for its alpha picture too`, async (t) => {
     const config = configOf(name, { alpha: 'keep', bitrateMode: 'quantizer', bitrate: undefined })
     const { member, low, high } = QUANTIZER[name]!

@@ -373,10 +373,11 @@ impl EncoderCandidate {
     {
       return Some(format!("{} has no per-frame quantizer", self.name));
     }
-    // The limit is that of the encoder of the colours. The one of the alpha picture stays at `crf`.
+    // The other ways only reach the colours: libvpx has an encoder of its own for the alpha picture,
+    // whose limit stays at `crf`, and x265 leaves the regions out of the alpha layer.
     if settings.alpha
       && settings.rate_control == RateControl::Quantizer
-      && self.capabilities.frame_quantizer == FrameQuantizer::MaxQuantizer
+      && self.capabilities.frame_quantizer != FrameQuantizer::FrameQp
     {
       return Some(format!(
         "{} here cannot give the alpha picture the quantizer of a frame. Set bitrateMode to \
@@ -481,19 +482,25 @@ mod tests {
 
   #[test]
   fn alpha_needs_an_encoder_that_gives_it_the_quantizer_too() {
-    let mut settings = test_settings(VideoCodec::Vp9);
-    settings.alpha = true;
-    let (mut encoder, codec) = EncoderCandidate::find("libvpx-vp9").unwrap();
-    for (quantizer, is_taken) in [
-      (FrameQuantizer::FrameQp, true),
-      (FrameQuantizer::MaxQuantizer, false),
+    for (codec, name, unpatched) in [
+      (VideoCodec::Vp9, "libvpx-vp9", FrameQuantizer::MaxQuantizer),
+      (
+        VideoCodec::Hevc,
+        "libx265",
+        FrameQuantizer::RegionOfInterest,
+      ),
     ] {
-      encoder.capabilities.frame_quantizer = quantizer;
-      settings.rate_control = RateControl::Quantizer;
-      let reason = encoder.reason_against(&settings, &codec);
-      assert_eq!(reason.is_none(), is_taken, "{quantizer:?}: {reason:?}");
-      settings.rate_control = RateControl::Variable(600_000);
-      assert_eq!(encoder.reason_against(&settings, &codec), None);
+      let mut settings = test_settings(codec);
+      settings.alpha = true;
+      let (mut encoder, codec) = EncoderCandidate::find(name).unwrap();
+      for quantizer in [FrameQuantizer::FrameQp, unpatched] {
+        encoder.capabilities.frame_quantizer = quantizer;
+        settings.rate_control = RateControl::Quantizer;
+        let is_taken = encoder.reason_against(&settings, &codec).is_none();
+        assert_eq!(is_taken, quantizer != unpatched, "{name} {quantizer:?}");
+        settings.rate_control = RateControl::Variable(600_000);
+        assert_eq!(encoder.reason_against(&settings, &codec), None);
+      }
     }
   }
 
