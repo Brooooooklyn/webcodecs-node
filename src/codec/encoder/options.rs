@@ -9,6 +9,7 @@ use crate::ffi::avutil::{av_opt_set, opt_flag};
 use crate::ffi::check_error;
 
 use super::backend::{EncoderBackend, EncoderCandidate, FrameQuantizer, TemporalLayers};
+use super::level;
 use super::settings::{
   ColorTags, ContentHint, LevelVariant, RateControl, VideoCodec, VideoEncoderSettings,
 };
@@ -157,14 +158,8 @@ fn x264(options: &mut Options, encoder: &EncoderCandidate, settings: &VideoEncod
   options.set("threads", 0);
   options.set("forced-idr", 1);
   options.set("profile", h264_profile_name(settings.profile));
-  match (settings.level, settings.level_variant) {
-    (Some(_), LevelVariant::H264Level1b) => {
-      options.set("level", "1b");
-    }
-    (Some(level), _) => {
-      options.set("level", level);
-    }
-    (None, _) => {}
+  if let Some(level) = level::h264_level(settings, settings.encoder_frame_rate().as_f64()) {
+    options.set("level", level);
   }
   key_frame_interval(options, settings);
   rate(options, settings);
@@ -216,6 +211,10 @@ fn h264_profile_name(profile_idc: u8) -> &'static str {
   }
 }
 
+/// The AVX code behind `cutree` always writes four numbers, into a buffer with one for every 16
+/// pixels of the width.
+const CUTREE_OVERFLOWS: u32 = 48;
+
 fn x265(options: &mut Options, encoder: &EncoderCandidate, settings: &VideoEncoderSettings) {
   // x265 writes to stderr on its own; errors are the only thing worth that.
   // Its open GOPs start with a CRA picture, which is no key frame for WebCodecs.
@@ -244,13 +243,16 @@ fn x265(options: &mut Options, encoder: &EncoderCandidate, settings: &VideoEncod
       }
       FrameQuantizer::MaxQuantizer | FrameQuantizer::Unsupported => {}
     }
-  } else if let Some(level) = settings.level {
+  } else {
     // Not with quantizers: a level would add the rate buffer that overrides them.
-    params.push(format!("level-idc={}", level / 3));
-    params.push(format!(
-      "high-tier={}",
-      i32::from(settings.level_variant == LevelVariant::HevcHighTier)
-    ));
+    let frame_rate = encoder.frame_rate(settings).as_f64();
+    if let Some((level, high_tier)) = level::hevc_level(settings, frame_rate) {
+      params.push(format!("level-idc={}", level / 3));
+      params.push(format!("high-tier={}", i32::from(high_tier)));
+    }
+    if settings.width <= CUTREE_OVERFLOWS {
+      params.push("cutree=0".into());
+    }
   }
   options.set("x265-params", params.join(":"));
 }
@@ -349,6 +351,17 @@ fn vpx8(
   vpx_layers(options, encoder, settings);
 }
 
+/// Frames that libvpx may look ahead. With any, a packet can hold two pictures. Its buffer for
+/// that follows the size of the picture, which says little about one with fewer samples than the
+/// 8x8 blocks it is coded in.
+fn vp9_lag(settings: &VideoEncoderSettings) -> u32 {
+  if settings.is_low_delay() || settings.width.min(settings.height) < 8 {
+    0
+  } else {
+    25
+  }
+}
+
 fn vpx9(
   options: &mut Options,
   encoder: &EncoderCandidate,
@@ -364,10 +377,7 @@ fn vpx9(
     .set("tile-columns", tile_columns)
     .set("max-intra-rate", 600)
     .set("profile", settings.profile)
-    .set(
-      "lag-in-frames",
-      if settings.is_low_delay() { 0 } else { 25 },
-    );
+    .set("lag-in-frames", vp9_lag(settings));
   if settings.content == ContentHint::Screen {
     options.set("tune-content", "screen");
   }
@@ -406,6 +416,11 @@ fn aom(
     4.. => (1, 1),
     _ => (threads.max(1).ilog2(), 0),
   };
+  // A tile is at most 4096 samples wide and at least one superblock wide and high.
+  let fewest_columns = settings.width.div_ceil(4096).next_power_of_two().ilog2();
+  let most = |length: u32| length.div_ceil(64).ilog2();
+  let tile_columns = tile_columns.max(fewest_columns).min(most(settings.width));
+  let tile_rows = tile_rows.min(most(settings.height));
   let mut params = Vec::new();
   // The option stops at 8 in stock FFmpeg; the parameter list goes to libaom unchecked.
   if settings.realtime {
@@ -826,8 +841,10 @@ mod tests {
     settings.level = Some(11);
     settings.level_variant = LevelVariant::H264Level1b;
     settings.realtime = false;
+    settings.rate_control = RateControl::Variable(100_000);
+    (settings.width, settings.height) = (128, 96);
     let given = Given::new(encoder(EncoderBackend::X264, STOCK), &settings);
-    assert_eq!(given.get("level"), Some("1b"));
+    assert_eq!(given.get("level"), Some("9"));
     assert_eq!(given.get("tune"), Some("zerolatency"));
   }
 
@@ -871,6 +888,22 @@ mod tests {
     let given = Given::new(encoder(EncoderBackend::X265, STOCK), &settings);
     assert_eq!(given.get("threads"), Some("0"));
     assert_eq!(given.get("tune"), None);
+  }
+
+  #[test]
+  fn x265_is_kept_from_what_crashes_it_in_small_pictures() {
+    let mut settings = test_settings(VideoCodec::Hevc);
+    settings.level = Some(150);
+    settings.realtime = false;
+    let mut params = |width, height| {
+      (settings.width, settings.height) = (width, height);
+      let given = Given::new(encoder(EncoderBackend::X265, STOCK), &settings);
+      given.get("x265-params").unwrap().to_owned()
+    };
+    assert!(params(320, 24).contains("level-idc=41:"));
+    assert!(params(320, 32).contains("level-idc=50:"));
+    assert!(params(48, 64).contains("cutree=0"));
+    assert!(!params(50, 64).contains("cutree=0"));
   }
 
   #[test]
@@ -951,6 +984,28 @@ mod tests {
     assert_eq!(given.get("threads"), Some("8"));
     assert_eq!(given.get("tile-columns"), Some("2"));
     assert_eq!(given.get("tile-rows"), Some("1"));
+  }
+
+  #[test]
+  fn aom_tiles_fit_long_pictures() {
+    let mut settings = test_settings(VideoCodec::Av1);
+    for (width, height, columns, rows) in [
+      (4096, 16, "0", "0"),
+      (4097, 2, "1", "0"),
+      (16_384, 60, "2", "0"),
+      (60, 16_384, "0", "1"),
+      (1280, 720, "1", "1"),
+    ] {
+      (settings.width, settings.height) = (width, height);
+      let given = Given(options(
+        &encoder(EncoderBackend::Aom, STOCK),
+        &settings,
+        ColorTags::default(),
+        4,
+      ));
+      let tiles = (given.get("tile-columns"), given.get("tile-rows"));
+      assert_eq!(tiles, (Some(columns), Some(rows)), "{width}x{height}");
+    }
   }
 
   #[test]

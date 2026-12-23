@@ -527,6 +527,42 @@ test('the frame size has to fit the H.264 level', async (t) => {
   t.true(await supportOf(t, at('avc1.640028', 1920, 1080)))
 })
 
+test('a level limits the size only: a stream that needs a higher one for its rate declares that', async (t) => {
+  const cases = [
+    // Level 2 has 1.5 Mbit/s and 3,686,400 samples a second.
+    { codec: 'hvc1.1.6.L60.B0', bitrate: 1_000_000, framerate: 30, level: 60 },
+    { codec: 'hvc1.1.6.L60.B0', bitrate: 5_000_000, framerate: 30, level: 90 },
+    { codec: 'hvc1.1.6.L60.B0', bitrate: 1_000_000, framerate: 120, level: 63 },
+    // Level 1.3 has 768 kbit/s and 11,880 macroblocks a second.
+    { codec: 'avc1.42000D', bitrate: 700_000, framerate: 30, level: 13 },
+    { codec: 'avc1.42000D', bitrate: 5_000_000, framerate: 30, level: 30 },
+    { codec: 'avc1.42000D', bitrate: 700_000, framerate: 120, level: 30 },
+  ]
+  let random = 1
+  const noise = () => {
+    random = (Math.imul(random, 1_103_515_245) + 12_345) >>> 0
+    return random >>> 24
+  }
+  const samples = Array.from({ length: 60 }, () => Uint8Array.from({ length: WIDTH * HEIGHT * 1.5 }, noise))
+  for (const { codec, bitrate, framerate, level } of cases) {
+    const config = configOf('HEVC', { codec, bitrate, framerate, latencyMode: 'realtime' })
+    t.true((await VideoEncoder.isConfigSupported(config)).supported)
+    const handle = openEncoder(config)
+    for (const [i, data] of samples.entries()) {
+      const init = { format: 'I420', codedWidth: WIDTH, codedHeight: HEIGHT } as const
+      handle.encode(new VideoFrame(data, { ...init, timestamp: Math.round((i * 1e6) / framerate) }))
+    }
+    await handle.encoder.flush()
+    assertNoErrors(t, handle)
+    const label = `${codec} ${bitrate} ${framerate}`
+    t.is(streamParameters(handle.outputs).level, level, label)
+    // Noise takes all the bits it gets.
+    const rate = (bytesOf(handle.outputs) * 8 * framerate) / samples.length
+    t.true(rate > 0.8 * bitrate, `${label}: ${rate}`)
+    handle.encoder.close()
+  }
+})
+
 test('odd sizes work where the codec allows them', async (t) => {
   for (const name of ['VP8', 'VP9', 'AV1'] as const) {
     t.true(await supportOf(t, configOf(name, { width: 321, height: 181 })), name)
@@ -798,9 +834,7 @@ test('frame rates and bit rates beyond reason are refused, all others work', asy
     t.false(await supportOf(t, configOf('VP8', { framerate })), `${framerate}`)
   }
   for (const name of CODEC_NAMES) {
-    // HEVC levels limit the frame rate, so this one goes without a level.
-    const codec = name === 'HEVC' ? 'hevc' : CODECS[name]
-    for (const framerate of [0.0001, 0.5, 1e6]) t.true(await supportOf(t, configOf(name, { codec, framerate })), name)
+    for (const framerate of [0.0001, 0.5, 1e6]) t.true(await supportOf(t, configOf(name, { framerate })), name)
     for (const bitrateMode of ['constant', 'variable'] as const) {
       for (const bitrate of [1, 4_000_000_000]) {
         t.true(await supportOf(t, configOf(name, { bitrate, bitrateMode })), name)

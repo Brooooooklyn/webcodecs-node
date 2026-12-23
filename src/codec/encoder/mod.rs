@@ -5,6 +5,7 @@
 //! be opened, closed and replaced at any time without the caller noticing.
 
 mod backend;
+mod level;
 mod options;
 mod picture;
 mod session;
@@ -12,6 +13,7 @@ mod settings;
 mod timeline;
 
 pub use backend::{EncoderBackend, EncoderCandidate};
+pub use level::fits_size;
 pub use session::{
   EncodedPacket, EncoderPlan, EncoderSession, HardwareGate, HardwarePermit, HardwarePlan,
   SessionError, StreamInfo,

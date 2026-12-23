@@ -2,8 +2,8 @@
 //! configure() and isConfigSupported() both ask here, so they cannot disagree.
 
 use crate::codec::encoder::{
-  ContentHint, EncoderCandidate, EncoderPlan, LevelVariant, RateControl, VideoCodec,
-  VideoEncoderSettings,
+  ContentHint, EncoderCandidate, EncoderPlan, RateControl, VideoCodec, VideoEncoderSettings,
+  fits_size,
 };
 use crate::ffi::AVRational;
 use crate::webcodecs::{
@@ -199,59 +199,10 @@ fn size_problem(settings: &VideoEncoderSettings) -> Option<String> {
   if settings.codec == VideoCodec::Hevc && width.min(height) < MIN_HEVC_DIMENSION {
     return Some("The picture is smaller than a HEVC coding tree unit".into());
   }
-  let level = settings.level?;
-  let fits = if settings.codec == VideoCodec::H264 {
-    fits_h264_level(settings, level)
-  } else {
-    fits_hevc_level(settings, level)
-  };
-  (!fits).then(|| format!("{width}x{height} is too large for the level in the codec string"))
-}
-
-/// Table A-1 of the H.264 specification. Like Chrome, only the picture size counts: the frame
-/// rate is a hint, and frames may come at any pace.
-fn fits_h264_level(settings: &VideoEncoderSettings, level: u8) -> bool {
-  let max_macroblocks: u32 = match level {
-    _ if settings.level_variant == LevelVariant::H264Level1b => 99,
-    ..=10 => 99,
-    11..=20 => 396,
-    21 => 792,
-    22 | 30 => 1620,
-    31 => 3600,
-    32 => 5120,
-    40 | 41 => 8192,
-    42 => 8704,
-    50 => 22_080,
-    51 | 52 => 36_864,
-    _ => 139_264,
-  };
-  let (width, height) = (settings.width.div_ceil(16), settings.height.div_ceil(16));
-  width * height <= max_macroblocks && width.max(height).pow(2) <= 8 * max_macroblocks
-}
-
-/// Table A.8 and A.9 of the HEVC specification. x265 refuses to open beyond them.
-fn fits_hevc_level(settings: &VideoEncoderSettings, level: u8) -> bool {
-  let (max_samples, max_samples_per_second): (u64, u64) = match level {
-    ..=30 => (36_864, 552_960),
-    31..=60 => (122_880, 3_686_400),
-    61..=63 => (245_760, 7_372_800),
-    64..=90 => (552_960, 16_588_800),
-    91..=93 => (983_040, 33_177_600),
-    94..=120 => (2_228_224, 66_846_720),
-    121..=123 => (2_228_224, 133_693_440),
-    124..=150 => (8_912_896, 267_386_880),
-    151..=153 => (8_912_896, 534_773_760),
-    154..=156 => (8_912_896, 1_069_547_520),
-    157..=180 => (35_651_584, 1_069_547_520),
-    181..=183 => (35_651_584, 2_139_095_040),
-    _ => (35_651_584, 4_278_190_080),
-  };
-  let (width, height) = (u64::from(settings.width), u64::from(settings.height));
-  let samples = width * height;
-  let rate = settings.frame_rate_or_default().as_f64();
-  samples <= max_samples
-    && width.max(height).pow(2) <= 8 * max_samples
-    && samples as f64 * rate <= max_samples_per_second as f64
+  (!fits_size(settings)).then(|| match settings.level {
+    Some(_) => format!("{width}x{height} is too large for the level in the codec string"),
+    None => format!("{width}x{height} is too long for its width"),
+  })
 }
 
 fn alpha_problem(
@@ -416,9 +367,13 @@ mod tests {
     ] {
       assert_eq!(is_supported(&config(codec, width, height)), fits, "{codec}");
     }
-    let mut fast = config("hvc1.1.6.L93.B0", 1280, 720);
-    fast.framerate = Some(60.0);
-    assert!(!is_supported(&fast));
+    // Rates do not count, whatever level the stream needs for them.
+    for codec in ["hvc1.1.6.L93.B0", "avc1.42001F"] {
+      let mut fast = config(codec, 1280, 720);
+      fast.framerate = Some(60.0);
+      fast.bitrate = Some(40e6);
+      assert!(is_supported(&fast), "{codec}");
+    }
   }
 
   #[test]
