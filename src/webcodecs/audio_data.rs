@@ -130,22 +130,31 @@ fn read_sample(buf: &[u8], index: usize, format: AudioSampleFormat) -> f64 {
 /// Write one normalized [-1, 1] sample in `format`, clipping to the type's
 /// minimum/maximum values. f32 output is not clipped per the spec note that
 /// implementations should not clip internally when handling f32 samples.
-fn write_sample(buf: &mut [u8], index: usize, format: AudioSampleFormat, value: f64) {
+/// Integers of `source` format lose their low bits, floats are rounded.
+fn write_sample(
+  buf: &mut [u8],
+  index: usize,
+  format: AudioSampleFormat,
+  source: AudioSampleFormat,
+  value: f64,
+) {
+  let quantize = if source.base() == AudioSampleFormat::F32 {
+    f64::round
+  } else {
+    f64::floor
+  };
   match format.base() {
     AudioSampleFormat::U8 => {
-      buf[index] = (value * 128.0 + 128.0).round().clamp(0.0, 255.0) as u8;
+      buf[index] = quantize(value * 128.0 + 128.0).clamp(0.0, 255.0) as u8;
     }
     AudioSampleFormat::S16 => {
       buf[index * 2..index * 2 + 2].copy_from_slice(
-        &((value * 32768.0).round().clamp(-32768.0, 32767.0) as i16).to_le_bytes(),
+        &(quantize(value * 32768.0).clamp(-32768.0, 32767.0) as i16).to_le_bytes(),
       );
     }
     AudioSampleFormat::S32 => {
       buf[index * 4..index * 4 + 4].copy_from_slice(
-        &((value * 2147483648.0)
-          .round()
-          .clamp(-2147483648.0, 2147483647.0) as i32)
-          .to_le_bytes(),
+        &(quantize(value * 2147483648.0).clamp(-2147483648.0, 2147483647.0) as i32).to_le_bytes(),
       );
     }
     AudioSampleFormat::F32 => {
@@ -358,8 +367,9 @@ impl AudioData {
   /// Per spec, the constructor takes a single init object containing all parameters including data
   #[napi(constructor)]
   pub fn new(env: Env, init: AudioDataInit) -> Result<Self> {
-    // Validate zero values
-    if init.sample_rate == 0.0 {
+    // The frame keeps the rate as an integer: a rate that is negative, not a
+    // number or below 1 would be stored as 0
+    if !(1.0..=i32::MAX as f64).contains(&init.sample_rate) {
       env.throw_type_error("sampleRate must be greater than 0", None)?;
       return Err(Error::new(
         Status::InvalidArg,
@@ -799,6 +809,7 @@ impl AudioData {
               dest_slice,
               i,
               dest_format,
+              src_format,
               read_sample(src, src_index, src_format),
             );
           }
@@ -818,6 +829,7 @@ impl AudioData {
                 dest_slice,
                 i * channels + ch,
                 dest_format,
+                src_format,
                 read_sample(src, src_index, src_format),
               );
             }

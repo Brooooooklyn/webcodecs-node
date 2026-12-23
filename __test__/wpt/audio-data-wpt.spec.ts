@@ -164,6 +164,23 @@ test('AudioData: zero sampleRate throws', (t) => {
   )
 })
 
+for (const sampleRate of [-1, NaN, Infinity]) {
+  test(`AudioData: sampleRate ${sampleRate} throws`, (t) => {
+    t.throws(
+      () =>
+        new AudioData({
+          data: new Uint8Array(8),
+          format: 'u8',
+          sampleRate,
+          numberOfFrames: 4,
+          numberOfChannels: 2,
+          timestamp: 0,
+        }),
+      { instanceOf: TypeError },
+    )
+  })
+}
+
 test('AudioData: zero numberOfFrames throws', (t) => {
   t.throws(
     () => {
@@ -745,6 +762,105 @@ test('AudioData: copyTo converts planar f32 to interleaved s16', (t) => {
 
   audioData.close()
 })
+
+// WPT: "Test conversion of X to Y"
+const SAMPLE_TYPES = {
+  u8: { array: Uint8Array, min: 0, max: 255, half: 191, negativeHalf: 64, bias: 128, steps: 2 ** 8 },
+  s16: {
+    array: Int16Array,
+    min: -(2 ** 15),
+    max: 2 ** 15 - 1,
+    half: 2 ** 14 - 1,
+    negativeHalf: -(2 ** 14),
+    bias: 0,
+    steps: 2 ** 16,
+  },
+  s32: {
+    array: Int32Array,
+    min: -(2 ** 31),
+    max: 2 ** 31 - 1,
+    half: 2 ** 30 - 1,
+    negativeHalf: -(2 ** 30),
+    bias: 0,
+    steps: 2 ** 32,
+  },
+  f32: { array: Float32Array, min: -1, max: 1, half: 0.5, negativeHalf: -0.5, bias: 0, steps: 2 ** 24 },
+} as const
+type SampleType = keyof typeof SAMPLE_TYPES
+type SampleLevel = 'min' | 'max' | 'half' | 'negativeHalf' | 'bias'
+
+/** Largest error WPT allows for `expected` */
+function conversionTolerance(expected: number, from: SampleType, to: SampleType): number {
+  const source = SAMPLE_TYPES[from]
+  const destination = SAMPLE_TYPES[to]
+  if (from === to) return 0
+  // The maximum of a narrow integer is not that of a wider one
+  if (expected === destination.max) {
+    if (from === 'u8' && to === 's16') return expected - 32511
+    if (from === 'u8' && to === 's32') return expected - 2130706432
+    if (from === 's16' && to === 's32') return expected - 2147418112
+  }
+  if (from !== 'f32' && to !== 'f32' && (expected === destination.min || expected === destination.bias)) return 0
+  // Either rounding direction will do
+  if (from === 'f32' && to !== 's32') return 1
+  return source.steps > destination.steps ? 0 : destination.steps / source.steps
+}
+
+const CONVERSION_INPUT: SampleLevel[] = [
+  'min',
+  'bias',
+  'max',
+  'min',
+  'half',
+  'negativeHalf',
+  'bias',
+  'max',
+  'bias',
+  'bias',
+]
+
+for (const from of Object.keys(SAMPLE_TYPES) as SampleType[]) {
+  for (const to of Object.keys(SAMPLE_TYPES) as SampleType[]) {
+    test(`AudioData: conversion of ${from} to ${to}`, (t) => {
+      const source = SAMPLE_TYPES[from]
+      const destination = SAMPLE_TYPES[to]
+      const frames = 5
+      const channels = 2
+      const input = new source.array(CONVERSION_INPUT.map((level) => source[level]))
+
+      for (const planar of [false, true]) {
+        const data = new AudioData({
+          timestamp: 1234,
+          data: input,
+          numberOfFrames: frames,
+          numberOfChannels: channels,
+          sampleRate: 8000,
+          format: planar ? `${from}-planar` : from,
+        })
+        const level = (channel: number, frame: number) =>
+          CONVERSION_INPUT[planar ? channel * frames + frame : frame * channels + channel]
+        const check = (actual: number, channel: number, frame: number, layout: string) => {
+          const expected = destination[level(channel, frame)]
+          const tolerance = conversionTolerance(expected, from, to)
+          t.true(
+            Math.abs(actual - expected) <= tolerance,
+            `${planar ? 'planar' : 'interleaved'} to ${layout}: channel ${channel} frame ${frame} is ${actual}, not ${expected}`,
+          )
+        }
+
+        for (let channel = 0; channel < channels; channel++) {
+          const plane = new destination.array(frames)
+          data.copyTo(plane, { planeIndex: channel, format: `${to}-planar` })
+          plane.forEach((sample, frame) => check(sample, channel, frame, 'planar'))
+        }
+        const interleaved = new destination.array(frames * channels)
+        data.copyTo(interleaved, { planeIndex: 0, format: to })
+        interleaved.forEach((sample, i) => check(sample, i % channels, Math.floor(i / channels), 'interleaved'))
+        data.close()
+      }
+    })
+  }
+}
 
 test('AudioData: copyTo conversion requires dest sized for dest format', (t) => {
   const src = new Int16Array(4)
