@@ -182,7 +182,8 @@ for (const [name, construct] of Object.entries(CONSTRUCTORS)) {
 
 test('an ImageDecoder that reads a stream takes the buffers too', (t) => {
   const taken = new ArrayBuffer(8)
-  const data = new ReadableStream<Uint8Array>()
+  // It ends, since a decoder waits for its stream even after close()
+  const data = new ReadableStream<Uint8Array>({ start: (controller) => controller.close() })
   const decoder = new ImageDecoder({ type: 'image/png', data, transfer: [taken] } as never)
   t.is(taken.byteLength, 0)
   decoder.close()
