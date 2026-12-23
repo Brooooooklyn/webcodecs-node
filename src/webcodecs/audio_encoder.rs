@@ -37,9 +37,9 @@ pub struct AudioDecoderConfigOutput {
   /// Codec string
   pub codec: String,
   /// Sample rate - W3C spec uses float
-  pub sample_rate: Option<f64>,
+  pub sample_rate: f64,
   /// Number of channels
-  pub number_of_channels: Option<u32>,
+  pub number_of_channels: u32,
   /// Codec description (e.g., AudioSpecificConfig for AAC) - Uint8Array per spec
   pub description: Option<Uint8Array>,
 }
@@ -93,8 +93,8 @@ impl CodecWork for EncoderWork {
       .map_err(|error| unsupported(explain_encoder(&settings, error)))?;
     self.decoder_config = Some(AudioDecoderConfigOutput {
       codec,
-      sample_rate: Some(sample_rate as f64),
-      number_of_channels: Some(channels),
+      sample_rate: f64::from(sample_rate),
+      number_of_channels: channels,
       description: session
         .description()
         .map(|description| Uint8Array::from(description.to_vec())),

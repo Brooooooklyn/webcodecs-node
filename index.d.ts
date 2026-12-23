@@ -1524,9 +1524,9 @@ export interface AudioDecoderConfigOutput {
   /** Codec string */
   codec: string
   /** Sample rate - W3C spec uses float */
-  sampleRate?: number
+  sampleRate: number
   /** Number of channels */
-  numberOfChannels?: number
+  numberOfChannels: number
   /** Codec description (e.g., AudioSpecificConfig for AAC) - Uint8Array per spec */
   description?: Uint8Array
 }
