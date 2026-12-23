@@ -311,6 +311,7 @@ mod tests {
       sample_rate: None,
       channels: None,
       sample_format: None,
+      priming: 0,
       time_base: (1, 1000),
       duration: None,
       extradata: extradata.map(<[u8]>::to_vec),

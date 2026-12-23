@@ -13,73 +13,75 @@ use std::collections::BinaryHeap;
 /// H.264 and HEVC let at most 16 pictures wait for one that is shown earlier
 const MAX_REORDER: usize = 16;
 
+/// Frame duration to assume when nothing tells it, in microseconds
+const DEFAULT_SPACING: i64 = 33_333;
+
+#[derive(Default)]
 enum Source {
   /// Nothing has come yet
+  #[default]
   Unknown,
   /// The chunks bring their decode timestamps
   Chunks,
-  /// The first packets, held until they show how far pictures are reordered
-  Measuring(Vec<Packet>),
+  /// The first packets, held until the picture that is shown first is among them
+  Held(Vec<Packet>),
   /// Presentation timestamps in order. As many wait as pictures are reordered.
-  Sorted(BinaryHeap<Reverse<i64>>),
+  Sorted {
+    waiting: BinaryHeap<Reverse<i64>>,
+    /// The latest presentation timestamp so far
+    latest: i64,
+  },
 }
 
-/// Gives every packet of a video track a decode timestamp.
+/// Gives every packet of a video track a decode timestamp, in microseconds.
+#[derive(Default)]
 pub struct DecodeOrder {
-  /// Whether the codec can code pictures in another order than it shows them
-  reorders: bool,
-  /// How many pictures the stream says can come before one that is shown earlier
-  declared_depth: usize,
+  /// How many pictures can come before one that is shown earlier. `None`: the stream does not say.
+  depth: Option<usize>,
   source: Source,
   /// Decode timestamp and duration of the last packet
   last: Option<(i64, i64)>,
 }
 
 impl DecodeOrder {
-  pub fn new(reorders: bool) -> Self {
-    Self {
-      reorders,
-      declared_depth: 0,
-      source: Source::Unknown,
-      last: None,
+  /// Tell what the stream says of its reordering, before the first packet that it is about.
+  pub fn declare_depth(&mut self, depth: Option<u8>) {
+    let depth = depth.map(|depth| usize::from(depth).min(MAX_REORDER));
+    if let Source::Sorted { waiting, latest } = &mut self.source {
+      // More pictures overtake than so far. Their decode times fit in after the last picture.
+      let more = depth.unwrap_or(0).saturating_sub(waiting.len());
+      waiting.extend((1..=more as i64).map(|i| Reverse(latest.saturating_add(i))));
     }
-  }
-
-  /// Tell what the stream says of its reordering, before the first packet. The first packets alone
-  /// do not show it when reordering starts later.
-  pub fn declare_depth(&mut self, depth: u8) {
-    self.declared_depth = usize::from(depth).min(MAX_REORDER);
+    self.depth = depth;
   }
 
   /// Whether packets are held back.
   pub fn is_holding(&self) -> bool {
-    matches!(self.source, Source::Measuring(_))
+    matches!(self.source, Source::Held(_))
   }
 
   /// Take the next packet in decode order and return the packets that are ready.
-  ///
-  /// All timestamps are in one unit, and the presentation timestamp is set.
   pub fn push(&mut self, mut packet: Packet) -> Vec<Packet> {
-    if !self.reorders {
-      packet.set_dts(packet.pts());
-      return vec![packet];
-    }
     if let Source::Unknown = self.source {
       self.source = if packet.dts() == AV_NOPTS_VALUE {
-        Source::Measuring(Vec::new())
+        Source::Held(Vec::new())
       } else {
         Source::Chunks
       };
     }
     match &mut self.source {
-      Source::Measuring(held) => {
+      Source::Held(held) => {
         held.push(packet);
-        if held.len() > MAX_REORDER {
-          return self.drain();
+        // No more than that many come before the one that is shown first
+        if held.len() > self.depth.unwrap_or(MAX_REORDER) {
+          return self.finish();
         }
         return Vec::new();
       }
-      Source::Sorted(waiting) => packet.set_dts(next_dts(waiting, packet.pts())),
+      Source::Sorted { waiting, latest } => {
+        *latest = packet.pts().max(*latest);
+        packet.set_dts(next_dts(waiting, packet.pts()));
+      }
       Source::Chunks | Source::Unknown => {
         if packet.dts() == AV_NOPTS_VALUE {
           let next = self.last.map_or(packet.pts(), |(dts, duration)| {
@@ -93,22 +95,32 @@ impl DecodeOrder {
     vec![packet]
   }
 
-  /// Return the packets held back, if any.
-  pub fn drain(&mut self) -> Vec<Packet> {
-    if !self.is_holding() {
-      return Vec::new();
-    }
-    let Source::Measuring(mut held) = std::mem::replace(&mut self.source, Source::Unknown) else {
+  /// Return the packets held back, if any, though more are to come.
+  pub fn flush(&mut self) -> Vec<Packet> {
+    // They may still show any reordering
+    self.release(self.depth.unwrap_or(MAX_REORDER))
+  }
+
+  /// Return the packets held back, if any. They show how far pictures are reordered.
+  pub fn finish(&mut self) -> Vec<Packet> {
+    self.release(self.depth.unwrap_or(0))
+  }
+
+  fn release(&mut self, least_depth: usize) -> Vec<Packet> {
+    let Source::Held(held) = &mut self.source else {
       return Vec::new();
     };
-
+    let mut held = std::mem::take(held);
     let times: Vec<i64> = held.iter().map(Packet::pts).collect();
     let duration = held.first().map_or(0, Packet::duration);
-    let mut waiting = lead_in(&times, duration, self.declared_depth);
+    let mut waiting = lead_in(&times, duration, least_depth);
     for packet in &mut held {
       packet.set_dts(next_dts(&mut waiting, packet.pts()));
     }
-    self.source = Source::Sorted(waiting);
+    self.source = Source::Sorted {
+      waiting,
+      latest: times.into_iter().max().unwrap_or(0),
+    };
     held
   }
 }
@@ -122,68 +134,109 @@ fn next_dts(waiting: &mut BinaryHeap<Reverse<i64>>, pts: i64) -> i64 {
 
 /// Timestamps from before the first picture, one for each picture that others
 /// overtake, so that no decode timestamp is later than its presentation. At least
-/// `declared_depth` pictures overtake. `duration` is that of the first picture.
-fn lead_in(times: &[i64], duration: i64, declared_depth: usize) -> BinaryHeap<Reverse<i64>> {
+/// `least_depth` pictures overtake. `duration` is that of the first picture, or 0.
+fn lead_in(times: &[i64], duration: i64, least_depth: usize) -> BinaryHeap<Reverse<i64>> {
   let depth = times
     .iter()
     .enumerate()
     .map(|(i, time)| times[..i].iter().filter(|&earlier| earlier > time).count())
     .max()
     .unwrap_or(0)
-    .max(declared_depth) as i64;
+    .max(least_depth) as i64;
   let first = times.iter().copied().min().unwrap_or(0);
   let last = times.iter().copied().max().unwrap_or(0);
-  let spacing = match times.len() as i64 - 1 {
-    gaps @ 1.. => last.saturating_sub(first) / gaps,
-    _ => duration,
-  }
-  .max(1);
+  let spacing = match (duration, times.len() as i64 - 1) {
+    (duration @ 1.., _) => duration,
+    (_, gaps @ 1..) => (last.saturating_sub(first) / gaps).max(1),
+    _ => DEFAULT_SPACING,
+  };
   (1..=depth)
     .map(|k| Reverse(first.saturating_sub(k * spacing)))
     .collect()
 }
 
+/// What a container asks of the decode timestamps of a stream, in the stream's units
+#[derive(Debug, Clone, Copy)]
+pub struct TimelineRules {
+  /// The least distance between two of them
+  pub min_step: i64,
+  /// The greatest distance between two of them
+  pub max_step: i64,
+  /// The earliest one
+  pub earliest: i64,
+  /// How far a presentation timestamp may move because of them. Timestamps closer together than
+  /// the units of the stream meet, and have to move apart again.
+  pub tolerance: i64,
+}
+
+/// Why the times of a packet do not fit in the file
+#[derive(Debug, PartialEq, Eq)]
+pub enum TimeError {
+  /// It is shown before a packet that was written already, and that should have waited
+  GoesBack,
+  /// It comes too long after the last packet
+  Gap,
+}
+
 /// Keeps the timestamps of one stream as FFmpeg's muxers need them: decode
 /// timestamps go up, and none is later than its presentation timestamp.
 pub struct Timeline {
-  /// The least distance between two decode timestamps
-  step: i64,
+  rules: TimelineRules,
   last_dts: Option<i64>,
+  /// The earliest decode timestamp for the next packet
+  earliest: i64,
   /// How far decode timestamps moved back, since some hardware encoders give
   /// them later than the presentation
   shift: i64,
 }
 
 impl Timeline {
-  /// `allows_equal`: whether two packets may have the same decode timestamp.
-  pub fn new(allows_equal: bool) -> Self {
+  pub fn new(rules: TimelineRules) -> Self {
     Self {
-      step: i64::from(!allows_equal),
+      rules,
       last_dts: None,
+      earliest: rules.earliest,
       shift: 0,
     }
   }
 
-  /// Return the presentation and decode timestamp to write. The presentation
-  /// timestamp only changes when there is no other way, and never silently.
-  pub fn fit(&mut self, pts: i64, dts: i64) -> (i64, i64) {
-    let earliest = self
-      .last_dts
-      .map_or(i64::MIN + 1, |last| last.saturating_add(self.step));
-    let shifted = dts.saturating_add(self.shift);
-    if shifted > pts {
-      self.shift = self.shift.saturating_sub(shifted.saturating_sub(pts));
+  /// The last decode timestamp
+  pub fn last(&self) -> Option<i64> {
+    self.last_dts
+  }
+
+  /// Leave one more decode timestamp unused between the last packet and the next.
+  pub fn leave_room(&mut self) {
+    if let Some(last) = self.last_dts {
+      self.earliest = last.saturating_add(self.rules.min_step + 1);
     }
-    let fitted = shifted.min(pts).max(earliest);
-    self.last_dts = Some(fitted);
+  }
+
+  /// Return the presentation and decode timestamp to write.
+  pub fn fit(&mut self, pts: i64, dts: i64) -> Result<(i64, i64), TimeError> {
+    let shifted = dts.saturating_add(self.shift);
+    let fitted = shifted.min(pts).max(self.earliest);
     let shown = pts.max(fitted);
+    if shown.saturating_sub(pts) > self.rules.tolerance {
+      return Err(TimeError::GoesBack);
+    }
+    if let Some(last) = self.last_dts
+      && fitted.saturating_sub(last) > self.rules.max_step
+    {
+      return Err(TimeError::Gap);
+    }
     if shown != pts {
       tracing::warn!(
         target: "webcodecs",
-        "Chunk timestamps go back: moved one from {pts} to {shown} (in units of the stream)"
+        "A chunk is shown no later than the one before: moved it from {pts} to {shown} (in units of the stream)"
       );
     }
-    (shown, fitted)
+    if shifted > pts {
+      self.shift = self.shift.saturating_sub(shifted.saturating_sub(pts));
+    }
+    self.last_dts = Some(fitted);
+    self.earliest = fitted.saturating_add(self.rules.min_step);
+    Ok((shown, fitted))
   }
 }
 
@@ -203,13 +256,26 @@ mod tests {
     packets.iter().map(|p| (p.pts(), p.dts())).collect()
   }
 
+  fn order(depth: Option<u8>) -> DecodeOrder {
+    let mut order = DecodeOrder::default();
+    order.declare_depth(depth);
+    order
+  }
+
   fn run(order: &mut DecodeOrder, pts: &[i64]) -> Vec<(i64, i64)> {
     let mut packets: Vec<Packet> = pts
       .iter()
       .flat_map(|&pts| order.push(packet(pts, None)))
       .collect();
-    packets.extend(order.drain());
+    packets.extend(order.finish());
     times(&packets)
+  }
+
+  /// The timestamps are kept, and no picture is decoded after it is shown
+  fn check(result: &[(i64, i64)], pts: &[i64]) {
+    assert_eq!(result.iter().map(|t| t.0).collect::<Vec<_>>(), pts);
+    assert!(result.windows(2).all(|w| w[0].1 < w[1].1), "{result:?}");
+    assert!(result.iter().all(|(pts, dts)| dts <= pts), "{result:?}");
   }
 
   /// Decode order of `gops` times I P B B B with a pyramid, 10 units a picture
@@ -222,61 +288,93 @@ mod tests {
   }
 
   #[test]
-  fn codecs_that_never_reorder_use_the_presentation_time() {
-    let mut order = DecodeOrder::new(false);
-    assert_eq!(times(&order.push(packet(70, None))), [(70, 70)]);
-    assert_eq!(times(&order.push(packet(10, Some(3)))), [(10, 10)]);
-    assert!(!order.is_holding());
-  }
-
-  #[test]
   fn a_stream_without_reordering_decodes_when_it_shows() {
     let pts: Vec<i64> = (0..40).map(|i| i * i).collect();
     let expected: Vec<_> = pts.iter().map(|&t| (t, t)).collect();
-    assert_eq!(run(&mut DecodeOrder::new(true), &pts), expected);
+    for depth in [Some(0), None] {
+      assert_eq!(run(&mut order(depth), &pts), expected, "{depth:?}");
+    }
   }
 
   #[test]
   fn reordered_pictures_get_increasing_decode_times() {
     for gops in [1, 3, 12] {
-      let pts = pyramid(gops);
-      let result = run(&mut DecodeOrder::new(true), &pts);
-      assert_eq!(result.iter().map(|t| t.0).collect::<Vec<_>>(), pts);
-      assert!(result.windows(2).all(|w| w[0].1 < w[1].1), "{result:?}");
-      assert!(result.iter().all(|(pts, dts)| dts <= pts), "{result:?}");
-      assert_eq!(result[0].1, -20, "two pictures overtake");
+      for depth in [Some(2), None] {
+        let pts = pyramid(gops);
+        let result = run(&mut order(depth), &pts);
+        check(&result, &pts);
+        assert_eq!(result[0].1, -20, "two pictures overtake");
+      }
     }
   }
 
   #[test]
-  fn reordering_that_starts_late_needs_the_declared_depth() {
+  fn pictures_shown_before_the_first_one_get_their_decode_times() {
+    // A CRA picture with its leading pictures, then the pictures after it
+    let pts: Vec<i64> = [40, 20, 10, 30]
+      .into_iter()
+      .chain((5..30).map(|i| i * 10))
+      .collect();
+    let result = run(&mut order(Some(2)), &pts);
+    check(&result, &pts);
+  }
+
+  #[test]
+  fn reordering_may_start_late_when_its_depth_is_declared() {
     let pts: Vec<i64> = (0..20).map(|i| i * 10 - 200).chain(pyramid(5)).collect();
-    let mut order = DecodeOrder::new(true);
-    order.declare_depth(2);
-    let result = run(&mut order, &pts);
-    assert_eq!(result.iter().map(|t| t.0).collect::<Vec<_>>(), pts);
-    assert!(result.windows(2).all(|w| w[0].1 < w[1].1), "{result:?}");
-    assert!(result.iter().all(|(pts, dts)| dts <= pts), "{result:?}");
-    // Without it, the decode times go back.
-    let result = run(&mut DecodeOrder::new(true), &pts);
+    check(&run(&mut order(Some(2)), &pts), &pts);
+    // Without it, the decode times go back, which the timeline refuses.
+    let result = run(&mut order(None), &pts);
     assert!(result.windows(2).any(|w| w[0].1 > w[1].1), "{result:?}");
   }
 
   #[test]
-  fn only_the_first_packets_wait() {
-    let mut order = DecodeOrder::new(true);
-    for i in 0..MAX_REORDER as i64 {
-      assert!(order.push(packet(i, None)).is_empty());
+  fn a_new_description_may_declare_more_reordering() {
+    let mut order = order(Some(0));
+    let plain: Vec<i64> = (0..20).map(|i| i * 10 - 200).collect();
+    let mut result = run(&mut order, &plain);
+    order.declare_depth(Some(2));
+    let pts = pyramid(5);
+    result.extend(run(&mut order, &pts));
+    check(&result, &[plain, pts].concat());
+  }
+
+  #[test]
+  fn only_as_many_packets_wait_as_are_reordered() {
+    for (depth, held) in [(Some(0), 0), (Some(2), 2), (None, MAX_REORDER)] {
+      let mut order = order(depth);
+      for i in 0..held as i64 {
+        assert!(order.push(packet(i, None)).is_empty());
+      }
+      assert_eq!(order.is_holding(), held > 0);
+      assert_eq!(order.push(packet(50, None)).len(), held + 1);
+      assert!(!order.is_holding());
+      assert_eq!(order.push(packet(51, None)).len(), 1);
     }
-    assert!(order.is_holding());
-    assert_eq!(order.push(packet(16, None)).len(), MAX_REORDER + 1);
-    assert_eq!(order.push(packet(17, None)).len(), 1);
-    assert!(!order.is_holding());
+  }
+
+  #[test]
+  fn reordering_may_show_after_a_flush() {
+    for depth in [Some(2), None] {
+      for flushed in [1, 2, 7] {
+        let pts = pyramid(12);
+        let mut order = order(depth);
+        let mut packets = Vec::new();
+        for (i, &pts) in pts.iter().enumerate() {
+          packets.extend(order.push(packet(pts, None)));
+          if i < flushed {
+            packets.extend(order.flush());
+          }
+          assert!(i >= flushed || packets.len() == i + 1);
+        }
+        check(&times(&packets), &pts);
+      }
+    }
   }
 
   #[test]
   fn decode_times_of_the_chunks_are_kept() {
-    let mut order = DecodeOrder::new(true);
+    let mut order = order(Some(2));
     let mut result = Vec::new();
     for (pts, dts) in [(0, Some(-20)), (40, Some(-10)), (20, None), (10, Some(10))] {
       result.extend(order.push(packet(pts, dts)));
@@ -284,26 +382,55 @@ mod tests {
     assert_eq!(times(&result), [(0, -20), (40, -10), (20, 0), (10, 10)]);
   }
 
+  const MP4: TimelineRules = TimelineRules {
+    min_step: 1,
+    max_step: 1000,
+    earliest: -20,
+    tolerance: 3,
+  };
+
   #[test]
   fn timeline_moves_decode_times_before_presentation_times() {
-    let mut timeline = Timeline::new(false);
-    assert_eq!(timeline.fit(0, 0), (0, 0));
-    assert_eq!(timeline.fit(40, 10), (40, 10));
+    let mut timeline = Timeline::new(MP4);
+    assert_eq!(timeline.fit(0, 0), Ok((0, 0)));
+    assert_eq!(timeline.fit(40, 10), Ok((40, 10)));
     // too late: this and all later ones move back
-    assert_eq!(timeline.fit(15, 20), (15, 15));
-    assert_eq!(timeline.fit(50, 30), (50, 25));
+    assert_eq!(timeline.fit(15, 20), Ok((15, 15)));
+    assert_eq!(timeline.fit(50, 30), Ok((50, 25)));
   }
 
   #[test]
-  fn timeline_moves_a_presentation_time_only_as_the_last_resort() {
-    let mut mp4 = Timeline::new(false);
-    assert_eq!(mp4.fit(5, 5), (5, 5));
-    assert_eq!(mp4.fit(5, 5), (6, 6));
-    assert_eq!(mp4.fit(1, 1), (7, 7));
-    assert_eq!(mp4.fit(100, 100), (100, 100));
+  fn timeline_does_not_decode_before_the_start_of_the_file() {
+    let mut timeline = Timeline::new(MP4);
+    assert_eq!(timeline.fit(0, -40), Ok((0, -20)));
+    assert_eq!(timeline.fit(40, -30), Ok((40, -19)));
+    assert_eq!(Timeline::new(MP4).fit(-60, -60), Err(TimeError::GoesBack));
+  }
 
-    let mut matroska = Timeline::new(true);
-    assert_eq!(matroska.fit(5, 5), (5, 5));
-    assert_eq!(matroska.fit(5, 5), (5, 5));
+  #[test]
+  fn timeline_leaves_room_once() {
+    let mut timeline = Timeline::new(MP4);
+    timeline.leave_room();
+    assert_eq!(timeline.fit(5, 5), Ok((5, 5)));
+    timeline.leave_room();
+    timeline.leave_room();
+    assert_eq!(timeline.fit(6, 6), Ok((7, 7)));
+    assert_eq!(timeline.fit(8, 8), Ok((8, 8)));
+  }
+
+  #[test]
+  fn timeline_only_moves_presentation_times_that_meet() {
+    let mut mp4 = Timeline::new(MP4);
+    assert_eq!(mp4.fit(5, 5), Ok((5, 5)));
+    assert_eq!(mp4.fit(5, 5), Ok((6, 6)));
+    assert_eq!(mp4.fit(1, 1), Err(TimeError::GoesBack));
+    // A refused packet leaves no trace
+    assert_eq!(mp4.fit(7, 7), Ok((7, 7)));
+    assert_eq!(mp4.fit(1008, 1008), Err(TimeError::Gap));
+    assert_eq!(mp4.fit(1007, 1007), Ok((1007, 1007)));
+
+    let mut matroska = Timeline::new(TimelineRules { min_step: 0, ..MP4 });
+    assert_eq!(matroska.fit(5, 5), Ok((5, 5)));
+    assert_eq!(matroska.fit(5, 5), Ok((5, 5)));
   }
 }

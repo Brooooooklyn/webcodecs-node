@@ -59,9 +59,9 @@ export type MuxerState = 'configuring' | 'muxing' | 'finalized' | 'closed'
 
 /** Init options for Mp4Demuxer */
 export interface Mp4DemuxerInit {
-  /** Callback for video chunks */
+  /** Callback for video chunks. May return a promise, see `demux()`. */
   videoOutput?: (chunk: EncodedVideoChunk) => void
-  /** Callback for audio chunks */
+  /** Callback for audio chunks. May return a promise, see `demux()`. */
   audioOutput?: (chunk: EncodedAudioChunk) => void
   /** Error callback (required) */
   error: (error: Error) => void
@@ -69,9 +69,9 @@ export interface Mp4DemuxerInit {
 
 /** Init options for WebMDemuxer */
 export interface WebMDemuxerInit {
-  /** Callback for video chunks */
+  /** Callback for video chunks. May return a promise, see `demux()`. */
   videoOutput?: (chunk: EncodedVideoChunk) => void
-  /** Callback for audio chunks */
+  /** Callback for audio chunks. May return a promise, see `demux()`. */
   audioOutput?: (chunk: EncodedAudioChunk) => void
   /** Error callback (required) */
   error: (error: Error) => void
@@ -79,9 +79,9 @@ export interface WebMDemuxerInit {
 
 /** Init options for MkvDemuxer */
 export interface MkvDemuxerInit {
-  /** Callback for video chunks */
+  /** Callback for video chunks. May return a promise, see `demux()`. */
   videoOutput?: (chunk: EncodedVideoChunk) => void
-  /** Callback for audio chunks */
+  /** Callback for audio chunks. May return a promise, see `demux()`. */
   audioOutput?: (chunk: EncodedAudioChunk) => void
   /** Error callback (required) */
   error: (error: Error) => void

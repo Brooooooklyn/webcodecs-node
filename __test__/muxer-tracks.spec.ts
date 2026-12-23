@@ -146,7 +146,10 @@ for (const { name, Muxer, Demuxer, options } of LAYOUTS) {
     const result = await demuxAll(Demuxer, muxer.finalize())
     muxer.close()
     t.deepEqual(milliseconds(timestamps(result.video)), milliseconds(timestamps(video.map((v) => v.chunk))))
-    t.deepEqual(milliseconds(timestamps(result.audio)), milliseconds(timestamps(audio.map((a) => a.chunk))))
+    // The file has the time of the sound, which the Opus encoder delays by 6.5 ms
+    const sound = audio.map(({ chunk }) => chunk.timestamp - 6500)
+    t.true(timestamps(result.audio).every((time, i) => Math.abs(time - sound[i]) <= 500))
+    t.is(result.audio.length, audio.length)
   })
 
   test(`${name}: audio that starts before zero stays in sync with the video`, async (t) => {
@@ -229,9 +232,204 @@ for (const { Muxer, Demuxer } of [mp4, mkv]) {
   })
 }
 
+for (const options of [{}, { fragmented: true }]) {
+  test(`Mp4Muxer ${JSON.stringify(options)}: timestamps are exact to the microsecond`, async (t) => {
+    // 30 frames per second, uneven ones, and one a day later
+    const times = [0, 33_333, 66_667, 100_000, 100_001, 123_457, 1_000_003]
+    const video = await encodeVideo({ codec: AV1 }, { timestamps: times })
+    const muxer = new Mp4Muxer(options)
+    muxer.addVideoTrack({ codec: AV1, ...size })
+    for (const { chunk, metadata } of video) muxer.addVideoChunk(chunk, metadata)
+    const result = await demuxAll(Mp4Demuxer, muxer.finalize())
+    muxer.close()
+    t.deepEqual(timestamps(result.video), times)
+  })
+}
+
+test('Mp4Muxer: a known frame rate makes all frames equally long', async (t) => {
+  for (const framerate of [25, 30, 60, 23.976, 29.97, 30_000 / 1001]) {
+    const exact = Number.isInteger(framerate) ? framerate : (Math.round(framerate) * 1000) / 1001
+    const times = Array.from({ length: 50 }, (_, i) => Math.round((i * 1_000_000) / exact))
+    const video = await encodeVideo({ codec: AV1, framerate }, { timestamps: times })
+    const muxer = new Mp4Muxer()
+    muxer.addVideoTrack({ codec: AV1, ...size, framerate })
+    for (const { chunk, metadata } of video) {
+      const { type, timestamp } = chunk
+      muxer.addVideoChunk(new EncodedVideoChunk({ type, timestamp, data: chunkData(chunk) }), metadata)
+    }
+    const file = muxer.finalize()
+    muxer.close()
+    const stts = findBox(file, 'moov/trak/mdia/minf/stbl/stts')!
+    t.is(Buffer.from(file).readUInt32BE(stts.body + 4), 1, `${framerate}: entries of the time table`)
+    const result = await demuxAll(Mp4Demuxer, file)
+    t.true(timestamps(result.video).every((time, i) => Math.abs(time - times[i]) <= 3), `${framerate}`)
+  }
+})
+
+test('Mp4Muxer: a chunk without a duration lasts as long as the one before', async (t) => {
+  const video = await encodeVideo({ codec: AV1 }, { timestamps: [0, 40_000, 80_000] })
+  const muxer = new Mp4Muxer()
+  muxer.addVideoTrack({ codec: AV1, ...size })
+  for (const { chunk, metadata } of video) {
+    const { type, timestamp } = chunk
+    muxer.addVideoChunk(new EncodedVideoChunk({ type, timestamp, data: chunkData(chunk) }), metadata)
+  }
+  const result = await demuxAll(Mp4Demuxer, muxer.finalize())
+  muxer.close()
+  t.is(result.duration, 120_000)
+})
+
+for (const { name, Muxer, Demuxer, options } of LAYOUTS) {
+  test(`${name}: a chunk that comes too late for its timestamp is an error, not another time`, async (t) => {
+    // Baseline: the description says that pictures are shown in the order they come
+    const video = await encodeVideo({ codec: H264 }, { timestamps: [0, 40_000, 80_000, 120_000] })
+    const [first, second, third, fourth] = video.map(({ chunk }) => plainVideo(chunk))
+    const muxer = new Muxer(options)
+    muxer.addVideoTrack({ codec: H264, ...size })
+    muxer.addVideoChunk(first, video[0].metadata)
+    muxer.addVideoChunk(third)
+    t.throws(() => muxer.addVideoChunk(second), {
+      message: /video chunk with timestamp 40000 is shown before others that were written already/,
+    })
+    muxer.addVideoChunk(fourth)
+    const result = await demuxAll(Demuxer, muxer.finalize())
+    muxer.close()
+    t.deepEqual(milliseconds(timestamps(result.video)), [0, 80, 120])
+  })
+}
+
+for (const { name, Muxer, Demuxer, options, codec } of [
+  ...LAYOUTS.filter(({ options }) => !('live' in options)).map((layout) => ({ ...layout, codec: H264 })),
+  { ...webm, name: 'WebM', options: {}, codec: VP9 },
+]) {
+  test(`${name}: a finished file knows its duration, and where its key frames are`, async (t) => {
+    // 4 seconds, with a key frame at each
+    const times = Array.from({ length: 100 }, (_, i) => i * 40_000)
+    const video = await encodeVideo({ codec }, { timestamps: times, keyFrames: [0, 25, 50, 75] })
+    const muxer = new Muxer(options)
+    muxer.addVideoTrack({ codec, ...size, framerate: 25 })
+    for (const { chunk, metadata } of video) muxer.addVideoChunk(chunk, metadata)
+    const file = muxer.finalize()
+    muxer.close()
+    const demuxer = new Demuxer({ error: (error) => t.fail(error.message) })
+    await demuxer.loadBuffer(file)
+    t.true(Math.abs(demuxer.duration! - 4_000_000) <= 1000, `${demuxer.duration}`)
+    for (const [target, expected] of [
+      [3_500_000, 3_000_000],
+      [1_000_000, 1_000_000],
+      [999_000, 0],
+      [2_960_000, 2_000_000],
+      [60_000_000, 3_000_000],
+    ]) {
+      demuxer.seek(target)
+      const { value } = await demuxer[Symbol.asyncIterator]().next()
+      t.deepEqual([value?.videoChunk?.timestamp, value?.videoChunk?.type], [expected, 'key'], `${target}`)
+    }
+    demuxer.close()
+    // Cues are the index of Matroska
+    if (Demuxer !== Mp4Demuxer) t.true(Buffer.from(file).includes(Buffer.from([0x1c, 0x53, 0xbb, 0x6b])))
+  })
+}
+
+for (const { name, Demuxer, options } of LAYOUTS.filter(({ Muxer }) => Muxer === Mp4Muxer)) {
+  test(`${name}: a video that starts before zero is not early`, async (t) => {
+    // With B-frames, and without
+    const reordered = await demuxAll(Mp4Demuxer, fixture('wpt/h264_sei.mp4'))
+    const plain = (await encodeVideo({ codec: H264 })).map(({ chunk }) => chunk)
+    const { description } = (await encodeVideo({ codec: H264 }, { timestamps: [0] }))[0].metadata!.decoderConfig!
+    for (const [chunks, given] of [
+      [reordered.video, reordered.videoConfig!.description],
+      [plain, description],
+    ] as const) {
+      const start = sorted(timestamps(chunks))[0]
+      const duration = sorted(timestamps(chunks))[1] - start
+      for (const [shift, known] of [
+        [-300, false],
+        [-300, true],
+        [-Math.round(duration / 2), true],
+        [-2 * duration, true],
+      ] as const) {
+        const muxer = new Mp4Muxer(options)
+        muxer.addVideoTrack({ codec: H264, ...size, description: given })
+        const times = timestamps(chunks).map((time) => time - start + shift)
+        for (const [i, chunk] of chunks.entries()) {
+          const init = { timestamp: times[i], duration: known ? duration : undefined }
+          muxer.addVideoChunk(new EncodedVideoChunk({ type: chunk.type, data: chunkData(chunk), ...init }))
+        }
+        const file = muxer.finalize()
+        muxer.close()
+        const { video } = await demuxAll(Demuxer, file)
+        // The picture on screen at zero starts there. Those before it are never shown. Fragments keep all times.
+        const isOnScreen = (time: number) => time < 0 && time + duration > 1000
+        const expected = times.map((time) => (isOnScreen(time) && !('fragmented' in options) ? 0 : time))
+        const found = timestamps(video)
+        const largest = Math.max(...found.map((time, i) => Math.abs(time - expected[i])))
+        t.true(largest <= 1, `${shift}: ${found.slice(0, 6).join()} not ${expected.slice(0, 6).join()}`)
+      }
+    }
+  })
+}
+
+test('Mp4Muxer: a gap that is too long for the time scale is an error', async (t) => {
+  const video = await encodeVideo({ codec: AV1 }, { timestamps: [0, 3_600_000_000, 7_200_000_000] })
+  const add = (framerate?: number) => {
+    const muxer = new Mp4Muxer()
+    muxer.addVideoTrack({ codec: AV1, ...size, framerate })
+    for (const { chunk, metadata } of video) muxer.addVideoChunk(chunk, metadata)
+    return muxer
+  }
+  // An hour is too much in microseconds
+  t.throws(() => add(), { message: /comes too long after the last one for the time scale/ })
+  const result = await demuxAll(Mp4Demuxer, add(1).finalize())
+  t.deepEqual(timestamps(result.video), [0, 3_600_000_000, 7_200_000_000])
+})
+
 // ============================================================================
 // Descriptions
 // ============================================================================
+
+/** The Matroska element BitDepth, or undefined */
+function bitDepth(file: Uint8Array): number | undefined {
+  const at = Buffer.from(file).indexOf(Buffer.from([0x62, 0x64, 0x81]))
+  return at < 0 ? undefined : file[at + 3]
+}
+
+test('The sample size of FLAC is in the sample entry and in Matroska', async (t) => {
+  // Chrome refuses an MP4 file where STREAMINFO says something else
+  const audio = await encodeAudio({ codec: 'flac' })
+  const description = audio[0].metadata!.decoderConfig!.description as Uint8Array
+  const info = Buffer.from(description).subarray(description.length - 34)
+  const bits = (((info[12] & 1) << 4) | (info[13] >> 4)) + 1
+  t.true([16, 24].includes(bits), `${bits}`)
+  const mux = (muxer: Mp4Muxer | MkvMuxer) => {
+    muxer.addAudioTrack({ codec: 'flac', ...stereo })
+    for (const { chunk, metadata } of audio) muxer.addAudioChunk(chunk, metadata)
+    const file = muxer.finalize()
+    muxer.close()
+    return file
+  }
+  for (const options of [{}, { fragmented: true }]) {
+    const file = Buffer.from(mux(new Mp4Muxer(options)))
+    t.is(file.readUInt16BE(findBox(file, 'moov/trak/mdia/minf/stbl/stsd/fLaC')!.body + 18), bits)
+  }
+  t.is(bitDepth(mux(new MkvMuxer())), bits)
+})
+
+test('MkvMuxer: the sample size of ALAC is that of its description', async (t) => {
+  // Frames of 4096 samples, 20 bits, 2 channels, 48 kHz: bare, and in the box that FFmpeg gives
+  const cookie = Buffer.from('000010000014280a0e0200ff00000000000000000000bb80', 'hex')
+  const boxed = Buffer.concat([Buffer.from('00000024616c616300000000', 'hex'), cookie])
+  for (const description of [cookie, boxed]) {
+    const muxer = new MkvMuxer()
+    muxer.addAudioTrack({ codec: 'alac', ...stereo, description })
+    muxer.addAudioChunk(new EncodedAudioChunk({ type: 'key', timestamp: 0, data: new Uint8Array(20) }))
+    const file = muxer.finalize()
+    muxer.close()
+    t.is(bitDepth(file), 20)
+    const { audioConfig } = await demuxAll(MkvDemuxer, file)
+    t.deepEqual(Buffer.from(audioConfig!.description!), boxed)
+  }
+})
 
 for (const { Muxer, Demuxer } of [mp4, mkv]) {
   for (const [codec, format] of [

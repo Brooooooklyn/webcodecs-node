@@ -122,6 +122,8 @@ pub struct AudioTrackParameters<'a> {
   pub codec: &'a str,
   pub sample_rate: u32,
   pub channels: u32,
+  /// Samples at 48 kHz that an Opus encoder says to skip at the start
+  pub pre_skip: u16,
 }
 
 /// The extradata of an audio track, or `None` when the codec has none.
@@ -154,6 +156,12 @@ pub fn audio_extradata(
     AVCodecID::Vorbis => description
       .map(|data| Some(data.to_vec()))
       .ok_or_else(|| "The Vorbis track needs a description (its three headers)".to_string()),
+    AVCodecID::Alac => {
+      let config = description.ok_or("The ALAC track needs a description (magic cookie)")?;
+      alac_box(config)
+        .map(Some)
+        .ok_or_else(|| "The ALAC description is not a magic cookie".to_string())
+    }
     AVCodecID::Mp3 | AVCodecID::Ac3 => Ok(None),
     _ => Ok(description.map(<[u8]>::to_vec)),
   }
@@ -211,7 +219,7 @@ fn audio_specific_config(object_type: u8, rate_index: u8, channels: u8) -> [u8; 
 }
 
 /// The identification header of an Opus stream that came without one: channel
-/// mapping family 0, and nothing to skip, since nobody said how much.
+/// mapping family 0.
 fn opus_head(track: &AudioTrackParameters) -> Result<Vec<u8>, String> {
   let channels = match track.channels {
     channels @ 1..=2 => channels as u8,
@@ -219,11 +227,39 @@ fn opus_head(track: &AudioTrackParameters) -> Result<Vec<u8>, String> {
   };
   let mut head = b"OpusHead\x01".to_vec();
   head.push(channels);
-  head.extend_from_slice(&0u16.to_le_bytes()); // pre-skip
+  head.extend_from_slice(&track.pre_skip.to_le_bytes());
   head.extend_from_slice(&track.sample_rate.to_le_bytes());
   head.extend_from_slice(&0u16.to_le_bytes()); // output gain
   head.push(0); // mapping family
   Ok(head)
+}
+
+/// The bits of a sample, as the extradata of a lossless codec says. MP4 and Matroska files repeat
+/// them, and Chrome refuses a FLAC track where they differ.
+pub fn bits_per_sample(codec_id: AVCodecID, extradata: Option<&[u8]>) -> Option<u8> {
+  let extradata = extradata?;
+  match codec_id {
+    // 20 bits of sample rate, 3 of channels, then 5 of bits per sample minus one
+    AVCodecID::Flac => {
+      let bits = extradata.get(12..14)?;
+      Some(((bits[0] & 1) << 4 | bits[1] >> 4) + 1)
+    }
+    // The box header, then frame length, version and bit depth
+    AVCodecID::Alac => extradata.get(ALAC_BOX_HEADER.len() + 5).copied(),
+    _ => None,
+  }
+}
+
+/// The 'alac' box around an ALACSpecificConfig, which FFmpeg wants to have
+const ALAC_BOX_HEADER: [u8; 12] = *b"\0\0\0\x24alac\0\0\0\0";
+
+/// The 'alac' box of an ALAC description, which is that or only what is in it.
+fn alac_box(description: &[u8]) -> Option<Vec<u8>> {
+  let config = match description.strip_prefix(&ALAC_BOX_HEADER) {
+    Some(config) => config,
+    None => description,
+  };
+  (config.len() == 24).then(|| [&ALAC_BOX_HEADER, config].concat())
 }
 
 /// The STREAMINFO block of a FLAC description, with or without the `fLaC`
@@ -308,6 +344,7 @@ mod tests {
       codec,
       sample_rate,
       channels,
+      pre_skip: 0,
     }
   }
 
@@ -326,6 +363,28 @@ mod tests {
       vec![],
     ] {
       assert!(video_extradata(AVCodecID::H264, None, &chunk).is_err());
+    }
+  }
+
+  #[test]
+  fn sample_size_of_lossless_codecs() {
+    // STREAMINFO: 48 kHz, 2 channels, 24 bits
+    let mut stream_info = vec![0; 34];
+    stream_info[10..14].copy_from_slice(&[0x0B, 0xB8, 0x03, 0x70]);
+    let mut cookie = vec![0, 0, 0x10, 0, 0, 20];
+    cookie.resize(24, 0);
+    let boxed = alac_box(&cookie).unwrap();
+    assert_eq!((boxed.len(), alac_box(&boxed)), (36, Some(boxed.clone())));
+    assert_eq!(alac_box(&cookie[..20]), None);
+    for (codec_id, extradata, expected) in [
+      (AVCodecID::Flac, Some(&stream_info), Some(24)),
+      (AVCodecID::Flac, Some(&vec![0; 9]), None),
+      (AVCodecID::Alac, Some(&boxed), Some(20)),
+      (AVCodecID::Alac, None, None),
+      (AVCodecID::Aac, Some(&cookie), None),
+    ] {
+      let size = bits_per_sample(codec_id, extradata.map(|data| &data[..]));
+      assert_eq!(size, expected, "{codec_id:?} {extradata:?}");
     }
   }
 

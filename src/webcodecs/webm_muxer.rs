@@ -18,7 +18,8 @@ use std::sync::Mutex;
 #[napi(object)]
 #[derive(Debug, Clone, Default)]
 pub struct WebMMuxerOptions {
-  /// Enable live streaming mode (cluster-at-a-time output)
+  /// Write from start to end, without duration and index (Cues), as for a
+  /// live stream
   pub live: Option<bool>,
   /// Enable streaming output mode
   pub streaming: Option<StreamingMuxerOptions>,
