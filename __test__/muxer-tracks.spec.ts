@@ -298,6 +298,39 @@ for (const { name, Muxer, Demuxer, options } of LAYOUTS) {
   })
 }
 
+for (const { name, Muxer, Demuxer, options, codec } of [
+  ...LAYOUTS.filter(({ options }) => !('live' in options)).map((layout) => ({ ...layout, codec: H264 })),
+  { ...webm, name: 'WebM', options: {}, codec: VP9 },
+]) {
+  test(`${name}: a finished file knows its duration, and where its key frames are`, async (t) => {
+    // 4 seconds, with a key frame at each
+    const times = Array.from({ length: 100 }, (_, i) => i * 40_000)
+    const video = await encodeVideo({ codec }, { timestamps: times, keyFrames: [0, 25, 50, 75] })
+    const muxer = new Muxer(options)
+    muxer.addVideoTrack({ codec, ...size, framerate: 25 })
+    for (const { chunk, metadata } of video) muxer.addVideoChunk(chunk, metadata)
+    const file = muxer.finalize()
+    muxer.close()
+    const demuxer = new Demuxer({ error: (error) => t.fail(error.message) })
+    await demuxer.loadBuffer(file)
+    t.true(Math.abs(demuxer.duration! - 4_000_000) <= 1000, `${demuxer.duration}`)
+    for (const [target, expected] of [
+      [3_500_000, 3_000_000],
+      [1_000_000, 1_000_000],
+      [999_000, 0],
+      [2_960_000, 2_000_000],
+      [60_000_000, 3_000_000],
+    ]) {
+      demuxer.seek(target)
+      const { value } = await demuxer[Symbol.asyncIterator]().next()
+      t.deepEqual([value?.videoChunk?.timestamp, value?.videoChunk?.type], [expected, 'key'], `${target}`)
+    }
+    demuxer.close()
+    // Cues are the index of Matroska
+    if (Demuxer !== Mp4Demuxer) t.true(Buffer.from(file).includes(Buffer.from([0x1c, 0x53, 0xbb, 0x6b])))
+  })
+}
+
 test('Mp4Muxer: a gap that is too long for the time scale is an error', async (t) => {
   const video = await encodeVideo({ codec: AV1 }, { timestamps: [0, 3_600_000_000, 7_200_000_000] })
   const add = (framerate?: number) => {

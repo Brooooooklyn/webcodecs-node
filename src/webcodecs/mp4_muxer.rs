@@ -21,7 +21,8 @@ pub struct Mp4MuxerOptions {
   /// Move moov atom to beginning for better streaming (default: false)
   /// Note: Not compatible with streaming output mode
   pub fast_start: Option<bool>,
-  /// Write the media data in fragments, each starting at a key frame
+  /// Write the media data in fragments. One ends before each key frame, and
+  /// in streaming output mode also after about a second.
   /// Required for streaming output mode
   pub fragmented: Option<bool>,
   /// Enable streaming output mode
@@ -49,7 +50,8 @@ pub struct Mp4VideoTrackConfig {
   pub width: u32,
   /// Video height in pixels
   pub height: u32,
-  /// Frame rate (frames per second)
+  /// Frame rate (frames per second). All frames of a constant rate are then
+  /// equally long. Without it, timestamps are exact to the microsecond.
   pub framerate: Option<f64>,
   /// Codec-specific description data (avcC/hvcC/av1C from encoder metadata)
   /// Default: that of the decoderConfig that comes with the first chunk

@@ -181,6 +181,45 @@ for (const { name, Muxer, options } of LAYOUTS.filter(({ codecs }) => codecs[0] 
   })
 }
 
+/** An avcC with a High profile SPS that does not say whether the stream reorders pictures. */
+function silentAvcc(): Uint8Array {
+  // 160x96, no VUI
+  const bits = '1 010 1 1 0 0 1 1 1 00101 0 0001010 00110 1 1 0 0 1'.replaceAll(' ', '').padEnd(40, '0')
+  const sps = [0x67, 0x64, 0, 0x1f, ...bits.match(/.{8}/g)!.map((byte) => Number.parseInt(byte, 2))]
+  const pps = [0x68, 0xee, 0x3c, 0x80]
+  return Uint8Array.from([1, 0x64, 0, 0x1f, 0xff, 0xe1, 0, sps.length, ...sps, 1, 0, pps.length, ...pps])
+}
+
+for (const { name, Muxer, Demuxer, options } of LAYOUTS.filter(({ codecs }) => codecs[0] === 'avc1.42001E')) {
+  test(`${name}: flush() keeps the times of a stream that does not declare its B-frames`, async (t) => {
+    // I, then P B B B with a pyramid
+    const order = [0, ...Array.from({ length: 10 }, (_, gop) => [4, 2, 1, 3].map((k) => gop * 4 + k)).flat()]
+    const times = order.map((k) => k * FRAME_DURATION)
+    for (const flushed of [1, 2, 41, 0]) {
+      const muxer = new Muxer(options)
+      muxer.addVideoTrack({ codec: 'avc1.64001F', ...size, framerate: 25, description: silentAvcc() })
+      const parts: Buffer[] = []
+      for (const [i, timestamp] of times.entries()) {
+        const chunk = videoChunk(i)
+        const { type, duration } = chunk
+        muxer.addVideoChunk(new EncodedVideoChunk({ type, timestamp, duration: duration!, data: chunkData(chunk) }))
+        if (i >= flushed) continue
+        muxer.flush()
+        parts.push(readAll(muxer))
+        t.true(parts[i].length > 100, `chunk ${i}`)
+      }
+      muxer.finalize()
+      const { video } = await demuxAll(Demuxer, Buffer.concat([...parts, readAll(muxer)]))
+      muxer.close()
+      t.deepEqual(
+        video.map((chunk) => chunk.timestamp),
+        times,
+        `${flushed} flushes`,
+      )
+    }
+  })
+}
+
 test('fragments are in sync, one of each track after the other', async (t) => {
   const muxer = new Mp4Muxer({ fragmented: true, streaming })
   muxer.addVideoTrack({ codec: 'avc1.42001E', ...size, framerate: 25, description: await avcDescription() })

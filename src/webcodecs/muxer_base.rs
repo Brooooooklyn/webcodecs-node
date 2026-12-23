@@ -1100,7 +1100,7 @@ impl MuxerInner {
     }
     self.state = MuxerState::Muxing;
     let ready = video.order.push(packet);
-    self.write_all(ready.into_iter().map(|packet| (TrackKind::Video, packet)))
+    self.write_video(ready)
   }
 
   /// Add an encoded audio chunk to the muxer
@@ -1351,9 +1351,16 @@ impl MuxerInner {
       return Ok(());
     }
     self.check_accepts_chunks()?;
-    let written = self.write_held();
+    let written = if self.is_streaming() {
+      let held = self.video.as_mut().map(|video| video.order.flush());
+      self.write_video(held.unwrap_or_default())
+    } else {
+      // Nobody reads it before the end, and more packets tell more
+      Ok(())
+    };
     if !self.header_written {
-      if self.waiting.is_empty() {
+      let is_holding = |video: &VideoTrack| video.order.is_holding();
+      if self.waiting.is_empty() || self.video.as_ref().is_some_and(is_holding) {
         return written;
       }
       if let Some(kind) = self
@@ -1376,15 +1383,8 @@ impl MuxerInner {
     written.and(flushed)
   }
 
-  /// Write the video packets that were held back to see how pictures are reordered.
-  fn write_held(&mut self) -> Result<()> {
-    let held = self.video.as_mut().map(|video| video.order.drain());
-    self.write_all(
-      held
-        .into_iter()
-        .flatten()
-        .map(|packet| (TrackKind::Video, packet)),
-    )
+  fn write_video(&mut self, packets: Vec<Packet>) -> Result<()> {
+    self.write_all(packets.into_iter().map(|packet| (TrackKind::Video, packet)))
   }
 
   /// Finalize the muxer and return the buffer data
@@ -1402,7 +1402,8 @@ impl MuxerInner {
       return Err(failed("No tracks added to muxer"));
     }
 
-    self.write_held()?;
+    let held = self.video.as_mut().map(|video| video.order.finish());
+    self.write_video(held.unwrap_or_default())?;
     if !self.header_written {
       // An MP4 file leaves out empty tracks by itself
       if !self.target.has_late_header() {

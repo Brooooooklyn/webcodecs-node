@@ -74,7 +74,7 @@ impl DecodeOrder {
         held.push(packet);
         // No more than that many come before the one that is shown first
         if held.len() > self.depth.unwrap_or(MAX_REORDER) {
-          return self.drain();
+          return self.finish();
         }
         return Vec::new();
       }
@@ -95,15 +95,25 @@ impl DecodeOrder {
     vec![packet]
   }
 
-  /// Return the packets held back, if any.
-  pub fn drain(&mut self) -> Vec<Packet> {
+  /// Return the packets held back, if any, though more are to come.
+  pub fn flush(&mut self) -> Vec<Packet> {
+    // They may still show any reordering
+    self.release(self.depth.unwrap_or(MAX_REORDER))
+  }
+
+  /// Return the packets held back, if any. They show how far pictures are reordered.
+  pub fn finish(&mut self) -> Vec<Packet> {
+    self.release(self.depth.unwrap_or(0))
+  }
+
+  fn release(&mut self, least_depth: usize) -> Vec<Packet> {
     let Source::Held(held) = &mut self.source else {
       return Vec::new();
     };
     let mut held = std::mem::take(held);
     let times: Vec<i64> = held.iter().map(Packet::pts).collect();
     let duration = held.first().map_or(0, Packet::duration);
-    let mut waiting = lead_in(&times, duration, self.depth.unwrap_or(0));
+    let mut waiting = lead_in(&times, duration, least_depth);
     for packet in &mut held {
       packet.set_dts(next_dts(&mut waiting, packet.pts()));
     }
@@ -124,15 +134,15 @@ fn next_dts(waiting: &mut BinaryHeap<Reverse<i64>>, pts: i64) -> i64 {
 
 /// Timestamps from before the first picture, one for each picture that others
 /// overtake, so that no decode timestamp is later than its presentation. At least
-/// `declared_depth` pictures overtake. `duration` is that of the first picture, or 0.
-fn lead_in(times: &[i64], duration: i64, declared_depth: usize) -> BinaryHeap<Reverse<i64>> {
+/// `least_depth` pictures overtake. `duration` is that of the first picture, or 0.
+fn lead_in(times: &[i64], duration: i64, least_depth: usize) -> BinaryHeap<Reverse<i64>> {
   let depth = times
     .iter()
     .enumerate()
     .map(|(i, time)| times[..i].iter().filter(|&earlier| earlier > time).count())
     .max()
     .unwrap_or(0)
-    .max(declared_depth) as i64;
+    .max(least_depth) as i64;
   let first = times.iter().copied().min().unwrap_or(0);
   let last = times.iter().copied().max().unwrap_or(0);
   let spacing = match (duration, times.len() as i64 - 1) {
@@ -249,7 +259,7 @@ mod tests {
       .iter()
       .flat_map(|&pts| order.push(packet(pts, None)))
       .collect();
-    packets.extend(order.drain());
+    packets.extend(order.finish());
     times(&packets)
   }
 
@@ -332,6 +342,25 @@ mod tests {
       assert_eq!(order.push(packet(50, None)).len(), held + 1);
       assert!(!order.is_holding());
       assert_eq!(order.push(packet(51, None)).len(), 1);
+    }
+  }
+
+  #[test]
+  fn reordering_may_show_after_a_flush() {
+    for depth in [Some(2), None] {
+      for flushed in [1, 2, 7] {
+        let pts = pyramid(12);
+        let mut order = order(depth);
+        let mut packets = Vec::new();
+        for (i, &pts) in pts.iter().enumerate() {
+          packets.extend(order.push(packet(pts, None)));
+          if i < flushed {
+            packets.extend(order.flush());
+          }
+          assert!(i >= flushed || packets.len() == i + 1);
+        }
+        check(&times(&packets), &pts);
+      }
     }
   }
 

@@ -59,9 +59,9 @@ export type MuxerState = 'configuring' | 'muxing' | 'finalized' | 'closed'
 
 /** Init options for Mp4Demuxer */
 export interface Mp4DemuxerInit {
-  /** Callback for video chunks */
+  /** Callback for video chunks. May return a promise, see `demux()`. */
   videoOutput?: (chunk: EncodedVideoChunk) => void
-  /** Callback for audio chunks */
+  /** Callback for audio chunks. May return a promise, see `demux()`. */
   audioOutput?: (chunk: EncodedAudioChunk) => void
   /** Error callback (required) */
   error: (error: Error) => void
@@ -69,9 +69,9 @@ export interface Mp4DemuxerInit {
 
 /** Init options for WebMDemuxer */
 export interface WebMDemuxerInit {
-  /** Callback for video chunks */
+  /** Callback for video chunks. May return a promise, see `demux()`. */
   videoOutput?: (chunk: EncodedVideoChunk) => void
-  /** Callback for audio chunks */
+  /** Callback for audio chunks. May return a promise, see `demux()`. */
   audioOutput?: (chunk: EncodedAudioChunk) => void
   /** Error callback (required) */
   error: (error: Error) => void
@@ -79,9 +79,9 @@ export interface WebMDemuxerInit {
 
 /** Init options for MkvDemuxer */
 export interface MkvDemuxerInit {
-  /** Callback for video chunks */
+  /** Callback for video chunks. May return a promise, see `demux()`. */
   videoOutput?: (chunk: EncodedVideoChunk) => void
-  /** Callback for audio chunks */
+  /** Callback for audio chunks. May return a promise, see `demux()`. */
   audioOutput?: (chunk: EncodedAudioChunk) => void
   /** Error callback (required) */
   error: (error: Error) => void
@@ -1751,7 +1751,10 @@ export interface MkvAudioTrackConfig {
 
 /** MKV muxer options */
 export interface MkvMuxerOptions {
-  /** Enable live streaming mode */
+  /**
+   * Write from start to end, without duration and index (Cues), as for a
+   * live stream
+   */
   live?: boolean
   /** Enable streaming output mode */
   streaming?: StreamingMuxerOptions
@@ -1799,7 +1802,8 @@ export interface Mp4MuxerOptions {
    */
   fastStart?: boolean
   /**
-   * Write the media data in fragments, each starting at a key frame
+   * Write the media data in fragments. One ends before each key frame, and
+   * in streaming output mode also after about a second.
    * Required for streaming output mode
    */
   fragmented?: boolean
@@ -1815,7 +1819,10 @@ export interface Mp4VideoTrackConfig {
   width: number
   /** Video height in pixels */
   height: number
-  /** Frame rate (frames per second) */
+  /**
+   * Frame rate (frames per second). All frames of a constant rate are then
+   * equally long. Without it, timestamps are exact to the microsecond.
+   */
   framerate?: number
   /**
    * Codec-specific description data (avcC/hvcC/av1C from encoder metadata)
@@ -2113,7 +2120,10 @@ export interface WebMAudioTrackConfig {
 
 /** WebM muxer options */
 export interface WebMMuxerOptions {
-  /** Enable live streaming mode (cluster-at-a-time output) */
+  /**
+   * Write from start to end, without duration and index (Cues), as for a
+   * live stream
+   */
   live?: boolean
   /** Enable streaming output mode */
   streaming?: StreamingMuxerOptions
