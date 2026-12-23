@@ -17,6 +17,7 @@ mod init;
 mod jpeg;
 mod jpeg_stream;
 mod jpeg_tries;
+mod jxl;
 mod layered;
 mod pixels;
 mod png;

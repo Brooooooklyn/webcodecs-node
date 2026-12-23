@@ -134,27 +134,17 @@ pub(super) fn create_image_decoder(
   Ok(context)
 }
 
-/// Decode image data using FFmpeg. Image formats are containers too: an AVIF
-/// or animated JPEG XL must be demuxed into per-frame packets before decoding.
+/// Decode image data using FFmpeg. An AVIF is a container: it must be demuxed into per-frame
+/// packets before decoding.
 pub(super) fn decode_image_data(
   codec_id: AVCodecID,
   data: &[u8],
 ) -> Result<(CodecContext, Vec<crate::codec::Frame>)> {
-  let container = match codec_id {
-    AVCodecID::Av1 => Some(InputContainer::IsoBmff),
-    AVCodecID::Jpegxl | AVCodecID::JpegxlAnim => Some(InputContainer::JpegXl),
-    _ => None,
-  };
-  if let Some(container) = container
-    && let Ok(mut demuxer) = DemuxerContext::open_buffer(data.to_vec(), container)
+  if codec_id == AVCodecID::Av1
+    && let Ok(mut demuxer) = DemuxerContext::open_buffer(data.to_vec(), InputContainer::IsoBmff)
     && let Some(stream) = demuxer.find_best_stream(MediaType::Video).cloned()
   {
-    let codec_matches = stream.codec_id == codec_id
-      || matches!(
-        (codec_id, stream.codec_id),
-        (AVCodecID::Jpegxl, AVCodecID::JpegxlAnim) | (AVCodecID::JpegxlAnim, AVCodecID::Jpegxl)
-      );
-    if !codec_matches {
+    if stream.codec_id != codec_id {
       return Err(Error::new(
         Status::InvalidArg,
         format!(

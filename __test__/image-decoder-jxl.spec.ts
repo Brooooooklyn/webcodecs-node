@@ -1,0 +1,190 @@
+/**
+ * ImageDecoder for JPEG XL.
+ *
+ * fixtures/jxl/chrome159.json holds what Chrome 159.0.8154.112 with
+ * --enable-features=JXLImageFormat gives for the files next to it (made with libjxl's encoder):
+ * for each frame its format, timestamp, duration, and the first 8 bytes of the SHA-256 of its
+ * pixels. Our frames with alpha are RGBA, where Chrome's are BGRA.
+ *
+ * FFmpeg's decoder can run for ever on data that ends early or goes on after the image. A test
+ * that finds such a hang fails through ava's timeout.
+ */
+
+import test from 'ava'
+import { createHash } from 'node:crypto'
+import { readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+import { ImageDecoder, type VideoFrame } from '../index.js'
+
+const fixtures = join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'jxl')
+const type = 'image/jxl'
+
+type ChromeFrame = [format: string, timestamp: number, duration: number | null, sha256: string]
+interface ChromeImage {
+  animated: boolean
+  repetitionCount: string
+  frames: ChromeFrame[]
+}
+const chrome: Record<string, ChromeImage> = JSON.parse(readFileSync(join(fixtures, 'chrome159.json'), 'utf8')).files
+
+const file = (name: string) => new Uint8Array(readFileSync(join(fixtures, name)))
+
+async function describe(frame: VideoFrame): Promise<ChromeFrame> {
+  const bytes = new Uint8Array(frame.allocationSize())
+  await frame.copyTo(bytes)
+  let { format } = frame
+  if (format === 'RGBA') {
+    format = 'BGRA'
+    for (let i = 0; i < bytes.length; i += 4) {
+      ;[bytes[i], bytes[i + 2]] = [bytes[i + 2], bytes[i]]
+    }
+  }
+  const seen: ChromeFrame = [
+    format!,
+    frame.timestamp,
+    frame.duration,
+    createHash('sha256').update(bytes).digest('hex').slice(0, 16),
+  ]
+  frame.close()
+  return seen
+}
+
+/** What a decode() gives: the frame as `describe`, or the error's name */
+async function decode(decoder: ImageDecoder, frameIndex: number) {
+  try {
+    return await describe((await decoder.decode({ frameIndex })).image)
+  } catch (error) {
+    return (error as Error).name
+  }
+}
+
+async function readAll(decoder: ImageDecoder) {
+  await decoder.tracks.ready
+  const { animated, repetitionCount, frameCount } = decoder.tracks.selectedTrack!
+  const frames = []
+  for (let i = 0; i < frameCount; i++) {
+    frames.push(await decode(decoder, i))
+  }
+  return { animated, repetitionCount: String(repetitionCount), frames }
+}
+
+function streamOf(...chunks: Uint8Array[]) {
+  return new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (const chunk of chunks) {
+        controller.enqueue(chunk)
+      }
+      controller.close()
+    },
+  })
+}
+
+const box = (name: string, payload: Uint8Array) => {
+  const header = Buffer.alloc(8)
+  header.writeUInt32BE(payload.length + 8)
+  header.write(name, 4, 'latin1')
+  return Buffer.concat([header, payload])
+}
+
+for (const [name, expected] of Object.entries(chrome)) {
+  test(`${name}: track, frames and times are Chrome's`, async (t) => {
+    const buffered = new ImageDecoder({ data: file(name), type })
+    t.deepEqual(await readAll(buffered), expected)
+    t.is(await decode(buffered, expected.frames.length), 'RangeError')
+    buffered.close()
+
+    const data = file(name)
+    const streamed = new ImageDecoder({ data: streamOf(data.subarray(0, 300), data.subarray(300)), type })
+    await streamed.completed
+    t.deepEqual(await readAll(streamed), expected)
+    streamed.close()
+  })
+
+  test(`${name}: frames in any order are the same`, async (t) => {
+    const decoder = new ImageDecoder({ data: file(name), type })
+    const last = expected.frames.length - 1
+    for (const i of [last, 0, last >> 1, last, 0]) {
+      t.deepEqual(await decode(decoder, i), expected.frames[i], `frame ${i}`)
+    }
+    decoder.close()
+  })
+
+  test(`${name}: preferAnimation false gives the first frame alone`, async (t) => {
+    const decoder = new ImageDecoder({ data: file(name), type, preferAnimation: false })
+    const { animated, frames } = await readAll(decoder)
+    t.false(animated)
+    t.is(frames.length, 1)
+    t.is(frames[0][3], expected.frames[0][3])
+    decoder.close()
+  })
+
+  // On the FFmpeg archive of today, bytes after a codestream, or a box cut short after it, made
+  // the decode of a whole image run for ever.
+  test(`${name}: bytes after the image change nothing`, async (t) => {
+    const data = file(name)
+    for (const tail of [Buffer.from([0]), Buffer.from([0, 0, 0, 32, 0x45, 0x78, 0x69, 0x66]), Buffer.alloc(5000, 0xff)]) {
+      const decoder = new ImageDecoder({ data: Buffer.concat([data, tail]), type })
+      t.deepEqual(await readAll(decoder), expected, `${tail.length} bytes after it`)
+      decoder.close()
+    }
+  })
+
+  test(`${name}: data cut anywhere settles with a frame of the whole file or an EncodingError`, async (t) => {
+    const data = file(name)
+    const step = Math.ceil(data.length / 40)
+    for (let length = data.length - 1; length > 0; length -= step) {
+      const cut = data.subarray(0, length)
+      for (const source of [cut, streamOf(cut)]) {
+        const decoder = new ImageDecoder({ data: source, type })
+        const seen = await decode(decoder, 0)
+        if (seen !== 'EncodingError') {
+          t.deepEqual(seen, expected.frames[0], `cut at ${length}`)
+        }
+        // the last frame is never whole, but for the boxes after it
+        const last = await decode(decoder, expected.frames.length - 1)
+        t.true(['EncodingError', 'InvalidStateError'].includes(last as string), `cut at ${length}: ${last}`)
+        t.true(decoder.closed)
+      }
+    }
+  })
+}
+
+test('data that is no image settles', async (t) => {
+  const container = file('anim-boxes-loop3.jxl').subarray(0, 12)
+  for (const data of [
+    [0xff],
+    [0xff, 0x0a],
+    [0],
+    [0, 0, 0],
+    [0xff, 0x0b, 0xff],
+    [...container],
+    [...container, 0, 0, 0],
+    [...container, ...box('jxlc', Buffer.alloc(0))],
+    [...container, ...box('jxlc', Buffer.from([0xff]))],
+    [...container, ...box('jxlp', Buffer.from([0x80, 0, 0, 0, 0xff]))],
+    [...container, 0, 0, 0, 1, 0x6a, 0x78, 0x6c, 0x63, 0, 0, 0, 0, 0, 0, 0, 3],
+  ]) {
+    const decoder = new ImageDecoder({ data: new Uint8Array(data), type })
+    const decoded = decode(decoder, 0)
+    await t.throwsAsync(decoder.tracks.ready, { name: 'InvalidStateError' }, `${data}`)
+    t.is(await decoded, 'EncodingError', `${data}`)
+    t.true(decoder.closed)
+  }
+})
+
+test('damaged frames settle', async (t) => {
+  for (const [name, { frames }] of Object.entries(chrome)) {
+    for (const byte of [0, 0xff, 0x55]) {
+      for (let i = 1; i < 20; i++) {
+        const data = file(name)
+        data.fill(byte, Math.floor((data.length * i) / 20), Math.floor((data.length * i) / 20) + 8)
+        const decoder = new ImageDecoder({ data, type })
+        const seen = await Promise.all(frames.map((_, index) => decode(decoder, index)))
+        t.is(seen.length, frames.length)
+        decoder.close()
+      }
+    }
+  }
+})

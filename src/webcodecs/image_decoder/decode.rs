@@ -11,6 +11,7 @@ use super::gif::gif_frames;
 use super::hooks::{before_decode_read, before_store_frames};
 use super::init::{ColorSpaceConversion, ImageDecodeResult, ImageDecoderData};
 use super::jpeg::{JpegFill, JpegState, jpeg_frame};
+use super::jxl::jxl_frames;
 use super::layered::{drawing_for, layered_codec, layered_frames};
 use super::state::{CachedFrame, ImageDecoderInner, MissingAvifItem};
 use crate::codec::CodecContext;
@@ -499,12 +500,12 @@ pub(super) fn cache_decoded_frames(
     AVCodecID::Gif => {
       let (frames, repetition_count) =
         gif_frames(inner, &data_bytes, data_complete, prefer_animation)?;
-      Some((frames, Some(repetition_count)))
+      Some((frames, Some((true, repetition_count))))
     }
     AVCodecID::Bmp => Some((bmp_frames(inner, &data_bytes, data_complete)?, None)),
     _ => None,
   };
-  if let Some((frames, repetition_count)) = gif_or_bmp {
+  if let Some((frames, animation)) = gif_or_bmp {
     let frame_count = frames.len();
     return store_frames(
       inner,
@@ -513,10 +514,32 @@ pub(super) fn cache_decoded_frames(
       frames,
       frame_count,
       None,
-      repetition_count,
+      animation,
       None,
       None,
       None,
+    );
+  }
+
+  if codec_id == AVCodecID::Jpegxl {
+    let mut image = jxl_frames(inner, &data_bytes, data_complete)?;
+    if prefer_animation == Some(false) {
+      image.durations.truncate(1);
+      image.frames.truncate(1);
+    }
+    let count = image.durations.len();
+    let decoded = image.frames.len();
+    return store_frames(
+      inner,
+      cache_epoch,
+      &data_bytes,
+      image.frames,
+      count,
+      None,
+      Some((image.repetition.is_some(), image.repetition.unwrap_or(0.0))),
+      (decoded < count).then_some(count),
+      None,
+      (decoded < count).then_some(decoded),
     );
   }
 
@@ -646,7 +669,8 @@ pub(super) fn cache_decoded_frames(
 
 /// Cache the frames of `data` (see `CachedFrame`), unless reset()/close() or a newer probe came
 /// first. `frame_count` is the track's frame count: an AVIF track also counts the frames whose
-/// samples have not arrived yet. `declared_samples` and `missing_item`: see `ImageDecoderInner`.
+/// samples have not arrived yet. `animation`: whether the track is one, and its repetition
+/// count, None to leave them as they are. `declared_samples` and `missing_item`: see `ImageDecoderInner`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn store_frames(
   inner: &Arc<Mutex<ImageDecoderInner>>,
@@ -655,7 +679,7 @@ pub(super) fn store_frames(
   frames: Vec<CachedFrame>,
   frame_count: usize,
   context: Option<CodecContext>,
-  repetition_count: Option<f64>,
+  animation: Option<(bool, f64)>,
   declared_samples: Option<usize>,
   missing_item: Option<MissingAvifItem>,
   corrupt_sample: Option<usize>,
@@ -683,7 +707,8 @@ pub(super) fn store_frames(
     if prefer_animation == Some(false) {
       track.animated = false;
       track.repetition_count = 0.0;
-    } else if let Some(repetition_count) = repetition_count {
+    } else if let Some((animated, repetition_count)) = animation {
+      track.animated = animated;
       track.repetition_count = repetition_count;
     }
   }

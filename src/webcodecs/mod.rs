@@ -34,6 +34,7 @@ mod hevc_sample_entry;
 pub(crate) mod hw_fallback;
 mod image_decoder;
 pub(crate) mod image_hints;
+pub(crate) mod jxl;
 mod mkv_demuxer;
 mod mkv_muxer;
 mod mp4_demuxer;
