@@ -832,49 +832,20 @@ test('AudioDecoder: various channel counts', async (t) => {
 // Error Handling Tests
 // ============================================================================
 
-test('VideoDecoder: corrupt data triggers error', async (t) => {
-  const support = await VideoDecoder.isConfigSupported({
-    codec: 'vp8',
-  })
-
-  if (!support.supported) {
-    t.pass('VP8 not supported')
-    return
-  }
-
-  const { init, outputs, gotError } = createErrorTrackingCodecInit<VideoFrame>()
-
+test('VideoDecoder: a key chunk that is no key frame is a DataError', (t) => {
   const decoder = new VideoDecoder({
-    output: (frame) => {
-      outputs.push(frame)
-      frame.close()
-    },
-    error: init.error,
+    output: () => t.fail('unexpected output()'),
+    error: () => t.fail('unexpected error()'),
   })
-
-  decoder.configure({
-    codec: 'vp8',
-  })
-
-  // Create chunk with invalid data
-  const corruptChunk = new EncodedVideoChunk({
+  decoder.configure({ codec: 'vp8' })
+  const chunk = new EncodedVideoChunk({
     type: 'key',
     timestamp: 0,
     data: new Uint8Array([0xff, 0xff, 0xff, 0xff]),
   })
-
-  decoder.decode(corruptChunk)
-
-  // flush() may reject with DOMException (Node < 22 compatibility)
-  try {
-    await decoder.flush()
-    t.fail('flush should have thrown')
-  } catch (e) {
-    t.true(e instanceof Error || e instanceof DOMException, 'should be Error or DOMException')
-  }
-
-  const error = await gotError
-  t.true(error instanceof Error)
+  t.throws(() => decoder.decode(chunk), { name: 'DataError' })
+  t.is(decoder.state, 'configured')
+  decoder.close()
 })
 
 test('AudioDecoder: corrupt data triggers error', async (t) => {

@@ -22,7 +22,7 @@ use crate::ffi::{
     avcodec_send_frame, avcodec_send_packet,
   },
   avutil::{av_opt_set, av_opt_set_int, opt_flag},
-  error::{AVERROR_EAGAIN, AVERROR_EOF},
+  error::{AVERROR_EAGAIN, AVERROR_EOF, AVERROR_OPTION_NOT_FOUND},
 };
 use std::ffi::CString;
 use std::ptr::NonNull;
@@ -836,6 +836,24 @@ impl CodecContext {
   /// What `set_reorder_depth` set, or what FFmpeg raised it to since.
   pub fn reorder_depth(&self) -> i32 {
     unsafe { ffctx_get_has_b_frames(self.ptr.as_ptr()) }
+  }
+
+  /// AV1: how many frames libdav1d may decode at once, 0 to let it choose. It holds back as many,
+  /// unless that is one. libaom has no such option: it gives every frame at once.
+  pub fn set_max_frame_delay(&mut self, frames: u8) -> CodecResult<()> {
+    let ret = unsafe {
+      av_opt_set_int(
+        self.ptr.as_ptr().cast(),
+        c"max_frame_delay".as_ptr(),
+        i64::from(frames),
+        opt_flag::SEARCH_CHILDREN,
+      )
+    };
+    if ret == AVERROR_OPTION_NOT_FOUND {
+      return Ok(());
+    }
+    ffi::check_error(ret)?;
+    Ok(())
   }
 
   /// Set hardware device context for hardware-accelerated encoding/decoding

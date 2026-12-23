@@ -96,6 +96,11 @@ fn open_context(
   if plan.codec == AVCodecID::H264 {
     context.set_reorder_depth(initial_reorder_depth(sps, plan.low_delay));
   }
+  // dav1d holds back as many frames as it decodes at once, two for two threads. A small picture
+  // loses nothing when both work on one frame. A low delay sets the same.
+  if plan.codec == AVCodecID::Av1 && threads == 2 && !plan.low_delay {
+    context.set_max_frame_delay(1)?;
+  }
   context.open()?;
   Ok(context)
 }
@@ -453,11 +458,18 @@ impl DecoderSession {
     let result = self.context.drain_into(&mut frames);
     self.finish_frames(frames, out)?;
     result.map_err(|error| format!("Flush failed: {error}"))?;
-    if !self.pending.0.is_empty() {
-      // Normal for the second field of a frame or a picture that refers to frames before a
-      // recovery point.
-      tracing::debug!(target: "webcodecs", chunks = self.pending.0.len(), "Chunks without a frame");
-      self.pending = PendingChunks::default();
+    let without_frame = std::mem::take(&mut self.pending).0.len();
+    if without_frame > 0 {
+      match self.plan.codec {
+        // The second field of a frame, a picture that refers to frames before a recovery point, or
+        // a VP8 frame that is not shown.
+        AVCodecID::H264 | AVCodecID::Hevc | AVCodecID::Vp8 => {
+          tracing::debug!(target: "webcodecs", chunks = without_frame, "Chunks without a frame");
+        }
+        codec => {
+          tracing::warn!(target: "webcodecs", ?codec, chunks = without_frame, "The decoder gave no frame for some chunks");
+        }
+      }
     }
     if let Some(alpha) = self.alpha.as_mut() {
       alpha.clear();

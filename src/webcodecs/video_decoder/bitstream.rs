@@ -440,16 +440,16 @@ pub(super) fn h264_in_band_sps(data: &[u8], framing: NalFraming) -> Option<H264S
   parse_h264_sps(of_type(H264_NAL_SPS)?)
 }
 
-/// Whether the frame a `key` chunk holds really is one a decoder can start from. `None` when the
-/// chunk cannot be parsed: the decoder reports the problem then.
+/// Whether the frame a `key` chunk holds really is one a decoder can start from. As in Chrome, a
+/// VP8, VP9 or AV1 chunk whose headers make no sense is not. `None` for an H.264 or HEVC chunk
+/// without a picture: parameter sets may come in a chunk of their own.
 pub(super) fn is_key_frame(codec: AVCodecID, data: &[u8], framing: NalFraming) -> Option<bool> {
   match codec {
     AVCodecID::H264 => h264_is_key_frame(data, framing),
     AVCodecID::Hevc => hevc_is_key_frame(data, framing),
-    // RFC 6386, 9.1: bit 0 of the frame tag is 0 for a key frame
-    AVCodecID::Vp8 => (data.len() >= 10).then(|| data[0] & 1 == 0),
-    AVCodecID::Vp9 => vp9_is_key_frame(data),
-    AVCodecID::Av1 => av1_is_key_frame(data),
+    AVCodecID::Vp8 => Some(vp8_is_key_frame(data)),
+    AVCodecID::Vp9 => Some(vp9_is_key_frame(data)),
+    AVCodecID::Av1 => Some(av1_is_key_frame(data).unwrap_or(false)),
     _ => None,
   }
 }
@@ -512,17 +512,21 @@ fn hevc_is_key_frame(data: &[u8], framing: NalFraming) -> Option<bool> {
     .map(|kind| (16..=23).contains(&kind))
 }
 
-fn vp9_is_key_frame(data: &[u8]) -> Option<bool> {
+/// RFC 6386, 9.1: bit 0 of the frame tag is 0 for a key frame, whose tag has a start code after it.
+fn vp8_is_key_frame(data: &[u8]) -> bool {
+  data.len() >= 10 && data[0] & 1 == 0 && data[3..6] == [0x9d, 0x01, 0x2a]
+}
+
+fn vp9_is_key_frame(data: &[u8]) -> bool {
   let frame = match vp9_superframe_constituents(data) {
     Some(ranges) => &data[ranges[0].0..ranges[0].1],
     None => data,
   };
-  let header = vp9_header(frame)?;
-  Some(!header.show_existing && header.key)
+  vp9_header(frame).is_some_and(|header| !header.show_existing && header.key)
 }
 
-/// The first frame header of the temporal unit is a KEY_FRAME (AV1 spec, 5.9.2). `None` for one
-/// that shows an existing frame, or that cannot be read without the sequence header.
+/// The first frame header of the temporal unit is a KEY_FRAME (AV1 spec, 5.9.2). `None` when the
+/// unit has no frame header, or is no sequence of OBUs at all.
 fn av1_is_key_frame(data: &[u8]) -> Option<bool> {
   const OBU_SEQUENCE_HEADER: u8 = 1;
   const OBU_FRAME_HEADER: u8 = 3;
@@ -554,7 +558,7 @@ fn av1_is_key_frame(data: &[u8]) -> Option<bool> {
       OBU_FRAME_HEADER | OBU_FRAME => {
         let first = *payload.first()?;
         let show_existing_frame = first & 0x80 != 0;
-        return (!show_existing_frame).then_some(first >> 5 & 0x3 == 0);
+        return Some(!show_existing_frame && first >> 5 & 0x3 == 0);
       }
       _ => {}
     }
@@ -930,9 +934,11 @@ mod tests {
     }
     assert_eq!(key(AVCodecID::Hevc, &[0, 0, 1, 0x40, 1]), None);
 
-    assert_eq!(key(AVCodecID::Vp8, &[0x10; 10]), Some(true));
+    let vp8 = [0x10, 0, 0, 0x9d, 0x01, 0x2a, 64, 0, 64, 0];
+    assert_eq!(key(AVCodecID::Vp8, &vp8), Some(true));
+    assert_eq!(key(AVCodecID::Vp8, &vp8[..9]), Some(false));
+    assert_eq!(key(AVCodecID::Vp8, &[0x10; 10]), Some(false));
     assert_eq!(key(AVCodecID::Vp8, &[0x11; 10]), Some(false));
-    assert_eq!(key(AVCodecID::Vp8, &[0x10; 9]), None);
 
     // frame_marker, profile, show_existing_frame, frame_type, show_frame
     assert_eq!(key(AVCodecID::Vp9, &[0b1000_0010, 0]), Some(true));
@@ -940,15 +946,18 @@ mod tests {
     assert_eq!(key(AVCodecID::Vp9, &[0b1000_1000, 0]), Some(false));
     assert_eq!(key(AVCodecID::Vp9, &[0b1011_0001, 0]), Some(true));
     assert_eq!(key(AVCodecID::Vp9, &[0b1011_0010, 0]), Some(false));
-    assert_eq!(key(AVCodecID::Vp9, &[0]), None);
+    assert_eq!(key(AVCodecID::Vp9, &[0]), Some(false));
 
     // temporal delimiter, sequence header, then a frame: KEY_FRAME, INTER_FRAME, shown again
-    for (first, expected) in [(0x10, Some(true)), (0x30, Some(false)), (0x80, None)] {
+    for (first, expected) in [(0x10, true), (0x30, false), (0x80, false)] {
       let data = [0x12, 0, 0x0a, 2, 0, 0, 0x32, 1, first];
-      assert_eq!(key(AVCodecID::Av1, &data), expected);
+      assert_eq!(key(AVCodecID::Av1, &data), Some(expected));
     }
     assert_eq!(key(AVCodecID::Av1, &[0x0a, 2, 0x18, 0]), Some(true));
-    assert_eq!(key(AVCodecID::Av1, &[0x12, 0, 0x32, 9, 0x10]), None);
+    // Cut short, without a frame, and a VP8 key frame
+    assert_eq!(key(AVCodecID::Av1, &[0x12, 0, 0x32, 9, 0x10]), Some(false));
+    assert_eq!(key(AVCodecID::Av1, &[0x12, 0, 0x0a, 2, 0, 0]), Some(false));
+    assert_eq!(key(AVCodecID::Av1, &vp8), Some(false));
   }
 
   #[test]

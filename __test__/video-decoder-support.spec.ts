@@ -6,7 +6,15 @@ import test from 'ava'
 
 import { EncodedVideoChunk, VideoDecoder } from '../index.js'
 import type { VideoDecoderConfig } from '../index.js'
-import { encodeVideo, videoCodecs, withoutVui, decodeVideo, readVideo } from './helpers/video-chunks.js'
+import {
+  chunkData,
+  collectingDecoder,
+  encodeVideo,
+  videoCodecs,
+  withoutVui,
+  decodeVideo,
+  readVideo,
+} from './helpers/video-chunks.js'
 
 /** What configure() makes of a config: a decoder that works, or the name of the error. */
 async function configure(config: VideoDecoderConfig): Promise<string> {
@@ -171,18 +179,22 @@ test('isConfigSupported() returns the config it understood', async (t) => {
   t.is(result.config.optimizeForLatency, true)
 })
 
-test('a chunk made for one codec is an error in the decoder of another', async (t) => {
-  const { chunks } = await encodeVideo(videoCodecs.vp8, 1)
-  const data = new Uint8Array(chunks[0].byteLength)
-  chunks[0].copyTo(data)
-  const errors: Error[] = []
-  const decoder = new VideoDecoder({ output: (frame) => frame.close(), error: (e) => errors.push(e) })
-  decoder.configure({ codec: 'av01.0.04M.08' })
-  decoder.decode(new EncodedVideoChunk({ type: 'key', timestamp: 0, data }))
-  await t.throwsAsync(decoder.flush(), { name: 'EncodingError' })
-  t.deepEqual(
-    errors.map((e) => e.name),
-    ['EncodingError'],
-  )
-  t.is(decoder.state, 'closed')
-})
+for (const name of ['vp8', 'vp9', 'av1'] as const) {
+  test(`${name}: a first chunk that is no ${name} key frame is a DataError`, async (t) => {
+    const video = await encodeVideo(videoCodecs[name], 1)
+    const other = await encodeVideo(videoCodecs[name === 'vp8' ? 'vp9' : 'vp8'], 1)
+    const { decoder, frames, errors, close } = collectingDecoder()
+    decoder.configure(video.config)
+    const noise = new Uint8Array(64).fill(0xff)
+    for (const data of [chunkData(other.chunks[0]), noise, noise.subarray(0, 1)]) {
+      const chunk = new EncodedVideoChunk({ type: 'key', timestamp: 0, data })
+      t.throws(() => decoder.decode(chunk), { name: 'DataError' })
+    }
+    // Nothing happened to the decoder.
+    decoder.decode(video.chunks[0])
+    await decoder.flush()
+    t.deepEqual(errors, [])
+    t.is(frames.length, 1)
+    close()
+  })
+}
