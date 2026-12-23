@@ -185,9 +185,16 @@ fn key_frame_interval(options: &mut Options, settings: &VideoEncoderSettings) {
 
 fn x264(options: &mut Options, encoder: &EncoderCandidate, settings: &VideoEncoderSettings) {
   options.set("preset", "superfast");
+  if !settings.realtime {
+    // A fifth more time for 0.1 to 0.4 dB, and about 1 dB on screens. The slower presets take 1.4
+    // to 4 times as long, and without a lookahead some pictures at 1080p get worse with them.
+    options
+      .set("trellis", 1)
+      .set("partitions", "i8x8,i4x4,p8x8");
+  }
   // In both latency modes: Chrome's H.264 streams never have B-frames, and applications hand
-  // the chunks to muxers that need ascending timestamps. Without B-frames, lookahead and frame
-  // threads would only add delay.
+  // the chunks to muxers that need ascending timestamps. Many also wait for the chunk of a frame
+  // before they send the next, which rules out a lookahead (0.2 to 0.6 dB) and frame threads.
   options.set("tune", "zerolatency");
   // x264 picks its own number of threads from the cores and the picture height.
   options.set("threads", 0);
@@ -414,7 +421,9 @@ fn vpx9(
   let tile_columns = settings.width.div_ceil(256).max(1).ilog2().min(6);
   options
     .set("deadline", "realtime")
-    .set("cpu-used", 7)
+    // Three times the work for 0.1 to 1.3 dB at the same rate, and 3 to 6 dB on screens. The good
+    // deadline takes twice as long again for less than half of that, and misses the rate.
+    .set("cpu-used", if settings.realtime { 7 } else { 4 })
     .set("row-mt", 1)
     .set("threads", settings.thread_count(cores))
     .set("tile-columns", tile_columns)
@@ -428,6 +437,11 @@ fn vpx9(
     options.set("tune-content", "screen");
   }
   key_frame_interval(options, settings);
+  if !settings.has_open_ended_gop() {
+    // The distance of x264 and x265. The default is 128 frames, and a variable rate never saves
+    // the bits of a key frame elsewhere.
+    options.set("g", 250);
+  }
   rate(options, settings);
   if settings.rate_control == RateControl::Quantizer {
     options.set("qmin", 0).set("qmax", 63).set("aq-mode", 0);
@@ -730,22 +744,22 @@ mod tests {
   }
 
   #[test]
-  fn realtime_has_no_periodic_key_frames_and_quality_keeps_the_defaults() {
-    for (codec, backend) in [
-      (VideoCodec::H264, EncoderBackend::X264),
-      (VideoCodec::Hevc, EncoderBackend::X265),
-      (VideoCodec::Vp8, EncoderBackend::Vpx8),
-      (VideoCodec::Vp9, EncoderBackend::Vpx9),
-      (VideoCodec::Av1, EncoderBackend::Aom),
-      (VideoCodec::Av1, EncoderBackend::Rav1e),
-      (VideoCodec::H264, EncoderBackend::Vaapi),
+  fn periodic_key_frames_are_for_quality_only() {
+    for (codec, backend, distance) in [
+      (VideoCodec::H264, EncoderBackend::X264, None),
+      (VideoCodec::Hevc, EncoderBackend::X265, None),
+      (VideoCodec::Vp8, EncoderBackend::Vpx8, None),
+      (VideoCodec::Vp9, EncoderBackend::Vpx9, Some("250")),
+      (VideoCodec::Av1, EncoderBackend::Aom, None),
+      (VideoCodec::Av1, EncoderBackend::Rav1e, None),
+      (VideoCodec::H264, EncoderBackend::Vaapi, None),
     ] {
       let mut settings = test_settings(codec);
       let given = Given::new(encoder(backend, STOCK), &settings);
       assert_eq!(given.get("g"), Some("536870912"), "{backend:?}");
       settings.realtime = false;
       let given = Given::new(encoder(backend, STOCK), &settings);
-      assert_eq!(given.get("g"), None, "{backend:?}");
+      assert_eq!(given.get("g"), distance, "{backend:?}");
     }
   }
 
@@ -929,6 +943,31 @@ mod tests {
       let given = Given::new(encoder(EncoderBackend::Vpx8, STOCK), &settings);
       let names = ["deadline", "cpu-used", "qmin", "static-thresh"];
       assert_eq!(names.map(|name| given.get(name).unwrap()), expected);
+    }
+  }
+
+  #[test]
+  fn x264_and_vp9_take_more_time_in_quality_mode() {
+    for (codec, backend, name, [realtime, quality]) in [
+      (
+        VideoCodec::H264,
+        EncoderBackend::X264,
+        "trellis",
+        [None, Some("1")],
+      ),
+      (
+        VideoCodec::Vp9,
+        EncoderBackend::Vpx9,
+        "cpu-used",
+        [Some("7"), Some("4")],
+      ),
+    ] {
+      let mut settings = test_settings(codec);
+      for (is_realtime, expected) in [(true, realtime), (false, quality)] {
+        settings.realtime = is_realtime;
+        let given = Given::new(encoder(backend, STOCK), &settings);
+        assert_eq!(given.get(name), expected, "{backend:?}");
+      }
     }
   }
 

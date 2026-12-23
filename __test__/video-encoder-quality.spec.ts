@@ -94,10 +94,10 @@ test('quality mode gives better pictures than realtime at the same rate', async 
   const [width, height] = [480, 272]
   const pictures = landscape(width, height, 45)
   for (const [codec, gain] of [
-    ['avc1.64001F', 0],
+    ['avc1.64001F', 0.15],
     ['hvc1.1.6.L93.B0', 0.5],
     ['vp8', 0.4],
-    ['vp09.00.30.08', 0],
+    ['vp09.00.30.08', 0.15],
     ['av01.0.04M.08', 0],
   ] as const) {
     if (codec.startsWith('av01') && av1Encoder() !== 'libaom') continue
@@ -114,6 +114,16 @@ test('quality mode gives better pictures than realtime at the same rate', async 
       t.true(quality.rate < 1.2, label)
     }
   }
+})
+
+test('VP9 has no key frame every 128 frames, which libvpx pays for on top of the rate', async (t) => {
+  const [width, height] = [64, 64]
+  const config = { codec: 'vp09.00.10.08', width, height, bitrate: 100_000, latencyMode: 'quality' } as const
+  const { outputs } = await encode(config, Array(200).fill(landscape(width, height, 1)[0]))
+  t.deepEqual(
+    outputs.flatMap(({ type }, index) => (type === 'key' ? [index] : [])),
+    [0],
+  )
 })
 
 test('HEVC has its rate from the start in pictures above 720p', async (t) => {
