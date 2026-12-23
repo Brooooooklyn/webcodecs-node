@@ -21,7 +21,6 @@ import {
   createErrorTrackingCodecInit,
   endAfterEventLoopTurn,
   getDefaultCodecInit,
-  isErrorOfType,
   testClosedCodec,
   testUnconfiguredCodec,
   waitFor,
@@ -41,6 +40,7 @@ async function createEncodedChunks(
 ): Promise<{ chunks: EncodedVideoChunk[]; config: VideoDecoderConfig }> {
   const chunks: EncodedVideoChunk[] = []
   let decoderConfig: VideoDecoderConfig | null = null
+  let error: Error | undefined
 
   const encoder = new VideoEncoder({
     output: (chunk, metadata) => {
@@ -49,7 +49,7 @@ async function createEncodedChunks(
         decoderConfig = metadata.decoderConfig as unknown as VideoDecoderConfig
       }
     },
-    error: () => {},
+    error: (e) => (error = e),
   })
 
   encoder.configure({
@@ -66,6 +66,8 @@ async function createEncodedChunks(
 
   await encoder.flush()
   encoder.close()
+  if (error) throw error
+  if (chunks.length !== count) throw new Error(`${chunks.length} of ${count} chunks`)
 
   return { chunks, config: decoderConfig! }
 }
@@ -100,11 +102,6 @@ test('VideoDecoder: construction with valid init', async (t) => {
 test('VideoDecoder: decode a key frame', async (t) => {
   const { chunks, config } = await createEncodedChunks('vp8', 320, 240, 2)
 
-  if (chunks.length === 0) {
-    t.pass('No chunks produced - codec may not be supported')
-    return
-  }
-
   const { init, outputs } = createCollectingCodecInit<VideoFrame>()
 
   const decoder = new VideoDecoder(init)
@@ -123,33 +120,18 @@ test('VideoDecoder: decode a key frame', async (t) => {
 test('VideoDecoder: decode non-key frame first fails', async (t) => {
   const { chunks, config } = await createEncodedChunks('vp8', 320, 240, 3)
 
-  if (chunks.length < 2) {
-    t.pass('Not enough chunks produced')
-    return
-  }
-
-  // Find a delta frame
-  const deltaChunk = chunks.find((c) => c.type === 'delta')
-  if (!deltaChunk) {
-    t.pass('No delta frame in test data')
-    return
-  }
+  const deltaChunk = chunks[1]
+  t.is(deltaChunk.type, 'delta')
 
   const decoder = new VideoDecoder({
     output: () => {},
-    error: () => {},
+    error: (e) => t.fail(e.message),
   })
 
   decoder.configure(config)
 
   // Decoding a delta frame first should throw DataError (native DOMException)
-  try {
-    decoder.decode(deltaChunk)
-    t.fail('decode delta first should throw DataError')
-  } catch (error) {
-    t.true(error instanceof DOMException, 'error should be DOMException instance')
-    t.is((error as DOMException).name, 'DataError', 'error name should be DataError')
-  }
+  t.throws(() => decoder.decode(deltaChunk), { instanceOf: DOMException, name: 'DataError' })
 
   decoder.close()
 })
@@ -158,29 +140,19 @@ test('VideoDecoder: decode non-key frame first fails', async (t) => {
 test('VideoDecoder: decode delta chunk after flush throws DataError', async (t) => {
   const { chunks, config } = await createEncodedChunks('vp8', 320, 240, 20)
 
-  if (chunks.length === 0) {
-    t.pass('No chunks produced')
-    return
-  }
-
   const data = new Uint8Array(chunks[0].byteLength)
   chunks[0].copyTo(data)
   const deltaChunk = new EncodedVideoChunk({ type: 'delta', timestamp: 1000, data })
 
   const decoder = new VideoDecoder({
     output: () => {},
-    error: () => {},
+    error: (e) => t.fail(e.message),
   })
   decoder.configure(config)
   decoder.decode(chunks[0])
   await decoder.flush()
 
-  try {
-    decoder.decode(deltaChunk)
-    t.fail('decode delta after flush should throw DataError')
-  } catch (error) {
-    t.is((error as DOMException).name, 'DataError', 'error name should be DataError')
-  }
+  t.throws(() => decoder.decode(deltaChunk), { instanceOf: DOMException, name: 'DataError' })
 
   decoder.close()
 })
@@ -189,18 +161,13 @@ test('VideoDecoder: decode delta chunk after flush throws DataError', async (t) 
 test('VideoDecoder: decode delta chunk after reconfigure throws DataError', async (t) => {
   const { chunks, config } = await createEncodedChunks('vp8', 320, 240, 20)
 
-  if (chunks.length === 0) {
-    t.pass('No chunks produced')
-    return
-  }
-
   const data = new Uint8Array(chunks[0].byteLength)
   chunks[0].copyTo(data)
   const deltaChunk = new EncodedVideoChunk({ type: 'delta', timestamp: 1000, data })
 
   const decoder = new VideoDecoder({
     output: () => {},
-    error: () => {},
+    error: (e) => t.fail(e.message),
   })
   decoder.configure(config)
   decoder.decode(chunks[0])
@@ -208,12 +175,7 @@ test('VideoDecoder: decode delta chunk after reconfigure throws DataError', asyn
   // Reconfigure re-arms the key-chunk requirement synchronously
   decoder.configure(config)
 
-  try {
-    decoder.decode(deltaChunk)
-    t.fail('decode delta after reconfigure should throw DataError')
-  } catch (error) {
-    t.is((error as DOMException).name, 'DataError', 'error name should be DataError')
-  }
+  t.throws(() => decoder.decode(deltaChunk), { instanceOf: DOMException, name: 'DataError' })
 
   decoder.close()
 })
@@ -223,11 +185,6 @@ test('VideoDecoder: decode delta chunk after reconfigure throws DataError', asyn
 test('VideoDecoder: reconfigure does not clobber accepted key chunk', async (t) => {
   const { chunks, config } = await createEncodedChunks('vp8', 320, 240, 20)
 
-  if (chunks.length === 0) {
-    t.pass('No chunks produced')
-    return
-  }
-
   const data = new Uint8Array(chunks[0].byteLength)
   chunks[0].copyTo(data)
   const keyChunk = new EncodedVideoChunk({ type: 'key', timestamp: 0, data })
@@ -235,7 +192,7 @@ test('VideoDecoder: reconfigure does not clobber accepted key chunk', async (t) 
 
   const decoder = new VideoDecoder({
     output: (frame) => frame.close(),
-    error: () => {},
+    error: (e) => t.fail(e.message),
   })
   decoder.configure(config)
 
@@ -259,24 +216,17 @@ test('VideoDecoder: reconfigure does not clobber accepted key chunk', async (t) 
 test('VideoDecoder: reset suppresses outputs', async (t) => {
   const { chunks, config } = await createEncodedChunks('vp8', 320, 240, 20)
 
-  if (chunks.length < 16) {
-    t.pass('Not enough chunks produced')
-    return
-  }
-
-  let outputs = 0
-  let resetDone = false
+  const timestamps: number[] = []
 
   const decoder = new VideoDecoder({
     output: (frame) => {
-      outputs++
-      if (outputs === 1) {
+      timestamps.push(frame.timestamp)
+      if (timestamps.length === 1) {
         decoder.reset()
-        resetDone = true
       }
       frame.close()
     },
-    error: () => {},
+    error: (e) => t.fail(e.message),
   })
 
   decoder.configure(config)
@@ -297,31 +247,23 @@ test('VideoDecoder: reset suppresses outputs', async (t) => {
   }
 
   // Wait for first output and reset
-  await waitFor(() => resetDone, 'Reset should happen after first output', 5000)
-
-  t.true(resetDone)
+  await waitFor(() => timestamps.length > 0, 'the first output')
   t.is(decoder.decodeQueueSize, 0, 'queue should be empty after reset')
 
   // Reconfigure and decode more
   decoder.configure(config)
-  decoder.decode(chunks[0])
+  decoder.decode(new EncodedVideoChunk({ type: 'key', timestamp: -1, data: chunkData }))
 
   await decoder.flush()
 
-  t.true(outputs >= 1)
+  t.deepEqual(timestamps, [0, -1], 'one output from before the reset, one from after it')
   decoder.close()
 })
 
 test('VideoDecoder: reset during flush', async (t) => {
   const { chunks, config } = await createEncodedChunks('vp8', 320, 240, 3)
 
-  if (chunks.length < 2) {
-    t.pass('Not enough chunks produced')
-    return
-  }
-
   let outputs = 0
-  let flushPromise: Promise<void> | null = null
 
   const decoder = new VideoDecoder({
     output: (frame) => {
@@ -331,29 +273,15 @@ test('VideoDecoder: reset during flush', async (t) => {
       }
       frame.close()
     },
-    error: () => {},
+    error: (e) => t.fail(e.message),
   })
 
   decoder.configure(config)
   decoder.decode(chunks[0])
-  if (chunks.length > 1 && chunks[1].type === 'delta') {
-    decoder.decode(chunks[1])
-  }
+  decoder.decode(chunks[1])
 
-  flushPromise = decoder.flush()
-
-  // Wait for output and reset
-  await waitFor(() => outputs >= 1, 'Should get at least one output', 5000)
-
-  // Flush should have been aborted
-  const flushError = await t.throwsAsync(flushPromise)
-  t.true(flushError instanceof DOMException)
-  t.is(flushError.name, 'AbortError')
-
-  // Note: With native addon multi-threaded implementation, callbacks that were
-  // already queued before reset() may still fire. The key test is that flush()
-  // is aborted with AbortError.
-  t.true(outputs >= 1, 'at least one output before reset')
+  await t.throwsAsync(decoder.flush(), { instanceOf: DOMException, name: 'AbortError' })
+  t.is(outputs, 1, 'no output after the reset')
 
   decoder.close()
 })
@@ -364,11 +292,6 @@ test('VideoDecoder: reset during flush', async (t) => {
 
 test('VideoDecoder: closed decoder operations', async (t) => {
   const { chunks, config } = await createEncodedChunks('vp8', 320, 240, 1)
-
-  if (chunks.length === 0) {
-    t.pass('No chunks produced')
-    return
-  }
 
   const decoder = new VideoDecoder(getDefaultCodecInit(t))
 
@@ -381,11 +304,6 @@ test('VideoDecoder: closed decoder operations', async (t) => {
 
 test('VideoDecoder: unconfigured decoder operations', async (t) => {
   const { chunks } = await createEncodedChunks('vp8', 320, 240, 1)
-
-  if (chunks.length === 0) {
-    t.pass('No chunks produced')
-    return
-  }
 
   const decoder = new VideoDecoder(getDefaultCodecInit(t))
 
@@ -401,14 +319,9 @@ test('VideoDecoder: unconfigured decoder operations', async (t) => {
 test('VideoDecoder: decodeQueueSize tracking', async (t) => {
   const { chunks, config } = await createEncodedChunks('vp8', 320, 240, 10)
 
-  if (chunks.length === 0) {
-    t.pass('No chunks produced')
-    return
-  }
-
   const decoder = new VideoDecoder({
     output: (frame) => frame.close(),
-    error: () => {},
+    error: (e) => t.fail(e.message),
   })
 
   // No decodes yet
@@ -466,11 +379,6 @@ test('VideoDecoder: decode with negative timestamp', async (t) => {
   // Create a chunk with negative timestamp
   const { chunks, config } = await createEncodedChunks('vp8', 320, 240, 1)
 
-  if (chunks.length === 0) {
-    t.pass('No chunks produced')
-    return
-  }
-
   // Create new chunk with negative timestamp
   const originalData = new Uint8Array(chunks[0].byteLength)
   chunks[0].copyTo(originalData)
@@ -503,11 +411,6 @@ test('VideoDecoder: decode with negative timestamp', async (t) => {
 test('VideoDecoder: decode empty frame triggers error', async (t) => {
   const { chunks, config } = await createEncodedChunks('vp8', 320, 240, 1)
 
-  if (chunks.length === 0) {
-    t.pass('No chunks produced')
-    return
-  }
-
   const { init, outputs, gotError } = createErrorTrackingCodecInit<VideoFrame>()
 
   const decoder = new VideoDecoder({
@@ -529,21 +432,11 @@ test('VideoDecoder: decode empty frame triggers error', async (t) => {
   })
   decoder.decode(emptyChunk)
 
-  // Errors can be either native DOMException (from flush early check) or standard Error (from worker)
-  let flushError: Error | undefined
-  try {
-    await decoder.flush()
-    t.fail('flush should reject with EncodingError')
-  } catch (error) {
-    flushError = error as Error
-    t.true(error instanceof Error, 'flush error should be Error')
-    t.true(isErrorOfType(flushError, 'EncodingError'), 'flush error should be EncodingError')
-  }
+  await t.throwsAsync(decoder.flush(), { instanceOf: DOMException, name: 'EncodingError' })
 
   const error = await gotError
-  t.true(error instanceof Error)
-  // Error callbacks receive standard Error with DOMException name in message
-  t.true(isErrorOfType(error, 'EncodingError'), 'error should be EncodingError')
+  t.true(error instanceof DOMException)
+  t.is(error.name, 'EncodingError')
   t.is(decoder.state, 'closed', 'decoder closed after error')
 })
 
@@ -553,11 +446,6 @@ test('VideoDecoder: decode empty frame triggers error', async (t) => {
 
 test('VideoDecoder: decoding after flush', async (t) => {
   const { chunks, config } = await createEncodedChunks('vp8', 320, 240, 2)
-
-  if (chunks.length === 0) {
-    t.pass('No chunks produced')
-    return
-  }
 
   const { init, outputs } = createCollectingCodecInit<VideoFrame>()
 
@@ -589,11 +477,6 @@ test('VideoDecoder: decoding after flush', async (t) => {
 test('VideoDecoder: configure, reset, configure does not stall', async (t) => {
   const { chunks, config } = await createEncodedChunks('vp8', 320, 240, 1)
 
-  if (chunks.length === 0) {
-    t.pass('No chunks produced')
-    return
-  }
-
   const { init, outputs } = createCollectingCodecInit<VideoFrame>()
 
   const decoder = new VideoDecoder({
@@ -620,11 +503,6 @@ test('VideoDecoder: configure, reset, configure does not stall', async (t) => {
 test('VideoDecoder: reconfigure snapshots description at configure() time', async (t) => {
   const { chunks, config } = await createEncodedChunks('avc1.42001E', 320, 240, 1)
 
-  if (chunks.length === 0 || !config.description) {
-    t.pass('No chunks or description produced')
-    return
-  }
-
   const { init, outputs, errors } = createCollectingCodecInit<VideoFrame>()
   const decoder = new VideoDecoder({
     output: (frame) => {
@@ -641,10 +519,9 @@ test('VideoDecoder: reconfigure snapshots description at configure() time', asyn
   // description must be snapshotted synchronously because a caller write after
   // configure() returns still precedes the worker's copy.
   const src = config.description
+  if (!src) return t.fail('the encoder gives an avcC')
   const mutableDescription = new Uint8Array(
-    ArrayBuffer.isView(src)
-      ? src.buffer.slice(src.byteOffset, src.byteOffset + src.byteLength)
-      : src.slice(0),
+    ArrayBuffer.isView(src) ? src.buffer.slice(src.byteOffset, src.byteOffset + src.byteLength) : src.slice(0),
   )
   decoder.configure({ ...config, description: mutableDescription })
   mutableDescription.fill(0xff)
@@ -657,7 +534,7 @@ test('VideoDecoder: reconfigure snapshots description at configure() time', asyn
     [],
     'no decoder errors after mutating reconfigure description',
   )
-  t.true(outputs.length > 0, 'h264 decode produced output frames')
+  t.is(outputs.length, 1)
   decoder.close()
 })
 
@@ -668,13 +545,7 @@ test('VideoDecoder: reconfigure snapshots description at configure() time', asyn
 test('VideoDecoder: new flush after reset in callback', async (t) => {
   const { chunks, config } = await createEncodedChunks('vp8', 320, 240, 2)
 
-  if (chunks.length === 0) {
-    t.pass('No chunks produced')
-    return
-  }
-
-  let firstFlushPromise: Promise<void>
-  let secondFlushPromise: Promise<void> | null = null
+  const secondFlush: Promise<void>[] = []
   let outputs = 0
 
   const decoder = new VideoDecoder({
@@ -686,27 +557,23 @@ test('VideoDecoder: new flush after reset in callback', async (t) => {
         // Reconfigure and start new flush
         decoder.configure(config)
         decoder.decode(chunks[0])
-        secondFlushPromise = decoder.flush()
+        secondFlush.push(decoder.flush())
       } else {
         frame.close()
       }
       outputs++
     },
-    error: () => {},
+    error: (e) => t.fail(e.message),
   })
 
   decoder.configure(config)
   decoder.decode(chunks[0])
-  firstFlushPromise = decoder.flush()
 
   // First flush should be aborted
-  const firstFlushError = await t.throwsAsync(firstFlushPromise)
-  t.true(firstFlushError instanceof DOMException)
-  t.is(firstFlushError.name, 'AbortError')
+  await t.throwsAsync(decoder.flush(), { instanceOf: DOMException, name: 'AbortError' })
 
-  // Wait for second flush (may be set by callback)
-  // eslint-disable-next-line @typescript-eslint/await-thenable -- type narrowing limitation
-  if (secondFlushPromise) await secondFlushPromise
+  t.is(secondFlush.length, 1)
+  await secondFlush[0]
 
   t.is(outputs, 2, 'got two outputs')
 
@@ -720,11 +587,6 @@ test('VideoDecoder: new flush after reset in callback', async (t) => {
 test('VideoDecoder: optimizeForLatency decoding', async (t) => {
   const { chunks, config } = await createEncodedChunks('vp8', 320, 240, 1)
 
-  if (chunks.length === 0) {
-    t.pass('No chunks produced')
-    return
-  }
-
   let outputReceived = false
 
   const decoder = new VideoDecoder({
@@ -732,7 +594,7 @@ test('VideoDecoder: optimizeForLatency decoding', async (t) => {
       outputReceived = true
       frame.close()
     },
-    error: () => {},
+    error: (e) => t.fail(e.message),
   })
 
   decoder.configure({

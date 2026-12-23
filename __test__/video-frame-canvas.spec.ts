@@ -90,7 +90,7 @@ runTest('VideoFrame: Canvas with zero width throws', (t) => {
     () => {
       new VideoFrame(mockCanvas as never, { timestamp: 0 })
     },
-    { message: /Canvas width must be greater than 0/ },
+    { name: 'InvalidStateError' },
   )
 })
 
@@ -106,7 +106,7 @@ runTest('VideoFrame: Canvas with zero height throws', (t) => {
     () => {
       new VideoFrame(mockCanvas as never, { timestamp: 0 })
     },
-    { message: /Canvas height must be greater than 0/ },
+    { name: 'InvalidStateError' },
   )
 })
 
@@ -118,12 +118,11 @@ runTest('VideoFrame: Canvas with zero width and height throws', (t) => {
     data: () => Buffer.alloc(0),
   }
 
-  // Should throw for width first (checked before height)
   t.throws(
     () => {
       new VideoFrame(mockCanvas as never, { timestamp: 0 })
     },
-    { message: /Canvas width must be greater than 0/ },
+    { name: 'InvalidStateError' },
   )
 })
 

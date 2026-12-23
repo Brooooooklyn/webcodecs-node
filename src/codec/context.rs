@@ -6,21 +6,22 @@ use crate::ffi::{
   self, AVCodec, AVCodecContext, AVCodecID, AVHWDeviceType, AVPixelFormat, AVRational,
   accessors::{
     codec_flag, ffctx_get_extradata, ffctx_get_extradata_size, ffctx_get_flags,
-    ffctx_get_frame_size, ffctx_get_height, ffctx_get_pix_fmt, ffctx_get_qmax, ffctx_get_qmin,
-    ffctx_get_sample_rate, ffctx_get_time_base, ffctx_get_width, ffctx_set_bit_rate,
-    ffctx_set_flags, ffctx_set_framerate, ffctx_set_gop_size, ffctx_set_has_b_frames,
-    ffctx_set_height, ffctx_set_hw_device_ctx, ffctx_set_hw_frames_ctx, ffctx_set_level,
-    ffctx_set_max_b_frames, ffctx_set_pix_fmt, ffctx_set_profile, ffctx_set_qmax, ffctx_set_qmin,
-    ffctx_set_rc_buffer_size, ffctx_set_rc_max_rate, ffctx_set_thread_count, ffctx_set_thread_type,
-    ffctx_set_time_base, ffctx_set_width,
+    ffctx_get_frame_size, ffctx_get_has_b_frames, ffctx_get_height, ffctx_get_pix_fmt,
+    ffctx_get_qmax, ffctx_get_qmin, ffctx_get_sample_rate, ffctx_get_time_base, ffctx_get_width,
+    ffctx_set_bit_rate, ffctx_set_flags, ffctx_set_framerate, ffctx_set_gop_size,
+    ffctx_set_has_b_frames, ffctx_set_height, ffctx_set_hw_device_ctx, ffctx_set_hw_frames_ctx,
+    ffctx_set_level, ffctx_set_max_b_frames, ffctx_set_pix_fmt, ffctx_set_profile, ffctx_set_qmax,
+    ffctx_set_qmin, ffctx_set_rc_buffer_size, ffctx_set_rc_max_rate, ffctx_set_thread_count,
+    ffctx_set_thread_type, ffctx_set_time_base, ffctx_set_width,
   },
   avcodec::{
-    avcodec_alloc_context3, avcodec_find_decoder, avcodec_find_encoder,
-    avcodec_find_encoder_by_name, avcodec_flush_buffers, avcodec_free_context, avcodec_open2,
-    avcodec_receive_frame, avcodec_receive_packet, avcodec_send_frame, avcodec_send_packet,
+    avcodec_alloc_context3, avcodec_find_decoder, avcodec_find_decoder_by_name,
+    avcodec_find_encoder, avcodec_find_encoder_by_name, avcodec_flush_buffers,
+    avcodec_free_context, avcodec_open2, avcodec_receive_frame, avcodec_receive_packet,
+    avcodec_send_frame, avcodec_send_packet,
   },
   avutil::{av_opt_set, av_opt_set_int, opt_flag},
-  error::{AVERROR_EAGAIN, AVERROR_EOF},
+  error::{AVERROR_EAGAIN, AVERROR_EOF, AVERROR_OPTION_NOT_FOUND},
 };
 use std::ffi::CString;
 use std::ptr::NonNull;
@@ -38,17 +39,6 @@ pub struct EncoderCreationResult {
   pub is_hardware: bool,
   /// Name of the encoder (e.g., "h264_videotoolbox", "libx264")
   pub encoder_name: String,
-}
-
-/// Result of decoder creation with metadata about hardware acceleration
-pub struct DecoderCreationResult {
-  /// The created codec context
-  pub context: CodecContext,
-  /// Whether the decoder uses hardware acceleration
-  pub is_hardware: bool,
-  /// Hardware pixel format as raw FFmpeg value if using hardware decoding
-  /// This is the raw AV_PIX_FMT_* value (e.g., 157 for VideoToolbox in FFmpeg 9.x)
-  pub hw_pix_fmt_raw: Option<i32>,
 }
 
 /// Type of codec (encoder or decoder)
@@ -193,118 +183,44 @@ impl CodecContext {
     })
   }
 
-  /// Create decoder with hardware acceleration preference
-  pub fn new_decoder_with_hw(
-    codec_id: AVCodecID,
-    hw_type: Option<AVHWDeviceType>,
-  ) -> CodecResult<Self> {
-    // Create the software decoder (hardware decoding uses the same decoder
-    // with hw_device_ctx attached)
-    let mut ctx = Self::new_decoder(codec_id)?;
-
-    // Attach hardware device context if requested
-    if let Some(hw) = hw_type
-      && let Ok(hw_device) = HwDeviceContext::new(hw)
-    {
-      ctx.set_hw_device(hw_device);
-    }
-    // Hardware decode will fall back to software if device creation fails
-
-    Ok(ctx)
-  }
-
-  /// Create decoder with hardware acceleration preference and return metadata
-  ///
-  /// Unlike `new_decoder_with_hw`, this function returns information about
-  /// whether hardware acceleration was actually used, enabling runtime fallback.
-  pub fn new_decoder_with_hw_info(
-    codec_id: AVCodecID,
-    hw_type: Option<AVHWDeviceType>,
-  ) -> CodecResult<DecoderCreationResult> {
-    // For AV1, try libdav1d first to avoid libaom stability issues
-    let codec = if codec_id == AVCodecID::Av1 {
-      let decoder_name = c"libdav1d";
-      let codec = unsafe { ffi::avcodec::avcodec_find_decoder_by_name(decoder_name.as_ptr()) };
-      if !codec.is_null() {
-        codec
-      } else {
-        unsafe { avcodec_find_decoder(codec_id.as_raw()) }
-      }
-    } else {
-      unsafe { avcodec_find_decoder(codec_id.as_raw()) }
-    };
-
-    if codec.is_null() {
-      return Err(CodecError::DecoderNotFound(codec_id));
-    }
-
-    let mut is_hardware = false;
-    let mut hw_pix_fmt_raw = None;
-
-    // Check if hardware acceleration is requested and supported
-    if let Some(hw) = hw_type {
-      // Check if the codec supports this hardware type
-      let pix_fmt_raw = unsafe { ffi::accessors::ff_codec_get_hw_pix_fmt(codec, hw.as_raw()) };
-
-      // AV_PIX_FMT_NONE is -1
-      if pix_fmt_raw != -1 {
-        // Hardware is supported by this codec
-        if let Ok(hw_device) = HwDeviceContext::new(hw) {
-          // Create context from codec
-          let mut ctx = Self::from_codec(codec, CodecType::Decoder)?;
-          ctx.set_hw_device(hw_device);
-          is_hardware = true;
-          hw_pix_fmt_raw = Some(pix_fmt_raw);
-
-          return Ok(DecoderCreationResult {
-            context: ctx,
-            is_hardware,
-            hw_pix_fmt_raw,
-          });
-        }
-      }
-      // Hardware not supported or device creation failed, fall through to software
-      tracing::debug!(
-        codec = ?codec_id,
-        hw_type = ?hw,
-        "Hardware decoding not supported for this codec, falling back to software"
-      );
-    }
-
-    // Software decoder
-    let ctx = Self::from_codec(codec, CodecType::Decoder)?;
-    Ok(DecoderCreationResult {
-      context: ctx,
-      is_hardware,
-      hw_pix_fmt_raw,
-    })
-  }
-
   // ========================================================================
   // Decoder Creation
   // ========================================================================
 
-  /// Create a new decoder context for the given codec ID.
-  /// For AV1, we prefer libdav1d over libaom because:
-  /// 1. libdav1d is more stable on darwin/aarch64 (Apple Silicon)
-  /// 2. libaom has known SIGSEGV issues during cleanup on some platforms
-  /// 3. libdav1d generally has better performance
+  /// A software decoder for the given codec. AV1 uses libdav1d when it is linked: it is faster
+  /// than libaom, and it has a one-in, one-out mode. FFmpeg's own `av1` decoder needs hardware.
   pub fn new_decoder(codec_id: AVCodecID) -> CodecResult<Self> {
-    // For AV1, try libdav1d first to avoid libaom stability issues
+    let mut codec = std::ptr::null();
     if codec_id == AVCodecID::Av1 {
-      let decoder_name = c"libdav1d";
-      let codec = unsafe { ffi::avcodec::avcodec_find_decoder_by_name(decoder_name.as_ptr()) };
-      if !codec.is_null() {
-        return Self::from_codec(codec, CodecType::Decoder);
-      }
-      // Fall back to default if libdav1d not available
+      codec = unsafe { avcodec_find_decoder_by_name(c"libdav1d".as_ptr()) };
     }
-
-    let codec = unsafe { avcodec_find_decoder(codec_id.as_raw()) };
+    if codec.is_null() {
+      codec = unsafe { avcodec_find_decoder(codec_id.as_raw()) };
+    }
     if codec.is_null() {
       return Err(CodecError::DecoderNotFound(codec_id));
     }
     Self::from_codec(codec, CodecType::Decoder)
+  }
+
+  /// A decoder that runs on a hardware device: FFmpeg's native decoder with that device attached.
+  /// Fails when the decoder has no support for the device type or the device cannot be opened.
+  pub fn new_hw_decoder(codec_id: AVCodecID, hw: AVHWDeviceType) -> CodecResult<Self> {
+    let codec = native_decoder(codec_id);
+    if codec.is_null() {
+      return Err(CodecError::DecoderNotFound(codec_id));
+    }
+    let pix_fmt = unsafe { ffi::accessors::ff_codec_get_hw_pix_fmt(codec, hw.as_raw()) };
+    if pix_fmt == AVPixelFormat::None.as_raw() {
+      return Err(CodecError::HardwareError(format!(
+        "{codec_id:?} cannot be decoded with {hw:?}"
+      )));
+    }
+    let device = HwDeviceContext::new(hw)?;
+    let mut ctx = Self::from_codec(codec, CodecType::Decoder)?;
+    ctx.set_hw_device(device);
+    unsafe { ffi::accessors::ffctx_set_hw_get_format(ctx.as_mut_ptr(), pix_fmt) };
+    Ok(ctx)
   }
 
   fn from_codec(codec: *const AVCodec, codec_type: CodecType) -> CodecResult<Self> {
@@ -802,9 +718,9 @@ impl CodecContext {
       // Propagate packet opaque to output frames so callers can recover exact
       // chunk identity through B-frame reordering. All software decoders honor
       // it via ff_get_buffer — including hwaccel users like VideoToolbox,
-      // whose frames are stamped before the hwaccel fills them. Decoders that
-      // set frame props themselves (libdav1d, cuvid, mediacodec) may not, so
-      // callers must keep a pts-based fallback.
+      // whose frames are stamped before the hwaccel fills them. libdav1d does
+      // it itself. Decoders that set frame props another way (cuvid,
+      // mediacodec) may not, so callers must keep a pts-based fallback.
       flags |= ffi::accessors::codec_flag::COPY_OPAQUE;
 
       if flags != 0 {
@@ -815,15 +731,6 @@ impl CodecContext {
       // that might otherwise be held back due to recovery state
       let flags2 = ffi::accessors::codec_flag2::SHOW_ALL;
       ffi::accessors::ffctx_set_flags2(ctx, flags2);
-
-      // For H.264 and HEVC, set has_b_frames BEFORE opening the codec
-      // This tells the decoder to allocate a proper reorder buffer for B-frames.
-      // Without this, the decoder may drop frames when reordering is needed.
-      // The value 2 matches what avformat typically sets based on SPS analysis.
-      // Note: This MUST be set before avcodec_open2() for proper buffer allocation.
-      if matches!(config.codec_id, AVCodecID::H264 | AVCodecID::Hevc) {
-        ffctx_set_has_b_frames(ctx, 2);
-      }
 
       // Set width/height if provided (may be required for hardware decoding)
       // These values help the decoder allocate proper output buffers.
@@ -851,6 +758,36 @@ impl CodecContext {
       }
     }
 
+    Ok(())
+  }
+
+  /// Frames the decoder holds back to put them in output order. FFmpeg raises it when the stream
+  /// turns out to need more, never lowers it. With frame threads, call it before `open()`, which
+  /// copies it to them.
+  pub fn set_reorder_depth(&mut self, frames: u8) {
+    unsafe { ffctx_set_has_b_frames(self.ptr.as_ptr(), i32::from(frames)) }
+  }
+
+  /// What `set_reorder_depth` set, or what FFmpeg raised it to since.
+  pub fn reorder_depth(&self) -> i32 {
+    unsafe { ffctx_get_has_b_frames(self.ptr.as_ptr()) }
+  }
+
+  /// AV1: how many frames libdav1d may decode at once, 0 to let it choose. It holds back as many,
+  /// unless that is one. libaom has no such option: it gives every frame at once.
+  pub fn set_max_frame_delay(&mut self, frames: u8) -> CodecResult<()> {
+    let ret = unsafe {
+      av_opt_set_int(
+        self.ptr.as_ptr().cast(),
+        c"max_frame_delay".as_ptr(),
+        i64::from(frames),
+        opt_flag::SEARCH_CHILDREN,
+      )
+    };
+    if ret == AVERROR_OPTION_NOT_FOUND {
+      return Ok(());
+    }
+    ffi::check_error(ret)?;
     Ok(())
   }
 
@@ -1005,24 +942,35 @@ impl CodecContext {
   /// Decode a packet and return all available frames
   pub fn decode(&mut self, packet: Option<&Packet>) -> CodecResult<Vec<Frame>> {
     let mut frames = Vec::new();
+    self.decode_into(packet, &mut frames)?;
+    tracing::debug!("decode: returning {} frames", frames.len());
+    Ok(frames)
+  }
 
-    // Send packet
+  /// Decode a packet and append all available frames. `frames` keeps those that came out before
+  /// an error.
+  pub fn decode_into(
+    &mut self,
+    packet: Option<&Packet>,
+    frames: &mut Vec<Frame>,
+  ) -> CodecResult<()> {
     if !self.send_packet(packet)? {
       // Decoder is full, drain first
-      while let Some(frame) = self.receive_frame()? {
-        frames.push(frame);
+      self.receive_available(frames)?;
+      if !self.send_packet(packet)? {
+        return Err(CodecError::InvalidState(
+          "The decoder accepts no packet although its output was read".into(),
+        ));
       }
-      // Retry sending packet
-      self.send_packet(packet)?;
     }
+    self.receive_available(frames)
+  }
 
-    // Receive all available frames
+  fn receive_available(&mut self, frames: &mut Vec<Frame>) -> CodecResult<()> {
     while let Some(frame) = self.receive_frame()? {
       frames.push(frame);
     }
-
-    tracing::debug!("decode: returning {} frames", frames.len());
-    Ok(frames)
+    Ok(())
   }
 
   /// Flush the decoder
@@ -1035,13 +983,17 @@ impl CodecContext {
   /// 2. Keep calling avcodec_receive_frame() until AVERROR_EOF
   /// 3. AVERROR_EOF is the ONLY reliable signal that draining is complete
   pub fn flush_decoder(&mut self) -> CodecResult<Vec<Frame>> {
-    tracing::debug!(target: "webcodecs", "flush_decoder: starting flush");
     let mut frames = Vec::new();
+    self.drain_into(&mut frames)?;
+    Ok(frames)
+  }
+
+  /// Like `flush_decoder`, appending to `frames`, which keeps those that came out before an error.
+  pub fn drain_into(&mut self, frames: &mut Vec<Frame>) -> CodecResult<()> {
+    tracing::debug!(target: "webcodecs", "flush_decoder: starting flush");
 
     // First, drain any already-decoded frames that are buffered
-    while let Some(frame) = self.receive_frame()? {
-      frames.push(frame);
-    }
+    self.receive_available(frames)?;
 
     // Send NULL packet to enter drain mode.
     // One NULL packet is sufficient - FFmpeg docs state that after sending NULL,
@@ -1091,7 +1043,7 @@ impl CodecContext {
     }
 
     tracing::debug!("flush_decoder: returning {} frames", frames.len());
-    Ok(frames)
+    Ok(())
   }
 
   // ========================================================================
@@ -1251,6 +1203,15 @@ fn get_sw_encoder_name(codec_id: AVCodecID) -> Option<&'static str> {
     // Prefer librav1e over libaom-av1/libsvtav1 for stability on macOS
     AVCodecID::Av1 => Some("librav1e"),
     _ => None,
+  }
+}
+
+/// FFmpeg's own decoder for a codec, the one its hardware acceleration plugs into. The registry
+/// lists libdav1d and libaom before `av1`, so that one has to be asked for by name.
+fn native_decoder(codec_id: AVCodecID) -> *const AVCodec {
+  match codec_id {
+    AVCodecID::Av1 => unsafe { avcodec_find_decoder_by_name(c"av1".as_ptr()) },
+    _ => unsafe { avcodec_find_decoder(codec_id.as_raw()) },
   }
 }
 

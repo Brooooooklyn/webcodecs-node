@@ -1,0 +1,383 @@
+/**
+ * What goes into a VideoDecoder comes out: no frame is lost when the decoder is configured again,
+ * and none is held back longer than the stream needs.
+ */
+
+import test from 'ava'
+
+import { VideoDecoder } from '../index.js'
+import type { EncodedVideoChunk, VideoFrame } from '../index.js'
+import { waitFor } from './helpers/index.js'
+import {
+  chunkData,
+  collectingDecoder,
+  copyChunk,
+  encodeVideo,
+  planeAverages,
+  readVideo,
+  videoCodecs,
+  withoutVui,
+} from './helpers/video-chunks.js'
+import type { Video } from './helpers/video-chunks.js'
+
+const ms = (from: number, to: number) => Array.from({ length: to - from }, (_, i) => (from + i) * 1000)
+
+const inOrder = (timestamps: number[]) => timestamps.toSorted((a, b) => a - b)
+
+// ============================================================================
+// configure() on a configured decoder
+// ============================================================================
+
+for (const [name, codec] of Object.entries(videoCodecs)) {
+  for (const optimizeForLatency of [false, true]) {
+    test(`${name}: configure() outputs the frames decoded before it (optimizeForLatency ${optimizeForLatency})`, async (t) => {
+      const first = await encodeVideo({ ...codec, width: 160, height: 96 }, 8)
+      const second = await encodeVideo({ ...codec, width: 320, height: 192 }, 8, 8)
+      const { decoder, frames, errors, timestamps, close } = collectingDecoder()
+
+      for (const video of [first, second]) {
+        decoder.configure({ ...video.config, optimizeForLatency })
+        for (const chunk of video.chunks) decoder.decode(chunk)
+      }
+      await decoder.flush()
+
+      t.deepEqual(errors, [])
+      t.deepEqual(timestamps(), ms(0, 16))
+      t.deepEqual(
+        frames.map((frame) => frame.codedWidth),
+        ms(0, 16).map((_, i) => (i < 8 ? 160 : 320)),
+      )
+      close()
+    })
+  }
+}
+
+test('configure() outputs reordered frames before it takes effect', async (t) => {
+  const video = await readVideo('small_buck_bunny.mp4', 30)
+  const vp8 = await encodeVideo(videoCodecs.vp8, 1, 1_000_000)
+  const { decoder, errors, timestamps, close } = collectingDecoder()
+
+  decoder.configure(video.config)
+  for (const chunk of video.chunks) decoder.decode(chunk)
+  decoder.configure(vp8.config)
+  decoder.decode(vp8.chunks[0])
+  await decoder.flush()
+
+  t.deepEqual(errors, [])
+  t.deepEqual(timestamps(), [...inOrder(video.chunks.map((chunk) => chunk.timestamp)), vp8.chunks[0].timestamp])
+  close()
+})
+
+test('an unsupported configure() outputs the frames decoded before it, then its error', async (t) => {
+  const video = await encodeVideo(videoCodecs.vp9, 8)
+  const log: string[] = []
+  const decoder = new VideoDecoder({
+    output: (frame) => {
+      log.push(`frame ${frame.timestamp}`)
+      frame.close()
+    },
+    error: (e) => log.push(`${e.name} ${decoder.state}`),
+  })
+  decoder.configure(video.config)
+  for (const chunk of video.chunks) decoder.decode(chunk)
+  decoder.configure({ codec: 'vp09.09.99.08' })
+  await t.throwsAsync(decoder.flush(), { name: 'NotSupportedError' })
+
+  t.deepEqual(log, [...ms(0, 8).map((time) => `frame ${time}`), 'NotSupportedError closed'])
+})
+
+test('reset() drops the frames of the old configuration, configure() again after it does not', async (t) => {
+  const video = await encodeVideo(videoCodecs.vp9, 8)
+  const { decoder, errors, timestamps, close } = collectingDecoder()
+  decoder.configure(video.config)
+  for (const chunk of video.chunks) decoder.decode(chunk)
+  decoder.configure(video.config)
+  decoder.reset()
+
+  const other = await encodeVideo(videoCodecs.vp9, 4, 100)
+  decoder.configure(other.config)
+  for (const chunk of other.chunks) decoder.decode(chunk)
+  decoder.configure(other.config)
+  await decoder.flush()
+
+  t.deepEqual(errors, [])
+  t.deepEqual(timestamps(), ms(100, 104))
+  close()
+})
+
+test('a flush() before configure() resolves after its frames, one after it with the new ones', async (t) => {
+  const first = await encodeVideo(videoCodecs.h264, 6)
+  const second = await encodeVideo(videoCodecs.vp8, 6, 6)
+  const { decoder, errors, timestamps, close } = collectingDecoder()
+  decoder.configure(first.config)
+  for (const chunk of first.chunks) decoder.decode(chunk)
+  const flushed = decoder.flush().then(() => timestamps())
+  decoder.configure(second.config)
+  for (const chunk of second.chunks) decoder.decode(chunk)
+
+  await decoder.flush()
+  t.deepEqual((await flushed).slice(0, 6), ms(0, 6))
+  t.deepEqual(timestamps(), ms(0, 12))
+  t.deepEqual(errors, [])
+  close()
+})
+
+// ============================================================================
+// Latency
+// ============================================================================
+
+/** Feeds chunks one by one and returns how many frames were out after each. */
+async function outputsPerChunk(
+  video: Video,
+  optimizeForLatency: boolean,
+  expected: (chunk: number) => number,
+): Promise<{ held: number[]; timestamps: number[]; errors: Error[] }> {
+  const { decoder, frames, errors, timestamps, close } = collectingDecoder()
+  decoder.configure({ ...video.config, optimizeForLatency })
+  const held: number[] = []
+  for (const [i, chunk] of video.chunks.entries()) {
+    decoder.decode(chunk)
+    await waitFor(() => frames.length >= expected(i) || errors.length > 0, `output of chunk ${i}`)
+    held.push(i + 1 - frames.length)
+  }
+  await decoder.flush()
+  const result = { held, timestamps: timestamps(), errors }
+  close()
+  return result
+}
+
+for (const [name, codec] of Object.entries(videoCodecs)) {
+  test(`${name}: optimizeForLatency gives each frame after its own chunk`, async (t) => {
+    const video = await encodeVideo(codec, 12)
+    const { held, timestamps, errors } = await outputsPerChunk(video, true, (i) => i + 1)
+    t.deepEqual(errors, [])
+    t.deepEqual(held, Array(12).fill(0))
+    t.deepEqual(timestamps, ms(0, 12))
+  })
+
+  test(`${name}: a small video is held back by one frame at most`, async (t) => {
+    const video = await encodeVideo(codec, 12)
+    const { held, timestamps, errors } = await outputsPerChunk(video, false, (i) => i)
+    t.deepEqual(errors, [])
+    t.true(Math.max(...held) <= 1, `held ${held.join()}`)
+    t.deepEqual(timestamps, ms(0, 12))
+  })
+}
+
+test('H.264 Annex B: optimizeForLatency gives each frame after its own chunk', async (t) => {
+  const video = await encodeVideo({ ...videoCodecs.h264, avc: { format: 'annexb' } }, 12)
+  t.is(video.config.description, undefined)
+  const { held, errors } = await outputsPerChunk(video, true, (i) => i + 1)
+  t.deepEqual(errors, [])
+  t.deepEqual(held, Array(12).fill(0))
+})
+
+test('H.264 with B-frames: optimizeForLatency waits for the reordering the SPS announces only', async (t) => {
+  const video = await readVideo('small_buck_bunny.mp4', 42)
+  const { held, timestamps, errors } = await outputsPerChunk(video, true, (i) => i - 1)
+  t.deepEqual(errors, [])
+  t.is(Math.max(...held), 2)
+  t.deepEqual(timestamps, inOrder(video.chunks.map((chunk) => chunk.timestamp)))
+})
+
+test('H.264 with a B-pyramid the SPS does not announce loses no frame', async (t) => {
+  const video = await readVideo('small_buck_bunny.mp4', 42)
+  video.config.description = withoutVui(video.config.description as Uint8Array)
+  const expected = inOrder(video.chunks.map((chunk) => chunk.timestamp))
+
+  const relaxed = await outputsPerChunk(video, false, () => 0)
+  t.deepEqual(relaxed.errors, [])
+  t.deepEqual(relaxed.timestamps, expected)
+
+  // Nothing is held back until a picture skips ahead of others.
+  const { held, timestamps, errors } = await outputsPerChunk(video, true, (i) => (i === 0 ? 1 : i - 1))
+  t.deepEqual(errors, [])
+  t.is(held[0], 0)
+  t.is(Math.max(...held), 2)
+  t.deepEqual(timestamps, expected)
+})
+
+test('HEVC with B-frames comes out in order with optimizeForLatency', async (t) => {
+  const video = await encodeVideo({ ...videoCodecs.hevc, latencyMode: 'quality' }, 24)
+  const order = video.chunks.map((chunk) => chunk.timestamp)
+  t.notDeepEqual(order, inOrder(order), 'the encoder made B-frames')
+  const { decoder, errors, timestamps, close } = collectingDecoder()
+  decoder.configure({ ...video.config, optimizeForLatency: true })
+  for (const chunk of video.chunks) decoder.decode(chunk)
+  await decoder.flush()
+  t.deepEqual(errors, [])
+  t.deepEqual(timestamps(), ms(0, 24))
+  close()
+})
+
+// ============================================================================
+// Resolution changes inside the stream
+// ============================================================================
+
+const inBand = {
+  h264: { ...videoCodecs.h264, avc: { format: 'annexb' } },
+  hevc: { ...videoCodecs.hevc, hevc: { format: 'annexb' } },
+  vp8: videoCodecs.vp8,
+  vp9: videoCodecs.vp9,
+  av1: videoCodecs.av1,
+} as const
+
+for (const [name, codec] of Object.entries(inBand)) {
+  for (const optimizeForLatency of [false, true]) {
+    test(`${name}: the size may change at a key frame without configure() (optimizeForLatency ${optimizeForLatency})`, async (t) => {
+      const sizes = [
+        [320, 192],
+        [160, 96],
+        [640, 368],
+      ]
+      const videos = await Promise.all(
+        sizes.map(([width, height], i) => encodeVideo({ ...codec, width, height }, 5, i * 5)),
+      )
+      const { decoder, frames, errors, timestamps, close } = collectingDecoder()
+      decoder.configure({ codec: videos[0].config.codec, optimizeForLatency })
+      for (const { chunks } of videos) for (const chunk of chunks) decoder.decode(chunk)
+      await decoder.flush()
+
+      t.deepEqual(errors, [])
+      t.deepEqual(timestamps(), ms(0, 15))
+      const seen = (frame: VideoFrame) => [
+        [frame.codedWidth, frame.codedHeight],
+        [frame.visibleRect?.x, frame.visibleRect?.y],
+        [frame.visibleRect?.width, frame.visibleRect?.height],
+        [frame.displayWidth, frame.displayHeight],
+      ]
+      t.deepEqual(
+        frames.map(seen),
+        frames.map((_, i) => {
+          const size = sizes[Math.floor(i / 5)]
+          return [size, [0, 0], size, size]
+        }),
+      )
+      close()
+    })
+  }
+}
+
+test('the display aspect ratio of the config applies to every size of the stream', async (t) => {
+  const small = await encodeVideo({ ...videoCodecs.vp8, width: 160, height: 96 }, 2)
+  const large = await encodeVideo({ ...videoCodecs.vp8, width: 320, height: 192 }, 2, 2)
+  const { decoder, frames, errors, close } = collectingDecoder()
+  decoder.configure({ codec: 'vp8', displayAspectWidth: 2, displayAspectHeight: 1 })
+  for (const chunk of [...small.chunks, ...large.chunks]) decoder.decode(chunk)
+  await decoder.flush()
+  t.deepEqual(errors, [])
+  t.deepEqual(
+    frames.map((frame) => [frame.displayWidth, frame.displayHeight]),
+    [
+      [192, 96],
+      [192, 96],
+      [384, 192],
+      [384, 192],
+    ],
+  )
+  close()
+})
+
+test('a cropped H.264 stream has its visible size', async (t) => {
+  // 1088 coded lines, 1080 of them visible
+  const video = await readVideo('small_buck_bunny.mp4', 1)
+  const { decoder, frames, errors, close } = collectingDecoder()
+  decoder.configure(video.config)
+  decoder.decode(video.chunks[0])
+  await decoder.flush()
+  t.deepEqual(errors, [])
+  const [frame] = frames
+  t.deepEqual(frame.visibleRect?.toJSON(), {
+    x: 0,
+    y: 0,
+    width: 1920,
+    height: 1080,
+    top: 0,
+    right: 1920,
+    bottom: 1080,
+    left: 0,
+  })
+  t.deepEqual([frame.displayWidth, frame.displayHeight], [1920, 1080])
+  close()
+})
+
+// ============================================================================
+// Key frames and NAL unit framing
+// ============================================================================
+
+for (const [name, codec] of Object.entries(videoCodecs)) {
+  test(`${name}: a delta frame marked as key is refused where a key frame is required`, async (t) => {
+    const video = await encodeVideo(codec, 4)
+    const { decoder, errors, timestamps, close } = collectingDecoder()
+    const delta = video.chunks.findIndex((chunk) => chunk.type === 'delta')
+    const wrong = copyChunk(video.chunks[delta], { type: 'key' })
+    const message = /marked as type `key` but wasn't a key frame/
+
+    decoder.configure(video.config)
+    t.throws(() => decoder.decode(wrong), { name: 'DataError', message })
+    t.is(decoder.decodeQueueSize, 0)
+    for (const chunk of video.chunks) decoder.decode(chunk)
+    await decoder.flush()
+    t.throws(() => decoder.decode(wrong), { name: 'DataError', message })
+    t.is(decoder.state, 'configured')
+
+    // Only the first chunk is checked, as in Chrome.
+    decoder.decode(video.chunks[delta - 1])
+    decoder.decode(wrong)
+    await decoder.flush()
+    t.deepEqual(errors, [])
+    t.deepEqual(timestamps(), [...ms(0, 4), ...ms(delta - 1, delta + 1)])
+    close()
+  })
+}
+
+/** Rewrites 4-byte NAL unit lengths. */
+function withLengthSize(chunk: EncodedVideoChunk, size: number): EncodedVideoChunk {
+  const data = chunkData(chunk)
+  const view = new DataView(data.buffer)
+  const out: number[] = []
+  for (let offset = 0; offset < data.length;) {
+    const length = view.getUint32(offset)
+    for (let i = size - 1; i >= 0; i--) out.push((length >> (8 * i)) & 0xff)
+    out.push(...data.subarray(offset + 4, offset + 4 + length))
+    offset += 4 + length
+  }
+  return copyChunk(chunk, { data: Uint8Array.from(out) })
+}
+
+for (const [name, lengthSizeAt] of [
+  ['h264', 4],
+  ['hevc', 21],
+] as const) {
+  for (const size of [1, 2]) {
+    test(`${name}: NAL unit lengths of ${size} byte${size === 1 ? '' : 's'}`, async (t) => {
+      // Small enough for one-byte lengths, but for the SEI of the encoder
+      const full = await encodeVideo({ ...videoCodecs[name], width: 64, height: 64 }, 4)
+      const withoutSei = (chunk: EncodedVideoChunk) => {
+        const data = chunkData(chunk)
+        const view = new DataView(data.buffer)
+        const kept: number[] = []
+        for (let offset = 0; offset < data.length;) {
+          const length = view.getUint32(offset)
+          const nal = data.subarray(offset, offset + 4 + length)
+          const isSei = name === 'h264' ? (nal[4] & 0x1f) === 6 : nal[4] >> 1 === 39
+          if (!isSei) kept.push(...nal)
+          offset += 4 + length
+        }
+        return copyChunk(chunk, { data: Uint8Array.from(kept) })
+      }
+      const description = Uint8Array.from(full.config.description as Uint8Array)
+      description[lengthSizeAt] = (description[lengthSizeAt] & ~3) | (size - 1)
+
+      const { decoder, frames, errors, timestamps, close } = collectingDecoder()
+      decoder.configure({ ...full.config, description })
+      for (const chunk of full.chunks) decoder.decode(withLengthSize(withoutSei(chunk), size))
+      await decoder.flush()
+      t.deepEqual(errors, [])
+      t.deepEqual(timestamps(), ms(0, 4))
+      const [luma] = await planeAverages(frames[3])
+      t.true(Math.abs(luma - (32 + 3 * 8)) < 3, `luma ${luma}`)
+      close()
+    })
+  }
+}

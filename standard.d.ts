@@ -41,8 +41,8 @@ export interface EncodedVideoChunkInit {
   /** Duration in microseconds (optional) */
   duration?: number
   /** Encoded video data */
-  data: BufferSource
-  /** ArrayBuffers to transfer (optional, for zero-copy) */
+  data: AllowSharedBufferSource
+  /** ArrayBuffers to detach: the chunk copies its data, and these buffers become unusable */
   transfer?: ArrayBuffer[]
 }
 
@@ -180,7 +180,7 @@ export interface VideoDecoderConfig {
   /** Optimize for latency */
   optimizeForLatency?: boolean
   /** Codec-specific description (e.g., avcC box for H.264) */
-  description?: BufferSource
+  description?: AllowSharedBufferSource
   /** Rotation in degrees clockwise (0, 90, 180, 270) - W3C WebCodecs spec */
   rotation?: number
   /** Horizontal flip - W3C WebCodecs spec */
@@ -360,6 +360,8 @@ export interface VideoFrameBufferInit {
   displayHeight?: number
   /** Color space */
   colorSpace?: VideoColorSpaceInit
+  /** ArrayBuffers to detach: the frame copies its data, and these buffers become unusable */
+  transfer?: ArrayBuffer[]
 }
 
 // ============================================================================

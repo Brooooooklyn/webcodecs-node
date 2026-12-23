@@ -5,10 +5,10 @@
 
 use crate::codec::Packet;
 use crate::ffi::{AVRational, avutil::av_rescale_q};
-use crate::webcodecs::buffer_source::{self, BufferSourceMember};
+use crate::webcodecs::buffer_source::{self, BufferSourceMember, TransferList};
 use crate::webcodecs::error::{
   enforce_range_long_long, enforce_range_unsigned_long_long_optional,
-  enforce_range_unsigned_long_value, get_number_member, to_unsigned_long,
+  enforce_range_unsigned_long_value, get_number_member, throw_as_native_error, to_unsigned_long,
 };
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
@@ -138,10 +138,16 @@ impl FromNapiValue for EncodedVideoChunkInit {
       enforce_range_unsigned_long_long_optional(&env_wrapper, duration_f64, "duration")?
         .map(|v| v.min(i64::MAX as u64) as i64);
 
+    let transfer =
+      TransferList::read(&obj).map_err(|error| throw_as_native_error(&env_wrapper, error))?;
     // Validate data - required field, any BufferSource. Per W3C spec the chunk
     // owns a copy of the bytes. The view is located with engine calls, not its
-    // (overridable) buffer/byteOffset/byteLength properties.
+    // (overridable) buffer/byteOffset/byteLength properties. Read last, so that
+    // no getter can change the bytes after they are copied.
     let data = buffer_source::copy_required_data(env, &obj)?;
+    if let Some(transfer) = transfer {
+      transfer.detach(&env_wrapper)?;
+    }
 
     Ok(EncodedVideoChunkInit {
       chunk_type,
@@ -369,7 +375,7 @@ impl EncodedVideoChunk {
 
   /// Copy the encoded data to a BufferSource
   /// W3C spec: throws TypeError if destination is too small
-  #[napi(ts_args_type = "destination: BufferSource")]
+  #[napi(ts_args_type = "destination: AllowSharedBufferSource")]
   pub fn copy_to(&self, env: Env, destination: Unknown) -> Result<()> {
     let destination = buffer_source::copy_to_destination(env.raw(), &destination)?;
     let shared_data = self.with_inner(|inner| {
@@ -1173,185 +1179,6 @@ pub fn convert_annexb_extradata_to_hvcc(data: &[u8]) -> Option<Vec<u8>> {
   Some(result)
 }
 
-/// Convert avcC box format extradata to Annex B format (SPS/PPS with start codes)
-///
-/// This is the reverse of convert_annexb_extradata_to_avcc.
-/// Used when decoder receives avcC format description but FFmpeg needs Annex B.
-pub fn convert_avcc_extradata_to_annexb(data: &[u8]) -> Option<Vec<u8>> {
-  if data.len() < 7 {
-    return None;
-  }
-
-  // Check version byte - should be 1 for avcC
-  if data[0] != 1 {
-    // Not avcC format, might already be Annex B
-    return None;
-  }
-
-  // AVCC header layout (first 6 bytes):
-  // byte 0: version (1)
-  // byte 1: profile
-  // byte 2: compatibility
-  // byte 3: level
-  // byte 4: lengthSizeMinusOne (lower 2 bits) - NAL unit length prefix size, usually 4
-  // byte 5: numSPS (lower 5 bits)
-
-  // Number of SPS (bits 0-4 of byte 5)
-  let num_sps = data[5] & 0x1F;
-
-  let mut result = Vec::new();
-  let mut offset = 6;
-
-  // Read SPS NALUs
-  for _ in 0..num_sps {
-    if offset + 2 > data.len() {
-      return None;
-    }
-    let sps_len = u16::from_be_bytes([data[offset], data[offset + 1]]) as usize;
-    offset += 2;
-
-    if offset + sps_len > data.len() {
-      return None;
-    }
-
-    // Write start code + SPS
-    result.extend_from_slice(&[0, 0, 0, 1]);
-    result.extend_from_slice(&data[offset..offset + sps_len]);
-    offset += sps_len;
-  }
-
-  // Number of PPS
-  if offset >= data.len() {
-    return None;
-  }
-  let num_pps = data[offset];
-  offset += 1;
-
-  // Read PPS NALUs
-  for _ in 0..num_pps {
-    if offset + 2 > data.len() {
-      return None;
-    }
-    let pps_len = u16::from_be_bytes([data[offset], data[offset + 1]]) as usize;
-    offset += 2;
-
-    if offset + pps_len > data.len() {
-      return None;
-    }
-
-    // Write start code + PPS
-    result.extend_from_slice(&[0, 0, 0, 1]);
-    result.extend_from_slice(&data[offset..offset + pps_len]);
-    offset += pps_len;
-  }
-
-  Some(result)
-}
-
-/// Check if extradata looks like avcC box format (H.264)
-/// Returns true if the data starts with version byte 1 (avcC signature)
-pub fn is_avcc_extradata(data: &[u8]) -> bool {
-  // avcC starts with configurationVersion = 1
-  // Annex B starts with start code (0x000001 or 0x00000001)
-  // Check minimum length for avcC (version + profile + compat + level + length + numSPS)
-  data.len() >= 7 && data[0] == 1 && !(data[1] == 0 && data[2] == 0)
-}
-
-/// Check if extradata looks like hvcC box format (H.265/HEVC)
-/// Returns true if the data appears to be HEVCDecoderConfigurationRecord
-pub fn is_hvcc_extradata(data: &[u8]) -> bool {
-  // hvcC starts with configurationVersion = 1, followed by profile/tier/level info
-  // Minimum size: 23 bytes header + at least one array entry
-  // Check that it's not Annex B (start code) and has the right version
-  if data.len() < 23 {
-    return false;
-  }
-  // Version should be 1
-  if data[0] != 1 {
-    return false;
-  }
-  // Check it's not Annex B
-  if data[1] == 0 && data[2] == 0 {
-    return false;
-  }
-  // Check numOfArrays at offset 22 - should be reasonable
-  let num_arrays = data[22];
-  num_arrays > 0 && num_arrays <= 8 // Typically 3 (VPS, SPS, PPS) or less
-}
-
-/// Convert hvcC box format extradata to Annex B format (VPS/SPS/PPS with start codes)
-///
-/// hvcC (HEVCDecoderConfigurationRecord) per ISO/IEC 14496-15:
-/// - configurationVersion (1 byte) = 1
-/// - general_profile_space/tier_flag/profile_idc (1 byte)
-/// - general_profile_compatibility_flags (4 bytes)
-/// - general_constraint_indicator_flags (6 bytes)
-/// - general_level_idc (1 byte)
-/// - min_spatial_segmentation_idc (2 bytes with 4 reserved bits)
-/// - parallelismType (1 byte with 6 reserved bits)
-/// - chromaFormat (1 byte with 6 reserved bits)
-/// - bitDepthLumaMinus8 (1 byte with 5 reserved bits)
-/// - bitDepthChromaMinus8 (1 byte with 5 reserved bits)
-/// - avgFrameRate (2 bytes)
-/// - constantFrameRate/numTemporalLayers/temporalIdNested/lengthSizeMinusOne (1 byte)
-/// - numOfArrays (1 byte)
-/// - Arrays of NAL units (VPS, SPS, PPS, etc.)
-pub fn convert_hvcc_extradata_to_annexb(data: &[u8]) -> Option<Vec<u8>> {
-  if data.len() < 23 {
-    return None;
-  }
-
-  // Check version byte - should be 1 for hvcC
-  if data[0] != 1 {
-    return None;
-  }
-
-  // numOfArrays is at offset 22
-  let num_arrays = data[22] as usize;
-  let mut result = Vec::new();
-  let mut offset = 23;
-
-  // Read each array (VPS, SPS, PPS, etc.)
-  for _ in 0..num_arrays {
-    if offset + 3 > data.len() {
-      return None;
-    }
-
-    // First byte: array_completeness (1 bit) + reserved (1 bit) + NAL_unit_type (6 bits)
-    // We don't need the NAL type here, just skip it
-    offset += 1;
-
-    // Number of NAL units in this array (2 bytes BE)
-    let num_nalus = u16::from_be_bytes([data[offset], data[offset + 1]]) as usize;
-    offset += 2;
-
-    // Read each NAL unit
-    for _ in 0..num_nalus {
-      if offset + 2 > data.len() {
-        return None;
-      }
-
-      let nal_len = u16::from_be_bytes([data[offset], data[offset + 1]]) as usize;
-      offset += 2;
-
-      if offset + nal_len > data.len() {
-        return None;
-      }
-
-      // Write start code + NAL unit
-      result.extend_from_slice(&[0, 0, 0, 1]);
-      result.extend_from_slice(&data[offset..offset + nal_len]);
-      offset += nal_len;
-    }
-  }
-
-  if result.is_empty() {
-    return None;
-  }
-
-  Some(result)
-}
-
 // ============================================================================
 // AV1 OBU to av1C Conversion
 // ============================================================================
@@ -1832,11 +1659,19 @@ impl FromNapiValue for VideoDecoderConfig {
     let rotation = rotation.map(to_unsigned_long);
     let flip: Option<bool> = obj.get("flip")?;
 
-    // A value that is not a BufferSource (null included) is ignored, as before.
     let (description, description_detached) = match buffer_source::copy_member(env, &description)? {
       BufferSourceMember::Copied(bytes) => (Some(bytes), false),
       BufferSourceMember::Detached => (None, true),
-      BufferSourceMember::Absent | BufferSourceMember::NotBufferSource => (None, false),
+      BufferSourceMember::Absent => (None, false),
+      BufferSourceMember::NotBufferSource => {
+        return Ok(VideoDecoderConfig {
+          conversion_error: Some(format!(
+            "description {}",
+            buffer_source::NOT_A_BUFFER_SOURCE
+          )),
+          ..Default::default()
+        });
+      }
     };
 
     Ok(VideoDecoderConfig {

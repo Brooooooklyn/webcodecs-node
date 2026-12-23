@@ -65,10 +65,9 @@ pub use encoded_video_chunk::{
   VideoDecoderConfig, VideoEncoderBitrateMode, VideoEncoderConfig,
 };
 pub(crate) use encoded_video_chunk::{
-  convert_annexb_extradata_to_avcc, convert_annexb_extradata_to_hvcc,
-  convert_avcc_extradata_to_annexb, convert_avcc_to_annexb, convert_hvcc_extradata_to_annexb,
+  convert_annexb_extradata_to_avcc, convert_annexb_extradata_to_hvcc, convert_avcc_to_annexb,
   convert_obu_extradata_to_av1c, extract_avcc_from_avcc_packet, extract_hvcc_from_hvcc_packet,
-  is_av1c_extradata, is_avcc_extradata, is_avcc_format, is_hvcc_extradata,
+  is_av1c_extradata, is_avcc_format,
 };
 pub use hardware::{
   HardwareAccelerator, get_available_hardware_accelerators, get_hardware_accelerators,
@@ -88,8 +87,8 @@ pub use video_encoder::{
 };
 pub use video_frame::{
   DOMRectReadOnly, VideoColorPrimaries, VideoColorSpace, VideoColorSpaceInit, VideoFrame,
-  VideoFrameBufferInit, VideoFrameCopyToOptions, VideoFrameInit, VideoFrameMetadata,
-  VideoFrameRect, VideoMatrixCoefficients, VideoPixelFormat, VideoTransferCharacteristics,
+  VideoFrameCopyToOptions, VideoFrameInit, VideoFrameMetadata, VideoFrameRect,
+  VideoMatrixCoefficients, VideoPixelFormat, VideoTransferCharacteristics,
   copy_video_frame_rgba16_float, create_video_frame_from_rgba16_float,
   register_video_frame_close_observer,
 };

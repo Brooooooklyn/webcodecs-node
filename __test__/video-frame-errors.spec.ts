@@ -166,7 +166,7 @@ for (const format of ['I420', 'I420P10', 'I420P12', 'I420A', 'I422', 'I422A', 'I
 // Argument conversion (C2)
 // ============================================================================
 
-test('copyTo rejects with TypeError instead of throwing when the destination is not a Uint8Array', async (t) => {
+test('copyTo rejects with TypeError instead of throwing when the destination is not a BufferSource', async (t) => {
   const frame = makeI420_4x2()
   for (const [label, args] of [
     ['no arguments', []],

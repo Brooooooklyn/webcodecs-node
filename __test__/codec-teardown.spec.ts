@@ -1403,6 +1403,9 @@ interface UnsupportedConfigCase {
   // Creates an unconfigured codec. The error callback records the codec state it sees.
   make(record: Record): TeardownCodec
   configureBogus(codec: TeardownCodec): void
+  // reset() also drops the error of configureBogus(), which WPT asks for ("reset() cancels
+  // queued unsupported configure() error"). The others still follow Chrome 155, which kept it.
+  resetDropsConfigureError?: boolean
   configureGood(codec: TeardownCodec): void
   // Queues work after configureGood().
   queue(codec: TeardownCodec): void
@@ -1447,6 +1450,7 @@ const unsupportedConfigCases: UnsupportedConfigCase[] = [
       return codec
     },
     configureBogus: (codec) => (codec as VideoDecoder).configure({ codec: 'bogus' }),
+    resetDropsConfigureError: true,
     configureGood: (codec) => (codec as VideoDecoder).configure({ codec: 'vp8' }),
     queue: () => {},
   },
@@ -1491,10 +1495,26 @@ const unsupportedConfigCases: UnsupportedConfigCase[] = [
   },
 ]
 
+test('reset() drops the NotSupportedError from configure()', async (t) => {
+  for (const config of unsupportedConfigCases.filter((config) => config.resetDropsConfigureError)) {
+    const log: string[] = []
+    const codec = config.make((entry) => log.push(entry))
+    config.configureBogus(codec)
+    codec.reset()
+    t.is(codec.state, 'unconfigured', `${config.name}: state after reset()`)
+    config.configureGood(codec)
+    await codec.flush()
+    await delay(50)
+    t.deepEqual(log, [], config.name)
+    t.is(codec.state, 'configured', config.name)
+    codec.close()
+  }
+})
+
 // Chrome queues the NotSupportedError configure() finds as a task that closes the
 // codec when it runs. reset() does not cancel that task; close() makes it a no-op.
 test('reset() keeps the NotSupportedError from configure(), which closes the codec when it arrives', async (t) => {
-  for (const config of unsupportedConfigCases) {
+  for (const config of unsupportedConfigCases.filter((config) => !config.resetDropsConfigureError)) {
     const log: string[] = []
     const codec = config.make((entry) => log.push(entry))
     config.configureBogus(codec)
@@ -1569,6 +1589,7 @@ test.serial('an aborted flush still settles when page code replaced DOMException
   for (const trigger of abortTriggers) {
     for (const replacement of domExceptionReplacements) {
       for (const config of unsupportedConfigCases) {
+        if (trigger === 'configure() error after reset()' && config.resetDropsConfigureError) continue
         const log: string[] = []
         let expected: unknown = Symbol('not replaced')
         // Cleared before the global is restored, so an error callback that comes

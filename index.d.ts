@@ -509,7 +509,7 @@ export declare class EncodedVideoChunk {
    * Copy the encoded data to a BufferSource
    * W3C spec: throws TypeError if destination is too small
    */
-  copyTo(destination: BufferSource): void
+  copyTo(destination: AllowSharedBufferSource): void
 }
 
 /**
@@ -999,10 +999,11 @@ export declare class VideoDecoder {
   /**
    * Configure the decoder
    *
-   * Implements Chromium-aligned hardware acceleration behavior:
-   * - `prefer-hardware`: Try hardware only, report error if fails
-   * - `no-preference`: Try hardware first, silently fall back to software
-   * - `prefer-software`: Use software only
+   * On a configured decoder, the frames of every chunk decoded before come out before the new
+   * config takes effect.
+   *
+   * `hardwareAcceleration: 'prefer-hardware'` uses the platform's decoder where there is one, and
+   * software otherwise. `'no-preference'` uses software.
    */
   configure(config: VideoDecoderConfig): void
   /** Decode an encoded video chunk */
@@ -1156,7 +1157,7 @@ export declare class VideoFrame {
    * 2. `new VideoFrame(source, init?)` - from another VideoFrame with optional VideoFrameInit
    * 3. `new VideoFrame(canvas, init)` - from @napi-rs/canvas Canvas (requires timestamp in init)
    */
-  constructor(source: VideoFrame | Uint8Array | CanvasLike, init?: VideoFrameBufferInit | VideoFrameInit)
+  constructor(source: VideoFrame | AllowSharedBufferSource | CanvasLike, init?: VideoFrameBufferInit | VideoFrameInit)
   /** Get the pixel format */
   get format(): VideoPixelFormat | null
   /** Get the coded width in pixels (returns 0 when closed per W3C spec) */
@@ -1222,13 +1223,16 @@ export declare class VideoFrame {
   /** Calculate the allocation size needed for copyTo */
   allocationSize(options?: VideoFrameCopyToOptions | undefined | null): number
   /**
-   * Copy frame data to a Uint8Array
+   * Copy frame data to an ArrayBuffer, SharedArrayBuffer, TypedArray or DataView
    *
    * Returns a Promise that resolves with an array of PlaneLayout objects.
    * Options can specify target format and rect for cropped copy.
    * Like Chrome, the bytes are written before this call returns.
    */
-  copyTo(destination: Uint8Array, options?: VideoFrameCopyToOptions | undefined | null): Promise<PlaneLayout[]>
+  copyTo(
+    destination: AllowSharedBufferSource,
+    options?: VideoFrameCopyToOptions | undefined | null,
+  ): Promise<PlaneLayout[]>
   /**
    * Clone this VideoFrame
    *
