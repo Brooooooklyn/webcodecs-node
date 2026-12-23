@@ -270,8 +270,8 @@ impl VideoFrame {
 
   /// Clone this VideoFrame
   ///
-  /// This creates a new VideoFrame that shares the underlying pixel data with the original.
-  /// Both frames will reference the same Arc<RwLock<Frame>>, so no pixel data is copied.
+  /// The new VideoFrame shares the pixels with this one, so nothing is copied. Each of the two
+  /// needs its own close().
   #[napi(catch_unwind, js_name = "clone")]
   pub fn clone_frame(&self, env: Env) -> Result<VideoFrame> {
     let inner = self.with_inner(|inner| Ok(inner.clone()));

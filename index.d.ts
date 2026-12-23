@@ -1274,8 +1274,8 @@ export declare class VideoFrame {
   /**
    * Clone this VideoFrame
    *
-   * This creates a new VideoFrame that shares the underlying pixel data with the original.
-   * Both frames will reference the same Arc<RwLock<Frame>>, so no pixel data is copied.
+   * The new VideoFrame shares the pixels with this one, so nothing is copied. Each of the two
+   * needs its own close().
    */
   clone(): VideoFrame
   /**
@@ -2042,7 +2042,7 @@ export interface VideoFrameCopyToOptions {
   colorSpace?: PredefinedColorSpace
   /** Target pixel format (for format conversion) */
   format?: VideoPixelFormat
-  /** Region to copy (not yet implemented) */
+  /** The part of the coded area to copy, instead of `visibleRect` */
   rect?: DOMRectInit
   /** Layout for output planes */
   layout?: Array<PlaneLayout>
