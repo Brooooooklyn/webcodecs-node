@@ -67,13 +67,6 @@ impl EventListeners {
     registry.ondequeue.is_some() || registry.listeners.contains_key(DEQUEUE)
   }
 
-  /// Whether a once-listener waits for a dequeue event
-  pub(crate) fn awaits_dequeue(&self) -> bool {
-    let registry = self.0.borrow();
-    let listeners = registry.listeners.get(DEQUEUE);
-    listeners.is_some_and(|listeners| listeners.iter().any(|listener| listener.once))
-  }
-
   /// Borrow the registry with its holder to anchor a callback in, linked from the codec first if
   /// it is new. No holder: there is no store, so the callback falls back to a strong ref.
   fn with_holder(

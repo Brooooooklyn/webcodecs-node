@@ -34,13 +34,6 @@ const __dirname = dirname(__filename)
 const fixturesPath = join(__dirname, '..', 'fixtures')
 const filePath = join(fixturesPath, 'small_buck_bunny.mp4')
 
-// Mediabunny waits for outputs and dequeue events, which do not keep Node running.
-let keepAlive: NodeJS.Timeout
-test.before(() => {
-  keepAlive = setInterval(() => {}, 1000)
-})
-test.after.always(() => clearInterval(keepAlive))
-
 // ============================================================================
 // Video Conversion Tests
 // ============================================================================

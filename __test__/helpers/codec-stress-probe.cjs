@@ -240,8 +240,6 @@ async function run(seed, steps) {
     }
   }
 
-  // Codecs do not keep the thread alive
-  const keepAlive = setInterval(() => {}, 1000)
   const subjects = Array.from({ length: 6 }, () => new Subject())
   for (let i = 0; i < steps && broken.length === 0; i++) {
     const index = below(subjects.length)
@@ -255,7 +253,6 @@ async function run(seed, steps) {
   }
   // No limit but that of the test: a flush that never settles is a bug.
   while (pendingFlushes > 0) await new Promise((resolve) => setTimeout(resolve, 5))
-  clearInterval(keepAlive)
   return { seed, broken, counts }
 }
 

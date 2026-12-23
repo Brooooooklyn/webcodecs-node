@@ -178,15 +178,9 @@ export function runUpstream(
     const title = `${file}${variant}: ${name}`
     const implementation = async (t: ExecutionContext) => {
       const object = testObject(t)
-      // A codec does not keep the process alive, which the tests expect of a browser.
-      const keepAlive = setInterval(() => {}, 1000)
-      try {
-        const returned = Promise.resolve(run(object))
-        // A failed step fails the test at once, whatever the test still waits for.
-        await (isAsyncTest ? object.finished : Promise.race([returned, object.finished]))
-      } finally {
-        clearInterval(keepAlive)
-      }
+      const returned = Promise.resolve(run(object))
+      // A failed step fails the test at once, whatever the test still waits for.
+      await (isAsyncTest ? object.finished : Promise.race([returned, object.finished]))
       t.pass()
     }
     if (skip.some((entry) => (typeof entry === 'string' ? entry === name : entry.test(name)))) return

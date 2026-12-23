@@ -940,8 +940,6 @@ test('VideoEncoder: throwing listener does not abort later listeners', (t) => {
 })
 
 test('VideoEncoder: once dequeue listener keeps the process alive until it fires', (t) => {
-  // A once listener must prevent Node from exiting before the dequeue fires —
-  // the dispatcher TSFN is ref'd while once listeners are pending.
   const script = `
     const { VideoEncoder, VideoFrame } = require('./index.js');
     const enc = new VideoEncoder({ output: () => {}, error: () => {} });
@@ -955,8 +953,7 @@ test('VideoEncoder: once dequeue listener keeps the process alive until it fires
     });
     enc.encode(f, { keyFrame: true });
     f.close();
-    // No other handles — process would exit immediately if the dispatcher
-    // were not ref'd while the once listener is pending.
+    // No other handles: only the work of the encoder keeps the process alive.
   `
   const output = execFileSync(process.execPath, ['-e', script], {
     cwd: process.cwd(),

@@ -396,7 +396,7 @@ impl<W: CodecWork> JsSide<W> {
   fn keep_alive(&self, env: &Env) {
     let listening = self.object.listeners.hears_dequeue();
     self.object.wake(self.queue.set_listening(listening));
-    self.object.keep_alive(env, &self.queue.status());
+    self.object.keep_alive(env, self.queue.is_busy());
   }
 }
 

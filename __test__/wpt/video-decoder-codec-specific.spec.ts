@@ -52,13 +52,6 @@ function createVideoDecoder(t: ExecutionContext, callbacks: Callbacks = {}): Vid
   return decoder
 }
 
-// A page stays open. Node ends when nothing but a decoder is at work, before the output comes.
-let keepAlive: NodeJS.Timeout
-test.before(() => {
-  keepAlive = setInterval(() => {}, 1000)
-})
-test.after.always(() => clearInterval(keepAlive))
-
 const variants: WptVideoName[] = ['av1', 'vp8', 'vp9', 'h264_avc', 'h264_annexb', 'h265_hevc', 'h265_annexb']
 
 for (const name of variants) {
