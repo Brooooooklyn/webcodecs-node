@@ -432,6 +432,20 @@ fn skip_hrd(r: &mut BitReader) -> Option<()> {
   Some(())
 }
 
+/// Whether a chunk has a NAL unit a decoder looks at. One whose header starts with a 1 is damaged,
+/// and skipped (forbidden_zero_bit in H.264 7.4.1 and H.265 7.4.2.2). Lengths that do not add up
+/// are left to the decoder, which reports them.
+pub(super) fn has_valid_nal(data: &[u8], framing: NalFraming) -> bool {
+  match framing {
+    NalFraming::AnnexB => data
+      .windows(4)
+      .any(|bytes| bytes[..3] == [0, 0, 1] && bytes[3] & 0x80 == 0),
+    NalFraming::LengthPrefixed(size) => {
+      length_prefixed_nals(data, size).is_none_or(|nals| nals.iter().any(|nal| nal[0] & 0x80 == 0))
+    }
+  }
+}
+
 /// The SPS of a chunk that carries its own parameter sets (SPS and PPS).
 pub(super) fn h264_in_band_sps(data: &[u8], framing: NalFraming) -> Option<H264Sps> {
   let nals = nals(data, framing);
@@ -922,6 +936,20 @@ mod tests {
       ),
       None
     );
+  }
+
+  #[test]
+  fn damaged_nal_units_are_no_nal_units() {
+    let annexb = |data: &[u8]| has_valid_nal(data, NalFraming::AnnexB);
+    assert!(annexb(&[0, 0, 0, 1, 0x26, 1]));
+    assert!(annexb(&[0, 0, 1, 0xa6, 1, 0, 0, 1, 0x26, 1]));
+    assert!(!annexb(&[0, 0, 1, 0xa6, 1]));
+    assert!(!annexb(&[0, 0, 1]));
+    assert!(!annexb(&[]));
+    let prefixed = |data: &[u8]| has_valid_nal(data, NalFraming::LengthPrefixed(4));
+    assert!(prefixed(&[0, 0, 0, 2, 0x26, 1]));
+    assert!(!prefixed(&[0, 0, 0, 2, 0xa6, 1]));
+    assert!(prefixed(&[0, 0, 0, 9, 0xa6, 1]), "the decoder reports it");
   }
 
   #[test]

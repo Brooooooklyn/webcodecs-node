@@ -17,7 +17,7 @@ use crate::webcodecs::encoded_video_chunk::InternalSlice;
 use crate::webcodecs::{EncodedVideoChunkInner, EncodedVideoChunkType, VideoFrame};
 use napi::bindgen_prelude::Either;
 
-use super::bitstream::{H264Sps, display_event_count, h264_in_band_sps, to_framing};
+use super::bitstream::{H264Sps, display_event_count, h264_in_band_sps, has_valid_nal, to_framing};
 use super::color::complete_color;
 use super::config::DecoderPlan;
 
@@ -371,6 +371,10 @@ impl DecoderSession {
       return Err("Cannot decode empty frame data".into());
     }
     let data = to_framing(data, self.plan.framing);
+    // FFmpeg skips damaged NAL units, and for HEVC it does not say so when nothing is left.
+    if self.plan.codec == AVCodecID::Hevc && !has_valid_nal(&data, self.plan.framing) {
+      return Err("The chunk has no valid NAL unit".into());
+    }
     if self.plan.codec == AVCodecID::H264 && chunk.chunk_type == EncodedVideoChunkType::Key {
       self.follow_in_band_sps(&data, out)?;
     }
