@@ -9,11 +9,6 @@
 //! Dequeue events carry no generation: one that is already scheduled still
 //! runs, as in Chrome (see `CodecEventState::clear_queue`).
 //!
-//! An unsupported config that configure() reports is the exception: Chrome
-//! queues that error as a task, which reset() does not cancel. Such an error
-//! still reaches JS after reset() and closes the codec then; only close()
-//! drops it.
-//!
 //! Outputs produced before an error reach JS before the error callback, and
 //! none reaches JS after it, as in Chrome. Outputs, including those buffered
 //! by a pending flush, and the error share one ordered queue and one
@@ -22,8 +17,8 @@
 
 use std::collections::VecDeque;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 
 use crossbeam::channel::Sender;
 use napi::bindgen_prelude::*;
@@ -32,40 +27,14 @@ use napi::threadsafe_function::{
 };
 use napi::{check_status, sys};
 
-use super::error::{DOMExceptionName, error_as_dom_exception};
-use super::event_target::{CodecEventState, ErrorDelivery, report_exception};
+use super::codec_object::CodecObject;
+use super::error::error_as_dom_exception;
+use super::event_target::{ErrorDelivery, report_exception};
 use super::output_delivery::OutputDelivery;
 
 /// Worker → JS: one output or error waits in the epoch's queue. The payload
 /// carries the generation it was queued under.
 pub(crate) type GatedOutput = ThreadsafeFunction<u32, UnknownReturnValue, u32, Status, false, true>;
-
-/// Where a codec error came from, which decides what drops it.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum ErrorOrigin {
-  /// Queued work, or a configure() step Chrome runs while the codec starts:
-  /// close() and reset() drop it.
-  Work,
-  /// configure() found the config unsupported: only close() drops it.
-  Configure,
-}
-
-impl ErrorOrigin {
-  /// The origin of an error configure() reports on the JS thread. Chrome
-  /// checks whether the config is supported when configure() runs and queues
-  /// a NotSupportedError task; other errors come from starting the codec,
-  /// which reset() cancels.
-  pub(crate) fn of_configure_error(message: &str) -> Self {
-    match DOMExceptionName::from_error_message(message) {
-      DOMExceptionName::NotSupportedError => ErrorOrigin::Configure,
-      _ => ErrorOrigin::Work,
-    }
-  }
-}
-
-/// JS thread: closes the codec for a configure() error that outlived a
-/// reset(). Gets the error's name.
-type CloseOnError = Box<dyn Fn(&Env, DOMExceptionName) + Send + Sync>;
 
 /// An output on its way to JS, or one a codec buffered for a pending flush.
 /// Turned into the output callback's arguments on the JS thread.
@@ -101,16 +70,11 @@ struct PendingErrorState {
 
 struct PendingError {
   generation: u32,
-  origin: ErrorOrigin,
   reason: String,
   state: Mutex<PendingErrorState>,
 }
 
 impl PendingError {
-  fn matches(&self, generation: u32) -> bool {
-    self.origin == ErrorOrigin::Configure || self.generation == generation
-  }
-
   fn defer(&self, flush: DeferredFlush) -> std::result::Result<(), DeferredFlush> {
     let Ok(mut state) = self.state.lock() else {
       return Err(flush);
@@ -139,17 +103,14 @@ enum EpochItem {
   /// Flush-buffered output keeps the existing exception backstop behavior.
   FlushOutput(BufferedOutput),
   Error(Arc<PendingError>),
+  /// The worker finished this many commands and has no other one (see
+  /// `CodecObject::finished`).
+  Idle(u64),
 }
 
 #[derive(Default)]
 struct EpochState {
   generation: AtomicU32,
-  /// Set on the JS thread once the codec's error callback has run.
-  error_delivered: AtomicBool,
-  /// close() ran.
-  closed: AtomicBool,
-  /// Set once by the codec's constructor.
-  close_on_error: OnceLock<CloseOnError>,
   /// Outputs and errors on their way to JS, oldest first, each tagged with
   /// the generation it was queued under.
   outputs: Mutex<VecDeque<(u32, EpochItem)>>,
@@ -279,22 +240,20 @@ impl CodecEpoch {
     }
   }
 
-  /// Queue an error behind every output already produced. Its dequeue guard
-  /// starts now and finishes only when the error tail runs or is dropped.
+  /// Queue an error behind every output already produced. `delivery` holds the
+  /// dequeue events back until the error callback ran, or is dropped.
   pub(crate) fn send_error(
     &self,
     callback: &GatedOutput,
-    event_state: &Arc<RwLock<CodecEventState>>,
     generation: u32,
-    origin: ErrorOrigin,
-    error: Error,
+    delivery: ErrorDelivery,
+    reason: String,
   ) {
     let pending = Arc::new(PendingError {
       generation,
-      origin,
-      reason: error.reason,
+      reason,
       state: Mutex::new(PendingErrorState {
-        delivery: Some(CodecEventState::track_error(event_state)),
+        delivery: Some(delivery),
         flushes: Vec::new(),
         completed: false,
       }),
@@ -304,41 +263,44 @@ impl CodecEpoch {
     };
     errors.push(pending.clone());
     drop(errors);
+    self.send(callback, generation, EpochItem::Error(pending));
+  }
+
+  /// Report that the worker finished `commands` commands and is idle, behind
+  /// everything they produced.
+  pub(crate) fn send_idle(&self, callback: &GatedOutput, generation: u32, commands: u64) {
+    self.send(callback, generation, EpochItem::Idle(commands));
+  }
+
+  /// Queue an item that no flush waits for.
+  fn send(&self, callback: &GatedOutput, generation: u32, item: EpochItem) {
     let Ok(mut outputs) = self.0.outputs.lock() else {
-      if let Ok(mut errors) = self.0.errors.lock() {
-        errors.retain(|error| !Arc::ptr_eq(error, &pending));
-      }
       return;
     };
-    outputs.push_back((generation, EpochItem::Error(pending)));
+    outputs.push_back((generation, item));
     drop(outputs);
     callback.call(generation, ThreadsafeFunctionCallMode::NonBlocking);
   }
 
-  /// Hold a flush response behind a matching queued error. An unsupported
-  /// configure() error also accepts work queued after a reset, since it closes
-  /// that new configuration when it arrives.
-  pub(crate) fn defer_flush(
+  /// Hold a flush response behind the queued error of its generation.
+  fn defer_flush(
     &self,
     generation: u32,
     sender: Sender<Result<()>>,
     result: Result<()>,
   ) -> std::result::Result<(), DeferredFlush> {
-    let mut flush = DeferredFlush { sender, result };
-    let candidates = match self.0.errors.lock() {
-      Ok(errors) => errors.clone(),
-      Err(_) => return Err(flush),
+    let flush = DeferredFlush { sender, result };
+    let pending = match self.0.errors.lock() {
+      Ok(errors) => errors
+        .iter()
+        .find(|error| error.generation == generation)
+        .cloned(),
+      Err(_) => None,
     };
-    for pending in candidates {
-      if !pending.matches(generation) {
-        continue;
-      }
-      match pending.defer(flush) {
-        Ok(()) => return Ok(()),
-        Err(returned) => flush = returned,
-      }
+    match pending {
+      Some(pending) => pending.defer(flush),
+      None => Err(flush),
     }
-    Err(flush)
   }
 
   /// JS thread: the oldest item queued for this wakeup's generation. A stale
@@ -351,101 +313,35 @@ impl CodecEpoch {
     outputs.remove(index).map(|(_, item)| item)
   }
 
-  /// Whether the error callback has run. Until then a codec that a worker
-  /// error closed still looks open to JS, as in Chrome, where the codec only
-  /// becomes closed when its error task runs.
-  pub(crate) fn error_delivered(&self) -> bool {
-    self.0.error_delivered.load(Ordering::SeqCst)
-  }
-
-  /// JS thread: close() ran, so a configure() error still on its way is dropped.
-  pub(crate) fn mark_closed(&self) {
-    self.0.closed.store(true, Ordering::SeqCst);
-  }
-
-  /// Install how the codec closes itself for a configure() error that
-  /// reaches JS after reset(). The codec's constructor calls this once. The
-  /// codec state is held weakly: the epoch must not keep it alive.
-  pub(crate) fn set_close_on_error<T: Send + 'static>(
-    &self,
-    inner: &Arc<Mutex<T>>,
-    event_state: &Arc<RwLock<CodecEventState>>,
-    close: fn(&mut T, &Env, &Arc<RwLock<CodecEventState>>, DOMExceptionName),
-  ) {
-    let inner = Arc::downgrade(inner);
-    let event_state = Arc::downgrade(event_state);
-    let close: CloseOnError = Box::new(move |env, name| {
-      if let (Some(inner), Some(event_state)) = (inner.upgrade(), event_state.upgrade())
-        && let Ok(mut guard) = inner.lock()
-      {
-        close(&mut guard, env, &event_state, name);
-      }
-    });
-    let _ = self.0.close_on_error.set(close);
-  }
-
-  /// JS thread: whether `admit_error` drops an error queued under
-  /// `generation`, without its side effects. Once true it stays true: the
-  /// generation only advances, and `closed` and `error_delivered` are never
-  /// cleared.
-  fn drops_error(&self, generation: u32, origin: ErrorOrigin) -> bool {
-    match origin {
-      ErrorOrigin::Work => !self.is_current(generation),
-      ErrorOrigin::Configure => self.0.closed.load(Ordering::SeqCst) || self.error_delivered(),
-    }
-  }
-
-  /// JS thread: whether an error queued under `generation` reaches the error
-  /// callback. `configure_error` is the error's name when configure() found
-  /// it (ErrorOrigin::Configure). Marks the error delivered when it does.
-  fn admit_error(&self, env: &Env, generation: u32, configure_error: Option<&str>) -> bool {
-    match configure_error {
-      // An error from work belongs to the generation it was queued under.
-      None => {
-        if !self.is_current(generation) {
-          return false;
-        }
-      }
-      // Chrome closes the codec when this queued error task runs, unless the
-      // codec is closed by then.
-      Some(name) => {
-        if self.0.closed.load(Ordering::SeqCst) || self.error_delivered() {
-          return false;
-        }
-        if !self.is_current(generation) {
-          // reset() ran since configure(): close the codec now and drop the
-          // work queued since.
-          self.advance();
-          if let Some(close) = self.0.close_on_error.get() {
-            close(env, DOMExceptionName::from_error_message(name));
-          }
-        }
-      }
-    }
-    self.0.error_delivered.store(true, Ordering::SeqCst);
-    true
-  }
-
-  fn deliver_error(&self, env: &Env, pending: &PendingError, callback: &OutputRef) -> Result<()> {
-    let configure_error = (pending.origin == ErrorOrigin::Configure).then(|| {
-      DOMExceptionName::from_error_message(&pending.reason)
-        .as_str()
-        .to_owned()
-    });
-    // Do not run page code to build a dropped error, and re-check admission
-    // after a replaced DOMException constructor runs.
-    if self.drops_error(pending.generation, pending.origin) {
+  /// Close the codec and run its error callback, unless close() or reset()
+  /// dropped the error. Until now the codec still looked open to JS, as in
+  /// Chrome.
+  fn deliver_error(&self, env: &Env, pending: &PendingError, codec: &CodecObject) -> Result<()> {
+    // Do not run page code to build a dropped error, and check again after a
+    // replaced DOMException constructor ran.
+    if !self.is_current(pending.generation) {
       return Ok(());
     }
-    let error = error_as_dom_exception(env, Error::new(Status::GenericFailure, &pending.reason))?;
-    if !self.admit_error(env, pending.generation, configure_error.as_deref()) {
+    let error = error_as_dom_exception(env, Error::new(Status::GenericFailure, &pending.reason));
+    if !self.is_current(pending.generation) {
       return Ok(());
     }
-    call_js(env, callback, &[error.raw()])
+    if let Ok(state) = pending.state.lock()
+      && let Some(delivery) = &state.delivery
+    {
+      delivery.clear_queue(env);
+    }
+    let callback = codec.error_callback(env);
+    codec.close(env);
+    let error = error?;
+    match callback {
+      Some(callback) => call_js(env, callback, &[error.raw()]),
+      None => Ok(()),
+    }
   }
 
-  fn finish_error(&self, env: &Env, pending: &Arc<PendingError>, callback: &OutputRef) {
-    if let Err(thrown) = self.deliver_error(env, pending, callback) {
+  fn finish_error(&self, env: &Env, pending: &Arc<PendingError>, codec: &CodecObject) {
+    if let Err(thrown) = self.deliver_error(env, pending, codec) {
       report_callback_exception(env, thrown);
     }
     let (delivery, flushes) = pending.complete();
@@ -473,6 +369,11 @@ impl CancelToken {
     !self.epoch.is_current(self.generation)
   }
 
+  /// The generation the worker's outputs and errors are tagged with.
+  pub(crate) fn generation(&self) -> u32 {
+    self.generation
+  }
+
   pub(crate) fn defer_flush(
     &self,
     sender: Sender<Result<()>>,
@@ -482,10 +383,8 @@ impl CancelToken {
   }
 }
 
-type OutputRef = FunctionRef<Unknown<'static>, UnknownReturnValue>;
-
-fn call_js(env: &Env, callback: &OutputRef, args: &[sys::napi_value]) -> Result<()> {
-  let function = callback.borrow_back(env)?;
+/// Call a codec callback. What it throws stays pending.
+fn call_js(env: &Env, callback: sys::napi_value, args: &[sys::napi_value]) -> Result<()> {
   let mut this = ptr::null_mut();
   check_status!(unsafe { sys::napi_get_undefined(env.raw(), &mut this) })?;
   let mut result = ptr::null_mut();
@@ -493,7 +392,7 @@ fn call_js(env: &Env, callback: &OutputRef, args: &[sys::napi_value]) -> Result<
     sys::napi_call_function(
       env.raw(),
       this,
-      function.raw(),
+      callback,
       args.len(),
       args.as_ptr(),
       &mut result,
@@ -505,12 +404,20 @@ fn call_js(env: &Env, callback: &OutputRef, args: &[sys::napi_value]) -> Result<
   check_status!(status)
 }
 
+/// JS thread: hand an output to the output callback, unless the codec is
+/// closed. What the callback throws stays pending.
+pub(crate) fn call_output(env: &Env, codec: &CodecObject, output: BufferedOutput) -> Result<()> {
+  let Some(callback) = codec.output_callback(env) else {
+    return Ok(());
+  };
+  let args = output(env.raw())?;
+  call_js(env, callback, &args)
+}
+
 /// Keep flush-buffered output exceptions on the existing reporting/backstop
 /// path without letting them suppress later outputs or the codec error.
-fn call_flush_output(env: &Env, callback: &OutputRef, buffered: BufferedOutput) -> Result<()> {
-  if let Ok(args) = buffered(env.raw()) {
-    let _ = call_js(env, callback, &args);
-  }
+fn call_flush_output(env: &Env, codec: &CodecObject, output: BufferedOutput) {
+  let _ = call_output(env, codec, output);
   let mut pending = false;
   unsafe { sys::napi_is_exception_pending(env.raw(), &mut pending) };
   if pending {
@@ -521,7 +428,6 @@ fn call_flush_output(env: &Env, callback: &OutputRef, buffered: BufferedOutput) 
       report_exception(env, exception);
     }
   }
-  Ok(())
 }
 
 /// Report the exact pending JS exception, if there is one. Converting the
@@ -548,43 +454,27 @@ fn report_callback_exception(env: &Env, thrown: Error) {
 /// their original generation, unless close()/reset() cancelled them.
 pub(crate) fn gated_output(
   env: &Env,
-  callback: sys::napi_value,
-  error_callback: sys::napi_value,
+  codec: &Arc<CodecObject>,
   epoch: &CodecEpoch,
 ) -> Result<GatedOutput> {
-  let callback = unsafe {
-    Function::<Unknown<'static>, UnknownReturnValue>::from_napi_value(env.raw(), callback)?
-  }
-  .create_ref()?;
-  let error_callback = unsafe {
-    Function::<Unknown<'static>, UnknownReturnValue>::from_napi_value(env.raw(), error_callback)?
-  }
-  .create_ref()?;
+  let codec = codec.clone();
   let epoch = epoch.clone();
   let gated = env.create_function_from_closure::<u32, (), _>("codecCallback", move |ctx| {
     let generation = ctx.get::<u32>(0)?;
-    let Some(item) = epoch.next_item(generation) else {
-      return Ok(());
-    };
-    match item {
-      EpochItem::Output(output) => {
-        if !epoch.is_current(generation) || epoch.error_delivered() {
-          return Ok(());
-        }
-        let args = output(ctx.env.raw())?;
-        call_js(ctx.env, &callback, &args)
+    match epoch.next_item(generation) {
+      Some(EpochItem::Output(output)) if epoch.is_current(generation) => {
+        call_output(ctx.env, &codec, output)?;
       }
-      EpochItem::FlushOutput(output) => {
-        if !epoch.is_current(generation) || epoch.error_delivered() {
-          return Ok(());
-        }
-        call_flush_output(ctx.env, &callback, output)
+      Some(EpochItem::FlushOutput(output)) if epoch.is_current(generation) => {
+        call_flush_output(ctx.env, &codec, output);
       }
-      EpochItem::Error(pending) => {
-        epoch.finish_error(ctx.env, &pending, &error_callback);
-        Ok(())
+      Some(EpochItem::Error(pending)) => epoch.finish_error(ctx.env, &pending, &codec),
+      Some(EpochItem::Idle(commands)) if epoch.is_current(generation) => {
+        codec.finished(ctx.env, commands);
       }
+      _ => {}
     }
+    Ok(())
   })?;
   unsafe { Function::from_napi_value(env.raw(), gated.raw()) }?
     .build_threadsafe_function()
@@ -607,15 +497,6 @@ mod tests {
     assert!(old.is_cancelled());
     assert!(!new.is_cancelled());
     assert!(epoch.is_current(epoch.current()));
-  }
-
-  #[test]
-  fn only_an_unsupported_config_outlives_reset() {
-    assert!(
-      ErrorOrigin::of_configure_error("NotSupportedError: Invalid codec: bogus")
-        == ErrorOrigin::Configure
-    );
-    assert!(ErrorOrigin::of_configure_error("Failed to open encoder: -22") == ErrorOrigin::Work);
   }
 
   #[test]

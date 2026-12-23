@@ -293,17 +293,18 @@ export declare class AudioDecoder {
   set ondequeue(callback: ((event: Event) => unknown) | undefined | null)
   /** Get the dequeue event handler (per WebCodecs spec) */
   get ondequeue(): ((event: Event) => unknown) | null
-  /** Configure the decoder */
+  /**
+   * Configure the decoder
+   *
+   * On a configured decoder, the audio of every chunk decoded before comes out before the new
+   * config takes effect.
+   */
   configure(config: AudioDecoderConfig): void
   /** Decode an encoded audio chunk */
   decode(chunk: EncodedAudioChunk): void
   /**
    * Flush the decoder
    * Returns a Promise that resolves when flushing is complete
-   *
-   * Uses spawn_future_with_callback to check abort flag synchronously in the resolver.
-   * This ensures that if reset() is called from a callback, the abort flag is checked
-   * AFTER the callback returns, allowing flush() to return AbortError.
    */
   flush(): Promise<void>
   /** Reset the decoder */
@@ -318,10 +319,7 @@ export declare class AudioDecoder {
    * returns { supported: false } for valid but unsupported configs.
    */
   static isConfigSupported(config: AudioDecoderConfig): Promise<AudioDecoderSupport>
-  /**
-   * Add an event listener for the specified event type
-   * Uses separate RwLock to avoid blocking on decode operations
-   */
+  /** Add an event listener for the specified event type */
   addEventListener(
     eventType: string,
     callback: (event: Event) => unknown,
@@ -384,17 +382,18 @@ export declare class AudioEncoder {
   set ondequeue(callback: ((event: Event) => unknown) | undefined | null)
   /** Get the dequeue event handler (per WebCodecs spec) */
   get ondequeue(): ((event: Event) => unknown) | null
-  /** Configure the encoder */
+  /**
+   * Configure the encoder
+   *
+   * On a configured encoder, the chunks of all audio encoded before come out before the new
+   * config takes effect.
+   */
   configure(config: AudioEncoderConfig): void
   /** Encode audio data */
   encode(data: AudioData): void
   /**
    * Flush the encoder
    * Returns a Promise that resolves when flushing is complete
-   *
-   * Uses spawn_future_with_callback to check abort flag synchronously in the resolver.
-   * This ensures that if reset() is called from a callback, the abort flag is checked
-   * AFTER the callback returns, allowing flush() to return AbortError.
    */
   flush(): Promise<void>
   /** Reset the encoder */
@@ -409,10 +408,7 @@ export declare class AudioEncoder {
    * returns { supported: false } for valid but unsupported configs.
    */
   static isConfigSupported(config: AudioEncoderConfig): Promise<AudioEncoderSupport>
-  /**
-   * Add an event listener for the specified event type
-   * Uses separate RwLock to avoid blocking on encode operations
-   */
+  /** Add an event listener for the specified event type */
   addEventListener(
     eventType: string,
     callback: (event: Event) => unknown,
@@ -1011,10 +1007,6 @@ export declare class VideoDecoder {
   /**
    * Flush the decoder
    * Returns a Promise that resolves when flushing is complete
-   *
-   * Uses spawn_future_with_callback to check abort flag synchronously in the resolver.
-   * This ensures that if reset() is called from a callback, the abort flag is checked
-   * AFTER the callback returns, allowing flush() to return AbortError.
    */
   flush(): Promise<void>
   /** Reset the decoder */
@@ -1029,10 +1021,7 @@ export declare class VideoDecoder {
    * returns { supported: false } for valid but unsupported configs.
    */
   static isConfigSupported(config: VideoDecoderConfig): Promise<VideoDecoderSupport>
-  /**
-   * Add an event listener for the specified event type
-   * Uses separate RwLock to avoid blocking on decode operations
-   */
+  /** Add an event listener for the specified event type */
   addEventListener(
     eventType: string,
     callback: (event: Event) => unknown,
@@ -1109,20 +1098,13 @@ export declare class VideoEncoder {
   /**
    * Flush the encoder
    * Returns a Promise that resolves when flushing is complete
-   *
-   * Uses spawn_future_with_callback to check abort flag synchronously in the resolver.
-   * This ensures that if reset() is called from a callback, the abort flag is checked
-   * AFTER the callback returns, allowing flush() to return AbortError.
    */
   flush(): Promise<void>
   /** Reset the encoder */
   reset(): void
   /** Close the encoder */
   close(): void
-  /**
-   * Add an event listener for the specified event type
-   * Uses separate RwLock to avoid blocking on encode operations
-   */
+  /** Add an event listener for the specified event type */
   addEventListener(
     eventType: string,
     callback: (event: Event) => unknown,

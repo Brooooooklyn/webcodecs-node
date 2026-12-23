@@ -366,6 +366,28 @@ export function delay(ms: number): Promise<void> {
 }
 
 /**
+ * Block the JS thread until the worker has taken every queued item, so that no callback and no
+ * event can run meanwhile. There is no limit on the total time, which depends on the machine and
+ * its load: it fails when the worker takes nothing for a minute.
+ */
+export function blockUntilQueueEmpty(codec: { encodeQueueSize?: number; decodeQueueSize?: number }): void {
+  const sleeper = new Int32Array(new SharedArrayBuffer(4))
+  const queueSize = () => codec.encodeQueueSize ?? codec.decodeQueueSize ?? 0
+  let last = queueSize()
+  let lastProgress = Date.now()
+  while (last > 0) {
+    Atomics.wait(sleeper, 0, 0, 1)
+    const size = queueSize()
+    if (size !== last) {
+      last = size
+      lastProgress = Date.now()
+    } else if (Date.now() - lastProgress > 60_000) {
+      throw new Error(`The worker is stuck with ${size} items in its queue`)
+    }
+  }
+}
+
+/**
  * Wait for a condition to be true, with timeout.
  */
 export async function waitFor(

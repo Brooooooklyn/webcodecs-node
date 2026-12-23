@@ -7,6 +7,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
+use crossbeam::channel::{Receiver, Sender, bounded};
+
 use super::flush_tracker::FlushAbort;
 
 pub(crate) enum DeliveryCompletion {
@@ -14,20 +16,55 @@ pub(crate) enum DeliveryCompletion {
   Complete,
 }
 
-/// Counts outputs handed to a threadsafe output callback and the callbacks
-/// that have run, so flush() can wait until earlier outputs reached JS before
-/// it delivers its own outputs and resolves.
-#[derive(Default)]
+/// What the codecs of one env share, and what ends when the env does.
 struct EnvShutdown {
   cancelled: AtomicBool,
   changed: Condvar,
   counts: Mutex<HashMap<usize, (u64, u64)>>,
+  /// Dropped when the env ends, which wakes every idle worker through `stop`
+  running: Mutex<Option<Sender<()>>>,
+  stop: Receiver<()>,
+  /// Worker threads that have not ended, also those of codecs that are gone
+  workers: Mutex<usize>,
+  worker_ended: Condvar,
+}
+
+impl Default for EnvShutdown {
+  fn default() -> Self {
+    let (running, stop) = bounded(0);
+    Self {
+      cancelled: AtomicBool::default(),
+      changed: Condvar::default(),
+      counts: Mutex::default(),
+      running: Mutex::new(Some(running)),
+      stop,
+      workers: Mutex::default(),
+      worker_ended: Condvar::default(),
+    }
+  }
 }
 
 impl EnvShutdown {
   fn cancel(&self) {
     self.cancelled.store(true, Ordering::SeqCst);
     self.changed.notify_all();
+    if let Ok(mut running) = self.running.lock() {
+      running.take();
+    }
+  }
+
+  /// Each worker finishes at most the FFmpeg call in progress. FFmpeg must not run on while the
+  /// process exits: its codec libraries are C++, and exit() destroys their global objects.
+  fn wait_for_workers(&self) {
+    let Ok(mut workers) = self.workers.lock() else {
+      return;
+    };
+    while *workers > 0 {
+      workers = match self.worker_ended.wait(workers) {
+        Ok(workers) => workers,
+        Err(_) => return,
+      };
+    }
   }
 }
 
@@ -38,6 +75,32 @@ fn shutdown_states() -> &'static Mutex<HashMap<usize, Weak<EnvShutdown>>> {
   SHUTDOWN_STATES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Held by a codec's worker thread while it runs. The env waits for it when it ends.
+pub(crate) struct WorkerGuard(Arc<EnvShutdown>);
+
+impl WorkerGuard {
+  /// Disconnected once the env ends
+  pub(crate) fn stop(&self) -> &Receiver<()> {
+    &self.0.stop
+  }
+
+  pub(crate) fn is_stopped(&self) -> bool {
+    self.0.cancelled.load(Ordering::SeqCst)
+  }
+}
+
+impl Drop for WorkerGuard {
+  fn drop(&mut self) {
+    if let Ok(mut workers) = self.0.workers.lock() {
+      *workers -= 1;
+    }
+    self.0.worker_ended.notify_all();
+  }
+}
+
+/// Counts outputs handed to a threadsafe output callback and the callbacks
+/// that have run, so flush() can wait until earlier outputs reached JS before
+/// it delivers its own outputs and resolves.
 pub(crate) struct OutputDelivery {
   id: usize,
   shutdown: Arc<EnvShutdown>,
@@ -79,6 +142,7 @@ impl OutputDelivery {
           if let Ok(mut states) = shutdown_states().lock() {
             states.remove(&key);
           }
+          shutdown.wait_for_workers();
         })?;
         states.insert(key, Arc::downgrade(&shutdown));
         shutdown
@@ -86,6 +150,14 @@ impl OutputDelivery {
     };
     drop(states);
     Ok(Self::from_shared(shutdown))
+  }
+
+  /// For a new worker thread of the codec.
+  pub(crate) fn worker_guard(&self) -> WorkerGuard {
+    if let Ok(mut workers) = self.shutdown.workers.lock() {
+      *workers += 1;
+    }
+    WorkerGuard(self.shutdown.clone())
   }
 
   #[cfg(test)]
@@ -274,6 +346,35 @@ mod tests {
     drop(_pending);
     drop(delivery);
     assert!(!shutdown.counts.lock().unwrap().contains_key(&id));
+  }
+
+  #[test]
+  fn shutdown_ends_idle_workers_and_waits_for_busy_ones() {
+    let delivery = OutputDelivery::default();
+    let finished = Arc::new(AtomicUsize::new(0));
+    let (started, workers_started) = bounded(2);
+    for busy in [false, true] {
+      let guard = delivery.worker_guard();
+      let finished = finished.clone();
+      let started = started.clone();
+      std::thread::spawn(move || {
+        started.send(()).unwrap();
+        while busy && !guard.is_stopped() {
+          std::thread::yield_now();
+        }
+        let _ = guard.stop().recv();
+        finished.fetch_add(1, Ordering::SeqCst);
+        drop(guard);
+      });
+    }
+    for _ in 0..2 {
+      workers_started.recv().unwrap();
+    }
+
+    delivery.cancel();
+    delivery.shutdown.wait_for_workers();
+
+    assert_eq!(finished.load(Ordering::SeqCst), 2);
   }
 
   #[test]

@@ -154,9 +154,10 @@ test('AudioDecoder: configure() with invalid codec triggers error callback', asy
     numberOfChannels: 2,
   })
 
-  // Error callback transitions to closed
-  t.is(decoder.state, 'closed')
+  // The error callback transitions to closed, not configure() itself
+  t.is(decoder.state, 'configured')
   await waitFor(() => errors.length > 0, 'error callback')
+  t.is(decoder.state, 'closed')
   t.is(errors[0].name, 'NotSupportedError')
 
   // Already closed by error callback, so close() throws InvalidStateError

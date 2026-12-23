@@ -13,7 +13,7 @@ import {
   type EncodedVideoChunk,
   type VideoDecoderConfig,
 } from '../index.js'
-import { delay, generateGradientI420Frame, generateSineTone, waitFor } from './helpers/index.js'
+import { blockUntilQueueEmpty, delay, generateGradientI420Frame, generateSineTone, waitFor } from './helpers/index.js'
 
 interface FlushableCodec {
   readonly state: CodecState
@@ -118,7 +118,7 @@ test('errored encoders reject a flush issued before the error callback with that
 
   // Issue both flushes before either error callback can run.
   const flushes = encoders.map((encoder) => {
-    t.is(encoder.state, 'closed')
+    t.is(encoder.state, 'configured')
     return encoder.flush()
   })
   for (const flush of flushes) {
@@ -652,13 +652,8 @@ test('flush waits for outputs migrated by a configure error after its worker fin
 
   // Keep JavaScript busy while the worker answers flush, then migrate its
   // buffered outputs before the flush resolver can run.
-  const sleeper = new Int32Array(new SharedArrayBuffer(4))
-  const deadline = Date.now() + 20_000
-  while (codec.encodeQueueSize > 0 && Date.now() < deadline) {
-    Atomics.wait(sleeper, 0, 0, 1)
-  }
-  t.is(codec.encodeQueueSize, 0)
-  Atomics.wait(sleeper, 0, 0, 100)
+  blockUntilQueueEmpty(codec)
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100)
   codec.configure({ ...AUDIO_CONFIG, codec: 'unsupported-audio-codec' })
 
   await flushing.catch(() => {})
