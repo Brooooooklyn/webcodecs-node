@@ -43,13 +43,30 @@ pub fn is_key_frame(codec: AVCodecID, data: &[u8], framing: NalFraming) -> Optio
   }
 }
 
-/// Frames a chunk displays. Only VP9 is parsed: its decoder (vp9.c) is the one that outputs
-/// stored references again with the metadata of the packet that made them. Any other chunk
-/// displays one.
+/// Frames a chunk displays: none for a VP8 or VP9 frame that is only a reference, several for some
+/// VP9 superframes, else one.
 pub fn display_event_count(codec: AVCodecID, data: &[u8]) -> u32 {
   match codec {
+    AVCodecID::Vp8 => vpx::vp8_display_count(data),
     AVCodecID::Vp9 => vpx::vp9_display_count(data),
     _ => 1,
+  }
+}
+
+/// Whether a decoder may give no frame of its own for a chunk, although nothing is wrong: the second
+/// field of an H.264 frame, or an HEVC picture that refers to some before the key frame.
+pub fn may_have_no_frame(
+  codec: AVCodecID,
+  sps: Option<H264Sps>,
+  data: &[u8],
+  framing: NalFraming,
+) -> bool {
+  match codec {
+    AVCodecID::H264 => sps.is_none_or(|sps| !sps.frames_only),
+    AVCodecID::Hevc => nal::nals(data, framing)
+      .iter()
+      .any(|nal| hevc::is_rasl(nal)),
+    _ => false,
   }
 }
 
@@ -177,9 +194,27 @@ mod tests {
   }
 
   #[test]
-  fn only_vp9_chunks_display_another_number_of_frames() {
+  fn only_vpx_chunks_display_another_number_of_frames() {
     let hidden = [0b1000_0000, 0];
     assert_eq!(display_event_count(AVCodecID::Vp9, &hidden), 0);
-    assert_eq!(display_event_count(AVCodecID::Vp8, &hidden), 1);
+    assert_eq!(display_event_count(AVCodecID::Vp8, &hidden), 0);
+    assert_eq!(display_event_count(AVCodecID::Av1, &hidden), 1);
+  }
+
+  #[test]
+  fn some_chunks_may_have_no_frame() {
+    let sps = |frames_only: u32| {
+      let bits = Bits::default().u(77, 8).u(0, 8).u(30, 8).ue(0).ue(0).ue(0);
+      let bits = bits.ue(0).ue(1).u(0, 1).ue(19).ue(14).u(frames_only, 1);
+      let bits = if frames_only == 0 { bits.u(0, 1) } else { bits };
+      H264Sps::parse(&bits.u(0b100, 3).nal(&[0x67]))
+    };
+    let optional = |codec, sps, data| may_have_no_frame(codec, sps, data, NalFraming::AnnexB);
+    assert!(!optional(AVCodecID::H264, sps(1), &[0, 0, 1, 0x41, 9]));
+    assert!(optional(AVCodecID::H264, sps(0), &[0, 0, 1, 0x41, 9]));
+    assert!(optional(AVCodecID::H264, None, &[0, 0, 1, 0x41, 9]));
+    assert!(optional(AVCodecID::Hevc, None, &[0, 0, 1, 8 << 1, 1, 9]));
+    assert!(!optional(AVCodecID::Hevc, None, &[0, 0, 1, 1 << 1, 1, 9]));
+    assert!(!optional(AVCodecID::Av1, None, &[0x12, 0]));
   }
 }

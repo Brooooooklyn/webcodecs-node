@@ -11,6 +11,9 @@ pub const NAL_SPS: u8 = 7;
 pub const NAL_PPS: u8 = 8;
 pub const NAL_AUD: u8 = 9;
 
+/// The most frames that FFmpeg can hold back when it has to find out itself (H264_MAX_DPB_FRAMES - 1).
+pub const MAX_REORDER_DEPTH: u8 = 15;
+
 /// nal_unit_type of a NAL unit, which is not empty.
 pub fn nal_type(nal: &[u8]) -> u8 {
   nal[0] & 0x1f
@@ -66,6 +69,11 @@ pub struct H264Sps {
   /// Frames that can precede a frame in decoding order and follow it in output order. `None`
   /// when the stream does not say.
   pub reorder_depth: Option<u8>,
+  /// What `reorder_depth` is at most then: MaxDpbFrames, which E.2.1 infers.
+  pub max_reorder_depth: u8,
+  pub max_ref_frames: u8,
+  /// Every picture is a frame. A field gives no frame of its own.
+  pub frames_only: bool,
   pub chroma_format_idc: u8,
   pub luma_depth: u8,
   pub chroma_depth: u8,
@@ -89,7 +97,7 @@ impl H264Sps {
     let mut r = BitReader::of_nal_payload(payload, 4096);
     let profile_idc = r.u8()?;
     let constraints = r.u8()?;
-    let _level_idc = r.u8()?;
+    let level_idc = r.u8()?;
     let _seq_parameter_set_id = r.ue()?;
     let (mut chroma_format_idc, mut luma_depth, mut chroma_depth) = (1, 8, 8);
     if is_high_profile(profile_idc) {
@@ -130,16 +138,16 @@ impl H264Sps {
       2 => {}
       _ => return None,
     }
-    let _max_num_ref_frames = r.ue()?;
+    let max_ref_frames = r.ue()?.min(16) as u8;
     let _gaps_in_frame_num_value_allowed_flag = r.bit()?;
     let width_in_mbs = r.ue()?.checked_add(1)?;
     let height_in_map_units = r.ue()?.checked_add(1)?;
-    let frame_mbs_only = r.bit()?;
-    if !frame_mbs_only {
+    let frames_only = r.bit()?;
+    if !frames_only {
       let _mb_adaptive_frame_field_flag = r.bit()?;
     }
     let width = width_in_mbs.checked_mul(16)?;
-    let height = height_in_map_units.checked_mul(if frame_mbs_only { 16 } else { 32 })?;
+    let height = height_in_map_units.checked_mul(if frames_only { 16 } else { 32 })?;
     let _direct_8x8_inference_flag = r.bit()?;
     if r.bit()? {
       for _ in 0..4 {
@@ -154,22 +162,50 @@ impl H264Sps {
     };
     let constraint_set3 = constraints & 0x10 != 0;
     let reorder_depth = signalled.or_else(|| {
-      // Output order is decoding order for POC type 2 (8.2.1.3), in the Baseline profile (no B
-      // slices) and in the all-intra profiles (E.2.1, max_num_reorder_frames).
+      // Output order is decoding order for POC type 2 (8.2.1.3), without references, and in the
+      // all-intra profiles (E.2.1, max_num_reorder_frames). Not in the Baseline profile: it has no
+      // B slices, but P slices may refer to later pictures too.
       let in_order = poc_type == 2
-        || profile_idc == 66
+        || max_ref_frames == 0
         || (constraint_set3 && matches!(profile_idc, 44 | 86 | 100 | 110 | 122 | 244));
       in_order.then_some(0)
     });
+    let frame_size_in_mbs = u64::from(width / 16) * u64::from(height / 16);
     Some(Self {
       width,
       height,
       reorder_depth,
+      max_reorder_depth: max_dpb_frames(level_idc, frame_size_in_mbs)
+        .max(max_ref_frames)
+        .min(MAX_REORDER_DEPTH),
+      max_ref_frames,
+      frames_only,
       chroma_format_idc,
       luma_depth,
       chroma_depth,
     })
   }
+}
+
+/// MaxDpbFrames (A.3.1 item h, table A-1). Level 1b counts as 1.1, which has the same level_idc in
+/// some profiles and allows more.
+fn max_dpb_frames(level_idc: u8, frame_size_in_mbs: u64) -> u8 {
+  let max_dpb_mbs: u64 = match level_idc {
+    9 | 10 => 396,
+    11 => 900,
+    12 | 13 | 20 => 2376,
+    21 => 4752,
+    22 | 30 => 8100,
+    31 => 18_000,
+    32 => 20_480,
+    40 | 41 => 32_768,
+    42 => 34_816,
+    50 => 110_400,
+    51 | 52 => 184_320,
+    60..=62 => 696_320,
+    _ => u64::MAX,
+  };
+  (max_dpb_mbs / frame_size_in_mbs.max(1)).min(16) as u8
 }
 
 fn skip_scaling_list(r: &mut BitReader, size: usize) -> Option<()> {
@@ -396,7 +432,8 @@ mod tests {
     assert_eq!(reorder_depth(sps(100, 0, 0).u(0, 1)), None);
     assert_eq!(reorder_depth(sps(77, 0, 0).u(0, 1)), None);
     assert_eq!(reorder_depth(sps(77, 0, 2).u(0, 1)), Some(0));
-    assert_eq!(reorder_depth(sps(66, 0, 0).u(0, 1)), Some(0));
+    // P pyramids are allowed, see HCBP2_HHI_A of the conformance streams.
+    assert_eq!(reorder_depth(sps(66, 0, 0).u(0, 1)), None);
     assert_eq!(reorder_depth(sps(100, 0x10, 0).u(0, 1)), Some(0));
 
     // VUI with every optional part, and HRD parameters of two CPBs
@@ -447,6 +484,26 @@ mod tests {
   }
 
   #[test]
+  fn the_level_limits_how_far_a_stream_reorders() {
+    let frames = |level, width: u64, height: u64| {
+      max_dpb_frames(level, width.div_ceil(16) * height.div_ceil(16))
+    };
+    assert_eq!(frames(30, 720, 480), 6);
+    assert_eq!(frames(30, 720, 576), 5);
+    assert_eq!(frames(31, 1280, 720), 5);
+    assert_eq!(frames(40, 1920, 1080), 4);
+    assert_eq!(frames(51, 3840, 2160), 5);
+    assert_eq!(frames(31, 176, 144), 16);
+    assert_eq!(frames(10, 1920, 1080), 0);
+    assert_eq!(frames(0, 1920, 1080), 16);
+
+    // 320x240 at level 3, one reference frame
+    let sps = H264Sps::parse(&sps(77, 0, 0).u(0, 1).nal(&[0x67])).unwrap();
+    assert_eq!((sps.max_reorder_depth, sps.max_ref_frames), (15, 1));
+    assert!(sps.frames_only);
+  }
+
+  #[test]
   fn real_parameter_sets_are_read() {
     // extradata of h264_p3.mp4 (two B-frames) and wpt/h264_interlaced.mp4
     let p3 = [
@@ -464,6 +521,9 @@ mod tests {
         width: 64,
         height: 64,
         reorder_depth: Some(2),
+        max_reorder_depth: 15,
+        max_ref_frames: 16,
+        frames_only: true,
         chroma_format_idc: 1,
         luma_depth: 8,
         chroma_depth: 8,

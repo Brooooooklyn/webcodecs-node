@@ -205,6 +205,9 @@ fn combine_sps(nals: &[&[u8]]) -> Option<H264Sps> {
       .reorder_depth
       .zip(sps.reorder_depth)
       .map(|(a, b)| a.max(b));
+    combined.max_reorder_depth = combined.max_reorder_depth.max(sps.max_reorder_depth);
+    combined.max_ref_frames = combined.max_ref_frames.max(sps.max_ref_frames);
+    combined.frames_only &= sps.frames_only;
   }
   Some(combined)
 }

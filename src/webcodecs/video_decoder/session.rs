@@ -13,9 +13,9 @@ use crate::codec::{
 };
 use crate::ffi::log::QuietLog;
 use crate::ffi::{AV_NOPTS_VALUE, AVCodecID, AVHWDeviceType};
-use crate::webcodecs::bitstream::h264::H264Sps;
+use crate::webcodecs::bitstream::h264::{H264Sps, MAX_REORDER_DEPTH};
 use crate::webcodecs::bitstream::nal::{has_valid_nal, to_framing};
-use crate::webcodecs::bitstream::{display_event_count, h264_in_band_sps};
+use crate::webcodecs::bitstream::{display_event_count, h264_in_band_sps, may_have_no_frame};
 use crate::webcodecs::decoded_frame::{DecodedSource, decoded_frame_format, separate_chroma};
 use crate::webcodecs::encoded_video_chunk::InternalSlice;
 use crate::webcodecs::{EncodedVideoChunkInner, EncodedVideoChunkType, VideoFrame};
@@ -27,16 +27,14 @@ use super::config::DecoderPlan;
 /// The data of an EncodedVideoChunk, shared with JS.
 pub(super) type SharedChunk = Arc<RwLock<Option<EncodedVideoChunkInner>>>;
 
-/// Chunks a hardware decoder may take without giving a frame before it is replaced. H.264 and HEVC
-/// hold back 4 to 8 frames in normal use.
+/// Chunks a hardware decoder may take without giving a frame before it is replaced, beyond those that
+/// an H.264 stream makes it hold back. HEVC streams hold back 4 to 8 frames in normal use.
 const SILENT_HARDWARE_CHUNKS: usize = 10;
 
 const NO_OUTPUT: &str = "no output";
 
-/// H.264 frames to hold back when nothing says how far the stream reorders. FFmpeg's own guess
-/// starts at none and loses a frame when a B-pyramid proves it wrong; two covers the pyramids
-/// encoders make.
-const UNKNOWN_REORDER_DEPTH: u8 = 2;
+/// No frame comes out more chunks after its own: 16 for the output order and one per frame thread.
+const MAX_DELAY: u64 = 64;
 
 /// Threads for a picture size: one per eighth of a 1080p picture, from 2 to 16, but at most one more
 /// than there are cores, as FFmpeg does itself. Each frame thread holds back one more frame, so a
@@ -47,12 +45,20 @@ fn thread_count(pixels: u64, cores: usize) -> u32 {
   wanted.min(cores as u64 + 1) as u32
 }
 
-/// H.264: how many frames the decoder holds back from the start (see also `expect_pyramid`).
+/// H.264: how many frames the decoder holds back from the start to put them in output order.
+///
+/// When the stream does not say how many it needs, FFmpeg starts with none and holds back more once
+/// a picture proves it wrong, which is then lost. So all that the level allows are held back, as E.2.1
+/// infers. A low delay cannot afford that, see `follow_reordering`.
 fn initial_reorder_depth(sps: Option<H264Sps>, low_delay: bool) -> u8 {
-  match sps.and_then(|sps| sps.reorder_depth) {
-    Some(frames) => frames,
-    None if low_delay => 0,
-    None => UNKNOWN_REORDER_DEPTH,
+  match sps {
+    Some(H264Sps {
+      reorder_depth: Some(frames),
+      ..
+    }) => frames,
+    _ if low_delay => 0,
+    Some(sps) => sps.max_reorder_depth,
+    None => MAX_REORDER_DEPTH,
   }
 }
 
@@ -114,6 +120,8 @@ struct ChunkMeta {
   /// Frames FFmpeg will still give for the chunk: one per visible frame of a VP9 superframe, all
   /// with the chunk's number.
   remaining: u32,
+  /// Whether it is no loss when no frame comes.
+  optional: bool,
 }
 
 /// The chunk a decoded frame belongs to.
@@ -129,6 +137,17 @@ struct FrameOrigin {
 struct PendingChunks(BTreeMap<u64, ChunkMeta>);
 
 impl PendingChunks {
+  /// Forgets the chunks before number `seq` and tells how many should have given a frame.
+  fn give_up_before(&mut self, seq: u64) -> usize {
+    let mut missing = 0;
+    while let Some(oldest) = self.0.first_entry()
+      && *oldest.key() < seq
+    {
+      missing += usize::from(!oldest.remove().optional);
+    }
+    missing
+  }
+
   /// Takes one frame out of a chunk's count, and forgets the chunk after its last.
   fn consume(&mut self, seq: u64) -> Option<ChunkMeta> {
     let entry = self.0.get_mut(&seq)?;
@@ -325,7 +344,11 @@ impl DecoderSession {
       return result;
     };
     trial.push(chunk.clone());
-    let silent = trial.len() >= SILENT_HARDWARE_CHUNKS;
+    let held_back = match self.plan.codec {
+      AVCodecID::H264 => initial_reorder_depth(self.sps, self.plan.low_delay),
+      _ => 0,
+    };
+    let silent = trial.len() >= SILENT_HARDWARE_CHUNKS + usize::from(held_back);
     if out.len() > before {
       self.hardware_trial = None;
       return result;
@@ -410,6 +433,7 @@ impl DecoderSession {
           timestamp: chunk.timestamp_us,
           duration: chunk.duration_us,
           remaining,
+          optional: may_have_no_frame(self.plan.codec, self.sps, &data, self.plan.framing),
         },
       );
     }
@@ -428,7 +452,7 @@ impl DecoderSession {
       let _quiet = self.hardware_trial.as_ref().map(|_| QuietLog::start());
       self.context.decode_into(Some(&packet), &mut frames)
     };
-    self.expect_pyramid();
+    self.follow_reordering();
     self.finish_frames(frames, out)?;
     result.map_err(|error| format!("Decode failed: {error}"))
   }
@@ -440,13 +464,14 @@ impl DecoderSession {
     let Some(sps) = h264_in_band_sps(data, self.plan.framing) else {
       return Ok(());
     };
-    let depth = |sps| initial_reorder_depth(sps, self.plan.low_delay);
+    let depth = initial_reorder_depth(Some(sps), self.plan.low_delay);
     let stale = if self.idle {
       self.sps != Some(sps)
     } else {
-      depth(Some(sps)) > depth(self.sps)
+      i32::from(depth) > self.context.reorder_depth()
     };
     if !stale {
+      self.sps = Some(sps);
       return Ok(());
     }
     if !self.idle {
@@ -456,16 +481,27 @@ impl DecoderSession {
   }
 
   /// H.264 at low delay starts with no frame held back when nothing says that the stream reorders.
-  /// FFmpeg raises that to one at the first picture that skips ahead in output order. If the
-  /// pictures it skips are a pyramid, one is not enough, and by the time FFmpeg sees that a frame
-  /// is lost. Only valid without frame threads, whose contexts have a copy each.
-  fn expect_pyramid(&mut self) {
-    if self.plan.codec == AVCodecID::H264
-      && self.plan.low_delay
-      && self.sps.and_then(|sps| sps.reorder_depth).is_none()
-      && (1..i32::from(UNKNOWN_REORDER_DEPTH)).contains(&self.context.reorder_depth())
-    {
-      self.context.set_reorder_depth(UNKNOWN_REORDER_DEPTH);
+  /// FFmpeg raises that at the first picture that skips ahead in output order, but only by what it
+  /// has seen, and loses a frame each time that is too little. So go to one per reference frame at
+  /// once, as Chrome does, and to all that the level allows when even that is not enough. Only valid
+  /// without frame threads, whose contexts have a copy each.
+  fn follow_reordering(&mut self) {
+    if self.plan.codec != AVCodecID::H264 || !self.plan.low_delay {
+      return;
+    }
+    let (refs, all) = match self.sps {
+      Some(sps) if sps.reorder_depth.is_some() => return,
+      Some(sps) => (sps.max_ref_frames, sps.max_reorder_depth),
+      None => (MAX_REORDER_DEPTH, MAX_REORDER_DEPTH),
+    };
+    let held_back = self.context.reorder_depth();
+    let depth = if held_back <= i32::from(refs) {
+      refs
+    } else {
+      all
+    };
+    if (1..i32::from(depth)).contains(&held_back) {
+      self.context.set_reorder_depth(depth);
     }
   }
 
@@ -487,25 +523,22 @@ impl DecoderSession {
     };
     self.finish_frames(frames, out)?;
     result.map_err(|error| format!("Flush failed: {error}"))?;
-    let without_frame = std::mem::take(&mut self.pending).0.len();
-    if without_frame > 0 {
-      match self.plan.codec {
-        // The second field of a frame, a picture that refers to frames before a recovery point, or
-        // a VP8 frame that is not shown.
-        AVCodecID::H264 | AVCodecID::Hevc | AVCodecID::Vp8 => {
-          tracing::debug!(target: "webcodecs", chunks = without_frame, "Chunks without a frame");
-        }
-        codec => {
-          tracing::warn!(target: "webcodecs", ?codec, chunks = without_frame, "The decoder gave no frame for some chunks");
-        }
-      }
-    }
+    let missing = self.pending.give_up_before(self.next_seq);
+    self.report_missing(missing);
     if let Some(alpha) = self.alpha.as_mut() {
       alpha.clear();
     }
     self.context.flush();
     self.idle = true;
     Ok(())
+  }
+
+  /// Nothing may be wrong: pictures at the start of a stream can refer to some before it. FFmpeg does
+  /// not say which it leaves out.
+  fn report_missing(&self, chunks: usize) {
+    if chunks > 0 {
+      tracing::warn!(target: "webcodecs", codec = ?self.plan.codec, chunks, "The decoder gave no frame for some chunks");
+    }
   }
 
   /// Turns decoded frames into VideoFrames.
@@ -524,6 +557,10 @@ impl DecoderSession {
         .is_some_and(|seq| self.pending.0.contains_key(&seq))
       {
         continue;
+      }
+      if let Some(seq) = origin.seq {
+        let missing = self.pending.give_up_before(seq.saturating_sub(MAX_DELAY));
+        self.report_missing(missing);
       }
       let mut frame = if frame.format().is_hardware() {
         download_hw_frame(&frame)
@@ -662,12 +699,15 @@ mod tests {
   }
 
   #[test]
-  fn the_reorder_depth_is_only_guessed_when_the_stream_does_not_say() {
+  fn the_reorder_depth_is_only_inferred_when_the_stream_does_not_say() {
     let sps = |reorder_depth| {
       Some(H264Sps {
         width: 320,
         height: 240,
         reorder_depth,
+        max_reorder_depth: 6,
+        max_ref_frames: 2,
+        frames_only: true,
         chroma_format_idc: 1,
         luma_depth: 8,
         chroma_depth: 8,
@@ -677,8 +717,8 @@ mod tests {
       assert_eq!(initial_reorder_depth(sps(Some(0)), low_delay), 0);
       assert_eq!(initial_reorder_depth(sps(Some(3)), low_delay), 3);
     }
-    assert_eq!(initial_reorder_depth(sps(None), false), 2);
-    assert_eq!(initial_reorder_depth(None, false), 2);
+    assert_eq!(initial_reorder_depth(sps(None), false), 6);
+    assert_eq!(initial_reorder_depth(None, false), 15);
     assert_eq!(initial_reorder_depth(sps(None), true), 0);
     assert_eq!(initial_reorder_depth(None, true), 0);
   }
@@ -832,6 +872,9 @@ mod tests {
       width: 64,
       height: 64,
       reorder_depth: None,
+      max_reorder_depth: 15,
+      max_ref_frames: 1,
+      frames_only: true,
       chroma_format_idc: 1,
       luma_depth: 8,
       chroma_depth: 8,
@@ -895,6 +938,7 @@ mod tests {
         timestamp: 70,
         duration: None,
         remaining: 1,
+        optional: false,
       },
     );
     let mut picture = Frame::new_video(64, 48, AVPixelFormat::Nv12).unwrap();
@@ -958,6 +1002,7 @@ mod tests {
                 timestamp,
                 duration,
                 remaining,
+                optional: false,
               },
             )
           })

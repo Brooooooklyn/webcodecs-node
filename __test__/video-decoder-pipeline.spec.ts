@@ -3,12 +3,14 @@
  * and none is held back longer than the stream needs.
  */
 
+import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 
 import test from 'ava'
 
 import { EncodedVideoChunk, VideoDecoder, VideoFrame } from '../index.js'
+import { h264Stream } from './helpers/h264-stream.js'
 import { waitFor } from './helpers/index.js'
 import {
   chunkData,
@@ -250,17 +252,83 @@ test('H.264 with a B-pyramid the SPS does not announce loses no frame', async (t
   const video = await readVideo('small_buck_bunny.mp4', 42)
   video.config.description = withoutVui(video.config.description as Uint8Array)
   const expected = inOrder(video.chunks.map((chunk) => chunk.timestamp))
+  const refs = 4
 
-  const relaxed = await outputsPerChunk(video, false, () => 0)
-  t.deepEqual(relaxed.errors, [])
-  t.deepEqual(relaxed.timestamps, expected)
+  // Nothing is held back until a picture skips ahead of others, then one per reference frame.
+  for (const optimizeForLatency of [false, true]) {
+    const comesOut = (i: number) => (optimizeForLatency ? Math.max(Math.min(i + 1, 1), i + 1 - refs) : 0)
+    const { held, timestamps, errors } = await outputsPerChunk(video, optimizeForLatency, comesOut)
+    t.deepEqual(errors, [])
+    t.deepEqual(timestamps, expected)
+    if (optimizeForLatency) t.deepEqual([held[0], Math.max(...held)], [0, refs])
+  }
+})
 
-  // Nothing is held back until a picture skips ahead of others.
-  const { held, timestamps, errors } = await outputsPerChunk(video, true, (i) => (i === 0 ? 1 : i - 1))
-  t.deepEqual(errors, [])
-  t.is(held[0], 0)
-  t.is(Math.max(...held), 2)
-  t.deepEqual(timestamps, expected)
+// The deepest pyramid: seven pictures wait for the first of the small ones. And one with POCs in
+// steps of one, where the first picture that skips one does not stand out.
+const pyramid = [0, 32, 16, 8, 4, 2, 6, 12, 10, 14, 24, 20, 18, 22, 28, 26, 30, 64, 48, 40, 36, 34, 38, 44, 42, 46]
+const inStepsOfOne = [0, 2, 4, 1, 6, 3, 8, 5, 10, 7, 9]
+
+for (const [name, pocs, options] of [
+  ['a B-pyramid', pyramid, { refs: 5 }],
+  ['a pyramid of a Baseline stream', pyramid, { refs: 5, profile: 66 }],
+  ['more pictures out of order than reference frames', pyramid, { refs: 1 }],
+  ['B-frames with POCs in steps of one', inStepsOfOne, { refs: 2 }],
+] as const) {
+  test(`H.264: ${name} the SPS does not announce loses no frame`, async (t) => {
+    const video = { config: { codec: 'avc1.4d001e' }, chunks: h264Stream([...pocs], options) }
+    const { timestamps, errors } = await outputsPerChunk(video, false, () => 0)
+    t.deepEqual(errors, [])
+    t.deepEqual(timestamps, inOrder(pocs.map((poc) => poc * 1000)))
+  })
+}
+
+test('H.264: optimizeForLatency holds nothing back until a picture skips ahead of others', async (t) => {
+  // 12 pictures in order, then a pyramid
+  const pocs = [...Array.from({ length: 12 }, (_, i) => i * 2), ...pyramid.map((poc) => 24 + poc)]
+  for (const [refs, profile] of [
+    [5, 66],
+    [5, 77],
+  ]) {
+    const video = { config: { codec: 'avc1.4d001e' }, chunks: h264Stream(pocs, { refs, profile }) }
+    const { held, timestamps, errors } = await outputsPerChunk(video, true, (i) => Math.max(Math.min(i + 1, 13), i + 1 - refs))
+    t.deepEqual(errors, [])
+    t.deepEqual(held.slice(0, 13), Array(13).fill(0))
+    t.is(Math.max(...held), refs)
+    t.deepEqual(timestamps, inOrder(pocs.map((poc) => poc * 1000)))
+  }
+})
+
+test('H.264: frames that optimizeForLatency loses are in the log', (t) => {
+  // The pictures 1 and 3 come when 4 is out already, and nothing told that they would.
+  const chunks = h264Stream(inStepsOfOne, { refs: 2 }).map((chunk) => ({
+    type: chunk.type,
+    timestamp: chunk.timestamp,
+    data: Buffer.from(chunkData(chunk)).toString('base64'),
+  }))
+  const script = `
+    const { EncodedVideoChunk, VideoDecoder } = require('./index.js')
+    ;(async () => {
+      for (const optimizeForLatency of [false, true]) {
+        let frames = 0
+        const decoder = new VideoDecoder({ output: (frame) => { frames++; frame.close() }, error: console.error })
+        decoder.configure({ codec: 'avc1.4d001e', optimizeForLatency })
+        for (const { data, ...init } of ${JSON.stringify(chunks)})
+          decoder.decode(new EncodedVideoChunk({ ...init, data: Buffer.from(data, 'base64') }))
+        await decoder.flush()
+        console.log('frames ' + frames)
+      }
+    })()
+  `
+  const output = execFileSync(process.execPath, ['-e', script], {
+    encoding: 'utf8',
+    timeout: 60_000,
+    env: { ...process.env, WEBCODECS_LOG: 'webcodecs=warn', NO_COLOR: '1' },
+    stdio: ['ignore', 'pipe', 'inherit'],
+  })
+  const [relaxed, low] = output.split('frames 11\n')
+  t.is(relaxed, '')
+  t.regex(low, /no frame for some chunks.* chunks=2\nframes 9\n$/)
 })
 
 test('HEVC with B-frames comes out in order with optimizeForLatency', async (t) => {
