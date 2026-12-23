@@ -28,8 +28,9 @@ libjxl, libogg, libvorbis and zlib are not optimized. Remove the libraries that 
 
 ## Patches
 
-[`patches`](patches) has the changes to FFmpeg. The tool and the Windows jobs apply them in the order of their names, and
-fail if one of them does not apply. Most add private options to the encoder wrappers, which change nothing by default:
+[`patches/ffmpeg`](patches/ffmpeg) and [`patches/x265`](patches/x265) have the changes to FFmpeg and x265. The tool and the
+Windows jobs apply them in the order of their names, and fail if one of them does not apply. Many add private options to the
+encoder wrappers of FFmpeg, which change nothing by default:
 
 | Option            | Encoders                                                     | Effect                                                                                                                                |
 | ----------------- | ------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------- |
@@ -45,30 +46,44 @@ fail if one of them does not apply. Most add private options to the encoder wrap
 - `libx264` and `libx265` cannot continue after a drain. They have to be opened again.
 - VP8, VP9 and AV1 have 64 quantizers. A requested q index is rounded up to the next one of these.
 
-Other changes: `libaom-av1` accepts `cpu-used` up to 11 and decodes 8-bit streams with its 8-bit code, and `librav1e`
-encodes a key frame if `AVFrame.pict_type` requests it. The MP4 demuxer keeps the timestamps of fragments that have negative
-composition offsets, and does not let a small broken file allocate gigabytes for its index.
-
 To detect an option at run time, look it up with `av_opt_find()` in the private class of the encoder: an archive without
 the patches does not have it.
 
+Other changes to FFmpeg:
+
+- `libaom-av1` accepts `cpu-used` up to 11 and decodes 8-bit streams with its 8-bit code, and `librav1e` encodes a key frame
+  if `AVFrame.pict_type` requests it.
+- The MP4 demuxer keeps the timestamps of fragments that have negative composition offsets, and does not let a small broken
+  file allocate gigabytes for its index.
+
+Changes to x265:
+
+- It builds with CMake 4 and with the clang of Apple.
+- The end of an encode with several frame threads does not wait for ever any more. As x265 has no options that can be looked
+  up, `x265_version_str` ends with `+flushfix` in the patched library.
+- The field `m_bframeDelayTime` is initialized.
+
 ### Change a patch
 
-[`edit-patches.sh`](edit-patches.sh) turns them into commits on top of an FFmpeg tag and back. It also serves to move them
-to a newer FFmpeg.
+[`edit-patches.sh`](edit-patches.sh) turns them into commits on top of the upstream revision and back. It also serves to move
+them to a newer version.
 
 ```bash
 git clone -c core.autocrlf=false --depth 1 -b n9.0.2 https://github.com/FFmpeg/FFmpeg.git ../FFmpeg
-tools/build-ffmpeg/edit-patches.sh import ../FFmpeg
+tools/build-ffmpeg/edit-patches.sh import ffmpeg ../FFmpeg
 # change and amend the commits there
-tools/build-ffmpeg/edit-patches.sh export ../FFmpeg
+tools/build-ffmpeg/edit-patches.sh export ffmpeg ../FFmpeg n9.0.2
 ```
 
-Describe in the message of a commit what it does and why. It becomes the header of the patch, with the date of the commit:
-FFmpeg's licenses ask for a notice of each change and its date.
+For x265, clone the branch `Release_4.1` of <https://bitbucket.org/multicoreware/x265_git.git>, and export from
+`origin/Release_4.1`.
 
-The tool does not touch a checkout that has other changes than the current patches. Remove `ffmpeg-src/FFmpeg` after a
-change of the patches. `--reuse-deps` builds FFmpeg again on top of an archive that already has the codecs:
+Describe in the message of a commit what it does and why. It becomes the header of the patch, with the date of the commit:
+the licenses of FFmpeg and x265 ask for a notice of each change and its date.
+
+The tool does not touch a checkout that has other changes than the current patches. Remove `ffmpeg-src/FFmpeg` or
+`ffmpeg-src/x265_git` after a change of the patches. `--reuse-deps` builds FFmpeg again on top of an archive that already has
+the codecs. Remove `lib/libx265.a` there to build x265 again as well:
 
 ```bash
 tar xzf ffmpeg-x86_64-unknown-linux-gnu.tar.gz # from the release, or built before

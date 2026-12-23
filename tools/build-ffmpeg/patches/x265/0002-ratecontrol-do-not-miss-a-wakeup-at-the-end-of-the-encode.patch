@@ -1,0 +1,181 @@
+Date: Wed, 23 Dec 2026 12:08:49 +0000
+Subject: ratecontrol: do not miss a wakeup at the end of the encode
+
+rateControlEnd() reads m_finalFrameCount and m_bTerminated without the lock of
+m_startEndOrder. When setFinalFrameCount() or terminate() sets one of them
+after the check, but pokes before the thread waits, nothing wakes the thread
+up any more, and the encoder hangs in x265_encoder_encode() or in
+x265_encoder_close(). With several frame threads this happened once in some
+thousand flushes. rateControlStart() has the same problem with m_bTerminated.
+
+Count the pokes, so that waitForChange() can tell that one came since the
+caller looked at its flags.
+
+The version gets the suffix +flushfix. An application that links the library
+can test for it before it asks for several frame threads.
+---
+ source/common/threading.h      | 48 ++++++++++++++++++++++++++++++++++
+ source/common/version.cpp      |  4 ++-
+ source/encoder/ratecontrol.cpp | 10 +++++--
+ 3 files changed, 59 insertions(+), 3 deletions(-)
+
+diff --git a/source/common/threading.h b/source/common/threading.h
+index 8a5c39c..0c48a03 100644
+--- a/source/common/threading.h
++++ b/source/common/threading.h
+@@ -179,6 +179,7 @@ public:
+     ThreadSafeInteger()
+     {
+         m_val = 0;
++        m_pokes = 0;
+         InitializeCriticalSection(&m_cs);
+         InitializeConditionVariable(&m_cv);
+     }
+@@ -198,6 +199,27 @@ public:
+         return m_val;
+     }
+ 
++    /* For a thread that also waits for a flag of the caller, which is set
++     * before a poke(). Read the number of pokes before the flag: a poke between
++     * the check of the flag and this call then ends the wait. */
++    int waitForChange(int prev, int pokes)
++    {
++        EnterCriticalSection(&m_cs);
++        if (m_val == prev && m_pokes == pokes)
++            SleepConditionVariableCS(&m_cv, &m_cs, INFINITE);
++        int ret = m_val;
++        LeaveCriticalSection(&m_cs);
++        return ret;
++    }
++
++    int getPokes()
++    {
++        EnterCriticalSection(&m_cs);
++        int ret = m_pokes;
++        LeaveCriticalSection(&m_cs);
++        return ret;
++    }
++
+     int get()
+     {
+         EnterCriticalSection(&m_cs);
+@@ -227,6 +249,7 @@ public:
+     {
+         /* awaken all waiting threads, but make no change */
+         EnterCriticalSection(&m_cs);
++        m_pokes++;
+         WakeAllConditionVariable(&m_cv);
+         LeaveCriticalSection(&m_cs);
+     }
+@@ -252,6 +275,7 @@ protected:
+     CRITICAL_SECTION   m_cs;
+     CONDITION_VARIABLE m_cv;
+     int                m_val;
++    int                m_pokes;
+ };
+ 
+ class NamedSemaphore
+@@ -423,6 +447,7 @@ public:
+     ThreadSafeInteger()
+     {
+         m_val = 0;
++        m_pokes = 0;
+         if (pthread_mutex_init(&m_mutex, NULL) ||
+             pthread_cond_init(&m_cond, NULL))
+         {
+@@ -445,6 +470,27 @@ public:
+         return m_val;
+     }
+ 
++    /* For a thread that also waits for a flag of the caller, which is set
++     * before a poke(). Read the number of pokes before the flag: a poke between
++     * the check of the flag and this call then ends the wait. */
++    int waitForChange(int prev, int pokes)
++    {
++        pthread_mutex_lock(&m_mutex);
++        if (m_val == prev && m_pokes == pokes)
++            pthread_cond_wait(&m_cond, &m_mutex);
++        int ret = m_val;
++        pthread_mutex_unlock(&m_mutex);
++        return ret;
++    }
++
++    int getPokes()
++    {
++        pthread_mutex_lock(&m_mutex);
++        int ret = m_pokes;
++        pthread_mutex_unlock(&m_mutex);
++        return ret;
++    }
++
+     int get()
+     {
+         pthread_mutex_lock(&m_mutex);
+@@ -474,6 +520,7 @@ public:
+     {
+         /* awaken all waiting threads, but make no change */
+         pthread_mutex_lock(&m_mutex);
++        m_pokes++;
+         pthread_cond_broadcast(&m_cond);
+         pthread_mutex_unlock(&m_mutex);
+     }
+@@ -499,6 +546,7 @@ protected:
+     pthread_mutex_t m_mutex;
+     pthread_cond_t  m_cond;
+     int             m_val;
++    int             m_pokes;
+ };
+ 
+ #define TIMEOUT_INFINITE 0xFFFFFFFF
+diff --git a/source/common/version.cpp b/source/common/version.cpp
+index 16a5467..a3cec9d 100644
+--- a/source/common/version.cpp
++++ b/source/common/version.cpp
+@@ -128,5 +128,7 @@ const int PFX(max_bit_depth) = 8;
+ #define ADD12 ""
+ #endif
+ 
+-const char* PFX(version_str) = XSTR(X265_VERSION);
++/* The suffix tells that RateControl::rateControlEnd() cannot miss the end of the
++ * encode: before, more than one frame thread could hang a flush */
++const char* PFX(version_str) = XSTR(X265_VERSION) "+flushfix";
+ const char* PFX(build_info_str) = ONOS COMPILEDBY BITS ASM ATOMICS CHECKED BITDEPTH ADD8 ADD10 ADD12;
+diff --git a/source/encoder/ratecontrol.cpp b/source/encoder/ratecontrol.cpp
+index d1f335e..0d810cf 100644
+--- a/source/encoder/ratecontrol.cpp
++++ b/source/encoder/ratecontrol.cpp
+@@ -1337,11 +1337,15 @@ void RateControl::initFramePredictors()
+ 
+ int RateControl::rateControlStart(Frame* curFrame, RateControlEntry* rce, Encoder* enc)
+ {
++    int pokes = m_startEndOrder.getPokes();
+     int orderValue = m_startEndOrder.get();
+     int startOrdinal = rce->encodeOrder * 2;
+ 
+     while (orderValue < startOrdinal && !m_bTerminated)
+-        orderValue = m_startEndOrder.waitForChange(orderValue);
++    {
++        orderValue = m_startEndOrder.waitForChange(orderValue, pokes);
++        pokes = m_startEndOrder.getPokes();
++    }
+ 
+     if (!curFrame)
+     {
+@@ -3114,6 +3118,7 @@ int RateControl::updateVbv(int64_t bits, RateControlEntry* rce)
+ /* After encoding one frame, update rate control state */
+ int RateControl::rateControlEnd(Frame* curFrame, int64_t bits, RateControlEntry* rce, int *filler)
+ {
++    int pokes = m_startEndOrder.getPokes();
+     int orderValue = m_startEndOrder.get();
+     int endOrdinal = (rce->encodeOrder + m_param->frameNumThreads) * 2 - 1;
+     while (orderValue < endOrdinal && !m_bTerminated)
+@@ -3123,7 +3128,8 @@ int RateControl::rateControlEnd(Frame* curFrame, int64_t bits, RateControlEntry*
+          * ordering during flush, but this has no impact on the outputs */
+         if (m_finalFrameCount && orderValue >= 2 * m_finalFrameCount)
+             break;
+-        orderValue = m_startEndOrder.waitForChange(orderValue);
++        orderValue = m_startEndOrder.waitForChange(orderValue, pokes);
++        pokes = m_startEndOrder.getPokes();
+     }
+ 
+     FrameData& curEncData = *curFrame->m_encData;

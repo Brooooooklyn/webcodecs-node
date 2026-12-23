@@ -1168,37 +1168,8 @@ Cflags: -I${{includedir}}{}
 
     let cmake_source = source.join("source");
 
-    // Patch CMakeLists.txt for newer CMake compatibility (CMake 4.0+ doesn't support OLD policies)
-    // x265's CMakeLists.txt uses deprecated cmake_policy(SET ... OLD) calls
-    let cmake_lists = cmake_source.join("CMakeLists.txt");
-    if cmake_lists.exists() {
-      self.info("Patching x265 CMakeLists.txt for CMake compatibility...");
-      let content = fs::read_to_string(&cmake_lists)?;
-      let patched = content
-        // Remove problematic cmake_policy(SET ... OLD) calls
-        .replace(
-          "cmake_policy(SET CMP0025 OLD)",
-          "# cmake_policy(SET CMP0025 OLD) # Removed for CMake 4.0+ compatibility",
-        )
-        .replace(
-          "cmake_policy(SET CMP0054 OLD)",
-          "# cmake_policy(SET CMP0054 OLD) # Removed for CMake 4.0+ compatibility",
-        )
-        // Update minimum version to avoid deprecation warnings
-        .replace(
-          "cmake_minimum_required(VERSION 2.8.8)",
-          "cmake_minimum_required(VERSION 3.10)",
-        )
-        // Apple clang reports CMAKE_CXX_COMPILER_ID "AppleClang", so x265's
-        // STREQUAL "Clang" check misses it, leaves CLANG/GCC unset, and
-        // silently drops the x86 SIMD intrinsic sources (vec/dct-*.cpp),
-        // leaving setupIntrinsic* symbols undefined. Match it as a substring
-        // so AppleClang is treated like Clang.
-        .replace(
-          "if(${CMAKE_CXX_COMPILER_ID} STREQUAL \"Clang\")",
-          "if(${CMAKE_CXX_COMPILER_ID} MATCHES \"Clang\")",
-        );
-      fs::write(&cmake_lists, patched)?;
+    if patches::apply(&source, &patches_directory("x265"))? {
+      self.info("Patched x265");
     }
     let multilib_dir = source.join("_build").join("multilib");
 
@@ -2281,7 +2252,7 @@ Cflags: -I${{includedir}}
 
     let source = self.source_dir.join("FFmpeg");
     self.git_clone_at_revision(FFMPEG_REPO, &self.ffmpeg_version, &source)?;
-    if patches::apply(&source, &patches_directory())? {
+    if patches::apply(&source, &patches_directory("ffmpeg"))? {
       self.info("Applied the patches of webcodecs-node to FFmpeg");
     } else {
       self.info("The patches of webcodecs-node are already applied to FFmpeg");
@@ -2592,9 +2563,11 @@ fn release_cflags() -> String {
   format!("CFLAGS=-O3 -DNDEBUG {cflags}")
 }
 
-/// The changes to FFmpeg, see README.md
-fn patches_directory() -> PathBuf {
-  Path::new(env!("CARGO_MANIFEST_DIR")).join("patches")
+/// The changes to a project, see README.md
+fn patches_directory(project: &str) -> PathBuf {
+  Path::new(env!("CARGO_MANIFEST_DIR"))
+    .join("patches")
+    .join(project)
 }
 
 /// Replace the prefix of a .pc file, also in the paths that repeat it

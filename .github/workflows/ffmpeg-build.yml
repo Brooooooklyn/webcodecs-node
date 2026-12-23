@@ -172,6 +172,19 @@ jobs:
         with:
           cmakeVersion: '~3.31.0'
 
+      # The patches have LF line endings, so the files need them as well
+      - name: Clone and patch x265
+        shell: bash
+        run: |
+          git clone -c core.autocrlf=false --depth 1 --branch Release_4.1 https://bitbucket.org/multicoreware/x265_git.git
+          cd x265_git
+          git apply --check ../tools/build-ffmpeg/patches/x265/*.patch
+          git apply --verbose ../tools/build-ffmpeg/patches/x265/*.patch
+          # Create a local tag for version detection
+          # git describe --abbrev=0 --tags needs a tag reachable from HEAD
+          # Shallow clone doesn't have the tag in history, so we create one locally
+          git tag 4.1
+
       - name: Build x265 with alpha support
         shell: pwsh
         run: |
@@ -179,12 +192,7 @@ jobs:
           # vcpkg's x265 doesn't have alpha support enabled
           $VCPKG_INSTALLED = "$env:VCPKG_ROOT/installed/arm64-windows-static"
 
-          git clone --depth 1 --branch Release_4.1 https://bitbucket.org/multicoreware/x265_git.git
           cd x265_git
-          # Create a local tag for version detection
-          # git describe --abbrev=0 --tags needs a tag reachable from HEAD
-          # Shallow clone doesn't have the tag in history, so we create one locally
-          git tag 4.1
 
           # windows-11-arm ships VS18, which this CMake version cannot generate
           # project files for. Use Ninja with ClangCL instead.
@@ -303,8 +311,8 @@ jobs:
         run: |
           git clone -c core.autocrlf=false --depth=1 -b "$FFMPEG_VERSION" https://github.com/FFmpeg/FFmpeg.git ffmpeg-src
           cd ffmpeg-src
-          git apply --check ../tools/build-ffmpeg/patches/*.patch
-          git apply --verbose ../tools/build-ffmpeg/patches/*.patch
+          git apply --check ../tools/build-ffmpeg/patches/ffmpeg/*.patch
+          git apply --verbose ../tools/build-ffmpeg/patches/ffmpeg/*.patch
 
       - name: Build FFmpeg with MSVC toolchain
         shell: msys2 {0}
@@ -650,6 +658,19 @@ jobs:
         with:
           cmakeVersion: '~3.31.0'
 
+      # The patches have LF line endings, so the files need them as well
+      - name: Clone and patch x265
+        shell: bash
+        run: |
+          git clone -c core.autocrlf=false --depth 1 --branch Release_4.1 https://bitbucket.org/multicoreware/x265_git.git
+          cd x265_git
+          git apply --check ../tools/build-ffmpeg/patches/x265/*.patch
+          git apply --verbose ../tools/build-ffmpeg/patches/x265/*.patch
+          # Create a local tag for version detection
+          # git describe --abbrev=0 --tags needs a tag reachable from HEAD
+          # Shallow clone doesn't have the tag in history, so we create one locally
+          git tag 4.1
+
       - name: Build x265 with alpha support
         shell: pwsh
         run: |
@@ -657,12 +678,7 @@ jobs:
           # vcpkg's x265 doesn't have alpha support enabled
           $VCPKG_INSTALLED = "$env:VCPKG_ROOT/installed/x64-windows-static"
 
-          git clone --depth 1 --branch Release_4.1 https://bitbucket.org/multicoreware/x265_git.git
           cd x265_git
-          # Create a local tag for version detection
-          # git describe --abbrev=0 --tags needs a tag reachable from HEAD
-          # Shallow clone doesn't have the tag in history, so we create one locally
-          git tag 4.1
 
           # Build 12-bit lib
           # STATIC_LINK_CRT=ON uses /MT static CRT (x265's own option, more reliable than CMAKE_MSVC_RUNTIME_LIBRARY)
@@ -752,8 +768,8 @@ jobs:
         run: |
           git clone -c core.autocrlf=false --depth=1 -b "$FFMPEG_VERSION" https://github.com/FFmpeg/FFmpeg.git ffmpeg-src
           cd ffmpeg-src
-          git apply --check ../tools/build-ffmpeg/patches/*.patch
-          git apply --verbose ../tools/build-ffmpeg/patches/*.patch
+          git apply --check ../tools/build-ffmpeg/patches/ffmpeg/*.patch
+          git apply --verbose ../tools/build-ffmpeg/patches/ffmpeg/*.patch
 
       # The drivers of NVIDIA and AMD provide the libraries, which FFmpeg loads at run time
       - name: Get the headers of NVENC, NVDEC and AMF
@@ -1327,7 +1343,7 @@ jobs:
             - Audio: opus, mp3lame, vorbis
             - Image: libwebp, libjxl
 
-            FFmpeg is built with the changes in [tools/build-ffmpeg/patches](https://github.com/${{ github.repository }}/tree/${{ github.sha }}/tools/build-ffmpeg/patches).
+            FFmpeg and x265 are built with the changes in [tools/build-ffmpeg/patches](https://github.com/${{ github.repository }}/tree/${{ github.sha }}/tools/build-ffmpeg/patches).
 
             ## Targets
 

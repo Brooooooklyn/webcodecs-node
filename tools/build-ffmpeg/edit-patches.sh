@@ -1,12 +1,15 @@
 #!/bin/sh
 # Turns the patches into commits, and the commits back into patches.
 #
-# Usage: edit-patches.sh import|export <FFmpeg checkout>
+# Usage: edit-patches.sh import <ffmpeg|x265> <checkout>
+#        edit-patches.sh export <ffmpeg|x265> <checkout> <revision>
+#
+# The revision is the one without patches, as in src/main.rs.
 set -eu
 
 command=$1
-checkout=$2
-patches=$(cd "$(dirname "$0")/patches" && pwd)
+patches=$(cd "$(dirname "$0")/patches/$2" && pwd)
+checkout=$3
 cd "$checkout"
 
 case $command in
@@ -18,10 +21,11 @@ import)
   done
   ;;
 export)
-  version=$(git describe --tags --abbrev=0 --match 'n*')
+  revision=$4
+  git rev-parse --quiet --verify "$revision^{commit}" >/dev/null
   rm -f "${patches:?}"/*.patch
   git format-patch -q -o "$patches" --no-numbered --no-signature --zero-commit --no-renames \
-    --abbrev=7 --filename-max-length=100 "$version"
+    --abbrev=7 --filename-max-length=100 "$revision"
   for patch in "$patches"/*.patch; do
     # Only the header can match before the first empty line
     sed -i.orig -e '1,/^$/{' -e '/^From /d' -e '/^From: /d' -e 's/^Subject: \[PATCH\] /Subject: /' -e '}' "$patch"
@@ -29,7 +33,7 @@ export)
   done
   ;;
 *)
-  echo "Usage: $0 import|export <FFmpeg checkout>" >&2
+  sed -n '4,7s/^# //p' "$0" >&2
   exit 2
   ;;
 esac
