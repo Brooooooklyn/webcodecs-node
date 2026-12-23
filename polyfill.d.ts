@@ -1,6 +1,6 @@
 // The globals of WebCodecs, with the names that lib.dom.d.ts gives them. Where that library is in use,
 // its own declarations count, as for the globals of @types/node: the interfaces here are then empty,
-// and the variables have the type that they have there.
+// and the variables have the type that they have there. All classes are in it since TypeScript 5.8.
 //
 // Its type aliases, such as VideoPixelFormat, cannot be declared twice. Without lib.dom.d.ts they
 // are imported from '@napi-rs/webcodecs'.

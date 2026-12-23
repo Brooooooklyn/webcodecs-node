@@ -235,7 +235,7 @@ demuxer.close()
 - `seek()` normally takes less than a millisecond. When the input stalls, for example a file on a network drive, it throws after a second.
 - `Mp4Demuxer` does not read AVIF and HEIF pictures; AVIF files are for `ImageDecoder`.
 - A damaged file ends in the state `'failed'`: every method then reports the same error, and only `close()` is left to call.
-- Audio may start at a negative timestamp: that is the delay of the encoder, which a player does not play.
+- Audio and video may start at negative timestamps: the delay of the audio encoder, or what somebody cut off without encoding again. Decode these chunks, because later ones need them, but do not play what comes before 0.
 
 ### Container Muxing
 
@@ -555,7 +555,7 @@ WebM and MKV store the alpha picture: create the muxer's track with `alpha: true
 
 ## Errors
 
-Errors are `DOMException`s with the names of the specification, or `TypeError`s for wrong arguments:
+Errors are `DOMException`s with the names of the specification, or `TypeError`s for wrong arguments. Muxers and demuxers are not part of the specification: they throw plain `Error`s, and `TypeError`s for wrong arguments.
 
 ```typescript
 import { VideoEncoder } from '@napi-rs/webcodecs'
@@ -648,7 +648,7 @@ The package runs the unmodified [Web Platform Tests](https://github.com/web-plat
 
 ## Logging
 
-This library uses Rust's `tracing` crate for structured logging. Enable logging via the `WEBCODECS_LOG` environment variable:
+Set the environment variable `WEBCODECS_LOG` to get a log on stderr:
 
 ```bash
 # Enable all logs at info level
@@ -681,7 +681,7 @@ WEBCODECS_LOG=trace node your-app.js
 | VERBOSE      | `debug`       |
 | DEBUG/TRACE  | `trace`       |
 
-Without `WEBCODECS_LOG` set, all logs are silently discarded. A value that does not parse is reported on stderr and ignored.
+Without `WEBCODECS_LOG`, or when it is empty, there is no log. A value that does not parse is reported and ignored.
 
 ## API Reference
 
@@ -689,7 +689,7 @@ The classes are those of the [W3C WebCodecs specification](https://w3c.github.io
 
 `Mp4Demuxer`, `WebMDemuxer`, `MkvDemuxer`, `Mp4Muxer`, `WebMMuxer`, `MkvMuxer` and the hardware functions belong to this package. [index.d.ts](index.d.ts) and [standard.d.ts](standard.d.ts) document them.
 
-`import '@napi-rs/webcodecs/polyfill'` defines the W3C classes as globals where they are missing, and declares their types, with and without TypeScript's `dom` library. Type aliases such as `VideoPixelFormat` have to be imported from the package.
+`import '@napi-rs/webcodecs/polyfill'` defines the W3C classes as globals where they are missing, and declares their types, with and without TypeScript's `dom` library. With `dom`, these types need TypeScript 5.8 or newer; before that, import the classes from the package. Type aliases such as `VideoPixelFormat` have to be imported from the package.
 
 ## Development
 

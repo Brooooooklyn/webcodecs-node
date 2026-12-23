@@ -104,7 +104,7 @@ This version does what the WebCodecs specification and Chrome do in many places 
 
 - `load()` takes file names only. URLs and FFmpeg protocol strings such as `http://`, `file://` or `concat:` do not work any more, for your security. Download the data and use `loadBuffer()`.
 - Each demuxer reads its own container only: `Mp4Demuxer` refuses a WebM file. `WebMDemuxer` and `MkvDemuxer` both read WebM and MKV.
-- Audio starts at a negative timestamp when the file says that the start is not to be heard (6.5 ms for Opus, 21.3 ms for AAC, 23 ms for MP3, at 48 kHz). Muxers write this, so audio and video stay together.
+- Audio starts at a negative timestamp when the file says that the start is not to be heard (6.5 ms for Opus, 21.3 ms for AAC, 23 ms for MP3, at 48 kHz). Muxers write this, so audio and video stay together. Video that was cut without encoding starts at one as well, as in 1.5: decode the chunks before 0, but do not show their frames.
 - `codec` in the configs is a full codec string (`avc1.64001f`), and video configs have a `colorSpace` when the file or stream names one.
 - An error in the middle of a file is reported as an error, not as the end.
 - After an error `state` is `'failed'`, and every method reports the same error until you call `close()`. `loadBuffer()`, `seek()`, `demux()` and the track selection throw `TypeError` for arguments of a wrong type or range, for example `demux(-1)`.
@@ -152,10 +152,11 @@ This version does what the WebCodecs specification and Chrome do in many places 
 - `close()` waits for the FFmpeg call in progress for at most a second.
 - Classes that are called without `new` throw `TypeError`.
 - Objects of another version of the package in the same process are refused. In 1.5 that was undefined behaviour.
+- The types of `@napi-rs/webcodecs/polyfill` need TypeScript 5.8 or newer when a project also uses the `dom` library.
 - `addEventListener()` takes a boolean as its third argument, honours `signal` and takes objects with `handleEvent()`. Other values than functions, objects, `null` and `undefined` are `TypeError`s.
 - `dispatchEvent()` takes `Event` objects, and returns `false` when a listener called `preventDefault()`.
 - Getters and methods that are called on an object of another class throw `TypeError`.
 - `Object.prototype.toString.call(frame)` gives `[object VideoFrame]`, and so on for all classes.
-- The garbage collector knows how much memory frames, `AudioData`, chunks, demuxers and image decoders keep. It frees the ones that nobody closed sooner, and `process.memoryUsage().external` is larger.
-- A `WEBCODECS_LOG` that does not parse is reported and ignored. It ended the process.
+- The garbage collector knows how much memory frames, `AudioData`, chunks, demuxers and image decoders keep. It frees the ones that nobody closed sooner.
+- The log goes to stderr instead of stdout. A `WEBCODECS_LOG` that does not parse is reported and ignored; it ended the process. An empty one is no log; it logged errors.
 - `isConfigSupported()`, `ImageDecoder.decode()` and `ImageDecoder.isTypeSupported()` reject for every wrong argument; some made them throw.
