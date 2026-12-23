@@ -13,14 +13,17 @@ use crate::codec::muxer::{
 use crate::codec::{CodecError, Packet};
 use crate::ffi::avutil::av_rescale_q;
 use crate::ffi::{AV_NOPTS_VALUE, AVCodecID, AVPixelFormat, AVRational, AVSampleFormat, pkt_flag};
+use crate::webcodecs::bitstream::av1::is_av1c;
+use crate::webcodecs::bitstream::codec_string::codec_of;
+use crate::webcodecs::bitstream::hevc::{self, Hvcc};
+use crate::webcodecs::bitstream::nal::{length_prefixed_nals, to_annexb};
 use crate::webcodecs::buffer_source::{BufferSourceCopy, Uint8ArrayCopy};
-use crate::webcodecs::codec_string::parse_codec_string;
 use crate::webcodecs::encoded_audio_chunk::EncodedAudioChunk;
 use crate::webcodecs::encoded_video_chunk::{EncodedVideoChunk, EncodedVideoChunkType};
 use crate::webcodecs::hevc_sample_entry::{HevcSampleEntry, Hvc1Context};
 use crate::webcodecs::muxer_extradata::{
-  AudioTrackParameters, adts_header_len, audio_extradata, is_av1c, needs_description,
-  same_configuration, video_extradata,
+  AudioTrackParameters, adts_header_len, audio_extradata, needs_description, same_configuration,
+  video_extradata,
 };
 use crate::webcodecs::video_frame::VideoColorSpaceInit;
 use napi::bindgen_prelude::*;
@@ -153,9 +156,7 @@ pub struct StreamingMuxerOptions {
 
 /// Parse the codec string of a video track that `format` can hold.
 pub fn video_codec_id(format: ContainerFormat, codec: &str) -> Result<AVCodecID> {
-  let codec_id = parse_codec_string(codec)
-    .ok_or_else(|| failed(format!("Invalid codec string: {codec}")))?
-    .codec_id;
+  let codec_id = codec_of(codec).ok_or_else(|| failed(format!("Invalid codec string: {codec}")))?;
   match (format, codec_id) {
     (ContainerFormat::Mp4, AVCodecID::H264 | AVCodecID::Hevc | AVCodecID::Av1)
     | (ContainerFormat::WebM, AVCodecID::Vp8 | AVCodecID::Vp9 | AVCodecID::Av1)

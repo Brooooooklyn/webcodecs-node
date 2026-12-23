@@ -7,13 +7,14 @@
 //! VideoDecoderConfig means, [`worker`] runs the queued work on its own thread, and [`session`]
 //! drives FFmpeg for it.
 
-mod bitstream;
 mod color;
 mod config;
 mod session;
 mod worker;
 
 use crate::ffi::AVCodecID;
+use crate::webcodecs::bitstream::nal::to_framing;
+use crate::webcodecs::bitstream::{NalFraming, is_key_frame};
 use crate::webcodecs::codec_epoch::{
   CancelToken, CodecEpoch, ErrorOrigin, GatedOutput, buffered_output, gated_output,
 };
@@ -29,7 +30,6 @@ use crate::webcodecs::promise_reject::{reject_with_dom_exception_async, reject_w
 use crate::webcodecs::{
   CodecState, EncodedVideoChunk, EncodedVideoChunkType, VideoDecoderConfig, VideoFrame,
 };
-use bitstream::{NalFraming, is_key_frame, to_framing};
 use config::{DecoderPlan, invalid_config};
 use crossbeam::channel::{self, Sender};
 use napi::bindgen_prelude::*;

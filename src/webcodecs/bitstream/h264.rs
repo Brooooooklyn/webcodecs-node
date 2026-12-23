@@ -1,0 +1,496 @@
+//! H.264: the avcC record, the sequence parameter set and what makes a key frame.
+
+use super::bits::{BitReader, Bytes, unescape};
+use super::nal::annexb_nals;
+
+pub const NAL_NON_IDR: u8 = 1;
+pub const NAL_PARTITION_A: u8 = 2;
+pub const NAL_IDR: u8 = 5;
+pub const NAL_SEI: u8 = 6;
+pub const NAL_SPS: u8 = 7;
+pub const NAL_PPS: u8 = 8;
+pub const NAL_AUD: u8 = 9;
+
+/// nal_unit_type of a NAL unit, which is not empty.
+pub fn nal_type(nal: &[u8]) -> u8 {
+  nal[0] & 0x1f
+}
+
+/// The size of the lengths before NAL units, from the lengthSizeMinusOne of a record. 3 bytes are
+/// reserved.
+pub(super) fn length_size(length_size_minus_one: u8) -> Option<u8> {
+  match length_size_minus_one & 3 {
+    2 => None,
+    size => Some(size + 1),
+  }
+}
+
+/// An AVCDecoderConfigurationRecord (ISO/IEC 14496-15, 5.3.3.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Avcc<'a> {
+  /// 1, 2 or 4 bytes.
+  pub length_size: u8,
+  pub sps: Vec<&'a [u8]>,
+  pub pps: Vec<&'a [u8]>,
+}
+
+impl<'a> Avcc<'a> {
+  pub fn parse(record: &'a [u8]) -> Option<Self> {
+    let mut bytes = Bytes(record);
+    let header = bytes.take(6)?;
+    if header[0] != 1 {
+      return None;
+    }
+    let sps = units(&mut bytes, header[5] & 0x1f)?;
+    let count = bytes.u8()?;
+    let pps = units(&mut bytes, count)?;
+    Some(Self {
+      length_size: length_size(header[4])?,
+      sps,
+      pps,
+    })
+  }
+}
+
+fn units<'a>(bytes: &mut Bytes<'a>, count: u8) -> Option<Vec<&'a [u8]>> {
+  (0..count).map(|_| bytes.u16_prefixed()).collect()
+}
+
+/// The parts of a sequence parameter set that decide how a decoder is opened, and that the avcC
+/// record repeats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct H264Sps {
+  /// Coded size in pixels (before cropping).
+  pub width: u32,
+  pub height: u32,
+  /// Frames that can precede a frame in decoding order and follow it in output order. `None`
+  /// when the stream does not say.
+  pub reorder_depth: Option<u8>,
+  pub chroma_format_idc: u8,
+  pub luma_depth: u8,
+  pub chroma_depth: u8,
+}
+
+/// The profiles whose SPS has the chroma format, bit depths and scaling lists.
+fn is_high_profile(profile_idc: u8) -> bool {
+  matches!(
+    profile_idc,
+    100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135
+  )
+}
+
+impl H264Sps {
+  /// Parse an SPS NAL unit (ITU-T H.264, 7.3.2.1.1 and E.1.1).
+  pub fn parse(nal: &[u8]) -> Option<Self> {
+    let (_, payload) = nal.split_first()?;
+    if nal_type(nal) != NAL_SPS {
+      return None;
+    }
+    let mut r = BitReader::of_nal_payload(payload, 4096);
+    let profile_idc = r.u8()?;
+    let constraints = r.u8()?;
+    let _level_idc = r.u8()?;
+    let _seq_parameter_set_id = r.ue()?;
+    let (mut chroma_format_idc, mut luma_depth, mut chroma_depth) = (1, 8, 8);
+    if is_high_profile(profile_idc) {
+      chroma_format_idc = u8::try_from(r.ue()?).ok().filter(|&idc| idc <= 3)?;
+      if chroma_format_idc == 3 {
+        let _separate_colour_plane_flag = r.bit()?;
+      }
+      let mut depth = || Some(8 + u8::try_from(r.ue()?).ok().filter(|&bits| bits <= 6)?);
+      luma_depth = depth()?;
+      chroma_depth = depth()?;
+      let _qpprime_y_zero_transform_bypass_flag = r.bit()?;
+      if r.bit()? {
+        for list in 0..if chroma_format_idc == 3 { 12 } else { 8 } {
+          if r.bit()? {
+            skip_scaling_list(&mut r, if list < 6 { 16 } else { 64 })?;
+          }
+        }
+      }
+    }
+    let _log2_max_frame_num_minus4 = r.ue()?;
+    let poc_type = r.ue()?;
+    match poc_type {
+      0 => {
+        r.ue()?;
+      }
+      1 => {
+        r.bit()?;
+        r.se()?;
+        r.se()?;
+        let count = r.ue()?;
+        if count > 255 {
+          return None;
+        }
+        for _ in 0..count {
+          r.se()?;
+        }
+      }
+      2 => {}
+      _ => return None,
+    }
+    let _max_num_ref_frames = r.ue()?;
+    let _gaps_in_frame_num_value_allowed_flag = r.bit()?;
+    let width_in_mbs = r.ue()?.checked_add(1)?;
+    let height_in_map_units = r.ue()?.checked_add(1)?;
+    let frame_mbs_only = r.bit()?;
+    if !frame_mbs_only {
+      let _mb_adaptive_frame_field_flag = r.bit()?;
+    }
+    let width = width_in_mbs.checked_mul(16)?;
+    let height = height_in_map_units.checked_mul(if frame_mbs_only { 16 } else { 32 })?;
+    let _direct_8x8_inference_flag = r.bit()?;
+    if r.bit()? {
+      for _ in 0..4 {
+        r.ue()?;
+      }
+    }
+    let signalled = if r.bit()? {
+      // A VUI that ends early says nothing about reordering.
+      vui_reorder_frames(&mut r).flatten()
+    } else {
+      None
+    };
+    let constraint_set3 = constraints & 0x10 != 0;
+    let reorder_depth = signalled.or_else(|| {
+      // Output order is decoding order for POC type 2 (8.2.1.3), in the Baseline profile (no B
+      // slices) and in the all-intra profiles (E.2.1, max_num_reorder_frames).
+      let in_order = poc_type == 2
+        || profile_idc == 66
+        || (constraint_set3 && matches!(profile_idc, 44 | 86 | 100 | 110 | 122 | 244));
+      in_order.then_some(0)
+    });
+    Some(Self {
+      width,
+      height,
+      reorder_depth,
+      chroma_format_idc,
+      luma_depth,
+      chroma_depth,
+    })
+  }
+}
+
+fn skip_scaling_list(r: &mut BitReader, size: usize) -> Option<()> {
+  let (mut last, mut next) = (8i32, 8i32);
+  for _ in 0..size {
+    if next != 0 {
+      next = (last.wrapping_add(r.se()?)).rem_euclid(256);
+    }
+    if next != 0 {
+      last = next;
+    }
+  }
+  Some(())
+}
+
+/// max_num_reorder_frames of a VUI: `None` when it ends early, `Some(None)` when it has no
+/// bitstream_restriction or a value no decoder accepts.
+fn vui_reorder_frames(r: &mut BitReader) -> Option<Option<u8>> {
+  const EXTENDED_SAR: u8 = 255;
+  if r.bit()? && r.u8()? == EXTENDED_SAR {
+    r.bits(32)?;
+  }
+  if r.bit()? {
+    r.bit()?;
+  }
+  if r.bit()? {
+    r.bits(4)?;
+    if r.bit()? {
+      r.bits(24)?;
+    }
+  }
+  if r.bit()? {
+    r.ue()?;
+    r.ue()?;
+  }
+  if r.bit()? {
+    r.bits(32)?;
+    r.bits(32)?;
+    r.bit()?;
+  }
+  let nal_hrd = r.bit()?;
+  if nal_hrd {
+    skip_hrd(r)?;
+  }
+  let vcl_hrd = r.bit()?;
+  if vcl_hrd {
+    skip_hrd(r)?;
+  }
+  if nal_hrd || vcl_hrd {
+    r.bit()?;
+  }
+  r.bit()?;
+  if !r.bit()? {
+    return Some(None);
+  }
+  r.bit()?;
+  for _ in 0..4 {
+    r.ue()?;
+  }
+  let reorder = r.ue()?;
+  Some(u8::try_from(reorder).ok().filter(|frames| *frames <= 16))
+}
+
+fn skip_hrd(r: &mut BitReader) -> Option<()> {
+  let count = r.ue()?;
+  if count > 31 {
+    return None;
+  }
+  r.bits(8)?;
+  for _ in 0..=count {
+    r.ue()?;
+    r.ue()?;
+    r.bit()?;
+  }
+  r.bits(20)?;
+  Some(())
+}
+
+/// The avcC record for the extradata of an encoder or a container, or for a key frame that brings
+/// its own parameter sets. Extradata that is a record already stays as it is.
+pub fn avcc(extradata: Option<&[u8]>, key_frame: &[u8]) -> Option<Vec<u8>> {
+  match extradata {
+    Some(record) if is_avcc(record) => Some(record.to_vec()),
+    Some(extradata) => avcc_from_annexb(extradata),
+    None => avcc_from_annexb(key_frame),
+  }
+}
+
+/// Whether extradata is a record, which starts with its version, rather than Annex B, which
+/// starts with a zero.
+pub fn is_avcc(extradata: &[u8]) -> bool {
+  extradata.first() == Some(&1)
+}
+
+fn avcc_from_annexb(data: &[u8]) -> Option<Vec<u8>> {
+  let nals = annexb_nals(data);
+  let of_type = |wanted: u8, limit: usize| -> Vec<&[u8]> {
+    let found = nals.iter().filter(|nal| nal_type(nal) == wanted);
+    found.copied().take(limit).collect()
+  };
+  let sps = of_type(NAL_SPS, 31);
+  let pps = of_type(NAL_PPS, 255);
+  let &[_, profile, compatibility, level, ..] = *sps.first()? else {
+    return None;
+  };
+  if pps.is_empty() {
+    return None;
+  }
+
+  let mut record = vec![1, profile, compatibility, level, 0xff];
+  record.push(0xe0 | sps.len() as u8);
+  push_units(&mut record, &sps)?;
+  record.push(pps.len() as u8);
+  push_units(&mut record, &pps)?;
+  if !matches!(profile, 66 | 77 | 88) {
+    let format = H264Sps::parse(sps[0])?;
+    record.extend([
+      0xfc | format.chroma_format_idc,
+      0xf8 | (format.luma_depth - 8),
+      0xf8 | (format.chroma_depth - 8),
+    ]);
+    // No SPS extensions; only auxiliary pictures have them.
+    record.push(0);
+  }
+  Some(record)
+}
+
+/// Append the units, each behind its 16-bit length.
+pub(super) fn push_units(record: &mut Vec<u8>, units: &[&[u8]]) -> Option<()> {
+  for unit in units {
+    record.extend(u16::try_from(unit.len()).ok()?.to_be_bytes());
+    record.extend(*unit);
+  }
+  Some(())
+}
+
+/// An IDR picture, a recovery point, or a picture with intra slices only.
+pub(super) fn is_key_frame(nals: &[&[u8]]) -> Option<bool> {
+  let mut intra_only = None;
+  for nal in nals {
+    match nal_type(nal) {
+      NAL_IDR => return Some(true),
+      NAL_SEI if sei_has_recovery_point(&nal[1..]) => return Some(true),
+      NAL_NON_IDR | NAL_PARTITION_A => {
+        let mut r = BitReader::of_nal_payload(&nal[1..], 16);
+        let _first_mb_in_slice = r.ue()?;
+        // 2, 4, 7 and 9: I and SI slices
+        let intra = matches!(r.ue()?, 2 | 4 | 7 | 9);
+        intra_only = Some(intra_only.unwrap_or(true) && intra);
+      }
+      _ => {}
+    }
+  }
+  intra_only
+}
+
+fn sei_has_recovery_point(payload: &[u8]) -> bool {
+  const RECOVERY_POINT: usize = 6;
+  let sei = unescape(&payload[..payload.len().min(4096)]);
+  let mut bytes = Bytes(&sei);
+  let coded_value = |bytes: &mut Bytes| -> Option<usize> {
+    let mut value = 0;
+    loop {
+      let byte = bytes.u8()?;
+      value += usize::from(byte);
+      if byte != 0xff {
+        return Some(value);
+      }
+    }
+  };
+  // A message needs a type, a size and the trailing bits after it.
+  while bytes.0.len() > 2 {
+    let (Some(kind), Some(size)) = (coded_value(&mut bytes), coded_value(&mut bytes)) else {
+      return false;
+    };
+    if kind == RECOVERY_POINT {
+      return true;
+    }
+    if bytes.take(size).is_none() {
+      return false;
+    }
+  }
+  false
+}
+
+#[cfg(test)]
+mod tests {
+  use super::super::bits::Bits;
+  use super::*;
+
+  /// An SPS up to its vui_parameters_present_flag: 320x240, POC type 0.
+  fn sps(profile: u32, constraints: u32, poc_type: u32) -> Bits {
+    let mut bits = Bits::default()
+      .u(profile, 8)
+      .u(constraints, 8)
+      .u(30, 8)
+      .ue(0);
+    if profile == 100 {
+      bits = bits.ue(1).ue(0).ue(0).u(0, 1).u(0, 1);
+    }
+    bits = bits.ue(0).ue(poc_type);
+    if poc_type == 0 {
+      bits = bits.ue(0);
+    }
+    bits.ue(1).u(0, 1).ue(19).ue(14).u(1, 1).u(1, 1).u(0, 1)
+  }
+
+  fn reorder_depth(bits: Bits) -> Option<u8> {
+    let sps = H264Sps::parse(&bits.nal(&[0x67])).expect("a valid SPS");
+    assert_eq!((sps.width, sps.height), (320, 240));
+    assert_eq!((sps.chroma_format_idc, sps.luma_depth), (1, 8));
+    sps.reorder_depth
+  }
+
+  #[test]
+  fn an_sps_says_how_far_the_stream_reorders() {
+    // No VUI: known only where the profile or the POC type rules reordering out.
+    assert_eq!(reorder_depth(sps(100, 0, 0).u(0, 1)), None);
+    assert_eq!(reorder_depth(sps(77, 0, 0).u(0, 1)), None);
+    assert_eq!(reorder_depth(sps(77, 0, 2).u(0, 1)), Some(0));
+    assert_eq!(reorder_depth(sps(66, 0, 0).u(0, 1)), Some(0));
+    assert_eq!(reorder_depth(sps(100, 0x10, 0).u(0, 1)), Some(0));
+
+    // VUI with every optional part, and HRD parameters of two CPBs
+    let vui = |reorder: u32| {
+      sps(100, 0, 0)
+        .u(1, 1)
+        .u(1, 1)
+        .u(255, 8)
+        .u(0x0004_0003, 32)
+        .u(0b11, 2)
+        .u(1, 1)
+        .u(0b1_0111, 5)
+        .u(0x01_01_01, 24)
+        .u(1, 1)
+        .ue(0)
+        .ue(0)
+        .u(1, 1)
+        .u(1, 32)
+        .u(60, 32)
+        .u(1, 1)
+        .u(1, 1)
+        .ue(1)
+        .u(0, 8)
+        .ue(7)
+        .ue(9)
+        .u(0, 1)
+        .ue(7)
+        .ue(9)
+        .u(0, 1)
+        .u(0, 20)
+        .u(0, 1)
+        .u(0, 1)
+        .u(0, 1)
+        .u(1, 1)
+        .u(1, 1)
+        .ue(0)
+        .ue(0)
+        .ue(9)
+        .ue(9)
+        .ue(reorder)
+        .ue(16)
+    };
+    assert_eq!(reorder_depth(vui(0)), Some(0));
+    assert_eq!(reorder_depth(vui(3)), Some(3));
+    assert_eq!(reorder_depth(vui(17)), None);
+    // bitstream_restriction_flag = 0
+    assert_eq!(reorder_depth(sps(77, 0, 0).u(1, 1).u(0, 9)), None);
+  }
+
+  #[test]
+  fn real_parameter_sets_are_read() {
+    // extradata of h264_p3.mp4 (two B-frames) and wpt/h264_interlaced.mp4
+    let p3 = [
+      0x01, 0x64, 0x00, 0x0a, 0xff, 0xe1, 0x00, 0x1d, 0x67, 0x64, 0x00, 0x0a, 0xac, 0x72, 0x04,
+      0x44, 0x26, 0xc0, 0x5a, 0x86, 0x06, 0x80, 0xa0, 0x00, 0x00, 0x03, 0x00, 0x20, 0x00, 0x00,
+      0x03, 0x00, 0x41, 0xe2, 0x44, 0xb0, 0x8c, 0x01, 0x00, 0x07, 0x68, 0xe8, 0x43, 0x86, 0xcb,
+      0x22, 0xc0, 0xfd, 0xf8, 0xf8, 0x00,
+    ];
+    let record = Avcc::parse(&p3).unwrap();
+    assert_eq!(record.length_size, 4);
+    assert_eq!(record.pps, [&p3[40..47]]);
+    assert_eq!(
+      H264Sps::parse(record.sps[0]),
+      Some(H264Sps {
+        width: 64,
+        height: 64,
+        reorder_depth: Some(2),
+        chroma_format_idc: 1,
+        luma_depth: 8,
+        chroma_depth: 8,
+      })
+    );
+    let interlaced = [
+      0x67, 0x64, 0x00, 0x15, 0xac, 0xd9, 0x41, 0x41, 0x0f, 0xcb, 0x80, 0x88, 0x00, 0x00, 0x03,
+      0x00, 0x08, 0x00, 0x00, 0x03, 0x00, 0xa0, 0xf8, 0xa1, 0x4c, 0xb0,
+    ];
+    let sps = H264Sps::parse(&interlaced).unwrap();
+    assert_eq!((sps.width, sps.height), (320, 256));
+  }
+
+  #[test]
+  fn truncated_input_is_not_parsed() {
+    let sps = sps(100, 0, 0).u(0, 1).nal(&[0x67]);
+    // The last byte only holds the trailing bits.
+    for length in 0..sps.len() - 1 {
+      assert_eq!(H264Sps::parse(&sps[..length]), None, "{length} bytes");
+    }
+    let avcc = [
+      &[1, 0x64, 0, 30, 0xff, 0xe1, 0, 4][..],
+      &sps[..4],
+      &[1, 0, 2, 0x68, 0xee],
+    ]
+    .concat();
+    assert!(Avcc::parse(&avcc).is_some());
+    for length in 0..avcc.len() {
+      assert_eq!(Avcc::parse(&avcc[..length]), None, "{length} bytes");
+    }
+    // Lengths of 3 bytes do not exist (lengthSizeMinusOne = 2).
+    let mut three = avcc;
+    three[4] = 0xfe;
+    assert_eq!(Avcc::parse(&three), None);
+  }
+}

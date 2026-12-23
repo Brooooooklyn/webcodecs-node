@@ -10,9 +10,13 @@ use crate::ffi::accessors::ffpixfmt_describe;
 use crate::ffi::{
   AVCodecID, AVColorPrimaries, AVColorRange, AVColorSpace, AVColorTransferCharacteristic,
 };
-use crate::webcodecs::description::{
-  convert_annexb_extradata_to_avcc, convert_annexb_extradata_to_hvcc,
+use crate::webcodecs::bitstream;
+use crate::webcodecs::bitstream::av1::Av1Config;
+use crate::webcodecs::bitstream::codec_string::{
+  Av1String, AvcString, ColorFields, HevcString, Vp9String,
 };
+use crate::webcodecs::bitstream::h264::is_avcc;
+use crate::webcodecs::bitstream::hevc::is_hvcc;
 use crate::webcodecs::video_frame::{
   VideoColorPrimaries, VideoColorSpaceInit, VideoMatrixCoefficients, VideoTransferCharacteristics,
 };
@@ -30,13 +34,15 @@ const FLAC_HEADER: [u8; 8] = [b'f', b'L', b'a', b'C', 0x80, 0, 0, 34];
 
 /// The WebCodecs codec string of a stream.
 pub fn codec_string(stream: &StreamInfo) -> String {
+  // Whatever form the extradata has, its record says what the string needs
   let extradata = stream.extradata.as_deref();
+  let record = extradata.and_then(|data| bitstream::description(stream.codec_id, Some(data), &[]));
   match stream.codec_id {
-    AVCodecID::H264 => h264_codec_string(extradata),
-    AVCodecID::Hevc => hevc_codec_string(extradata),
+    AVCodecID::H264 => h264_codec_string(record.as_deref()),
+    AVCodecID::Hevc => hevc_codec_string(record.as_deref()),
     AVCodecID::Vp8 => "vp8".to_string(),
     AVCodecID::Vp9 => vp9_codec_string(stream),
-    AVCodecID::Av1 => av1_codec_string(stream),
+    AVCodecID::Av1 => av1_codec_string(stream, record.as_deref()),
     AVCodecID::Aac => aac_codec_string(extradata),
     AVCodecID::Opus => "opus".to_string(),
     AVCodecID::Mp3 => "mp3".to_string(),
@@ -52,82 +58,62 @@ pub fn codec_string(stream: &StreamInfo) -> String {
   }
 }
 
-fn h264_codec_string(extradata: Option<&[u8]>) -> String {
-  let avcc = extradata.and_then(|data| match data {
-    [1, ..] => Some(data.to_vec()),
-    _ => convert_annexb_extradata_to_avcc(data),
-  });
-  match avcc.as_deref() {
-    // configurationVersion, profile_idc, constraint flags, level_idc
-    Some([1, profile, constraints, level, ..]) => {
-      format!("avc1.{profile:02X}{constraints:02X}{level:02X}")
-    }
-    _ => "avc1.42001E".to_string(),
-  }
+fn h264_codec_string(record: Option<&[u8]>) -> String {
+  let avc = record
+    .and_then(AvcString::from_record)
+    .unwrap_or(AvcString {
+      profile: 66,
+      constraints: 0,
+      level: 30,
+    });
+  avc.to_string()
 }
 
-/// ISO/IEC 14496-15 Annex E: profile, compatibility flags, tier and level,
-/// constraint bytes.
-fn hevc_codec_string(extradata: Option<&[u8]>) -> String {
-  let hvcc = extradata.and_then(|data| match data {
-    [1, ..] => Some(data.to_vec()),
-    _ => convert_annexb_extradata_to_hvcc(data),
-  });
-  let Some(record) = hvcc
-    .as_deref()
-    .and_then(|data| data.first_chunk::<13>())
-    .filter(|record| record[0] == 1)
-  else {
-    return "hev1.1.6.L93.B0".to_string();
-  };
-  let space = ["", "A", "B", "C"][usize::from(record[1] >> 6)];
-  let tier = if record[1] & 0x20 != 0 { 'H' } else { 'L' };
-  let profile = record[1] & 0x1F;
-  let compatibility = u32::from_be_bytes([record[2], record[3], record[4], record[5]]);
-  let level = record[12];
-  let mut codec = format!(
-    "hev1.{space}{profile}.{:X}.{tier}{level}",
-    compatibility.reverse_bits()
-  );
-  let constraints = &record[6..12];
-  let used = constraints.iter().rposition(|&byte| byte != 0);
-  for byte in &constraints[..used.map_or(0, |last| last + 1)] {
-    codec.push_str(&format!(".{byte:X}"));
-  }
-  codec
+fn hevc_codec_string(record: Option<&[u8]>) -> String {
+  let hevc = record
+    .and_then(HevcString::from_record)
+    .unwrap_or(HevcString {
+      profile_space: 0,
+      profile: 1,
+      // Compatible with Main and Main 10
+      compatibility: 0x6000_0000,
+      high_tier: false,
+      level: 93,
+      constraints: [0xB0, 0, 0, 0, 0, 0],
+    });
+  hevc.to_string()
 }
 
-/// "VP Codec ISO Media File Format Binding": profile, level, bit depth and,
-/// for the profiles that are not 4:2:0, the chroma format and the colours.
+/// Profile, level, bit depth and, for the profiles that are not 4:2:0, the
+/// chroma format and the colours.
 fn vp9_codec_string(stream: &StreamInfo) -> String {
   let format = PixelLayout::of(stream);
-  let depth = format.as_ref().map_or(8, |format| format.depth);
+  let bit_depth = format.as_ref().map_or(8, |format| format.depth);
   let profile = u8::try_from(stream.profile)
     .ok()
     .filter(|&profile| profile <= 3)
-    .unwrap_or(if depth > 8 { 2 } else { 0 });
+    .unwrap_or(if bit_depth > 8 { 2 } else { 0 });
   let level = match u8::try_from(stream.level) {
     Ok(level) if (10..=62).contains(&level) => level,
     _ => vp9_level(stream),
   };
-  let mut codec = format!("vp09.{profile:02}.{level:02}.{depth:02}");
-  if let Some(format) = format.filter(|_| profile & 1 == 1) {
-    let chroma = match format.chroma_shift {
+  let format = format.filter(|_| profile & 1 == 1);
+  let vp9 = Vp9String {
+    profile,
+    level,
+    bit_depth,
+    // 4:4:0 has no number, and decodes like the profile's 4:4:4
+    chroma: format.as_ref().map(|format| match format.chroma_shift {
       (1, 1) => 1,
       (1, 0) => 2,
-      (0, 0) => 3,
-      _ => 4,
-    };
-    let color = stream.color.or_bt709();
-    codec.push_str(&format!(
-      ".{chroma:02}.{:02}.{:02}.{:02}.{:02}",
-      color.primaries,
-      color.transfer,
-      color.matrix,
-      u8::from(color.is_full_range())
-    ));
-  }
-  codec
+      _ => 3,
+    }),
+    color: match format {
+      Some(_) => stream.color.codec_string_fields(),
+      None => ColorFields::default(),
+    },
+  };
+  vp9.to_string()
 }
 
 /// The lowest VP9 level for the picture size and, when known, the frame rate.
@@ -160,55 +146,30 @@ fn vp9_level(stream: &StreamInfo) -> u8 {
     .map_or(62, |&(level, ..)| level)
 }
 
-/// "AV1 Codec ISO Media File Format Binding": profile, level and tier, bit
-/// depth and, when they are not the defaults, monochrome, chroma format and
-/// colours.
-fn av1_codec_string(stream: &StreamInfo) -> String {
-  let (profile, level, high_tier, depth, monochrome, chroma);
-  if let Some([0x81, first, second, ..]) = stream.extradata.as_deref() {
-    profile = first >> 5;
-    level = first & 0x1F;
-    high_tier = second & 0x80 != 0;
-    depth = match second >> 5 & 0b11 {
-      0b10 => 10,
-      0b11 => 12,
-      _ => 8,
-    };
-    monochrome = second & 0x10 != 0;
-    // chroma_subsampling_x, chroma_subsampling_y, chroma_sample_position
-    let position = if second & 0b1100 == 0b1100 {
-      second & 0b11
-    } else {
-      0
-    };
-    chroma = [second >> 3 & 1, second >> 2 & 1, position];
-  } else {
+/// Profile, level and tier, bit depth and, when they are not the defaults,
+/// monochrome, chroma format and colours.
+fn av1_codec_string(stream: &StreamInfo, record: Option<&[u8]>) -> String {
+  let config = record.and_then(Av1Config::from_record).unwrap_or_else(|| {
     let format = PixelLayout::of(stream);
-    profile = u8::try_from(stream.profile).unwrap_or(0) & 0b111;
-    level = u8::try_from(stream.level).map_or(4, |level| level.min(31));
-    high_tier = false;
-    depth = format.as_ref().map_or(8, |format| format.depth);
-    monochrome = format.as_ref().is_some_and(|format| format.monochrome);
-    let shift = format.map_or((1, 1), |format| format.chroma_shift);
-    chroma = [shift.0, shift.1, 0];
-  }
-  let tier = if high_tier { 'H' } else { 'M' };
-  let mut codec = format!("av01.{profile}.{level:02}{tier}.{depth:02}");
-  if monochrome || chroma[..2] != [1, 1] {
-    let color = stream.color.or_bt709();
-    codec.push_str(&format!(
-      ".{}.{}{}{}.{:02}.{:02}.{:02}.{}",
-      u8::from(monochrome),
-      chroma[0],
-      chroma[1],
-      chroma[2],
-      color.primaries,
-      color.transfer,
-      color.matrix,
-      u8::from(color.is_full_range())
-    ));
-  }
-  codec
+    let shift = format.as_ref().map_or((1, 1), |format| format.chroma_shift);
+    Av1Config {
+      profile: u8::try_from(stream.profile).map_or(0, |profile| profile.min(2)),
+      level: u8::try_from(stream.level).map_or(4, |level| level.min(31)),
+      high_tier: false,
+      bit_depth: format.as_ref().map_or(8, |format| format.depth),
+      monochrome: format.is_some_and(|format| format.monochrome),
+      subsampling_x: shift.0 == 1,
+      subsampling_y: shift.1 == 1,
+      chroma_sample_position: 0,
+    }
+  });
+  // The colours of 4:2:0 video are in the config, not in the string
+  let is_420 = config.subsampling_x && config.subsampling_y && !config.monochrome;
+  let color = match is_420 {
+    true => ColorFields::default(),
+    false => stream.color.codec_string_fields(),
+  };
+  Av1String::from_config(&config, color).to_string()
 }
 
 /// The audio object type of the AudioSpecificConfig (ISO/IEC 14496-3).
@@ -224,7 +185,7 @@ fn aac_codec_string(extradata: Option<&[u8]>) -> String {
 
 /// What the pixel format of a stream says about its samples.
 struct PixelLayout {
-  depth: i32,
+  depth: u8,
   monochrome: bool,
   /// log2 of the horizontal and vertical chroma subsampling
   chroma_shift: (u8, u8),
@@ -240,7 +201,7 @@ impl PixelLayout {
     }
     let monochrome = out[1] < 3;
     Some(Self {
-      depth: out[4],
+      depth: out[4] as u8,
       monochrome,
       // AV1 writes monochrome as 4:2:0
       chroma_shift: if monochrome {
@@ -261,9 +222,15 @@ impl PixelLayout {
 pub fn description(stream: &StreamInfo) -> Option<Vec<u8>> {
   let data = stream.extradata.as_deref()?;
   match stream.codec_id {
-    // Not an avcC or hvcC record: the packets are Annex B, and WebCodecs says
-    // so by leaving the description out.
-    AVCodecID::H264 | AVCodecID::Hevc if data.first() != Some(&1) => None,
+    // Without a record the packets are Annex B, and WebCodecs says so by
+    // leaving the description out.
+    AVCodecID::H264 if !is_avcc(data) => None,
+    AVCodecID::Hevc if !is_hvcc(data) => None,
+    AVCodecID::H264 | AVCodecID::Hevc | AVCodecID::Av1 => {
+      bitstream::description(stream.codec_id, Some(data), &[])
+    }
+    // WebM and Matroska have codec features here, of which WebCodecs knows nothing
+    AVCodecID::Vp8 | AVCodecID::Vp9 => None,
     AVCodecID::Flac if data.len() == FLAC_STREAMINFO_LEN => Some([&FLAC_HEADER, data].concat()),
     _ => Some(data.to_vec()),
   }
@@ -274,23 +241,13 @@ pub fn description(stream: &StreamInfo) -> Option<Vec<u8>> {
 // ============================================================================
 
 impl StreamColor {
-  fn is_full_range(self) -> bool {
-    self.range == AVColorRange::Jpeg as i32
-  }
-
-  /// The colours with BT.709 where the stream does not say, which is what
-  /// leaving them out of a codec string means.
-  fn or_bt709(self) -> Self {
-    let known = |value, unspecified| if value == unspecified { 1 } else { value };
-    Self {
-      primaries: known(self.primaries, AVColorPrimaries::Unspecified as i32),
-      transfer: known(
-        self.transfer,
-        AVColorTransferCharacteristic::Unspecified as i32,
-      ),
-      matrix: known(self.matrix, AVColorSpace::Unspecified as i32),
-      range: self.range,
-    }
+  fn codec_string_fields(self) -> ColorFields {
+    ColorFields::of_codes(
+      self.primaries,
+      self.transfer,
+      self.matrix,
+      self.range == AVColorRange::Jpeg as i32,
+    )
   }
 
   /// The WebCodecs colour space, or `None` when the stream says nothing that
