@@ -305,6 +305,16 @@ fn ts_parameters(layers: u8, settings: &VideoEncoderSettings) -> String {
   )
 }
 
+/// The threads of libvpx's VP8 encoder wait for each other in a spin loop: with four of them on
+/// four busy cores 1080p takes ten times as long as with one, which codes 60 pictures a second.
+/// So only larger pictures get more, and those a quarter of the cores.
+fn vp8_threads(settings: &VideoEncoderSettings, cores: usize) -> usize {
+  if u64::from(settings.width) * u64::from(settings.height) <= 1920 * 1088 {
+    return 1;
+  }
+  settings.thread_count(cores / 4)
+}
+
 fn vpx8(
   options: &mut Options,
   encoder: &EncoderCandidate,
@@ -315,7 +325,7 @@ fn vpx8(
   options
     .set("deadline", "realtime")
     .set("cpu-used", -6)
-    .set("threads", settings.thread_count(cores))
+    .set("threads", vp8_threads(settings, cores))
     .set("lag-in-frames", 0)
     // Of no use without lag, and refused together with an alpha plane.
     .set("auto-alt-ref", 0)
@@ -784,6 +794,17 @@ mod tests {
     let given = Given::new(encoder(EncoderBackend::Vpx8, PATCHED), &settings);
     assert_eq!(given.get("ts-parameters"), None);
     assert_eq!(given.get("temporal_layers"), Some("2"));
+  }
+
+  #[test]
+  fn vp8_gets_threads_for_huge_pictures_only() {
+    let mut settings = test_settings(VideoCodec::Vp8);
+    (settings.width, settings.height) = (1920, 1080);
+    assert_eq!(vp8_threads(&settings, 64), 1);
+    (settings.width, settings.height) = (3840, 2160);
+    assert_eq!(vp8_threads(&settings, 4), 1);
+    assert_eq!(vp8_threads(&settings, 16), 4);
+    assert_eq!(vp8_threads(&settings, 1), 1);
   }
 
   #[test]
