@@ -126,3 +126,53 @@ export function element(id: number, ...parts: Uint8Array[]): Buffer {
   size[0] = 0x01
   return Buffer.concat([idBytes, size, body])
 }
+
+/** An EBML element with an unsigned number of `bytes` bytes. */
+export function uintElement(id: number, value: number | bigint, bytes = 8): Buffer {
+  const body = Buffer.alloc(8)
+  body.writeBigUInt64BE(BigInt(value))
+  return element(id, body.subarray(8 - bytes))
+}
+
+export interface MatroskaTrack {
+  number: number
+  type: 'video' | 'audio'
+  codec: string
+  private?: Uint8Array
+  /** Elements to put into the track entry */
+  extra?: Uint8Array[]
+}
+
+export interface MatroskaCluster {
+  time: number | bigint
+  blocks: { track: number; time?: number; data: Uint8Array }[]
+}
+
+/** A Matroska file made by hand, valid only as far as its parts are. */
+export function matroska(tracks: MatroskaTrack[], clusters: MatroskaCluster[], timestampScale = 1_000_000): Buffer {
+  const header = element(0x1a45dfa3, element(0x4282, Buffer.from('matroska')))
+  const entries = tracks.map(({ number, type, codec, private: codecPrivate, extra = [] }) =>
+    element(
+      0xae,
+      uintElement(0xd7, number),
+      uintElement(0x73c5, number),
+      uintElement(0x83, type === 'video' ? 1 : 2, 1),
+      element(0x86, Buffer.from(codec)),
+      ...(codecPrivate ? [element(0x63a2, codecPrivate)] : []),
+      ...extra,
+    ),
+  )
+  const media = clusters.map(({ time, blocks }) =>
+    element(
+      0x1f43b675,
+      uintElement(0xe7, time),
+      ...blocks.map(({ track, time: relative = 0, data }) => {
+        const start = Buffer.from([0x80 | track, 0, 0, 0x80])
+        start.writeInt16BE(relative, 1)
+        return element(0xa3, start, data)
+      }),
+    ),
+  )
+  const info = element(0x1549a966, uintElement(0x2ad7b1, timestampScale))
+  return Buffer.concat([header, element(0x18538067, info, element(0x1654ae6b, ...entries), ...media)])
+}

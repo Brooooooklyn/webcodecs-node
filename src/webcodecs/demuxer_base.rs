@@ -4,8 +4,8 @@
 //! containers. `demuxer_members!` gives each of them its members, over the shared
 //! `DemuxerInner`.
 
-use crate::codec::Packet;
 use crate::codec::demuxer::{DemuxerContext, InputContainer, MediaType, StreamInfo};
+use crate::codec::{CodecError, Packet};
 use crate::ffi::AV_NOPTS_VALUE;
 use crate::webcodecs::buffer_source;
 use crate::webcodecs::container_codec::{codec_string, description};
@@ -21,7 +21,6 @@ use napi::threadsafe_function::{
 };
 use napi_derive::napi;
 use std::any::Any;
-use std::marker::PhantomData;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -215,16 +214,6 @@ impl ToNapiValue for DemuxerChunk {
 }
 
 // ============================================================================
-// DemuxerFormat Trait - Format-specific behavior
-// ============================================================================
-
-/// What sets one demuxer class apart from the others.
-pub trait DemuxerFormat: Send + Sync + 'static {
-  /// The container it reads. Any other input is an error.
-  const CONTAINER: InputContainer;
-}
-
-// ============================================================================
 // Constructor options
 // ============================================================================
 
@@ -283,27 +272,25 @@ impl FromNapiValue for DemuxerInit {
 }
 
 // ============================================================================
-// DemuxerInner - Generic demuxer implementation
+// DemuxerInner - Shared demuxer implementation
 // ============================================================================
 
-/// Internal state for generic demuxer
-pub struct DemuxerInner<F: DemuxerFormat> {
+/// Internal state of a demuxer
+pub struct DemuxerInner {
+  /// What the class reads. Any other input is an error.
+  container: InputContainer,
   /// FFmpeg demuxer context
-  pub demuxer: Option<DemuxerContext>,
-  /// Current state
-  pub state: DemuxerState,
+  demuxer: Option<DemuxerContext>,
+  state: DemuxerState,
   /// Parsed track information
-  pub tracks: Vec<DemuxerTrackInfo>,
+  tracks: Vec<DemuxerTrackInfo>,
   /// Selected video track index
-  pub selected_video_track: Option<i32>,
+  selected_video_track: Option<i32>,
   /// Selected audio track index
-  pub selected_audio_track: Option<i32>,
-  /// Video output callback
-  pub video_callback: Option<VideoOutputCallback>,
-  /// Audio output callback
-  pub audio_callback: Option<AudioOutputCallback>,
-  /// Error callback
-  pub error_callback: ErrorCallback,
+  selected_audio_track: Option<i32>,
+  video_callback: Option<VideoOutputCallback>,
+  audio_callback: Option<AudioOutputCallback>,
+  error_callback: ErrorCallback,
   /// Whether a callback-based demux()/demuxAsync() session currently owns the
   /// packet stream. FFmpeg packet reads are serialized by the mutex, but the
   /// JavaScript callbacks happen after that mutex is released. Without an
@@ -312,14 +299,13 @@ pub struct DemuxerInner<F: DemuxerFormat> {
   callback_demux_active: bool,
   /// Set while a load runs, after a source is loaded, and after close().
   load_claim: LoadClaim,
-  /// Phantom data for format type
-  _format: PhantomData<F>,
 }
 
-impl<F: DemuxerFormat> DemuxerInner<F> {
+impl DemuxerInner {
   /// Create a new demuxer inner state
-  pub fn new(init: DemuxerInit) -> Self {
+  pub fn new(container: InputContainer, init: DemuxerInit) -> Self {
     Self {
+      container,
       demuxer: None,
       state: DemuxerState::Unloaded,
       tracks: Vec::new(),
@@ -330,8 +316,20 @@ impl<F: DemuxerFormat> DemuxerInner<F> {
       error_callback: init.error,
       callback_demux_active: false,
       load_claim: LoadClaim::default(),
-      _format: PhantomData,
     }
+  }
+
+  /// Why no packet can be read in this state.
+  fn check_readable(&self) -> Result<()> {
+    let reason = match self.state {
+      DemuxerState::Ready | DemuxerState::Demuxing => return Ok(()),
+      DemuxerState::Unloaded => "Demuxer is not ready. Call load() first.",
+      DemuxerState::EndOfStream => {
+        "Demuxer is at the end of the stream. Call seek() to read again."
+      }
+      DemuxerState::Closed => "Demuxer is closed",
+    };
+    Err(Error::new(Status::GenericFailure, reason))
   }
 
   /// Reserve the packet stream for one callback-based demux session.
@@ -346,12 +344,7 @@ impl<F: DemuxerFormat> DemuxerInner<F> {
     // Async iteration reads one packet at a time and leaves the shared state in
     // Demuxing after yielding. It does not own a persistent callback session,
     // so a callback demux may resume from that idle iterator state.
-    if self.state != DemuxerState::Ready && self.state != DemuxerState::Demuxing {
-      return Err(Error::new(
-        Status::GenericFailure,
-        "Demuxer is not ready for a callback demux operation",
-      ));
-    }
+    self.check_readable()?;
 
     self.callback_demux_active = true;
     Ok(())
@@ -371,49 +364,19 @@ impl<F: DemuxerFormat> DemuxerInner<F> {
     self.load_claim.clone()
   }
 
-  /// Fails unless no source was loaded yet (and the demuxer is not closed).
-  fn check_unloaded(&self) -> Result<()> {
-    if self.state != DemuxerState::Unloaded {
-      return Err(already_loaded_error());
+  /// Take the source that a load has opened.
+  fn finish_load(&mut self, demuxer: DemuxerContext) -> Result<()> {
+    match self.state {
+      DemuxerState::Unloaded => {}
+      DemuxerState::Closed => {
+        return Err(Error::new(
+          Status::GenericFailure,
+          "Demuxer was closed before it finished loading",
+        ));
+      }
+      _ => return Err(already_loaded_error()),
     }
-    Ok(())
-  }
 
-  /// Load from a file path
-  pub fn load_file(&mut self, path: &str) -> Result<()> {
-    self.check_unloaded()?;
-
-    let demuxer = DemuxerContext::open_file(path, F::CONTAINER).map_err(|e| {
-      Error::new(
-        Status::GenericFailure,
-        format!("Failed to open file: {}", e),
-      )
-    })?;
-
-    self.finish_load(demuxer);
-    Ok(())
-  }
-
-  /// Load from a buffer
-  ///
-  /// Takes a copy: the demuxer reads it on worker threads for as long as it is
-  /// open, so it must never point into a JS buffer that JS can detach or resize.
-  pub fn load_buffer(&mut self, data: Vec<u8>) -> Result<()> {
-    self.check_unloaded()?;
-
-    let demuxer = DemuxerContext::open_buffer(data, F::CONTAINER).map_err(|e| {
-      Error::new(
-        Status::GenericFailure,
-        format!("Failed to open buffer: {}", e),
-      )
-    })?;
-
-    self.finish_load(demuxer);
-    Ok(())
-  }
-
-  /// Complete the load process (shared between file and buffer loading)
-  fn finish_load(&mut self, demuxer: DemuxerContext) {
     // Cover art is a video stream to FFmpeg, but not something to play
     let first = |media_type| {
       let mut streams = demuxer.streams().iter();
@@ -430,6 +393,7 @@ impl<F: DemuxerFormat> DemuxerInner<F> {
     self.selected_video_track = selected_video_track;
     self.selected_audio_track = selected_audio_track;
     self.state = DemuxerState::Ready;
+    Ok(())
   }
 
   /// Get all tracks
@@ -557,20 +521,10 @@ impl<F: DemuxerFormat> DemuxerInner<F> {
   /// This is a blocking operation and should be called from a blocking context
   /// (e.g., `tokio::task::spawn_blocking`).
   pub fn read_next_chunk(&mut self) -> Result<Option<DemuxerChunk>> {
-    if self.state != DemuxerState::Ready
-      && self.state != DemuxerState::Demuxing
-      && self.state != DemuxerState::EndOfStream
-    {
-      return Err(Error::new(
-        Status::GenericFailure,
-        "Demuxer is not ready. Call load() first.",
-      ));
-    }
-
-    // If we've reached end of stream, return None
     if self.state == DemuxerState::EndOfStream {
       return Ok(None);
     }
+    self.check_readable()?;
 
     let Some(demuxer) = self.demuxer.as_mut() else {
       self.state = DemuxerState::EndOfStream;
@@ -626,9 +580,7 @@ impl<F: DemuxerFormat> DemuxerInner<F> {
 // ============================================================================
 
 /// Lock a demuxer's state.
-pub fn lock_inner<F: DemuxerFormat>(
-  inner: &Mutex<DemuxerInner<F>>,
-) -> Result<MutexGuard<'_, DemuxerInner<F>>> {
+pub fn lock_inner(inner: &Mutex<DemuxerInner>) -> Result<MutexGuard<'_, DemuxerInner>> {
   inner
     .lock()
     .map_err(|_| Error::new(Status::GenericFailure, "Lock poisoned"))
@@ -646,7 +598,7 @@ pub async fn run_blocking<T: Send + 'static>(
 /// The members of a demuxer class. The classes differ in their name, their
 /// documentation and the container they accept.
 macro_rules! demuxer_members {
-  ($class:ident, $init:ident) => {
+  ($class:ident, $init:ident, $container:expr) => {
     pub type $init = DemuxerInit;
 
     impl AsyncGenerator for $class {
@@ -668,7 +620,7 @@ macro_rules! demuxer_members {
       /// Create a demuxer. It reads nothing before `load()` or `loadBuffer()`.
       #[napi(constructor)]
       pub fn new(init: $init) -> Result<Self> {
-        let inner = DemuxerInner::new(init);
+        let inner = DemuxerInner::new($container, init);
         Ok(Self {
           load_claim: inner.load_claim(),
           inner: Arc::new(Mutex::new(inner)),
@@ -794,16 +746,18 @@ pub(crate) use demuxer_members;
 // ============================================================================
 
 /// `load(path)` for every demuxer.
-pub fn load_file_from_js<'env, F: DemuxerFormat>(
+pub fn load_file_from_js<'env>(
   env: &'env Env,
-  inner: &Arc<Mutex<DemuxerInner<F>>>,
+  inner: &Arc<Mutex<DemuxerInner>>,
   claim: &LoadClaim,
   path: String,
 ) -> Result<PromiseRaw<'env, ()>> {
   if !claim.try_claim() {
     return env.spawn_future(async move { Err::<(), _>(already_loaded_error()) });
   }
-  spawn_load(env, inner, claim, move |demuxer| demuxer.load_file(&path))
+  spawn_load(env, inner, claim, "file", move |container| {
+    DemuxerContext::open_file(&path, container)
+  })
 }
 
 /// `loadBuffer(data)` for every demuxer.
@@ -813,9 +767,9 @@ pub fn load_file_from_js<'env, F: DemuxerFormat>(
 /// it. A call that will be rejected (another load still running, a source
 /// already loaded, or the demuxer closed) is rejected before that copy, so it
 /// does not first copy the whole input.
-pub fn load_buffer_from_js<'env, F: DemuxerFormat>(
+pub fn load_buffer_from_js<'env>(
   env: &'env Env,
-  inner: &Arc<Mutex<DemuxerInner<F>>>,
+  inner: &Arc<Mutex<DemuxerInner>>,
   claim: &LoadClaim,
   data: Unknown,
 ) -> Result<PromiseRaw<'env, ()>> {
@@ -841,23 +795,37 @@ pub fn load_buffer_from_js<'env, F: DemuxerFormat>(
       return Err(error);
     }
   };
-  spawn_load(env, inner, claim, move |demuxer| demuxer.load_buffer(bytes))
+  spawn_load(env, inner, claim, "buffer", move |container| {
+    DemuxerContext::open_buffer(bytes, container)
+  })
 }
 
 /// Run a claimed load on a blocking thread. When it fails and the demuxer is
 /// still unloaded, give the claim back, so a later load may try again.
-fn spawn_load<'env, F: DemuxerFormat>(
+fn spawn_load<'env>(
   env: &'env Env,
-  inner: &Arc<Mutex<DemuxerInner<F>>>,
+  inner: &Arc<Mutex<DemuxerInner>>,
   claim: &LoadClaim,
-  load: impl FnOnce(&mut DemuxerInner<F>) -> Result<()> + Send + 'static,
+  source: &'static str,
+  open: impl FnOnce(InputContainer) -> std::result::Result<DemuxerContext, CodecError> + Send + 'static,
 ) -> Result<PromiseRaw<'env, ()>> {
   let inner = inner.clone();
   let claim = claim.clone();
   env.spawn_future(async move {
     run_blocking(move || {
+      // Opened without the lock: getters and close() must not make the JS
+      // thread wait for a slow disk
+      let container = lock_inner(&inner)?.container;
+      let opened = open(container);
       let mut guard = lock_inner(&inner)?;
-      let result = load(&mut guard);
+      let result = opened
+        .map_err(|e| {
+          Error::new(
+            Status::GenericFailure,
+            format!("Failed to open {source}: {e}"),
+          )
+        })
+        .and_then(|demuxer| guard.finish_load(demuxer));
       if guard.state == DemuxerState::Unloaded {
         claim.set(false);
       }
@@ -871,10 +839,7 @@ fn spawn_load<'env, F: DemuxerFormat>(
 /// JavaScript callback is queued. Callback queues are bounded, so a slow
 /// consumer applies backpressure without making getters, seek(), or close()
 /// wait behind the entire media stream.
-pub fn demux_with_callbacks<F: DemuxerFormat>(
-  inner: &Arc<Mutex<DemuxerInner<F>>>,
-  max_packets: u32,
-) -> Result<()> {
+pub fn demux_with_callbacks(inner: &Arc<Mutex<DemuxerInner>>, max_packets: u32) -> Result<()> {
   let result = catch_unwind(AssertUnwindSafe(|| {
     demux_with_callbacks_inner(inner, max_packets)
   }));
@@ -921,10 +886,7 @@ fn panic_payload_message(payload: &(dyn Any + Send)) -> String {
   }
 }
 
-fn demux_with_callbacks_inner<F: DemuxerFormat>(
-  inner: &Arc<Mutex<DemuxerInner<F>>>,
-  max_packets: u32,
-) -> Result<()> {
+fn demux_with_callbacks_inner(inner: &Arc<Mutex<DemuxerInner>>, max_packets: u32) -> Result<()> {
   for _ in 0..max_packets {
     let (next, video_callback, audio_callback, error_callback) = {
       let mut guard = lock_inner(inner)?;
@@ -950,7 +912,14 @@ fn demux_with_callbacks_inner<F: DemuxerFormat>(
           ),
         };
         if let Some(Err(error)) = result {
-          let message = format!("{kind} output callback failed: {error}");
+          // napi reports an exception, which Node.js has already handed to
+          // 'uncaughtException', only as a call that never returned
+          let message = match error.status {
+            Status::GenericFailure => {
+              format!("{kind} output callback failed: it threw an exception")
+            }
+            _ => format!("{kind} output callback failed: {error}"),
+          };
           let error = Error::new(Status::GenericFailure, message.clone());
           let _ = block_on(error_callback.call_async(error));
           return Err(Error::new(Status::GenericFailure, message));

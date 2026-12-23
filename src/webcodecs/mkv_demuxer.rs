@@ -2,19 +2,13 @@
 
 use crate::codec::demuxer::InputContainer;
 use crate::webcodecs::demuxer_base::{
-  DemuxerAudioDecoderConfig, DemuxerChunk, DemuxerFormat, DemuxerInit, DemuxerInner,
-  DemuxerTrackInfo, DemuxerVideoDecoderConfig, LoadClaim, demux_with_callbacks, demuxer_members,
-  load_buffer_from_js, load_file_from_js, lock_inner, run_blocking,
+  DemuxerAudioDecoderConfig, DemuxerChunk, DemuxerInit, DemuxerInner, DemuxerTrackInfo,
+  DemuxerVideoDecoderConfig, LoadClaim, demux_with_callbacks, demuxer_members, load_buffer_from_js,
+  load_file_from_js, lock_inner, run_blocking,
 };
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
 use std::sync::{Arc, Mutex};
-
-pub struct MkvFormat;
-
-impl DemuxerFormat for MkvFormat {
-  const CONTAINER: InputContainer = InputContainer::Matroska;
-}
 
 /// MKV Demuxer for reading encoded video and audio from Matroska container
 ///
@@ -22,8 +16,8 @@ impl DemuxerFormat for MkvFormat {
 /// files, so this reads them too.
 #[napi(async_iterator)]
 pub struct MkvDemuxer {
-  inner: Arc<Mutex<DemuxerInner<MkvFormat>>>,
+  inner: Arc<Mutex<DemuxerInner>>,
   load_claim: LoadClaim,
 }
 
-demuxer_members!(MkvDemuxer, MkvDemuxerInit);
+demuxer_members!(MkvDemuxer, MkvDemuxerInit, InputContainer::Matroska);

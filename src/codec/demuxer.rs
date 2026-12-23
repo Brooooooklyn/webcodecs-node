@@ -46,10 +46,18 @@ pub enum InputContainer {
 
 /// Decoders that `avformat_find_stream_info` may run to learn what a container
 /// does not say. The rest of FFmpeg's decoders never see the input.
-const PROBE_DECODERS: &CStr = c"h264,hevc,vp8,vp9,av1,libdav1d,libaom-av1,\
+///
+/// AV1 is not among them: its decoders really decode a picture, while the
+/// configuration record and the parser already tell all there is to know.
+const PROBE_DECODERS: &CStr = c"h264,hevc,vp8,vp9,\
   aac,opus,libopus,mp3,mp3float,flac,vorbis,alac,\
   pcm_u8,pcm_s16le,pcm_s16be,pcm_s24le,pcm_s24be,pcm_s32le,pcm_s32be,pcm_f32le,pcm_f32be,\
   pcm_alaw,pcm_mulaw,libjxl,libjxl_anim";
+
+/// With more audio and video tracks than this, only what the container says of
+/// them is used. A decoder for each could take gigabytes, for a file that holds
+/// little more than the track headers.
+const MAX_PROBED_TRACKS: usize = 16;
 
 impl InputContainer {
   /// The FFmpeg demuxer, or `None` when it is probed for among `whitelist`.
@@ -246,10 +254,9 @@ impl DemuxerContext {
       (c"codec_whitelist", PROBE_DECODERS),
     ];
     for (name, value) in options {
-      let ret = unsafe { av_opt_set(ctx.cast(), name.as_ptr(), value.as_ptr(), 0) };
-      if ret < 0 {
+      if let Err(error) = unsafe { set_option(ctx, name, value) } {
         unsafe { avformat_free_context(ctx) };
-        return Err(FFmpegError::from_code(ret).into());
+        return Err(error);
       }
     }
 
@@ -275,6 +282,11 @@ impl DemuxerContext {
       io,
       streams: Vec::new(),
     };
+    demuxer.parse_streams();
+    let is_media = |s: &&StreamInfo| matches!(s.media_type, MediaType::Video | MediaType::Audio);
+    if demuxer.streams.iter().filter(is_media).count() > MAX_PROBED_TRACKS {
+      unsafe { set_option(ctx, c"codec_whitelist", c"none")? };
+    }
     let ret = unsafe { avformat_find_stream_info(ctx, ptr::null_mut()) };
     if ret < 0 {
       return Err(FFmpegError::from_code(ret).into());
@@ -485,6 +497,20 @@ impl DemuxerContext {
   pub fn get_stream(&self, index: i32) -> Option<&StreamInfo> {
     self.streams.iter().find(|s| s.index == index)
   }
+}
+
+/// # Safety
+/// `ctx` must be a valid format context.
+unsafe fn set_option(
+  ctx: *mut AVFormatContext,
+  name: &CStr,
+  value: &CStr,
+) -> Result<(), CodecError> {
+  let ret = unsafe { av_opt_set(ctx.cast(), name.as_ptr(), value.as_ptr(), 0) };
+  if ret < 0 {
+    return Err(FFmpegError::from_code(ret).into());
+  }
+  Ok(())
 }
 
 impl Drop for DemuxerContext {
