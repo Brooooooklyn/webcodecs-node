@@ -32,18 +32,21 @@ This version does what the WebCodecs specification and Chrome do in many places 
 
 ## Video encoding
 
+- **`flush()`** no longer makes the next frame a key frame. If you cut segments at a `flush()`, encode the first frame of each with `{ keyFrame: true }`.
+- **H.264 profile**: `avc1.42...` gives a Baseline stream, as it says. 1.5 wrote High profile for every string. `avc1.64...` compresses better.
 - **Default bitrate**: 2 Mbit/s for 1280x720 at 30 fps, scaled by size and frame rate, at least 10 kbit/s. It was 5 Mbit/s for every size.
 - **Default mode**: `bitrateMode` is `'variable'`. `'constant'` is a real constant bitrate now.
-- **Key frames**: `latencyMode: 'realtime'` no longer makes every tenth frame a key frame. Ask for the ones you need with `encode(frame, { keyFrame: true })`.
+- **Key frames**: `latencyMode: 'realtime'` no longer makes every tenth frame a key frame. Ask for the ones you need with `encode(frame, { keyFrame: true })`. In quality mode VP9 has one after 250 frames at the latest, not 128. H.265 adds one when the frames come at another rate than `framerate` says.
 - **`metadata.decoderConfig`** comes with the first key frame, and again when a new config changes it.
 - **`configure()` on a running encoder** encodes the frames before it first. 1.5 dropped some. Changing only the bitrate or frame rate causes no key frame for H.264, and with the patched FFmpeg also not for most other codecs.
-- **`latencyMode: 'quality'`**, the default, uses more time than `'realtime'` for every codec, and gives better pictures for it. For VP8 that is still less time than 1.5 took. Set `'realtime'` for live video.
+- **`latencyMode: 'quality'`**, the default, spends more time than `'realtime'` on better pictures. Compared with 1.5 that is 2.5 to 3.5 times the CPU time for VP9 and about 1.5 times for H.264 in Main and High profile; VP8 takes less. `'realtime'` is at least as fast as 1.5 was.
 - **Delay**: with `latencyMode: 'realtime'` each chunk comes right after its frame. AV1 no longer keeps 35 frames, and VP9 no longer looks ahead in either mode.
 - **Rate**: the software encoders follow the timestamps of the frames, not the configured `framerate`. Low bitrates for H.265 are met, with a lower quality; 1.5 stopped at a certain quality and went over the rate.
 - **`visibleRect`** of a frame is respected: only that part is encoded.
 - **Colours**: the colour space of the input is written into the stream. RGBA input is converted with BT.709 and tagged so.
 - **`alphaSideData`** is the plain encoded alpha picture, as in Chrome, without the 8 bytes that Matroska puts before it. The muxers take both.
 - The per-frame `quantizer` has an effect for H.264 and H.265 now.
+- `isConfigSupported()` returns the config with the defaults of the members that you left out.
 
 ## Video decoding
 
@@ -73,6 +76,9 @@ This version does what the WebCodecs specification and Chrome do in many places 
 - Opus is decoded to `f32`, not `f32-planar`.
 - Mono input for a stereo encoder is no longer 3 dB too quiet, and stereo input for a mono encoder is the mean of both.
 - Sample rates outside 3000 to 768000 Hz are refused.
+- MP3 has a variable bitrate by default, and can need much less than `bitrate`. Set `bitrateMode: 'constant'` for the constant rate of 1.5.
+- The last chunk of Opus and MP3 has the duration of a full packet, and FLAC does not end with an empty chunk.
+- Opus that is decoded again from its first chunk after a `flush()` loses its encoder delay each time, so that every pass gives the same samples.
 - New: encoding of PCM, µ-law, A-law, Vorbis, ALAC and AC-3, decoding of the remaining PCM formats.
 
 ## Images
@@ -84,16 +90,18 @@ This version does what the WebCodecs specification and Chrome do in many places 
 - Small files that declare gigantic pictures fail at once, with the limits of Chrome.
 - `close()` cancels a `ReadableStream` that has not ended. `decode()`, `completed` and `tracks.ready` that are pending then reject with `AbortError`.
 - A decoder that fails on its data cancels the stream too.
+- `type` is in lower case.
 
 ## Demuxers
 
-- `load()` takes file names only. URLs and FFmpeg protocol strings such as `http://` or `concat:` do not work any more, for your security. Download the data and use `loadBuffer()`.
+- `load()` takes file names only. URLs and FFmpeg protocol strings such as `http://`, `file://` or `concat:` do not work any more, for your security. Download the data and use `loadBuffer()`.
 - Each demuxer reads its own container only: `Mp4Demuxer` refuses a WebM file. `WebMDemuxer` and `MkvDemuxer` both read WebM and MKV.
 - Audio starts at a negative timestamp when the file says that the start is not to be heard (6.5 ms for Opus, 21.3 ms for AAC, 23 ms for MP3, at 48 kHz). Muxers write this, so audio and video stay together.
-- `codec` in the configs is a full codec string (`avc1.64001f`), and video configs have a `colorSpace`.
+- `codec` in the configs is a full codec string (`avc1.64001f`), and video configs have a `colorSpace` when the file or stream names one.
 - An error in the middle of a file is reported as an error, not as the end.
 - After an error `state` is `'failed'`, and every method reports the same error until you call `close()`. `loadBuffer()`, `seek()`, `demux()` and the track selection throw `TypeError` for arguments of a wrong type or range, for example `demux(-1)`.
-- `demux()` keeps the process alive until it ends, and an output callback may return a promise to slow it down.
+- `demux()` keeps the process alive until it ends, and an output callback may return a promise to slow it down. When that promise rejects, demuxing ends with the error; 1.5 went on.
+- `Mp4Demuxer` refuses AVIF and HEIF pictures. Use `ImageDecoder`.
 
 ## Muxers
 
@@ -105,19 +113,27 @@ This version does what the WebCodecs specification and Chrome do in many places 
 - `finalize()` without any chunk throws for WebM, MKV and fragmented MP4.
 - Fragmented MP4 output has a fragment about every second, not only at key frames.
 - B-frames have the right times in WebM and MKV.
+- Opus starts earlier by the delay that its `description` names: chunks that you number from 0 are read back from -6500 µs.
+- `flush()` of a streaming muxer ends the current fragment, so `read()` then has everything.
+- H.265 in MP4 has the sample entry `hvc1`, which Apple's players need, instead of `hev1`. Fragmented files have no index (`mfra`) at the end.
+- A chunk without `duration` lasts as long in MP4 as the one before it.
 
 ## Hardware acceleration
 
 - `hardwareAcceleration: 'prefer-hardware'` tries every encoder of the platform and falls back to software. On Linux and Windows 1.5 always ended in software.
 - `'no-preference'` uses hardware on macOS only.
+- `getPreferredHardwareAccelerator()` prefers `cuda` to `vaapi` on Linux.
 - `getHardwareAccelerators()` lists `amf` as well, and `dxva2` is never the preferred one.
 - `resetHardwareFallbackState()` also looks for devices that were missing before.
 
 ## Errors, events and lifetime
 
+- Wrong arguments are `TypeError`s: unknown enum values, `null`, `NaN`, numbers out of range, callbacks that are no functions. 1.5 threw plain `Error`s for some and accepted others.
 - Encoding errors are `OperationError`s, as in Chrome. Error messages contain FFmpeg's text only once.
 - After `configure()` with an unsupported config, `state` is `'configured'` until the error callback runs. `reset()` cancels that error.
 - Outputs arrive while a `flush()` is pending. In 1.5 all of them came when it ended, so a long `flush()` needed the memory for all frames.
+- `flush()` rejects with the same error object that the `error` callback gets.
+- A codec pauses while 32 MB or more in at least 4 outputs wait for your code, so it does not fill the memory when you are slow.
 - An exception in your output callback is an uncaught exception, and `flush()` resolves. In 1.5 `flush()` rejected with it.
 - A codec that is not referenced any more is collected, also without `close()`. One that still has work finishes it first.
 - **A codec with work keeps the process alive** until your code has got all results. In 1.5 a program could end without its last outputs, with exit code 0. `process.exit()` still ends at once.
