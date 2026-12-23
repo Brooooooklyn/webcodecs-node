@@ -46,7 +46,8 @@ its port patches and actual resolved build inputs must also be retained.
 This software is based in part on the work of the Independent JPEG Group.
 FFmpeg's licensing explanation identifies IJG-derived codec files requiring
 this attribution, and so does the IJG License of libjpeg-turbo. The build recipe
-modifies some of FFmpeg's encoder and decoder wrappers. Each file in
+modifies libavcodec (the core of its encoder API and some of its wrappers for
+codec libraries) and the MP4 demuxer of libavformat. Each file in
 `tools/build-ffmpeg/patches` states what is changed, why, and when. The archives
 of the FFmpeg releases up to `ffmpeg-n9.0.2-brotli111` were built without these
 changes, and without dav1d except for Windows. `vendor/libjpeg-turbo` is an
