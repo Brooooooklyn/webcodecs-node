@@ -22,14 +22,15 @@ jobs:
     permissions:
       contents: read
     steps:
-      - name: Refuse the tag of an existing release
+      - name: Refuse an existing tag
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
-          tags=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 1000 --json tagName --jq '.[].tagName')
-          if grep -Fxq "$RELEASE_TAG" <<< "$tags"; then
-            echo "::error::The release $RELEASE_TAG exists, choose another tag"
+          # Also without a release: the new one would name the commit of the old tag
+          tags=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$RELEASE_TAG" --jq '.[].ref')
+          if grep -Fxq "refs/tags/$RELEASE_TAG" <<< "$tags"; then
+            echo "::error::The tag $RELEASE_TAG exists, choose another one"
             exit 1
           fi
 
@@ -125,6 +126,36 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Test the tool that checks the libraries at the end
+        shell: bash
+        env:
+          OBJDUMP: C:/Program Files/LLVM/bin/llvm-objdump.exe
+        run: |
+          "$OBJDUMP" --version
+          cargo build --release -p build-ffmpeg
+
+      # The patches have LF line endings, so the files need them as well
+      - name: Clone and patch x265
+        shell: bash
+        run: |
+          git clone -c core.autocrlf=false --depth 1 --branch Release_4.1 https://bitbucket.org/multicoreware/x265_git.git
+          cd x265_git
+          git apply --verbose ../tools/build-ffmpeg/patches/x265/*.patch
+          # Create a local tag for version detection
+          # git describe --abbrev=0 --tags needs a tag reachable from HEAD
+          # Shallow clone doesn't have the tag in history, so we create one locally
+          git tag 4.1
+
+      - name: Clone and patch FFmpeg
+        shell: bash
+        run: |
+          git clone -c core.autocrlf=false --depth=1 -b "$FFMPEG_VERSION" https://github.com/FFmpeg/FFmpeg.git ffmpeg-src
+          cd ffmpeg-src
+          git apply --verbose ../tools/build-ffmpeg/patches/ffmpeg/*.patch
+
       - name: Setup Visual Studio environment
         uses: ilammy/msvc-dev-cmd@v1
         with:
@@ -171,19 +202,6 @@ jobs:
         uses: lukka/get-cmake@latest
         with:
           cmakeVersion: '~3.31.0'
-
-      # The patches have LF line endings, so the files need them as well
-      - name: Clone and patch x265
-        shell: bash
-        run: |
-          git clone -c core.autocrlf=false --depth 1 --branch Release_4.1 https://bitbucket.org/multicoreware/x265_git.git
-          cd x265_git
-          git apply --check ../tools/build-ffmpeg/patches/x265/*.patch
-          git apply --verbose ../tools/build-ffmpeg/patches/x265/*.patch
-          # Create a local tag for version detection
-          # git describe --abbrev=0 --tags needs a tag reachable from HEAD
-          # Shallow clone doesn't have the tag in history, so we create one locally
-          git tag 4.1
 
       - name: Build x265 with alpha support
         shell: pwsh
@@ -305,23 +323,14 @@ jobs:
           Write-Host "=== All installed .lib files in vcpkg ==="
           Get-ChildItem "$env:VCPKG_ROOT/installed/arm64-windows-static/lib/*.lib" | ForEach-Object { $_.Name }
 
-      # The patches have LF line endings, so the files need them as well
-      - name: Clone and patch FFmpeg
-        shell: bash
-        run: |
-          git clone -c core.autocrlf=false --depth=1 -b "$FFMPEG_VERSION" https://github.com/FFmpeg/FFmpeg.git ffmpeg-src
-          cd ffmpeg-src
-          git apply --check ../tools/build-ffmpeg/patches/ffmpeg/*.patch
-          git apply --verbose ../tools/build-ffmpeg/patches/ffmpeg/*.patch
-
       - name: Build FFmpeg with MSVC toolchain
         shell: msys2 {0}
         run: |
           # Download gas-preprocessor.pl for ARM64 NEON assembly support
           # This translates GNU-style ARM assembly to armasm64 format
           echo "=== Downloading gas-preprocessor.pl ==="
-          curl -L -o /usr/bin/gas-preprocessor.pl \
-            "https://raw.githubusercontent.com/FFmpeg/gas-preprocessor/master/gas-preprocessor.pl"
+          curl -fL -o /usr/bin/gas-preprocessor.pl \
+            "https://raw.githubusercontent.com/FFmpeg/gas-preprocessor/ac1836309c2e77023c228b7184485597286289d3/gas-preprocessor.pl"
           chmod +x /usr/bin/gas-preprocessor.pl
           echo "gas-preprocessor.pl installed to $(which gas-preprocessor.pl)"
 
@@ -554,9 +563,6 @@ jobs:
           Write-Host "=== Headers ==="
           Get-ChildItem "$prefix/include/" -Recurse
 
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-
       # build-ffmpeg itself does this at the end of a build
       - name: Check that the libraries are optimized
         shell: bash
@@ -599,6 +605,36 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Test the tool that checks the libraries at the end
+        shell: bash
+        env:
+          OBJDUMP: C:/Program Files/LLVM/bin/llvm-objdump.exe
+        run: |
+          "$OBJDUMP" --version
+          cargo build --release -p build-ffmpeg
+
+      # The patches have LF line endings, so the files need them as well
+      - name: Clone and patch x265
+        shell: bash
+        run: |
+          git clone -c core.autocrlf=false --depth 1 --branch Release_4.1 https://bitbucket.org/multicoreware/x265_git.git
+          cd x265_git
+          git apply --verbose ../tools/build-ffmpeg/patches/x265/*.patch
+          # Create a local tag for version detection
+          # git describe --abbrev=0 --tags needs a tag reachable from HEAD
+          # Shallow clone doesn't have the tag in history, so we create one locally
+          git tag 4.1
+
+      - name: Clone and patch FFmpeg
+        shell: bash
+        run: |
+          git clone -c core.autocrlf=false --depth=1 -b "$FFMPEG_VERSION" https://github.com/FFmpeg/FFmpeg.git ffmpeg-src
+          cd ffmpeg-src
+          git apply --verbose ../tools/build-ffmpeg/patches/ffmpeg/*.patch
 
       - name: Setup Visual Studio environment
         uses: ilammy/msvc-dev-cmd@v1
@@ -657,19 +693,6 @@ jobs:
         uses: lukka/get-cmake@latest
         with:
           cmakeVersion: '~3.31.0'
-
-      # The patches have LF line endings, so the files need them as well
-      - name: Clone and patch x265
-        shell: bash
-        run: |
-          git clone -c core.autocrlf=false --depth 1 --branch Release_4.1 https://bitbucket.org/multicoreware/x265_git.git
-          cd x265_git
-          git apply --check ../tools/build-ffmpeg/patches/x265/*.patch
-          git apply --verbose ../tools/build-ffmpeg/patches/x265/*.patch
-          # Create a local tag for version detection
-          # git describe --abbrev=0 --tags needs a tag reachable from HEAD
-          # Shallow clone doesn't have the tag in history, so we create one locally
-          git tag 4.1
 
       - name: Build x265 with alpha support
         shell: pwsh
@@ -761,15 +784,6 @@ jobs:
         run: |
           Write-Host "=== All installed .lib files in vcpkg ==="
           Get-ChildItem "$env:VCPKG_ROOT/installed/x64-windows-static/lib/*.lib" | ForEach-Object { $_.Name }
-
-      # The patches have LF line endings, so the files need them as well
-      - name: Clone and patch FFmpeg
-        shell: bash
-        run: |
-          git clone -c core.autocrlf=false --depth=1 -b "$FFMPEG_VERSION" https://github.com/FFmpeg/FFmpeg.git ffmpeg-src
-          cd ffmpeg-src
-          git apply --check ../tools/build-ffmpeg/patches/ffmpeg/*.patch
-          git apply --verbose ../tools/build-ffmpeg/patches/ffmpeg/*.patch
 
       # The drivers of NVIDIA and AMD provide the libraries, which FFmpeg loads at run time
       - name: Get the headers of NVENC, NVDEC and AMF
@@ -1068,9 +1082,6 @@ jobs:
           Get-ChildItem "$prefix/lib/"
           Write-Host "=== Headers ==="
           Get-ChildItem "$prefix/include/" -Recurse
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
 
       # build-ffmpeg itself does this at the end of a build
       - name: Check that the libraries are optimized
