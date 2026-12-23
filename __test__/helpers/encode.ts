@@ -36,7 +36,7 @@ const YUV_LAYOUTS: Partial<Record<VideoPixelFormat, YuvLayout>> = {
   I444P12: { bitDepth: 12, shiftX: 0, shiftY: 0 },
 }
 
-export interface FrameInit {
+interface FrameInit {
   timestamp?: number
   duration?: number
   colorSpace?: VideoColorSpaceInit

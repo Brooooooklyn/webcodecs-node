@@ -7,8 +7,8 @@
 
 import type { ExecutionContext } from 'ava'
 
-import { VideoDecoder, VideoEncoder, VideoFrame, type VideoPixelFormat } from '../../index.js'
-import type { VideoDecoderConfig, VideoEncoderConfig, VideoFrameBufferInit } from '../../standard.js'
+import { VideoEncoder, VideoFrame, type VideoPixelFormat } from '../../index.js'
+import type { VideoEncoderConfig, VideoFrameBufferInit } from '../../standard.js'
 import { encodesInSoftware } from './ffmpeg-archive.js'
 
 const DOT_SIZE = 20
@@ -218,28 +218,6 @@ export async function checkEncoderSupport(
   return supported === true
 }
 
-/**
- * Check if decoder supports the given config, skip test if not.
- * This is the Node.js equivalent of WPT's checkDecoderSupport.
- *
- * @param t - AVA execution context
- * @param config - Video decoder configuration to check
- */
-export async function checkDecoderSupport(t: ExecutionContext, config: VideoDecoderConfig): Promise<void> {
-  try {
-    const support = await VideoDecoder.isConfigSupported(config)
-    if (!support.supported) {
-      t.log(`Skipping: Unsupported decoder config: ${JSON.stringify(config)}`)
-      t.pass()
-      return
-    }
-  } catch {
-    t.log(`Skipping: Decoder config check failed: ${JSON.stringify(config)}`)
-    t.pass()
-    return
-  }
-}
-
 interface EncoderVariant {
   codec: string
   avc?: { format: 'avc' | 'annexb' }
@@ -287,12 +265,3 @@ export function createEncoderConfig(
     framerate: 30,
   } as VideoEncoderConfig
 }
-
-/**
- * Common test resolutions for WPT tests
- */
-export const WPT_RESOLUTIONS = {
-  small: { width: 320, height: 200 },
-  medium: { width: 640, height: 480 },
-  large: { width: 800, height: 600 },
-} as const

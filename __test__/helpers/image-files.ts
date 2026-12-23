@@ -57,7 +57,7 @@ export const be16 = (samples: number[]) => samples.flatMap((v) => [v >> 8, v & 0
 /** Little-endian bytes of 16-bit words, for 16-bit BMP rows. */
 export const le16 = (words: number[]) => words.flatMap((v) => [v & 0xff, v >> 8])
 
-export interface BmpOptions {
+interface BmpOptions {
   /** DIB header size: 40, or 56 (V3), 108 (V4), 124 (V5) */
   header?: number
   /** 0 BI_RGB, 3 BI_BITFIELDS */

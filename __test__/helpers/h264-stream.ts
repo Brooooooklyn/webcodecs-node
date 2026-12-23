@@ -30,7 +30,7 @@ class Bits {
   }
 }
 
-export interface H264StreamOptions {
+interface H264StreamOptions {
   /** profile_idc, by default 77: Main */
   profile?: number
   /** max_num_ref_frames */
@@ -38,7 +38,7 @@ export interface H264StreamOptions {
 }
 
 /** The gray value of picture `n` */
-export const pictureLuma = (n: number): number => 20 + n * 4
+const pictureLuma = (n: number): number => 20 + n * 4
 
 /**
  * One Annex B chunk per entry of `pocs`: a 16x16 intra picture with that picture order count, whose

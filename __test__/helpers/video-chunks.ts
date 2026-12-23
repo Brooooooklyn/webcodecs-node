@@ -27,7 +27,7 @@ export const videoCodecs = {
 } as const
 
 /** A gray I420 frame whose brightness tells its number. */
-export function numberedFrame(n: number, width: number, height: number): VideoFrame {
+function numberedFrame(n: number, width: number, height: number): VideoFrame {
   const luma = width * height
   const data = new Uint8Array(luma + (luma >> 1)).fill(128)
   data.fill(32 + ((n * 8) % 192), 0, luma)
