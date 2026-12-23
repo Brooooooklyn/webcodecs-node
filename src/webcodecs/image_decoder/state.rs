@@ -148,13 +148,10 @@ pub(super) struct ImageDecoderInner {
   pub(super) decode_turn: u64,
   /// Incremented when reset/close invalidates in-flight decode work.
   pub(super) cache_epoch: u64,
-  /// Color space conversion mode (W3C spec)
+  /// See `ImageDecoderInit`, also for the next three
   pub(super) color_space_conversion: ColorSpaceConversion,
-  /// Desired width (a JPEG decodes at M/8 of its size, see `jpeg_scale_numerator`)
   pub(super) desired_width: Option<u32>,
-  /// Desired height (a JPEG decodes at M/8 of its size, see `jpeg_scale_numerator`)
   pub(super) desired_height: Option<u32>,
-  /// Whether to prefer animation for animated formats (W3C spec)
   pub(super) prefer_animation: Option<bool>,
 }
 

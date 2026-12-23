@@ -28,19 +28,11 @@ use parking_lot::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
-/// ImageDecoder - WebCodecs-compliant image decoder
+/// Decodes JPEG, PNG, WebP, GIF, BMP, AVIF and JPEG XL images, also animated ones, to VideoFrames.
 ///
-/// Decodes image data (JPEG, PNG, WebP, GIF, BMP) into VideoFrame objects.
-///
-/// Example:
 /// ```javascript
-/// const decoder = new ImageDecoder({
-///   data: imageBytes,
-///   type: 'image/png'
-/// });
-///
-/// const result = await decoder.decode();
-/// const frame = result.image;
+/// const decoder = new ImageDecoder({ data: imageBytes, type: 'image/png' })
+/// const { image } = await decoder.decode()
 /// ```
 #[napi]
 pub struct ImageDecoder {
@@ -103,9 +95,9 @@ pub(super) static NEXT_DECODER_ID: AtomicU64 = AtomicU64::new(0);
 
 #[napi]
 impl ImageDecoder {
-  /// Create a new ImageDecoder
-  /// Supports a BufferSource (copied here) or a ReadableStream as data source per W3C spec.
-  /// ReadableStream input is buffered without a fixed size limit.
+  /// `data` is a BufferSource, which is copied, or a ReadableStream of Uint8Arrays, which is read
+  /// at once and kept without a limit. A stream that gives no more data does not keep the process
+  /// alive.
   #[napi(catch_unwind, constructor)]
   pub fn new<'env>(env: &'env Env, this: This, init: ImageDecoderInit<'env>) -> Result<Self> {
     check_new::<Self>(env, &this)?;
@@ -230,19 +222,20 @@ impl ImageDecoder {
     })
   }
 
-  /// Whether the data is fully buffered
+  /// Whether all the data is here. False until the end of a stream.
   #[napi(catch_unwind, getter)]
   pub fn complete(&self) -> bool {
     self.inner.lock().complete.load(Ordering::Relaxed)
   }
 
-  /// Promise that resolves when data is fully loaded (per WebCodecs spec)
+  /// Resolves when all the data is here. Rejects with an AbortError when the decoder closes before,
+  /// and with a NotReadableError when the stream fails.
   #[napi(catch_unwind, getter, ts_return_type = "Promise<undefined>")]
   pub fn completed<'env>(&self, this: This<'env>) -> Result<Unknown<'env>> {
     this.get_named_property(COMPLETED)
   }
 
-  /// Get the MIME type
+  /// The MIME type, in lower case
   #[napi(catch_unwind, getter, js_name = "type")]
   pub fn get_type(&self) -> String {
     self.inner.lock().mime_type.clone()
@@ -254,7 +247,7 @@ impl ImageDecoder {
     this.get_named_property(TRACKS)
   }
 
-  /// Decode the image (or a specific frame)
+  /// Decode a frame of the selected track, the first one if not told otherwise
   #[napi(
     catch_unwind,
     ts_args_type = "options?: ImageDecodeOptions | undefined | null"
@@ -382,8 +375,8 @@ impl ImageDecoder {
     Ok(promise)
   }
 
-  /// Reset the decoder
-  /// Drops the decoded frames: the next decode() decodes from the stored data
+  /// Reject the decode() calls that are pending with an AbortError, and drop the decoded frames.
+  /// The data and the tracks stay.
   #[napi(catch_unwind)]
   pub fn reset(&self, env: Env) -> Result<()> {
     let (closed, made) = {
@@ -412,8 +405,9 @@ impl ImageDecoder {
   #[napi(catch_unwind)]
   pub fn close(&self, env: Env) -> Result<()> {
     // Like Chrome (ImageDecoderExternal::close), the list loses its tracks, and `tracks.ready`,
-    // `completed` and then every decode() call not settled yet reject now, in call order. Not when a failure closed the decoder first: those
-    // calls reject with EncodingError on their turns (`closed_error`).
+    // `completed` and then every decode() call not settled yet reject now, in call order. Not when
+    // a failure closed the decoder first: those calls reject with EncodingError on their turns
+    // (`closed_error`).
     if let Some(Closed { incomplete, made }) = close_decoder(&self.inner) {
       update_list(&env, &self.inner);
       if incomplete {
@@ -430,13 +424,13 @@ impl ImageDecoder {
     Ok(())
   }
 
-  /// Whether this ImageDecoder has been closed (W3C WebCodecs spec)
+  /// Whether the decoder is closed. An extension: neither the specification nor Chrome has it.
   #[napi(catch_unwind, getter)]
   pub fn closed(&self) -> bool {
     self.inner.lock().closed
   }
 
-  /// Check if a MIME type is supported
+  /// Whether images of a MIME type can be decoded
   #[napi(catch_unwind, ts_args_type = "mimeType: string")]
   pub fn is_type_supported<'env>(
     env: &'env Env,

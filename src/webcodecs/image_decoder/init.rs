@@ -10,35 +10,30 @@ use crate::webcodecs::webidl::{
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
 
-/// ColorSpaceConversion for ImageDecoder (W3C WebCodecs spec)
+/// `ImageDecoderInit.colorSpaceConversion`
 #[napi(string_enum)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ColorSpaceConversion {
-  /// Apply default color space conversion (spec default)
+  /// The frames have the colour space that the image names, or sRGB
   #[default]
   #[napi(value = "default")]
   Default,
-  /// No color space conversion
+  /// They have only what their samples need: the matrix and the range of YUV
   #[napi(value = "none")]
   None,
 }
 
-/// ImageDecoder init options
-/// Per W3C spec, `data` can be either a BufferSource or a ReadableStream
+/// `ImageDecoderInit`, with its members read
 pub struct ImageDecoderInit<'env> {
-  /// The image data (encoded bytes or stream) - BufferSource | ReadableStream per spec.
-  /// Only a handle: a BufferSource is copied by the constructor, after every
-  /// init getter has run.
+  /// A BufferSource or a ReadableStream. Only a handle: the constructor copies a BufferSource, after
+  /// every init getter has run.
   pub data: Unknown<'env>,
-  /// MIME type of the image (e.g., "image/png", "image/jpeg")
   pub mime_type: String,
-  /// Color space conversion mode (default: "default")
   pub color_space_conversion: ColorSpaceConversion,
-  /// Desired width (optional). Like Chrome, only a JPEG uses it, and only with desired_height.
+  /// Like Chrome, only a JPEG uses the desired size, and only when both sides are there
   pub desired_width: Option<u32>,
-  /// Desired height (optional). Like Chrome, only a JPEG uses it, and only with desired_width.
   pub desired_height: Option<u32>,
-  /// Whether to prefer animation (for animated formats)
+  /// Which track of an AVIF is selected at first: the animation or the still picture
   pub prefer_animation: Option<bool>,
   /// Buffers to detach, once `data` is copied
   pub(super) transfer: Option<TransferList>,
@@ -102,9 +97,9 @@ impl FromNapiValue for ImageDecoderInit<'_> {
 #[napi(object, object_from_js = false)]
 #[derive(Debug, Clone, Default)]
 pub struct ImageDecodeOptions {
-  /// Frame index to decode (for animated images)
+  /// Which frame of an animation, 0 if not given
   pub frame_index: Option<u32>,
-  /// Whether to only decode complete frames
+  /// Has no effect: every frame is complete, also with `false`
   pub complete_frames_only: Option<bool>,
 }
 

@@ -539,41 +539,36 @@ export declare class EncodedVideoChunk {
 }
 
 /**
- * ImageDecoder - WebCodecs-compliant image decoder
+ * Decodes JPEG, PNG, WebP, GIF, BMP, AVIF and JPEG XL images, also animated ones, to VideoFrames.
  *
- * Decodes image data (JPEG, PNG, WebP, GIF, BMP) into VideoFrame objects.
- *
- * Example:
  * ```javascript
- * const decoder = new ImageDecoder({
- *   data: imageBytes,
- *   type: 'image/png'
- * });
- *
- * const result = await decoder.decode();
- * const frame = result.image;
+ * const decoder = new ImageDecoder({ data: imageBytes, type: 'image/png' })
+ * const { image } = await decoder.decode()
  * ```
  */
 export declare class ImageDecoder {
   /**
-   * Create a new ImageDecoder
-   * Supports a BufferSource (copied here) or a ReadableStream as data source per W3C spec.
-   * ReadableStream input is buffered without a fixed size limit.
+   * `data` is a BufferSource, which is copied, or a ReadableStream of Uint8Arrays, which is read
+   * at once and kept without a limit. A stream that gives no more data does not keep the process
+   * alive.
    */
   constructor(init: ImageDecoderInit)
-  /** Whether the data is fully buffered */
+  /** Whether all the data is here. False until the end of a stream. */
   get complete(): boolean
-  /** Promise that resolves when data is fully loaded (per WebCodecs spec) */
+  /**
+   * Resolves when all the data is here. Rejects with an AbortError when the decoder closes before,
+   * and with a NotReadableError when the stream fails.
+   */
   get completed(): Promise<undefined>
-  /** Get the MIME type */
+  /** The MIME type, in lower case */
   get type(): string
   /** The tracks of the image: always the same object */
   get tracks(): ImageTrackList
-  /** Decode the image (or a specific frame) */
+  /** Decode a frame of the selected track, the first one if not told otherwise */
   decode(options?: ImageDecodeOptions | undefined | null): Promise<ImageDecodeResult>
   /**
-   * Reset the decoder
-   * Drops the decoded frames: the next decode() decodes from the stored data
+   * Reject the decode() calls that are pending with an AbortError, and drop the decoded frames.
+   * The data and the tracks stay.
    */
   reset(): void
   /**
@@ -581,9 +576,9 @@ export declare class ImageDecoder {
    * ended is cancelled.
    */
   close(): void
-  /** Whether this ImageDecoder has been closed (W3C WebCodecs spec) */
+  /** Whether the decoder is closed. An extension: neither the specification nor Chrome has it. */
   get closed(): boolean
-  /** Check if a MIME type is supported */
+  /** Whether images of a MIME type can be decoded */
   static isTypeSupported(mimeType: string): Promise<boolean>
 }
 
@@ -1553,7 +1548,7 @@ export type BitrateMode = 'variable' | 'constant'
 /** Encoder state per WebCodecs spec */
 export type CodecState = 'unconfigured' | 'configured' | 'closed'
 
-/** ColorSpaceConversion for ImageDecoder (W3C WebCodecs spec) */
+/** `ImageDecoderInit.colorSpaceConversion` */
 export type ColorSpaceConversion = 'default' | 'none'
 
 /**
@@ -1740,9 +1735,9 @@ export type HevcSampleEntryJs = 'hvc1' | 'hev1'
 
 /** Image decode options */
 export interface ImageDecodeOptions {
-  /** Frame index to decode (for animated images) */
+  /** Which frame of an animation, 0 if not given */
   frameIndex?: number
-  /** Whether to only decode complete frames */
+  /** Has no effect: every frame is complete, also with `false` */
   completeFramesOnly?: boolean
 }
 
