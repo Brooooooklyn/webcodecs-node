@@ -23,7 +23,8 @@ use std::ptr;
 use napi::bindgen_prelude::*;
 use napi::{check_status, sys};
 
-use super::video_frame::{webidl_member, webidl_sequence};
+use super::error::type_error;
+use super::webidl::sequence;
 
 /// What kind of `BufferSource` a value is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -211,23 +212,12 @@ impl RawBufferSource {
 pub(crate) struct TransferList(Vec<sys::napi_value>);
 
 impl TransferList {
-  /// Reads `transfer` from an init dictionary. An error is a pending exception
-  /// or starts with "TypeError:".
-  pub(crate) fn read(init: &Object) -> Result<Option<Self>> {
-    let Some(value) = webidl_member(init, "transfer")? else {
-      return Ok(None);
-    };
-    let buffers = webidl_sequence(value, "transfer", |entry| {
-      if entry.is_arraybuffer()? {
-        Ok(entry.raw())
-      } else {
-        Err(Error::new(
-          Status::InvalidArg,
-          "TypeError: transfer: The provided value is not of type 'ArrayBuffer'.",
-        ))
-      }
+  pub(crate) fn convert(value: Unknown) -> Result<Self> {
+    let buffers = sequence(value, |entry| match entry.is_arraybuffer()? {
+      true => Ok(entry.raw()),
+      false => Err(type_error("The provided value is not an ArrayBuffer.")),
     })?;
-    Ok(Some(Self(buffers)))
+    Ok(Self(buffers))
   }
 
   /// Detaches every buffer, or throws a DataCloneError and detaches none: for a
@@ -549,54 +539,35 @@ fn throw_type_error(env: sys::napi_env, message: &str) -> Error {
   Error::new(Status::InvalidArg, message)
 }
 
-/// Reads the required `data` member of an init dictionary (one property read,
-/// so a getter runs once) and copies its bytes into native memory.
-///
-/// Throws a TypeError when `data` is missing, `null`, or not a BufferSource.
-pub(crate) fn copy_required_data(env: sys::napi_env, obj: &Object) -> Result<Vec<u8>> {
-  let data: Unknown = obj.get_named_property("data")?;
-  if matches!(data.get_type()?, ValueType::Undefined | ValueType::Null) {
-    return Err(throw_type_error(env, "data is required"));
-  }
-  match unsafe { inspect(env, data.raw())? } {
-    Some(raw) => raw.to_vec(),
-    None => Err(throw_type_error(env, "data must be a BufferSource")),
-  }
-}
+/// A `BufferSource` member. Only a handle: the getters of later members can change its bytes, so
+/// `Dictionary` members are read first and copied after, as Chrome does it.
+pub(crate) struct BufferSource<'env>(Unknown<'env>);
 
-/// An optional BufferSource dictionary member, such as a decoder config's
-/// `description`, after [`copy_member`].
-pub(crate) enum BufferSourceMember {
-  /// `undefined`.
-  Absent,
-  /// A value that is not a BufferSource. This includes `null`: the member is
-  /// not nullable, so Chrome throws a TypeError for it.
-  NotBufferSource,
-  /// A BufferSource whose ArrayBuffer is detached (W3C: the config is not
-  /// valid).
-  Detached,
-  /// A copy of the BufferSource's bytes.
-  Copied(Vec<u8>),
-}
+impl<'env> BufferSource<'env> {
+  pub(crate) fn convert(value: Unknown<'env>) -> Result<Self> {
+    let source = Self(value);
+    source.locate()?;
+    Ok(source)
+  }
 
-/// Copies an optional BufferSource member, read earlier with a single
-/// property read so that a getter runs once.
-///
-/// Call it once every other member of the dictionary was read. Chrome reads
-/// all members first and copies the bytes when it uses the config, so a later
-/// getter that rewrites, resizes or detaches the buffer changes what it gets.
-/// Never runs user JS, so no pointer into an ordinary buffer outlives this call.
-pub(crate) fn copy_member(env: sys::napi_env, value: &Unknown) -> Result<BufferSourceMember> {
-  if value.get_type()? == ValueType::Undefined {
-    return Ok(BufferSourceMember::Absent);
+  /// The bytes, none when the buffer is detached.
+  pub(crate) fn copy(&self) -> Result<Vec<u8>> {
+    self.locate()?.to_vec()
   }
-  let Some(raw) = (unsafe { inspect(env, value.raw())? }) else {
-    return Ok(BufferSourceMember::NotBufferSource);
-  };
-  if raw.is_detached()? {
-    return Ok(BufferSourceMember::Detached);
+
+  /// The bytes of a config's description, which must not be detached.
+  pub(crate) fn copy_description(&self) -> Result<Vec<u8>> {
+    let source = self.locate()?;
+    if source.is_detached()? {
+      return Err(type_error("Invalid config, description is detached."));
+    }
+    source.to_vec()
   }
-  Ok(BufferSourceMember::Copied(raw.to_vec()?))
+
+  fn locate(&self) -> Result<RawBufferSource> {
+    let source = unsafe { inspect(self.0.value().env, self.0.raw())? };
+    source.ok_or_else(|| type_error(&format!("The provided value {NOT_A_BUFFER_SOURCE}")))
+  }
 }
 
 /// Locates the destination of a `copyTo()` call with engine calls.

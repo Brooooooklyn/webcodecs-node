@@ -20,11 +20,14 @@ use crate::webcodecs::buffer_source::{self, TransferList, Uint8ArrayCopy};
 use crate::webcodecs::decoded_frame::{DecodedSource, avif_frame, decoded_frame_format};
 use crate::webcodecs::error::{
   DOMExceptionName, abort_error, dom_exception_for_rejection, invalid_state_error,
-  native_dom_exception_error, native_range_error, take_pending_exception, throw_as_native_error,
-  throw_invalid_state_error,
+  native_dom_exception_error, native_range_error, take_pending_exception,
+  throw_invalid_state_error, type_error,
 };
 use crate::webcodecs::gif_decoder::{self, GifDecoder};
 use crate::webcodecs::image_hints::PixelHint;
+use crate::webcodecs::webidl::{
+  self, Dictionary, FromDictionary, boolean, enforced_unsigned_long, enumeration, promise, string,
+};
 use crate::webcodecs::webp::{self, DemuxState};
 use crate::webcodecs::{VideoFrame, VideoPixelFormat};
 use futures::future::{Either, select};
@@ -89,100 +92,32 @@ pub struct ImageDecoderInit<'env> {
   transfer: Option<TransferList>,
 }
 
-/// Read an optional `[EnforceRange] unsigned long` member of ImageDecoderInit the way Chrome
-/// does: undefined is absent; any other value goes through ToNumber (null is 0, strings
-/// convert) and is truncated; NaN, an infinity or a value outside 0..=2^32-1 is a TypeError.
-fn enforce_range_unsigned_long(env: &Env, init: &Object, name: &str) -> Result<Option<u32>> {
-  let value: Unknown = init.get_named_property(name)?;
-  if value.get_type()? == ValueType::Undefined {
-    return Ok(None);
-  }
-  let number = value.coerce_to_number()?.get_double()?;
-  let problem = if number.is_nan() {
-    "Value is not of type 'unsigned long'."
-  } else if number.is_infinite() {
-    "Value is infinite and not of type 'unsigned long'."
-  } else if !(0.0..=f64::from(u32::MAX)).contains(&number.trunc()) {
-    "Value is outside the 'unsigned long' value range."
-  } else {
-    return Ok(Some(number.trunc() as u32));
-  };
-  let message = format!(
-    "Failed to construct 'ImageDecoder': Failed to read the '{name}' property from 'ImageDecoderInit': {problem}"
-  );
-  env.throw_type_error(&message, None)?;
-  Err(Error::new(Status::InvalidArg, message))
-}
+impl<'env> FromDictionary<'env> for ImageDecoderInit<'env> {
+  const NAME: &'static str = "ImageDecoderInit";
 
-impl<'env> FromNapiValue for ImageDecoderInit<'env> {
-  unsafe fn from_napi_value(
-    env: napi::sys::napi_env,
-    value: napi::sys::napi_value,
-  ) -> Result<Self> {
-    let env_wrapper = Env::from_raw(env);
-    let obj = unsafe { Object::from_napi_value(env, value)? };
-
-    // Get MIME type (required) - throw native TypeError if missing
-    let mime_type: String = match obj.get_named_property("type") {
-      Ok(t) => t,
-      Err(_) => {
-        env_wrapper.throw_type_error("Missing required 'type' property", None)?;
-        return Err(Error::new(
-          Status::InvalidArg,
-          "Missing required 'type' property",
-        ));
+  fn read(init: &Dictionary<'env>) -> Result<Self> {
+    let color_space_conversion = init.get("colorSpaceConversion", enumeration)?;
+    let data = init.require("data", |data: Unknown<'env>| {
+      if unsafe { buffer_source::inspect(data.value().env, data.raw())? }.is_some()
+        || is_readable_stream(data)?
+      {
+        Ok(data)
+      } else {
+        Err(type_error(
+          "The provided value is not of type '(ArrayBuffer or ArrayBufferView or ReadableStream)'.",
+        ))
       }
-    };
-
-    // Get optional properties
-    let color_space_conversion_str: Option<String> = obj.get("colorSpaceConversion").ok().flatten();
-    let color_space_conversion = match color_space_conversion_str.as_deref() {
-      Some("none") => ColorSpaceConversion::None,
-      Some("default") | None => ColorSpaceConversion::Default,
-      Some(invalid) => {
-        env_wrapper.throw_type_error(
-          &format!(
-            "Invalid colorSpaceConversion value '{}'. Expected 'none' or 'default'",
-            invalid
-          ),
-          None,
-        )?;
-        return Err(Error::new(
-          Status::InvalidArg,
-          format!(
-            "Invalid colorSpaceConversion value '{}'. Expected 'none' or 'default'",
-            invalid
-          ),
-        ));
-      }
-    };
-
-    // WebIDL reads dictionary members in name order. One of the two alone is no error:
-    // Chrome ignores it.
-    let desired_height = enforce_range_unsigned_long(&env_wrapper, &obj, "desiredHeight")?;
-    let desired_width = enforce_range_unsigned_long(&env_wrapper, &obj, "desiredWidth")?;
-    let prefer_animation: Option<bool> = obj.get("preferAnimation").ok().flatten();
-    let transfer =
-      TransferList::read(&obj).map_err(|error| throw_as_native_error(&env_wrapper, error))?;
-
-    // Get data - a BufferSource or a ReadableStream
-    let data_napi_value: napi::sys::napi_value = {
-      let mut result = std::ptr::null_mut();
-      napi::check_status!(
-        unsafe {
-          napi::sys::napi_get_named_property(env, value, c"data".as_ptr().cast(), &mut result)
-        },
-        "Failed to get 'data' property"
-      )?;
-      result
-    };
-
-    let data = unsafe { Unknown::from_raw_unchecked(env, data_napi_value) };
-
-    Ok(ImageDecoderInit {
+    })?;
+    // One of the two sizes alone is no error: Chrome ignores it.
+    let desired_height = init.get("desiredHeight", enforced_unsigned_long)?;
+    let desired_width = init.get("desiredWidth", enforced_unsigned_long)?;
+    let prefer_animation = init.get("preferAnimation", boolean)?;
+    let transfer = init.get("transfer", TransferList::convert)?;
+    let mime_type = init.require("type", string)?;
+    Ok(Self {
       data,
-      mime_type,
-      color_space_conversion,
+      mime_type: mime_type.to_ascii_lowercase(),
+      color_space_conversion: color_space_conversion.unwrap_or(ColorSpaceConversion::Default),
       desired_width,
       desired_height,
       prefer_animation,
@@ -191,14 +126,47 @@ impl<'env> FromNapiValue for ImageDecoderInit<'env> {
   }
 }
 
+/// By its method, so that the streams of a polyfill work too.
+fn is_readable_stream(value: Unknown) -> Result<bool> {
+  if value.get_type()? != ValueType::Object {
+    return Ok(false);
+  }
+  let get_reader: Unknown = value
+    .coerce_to_object()?
+    .get_named_property_unchecked("getReader")?;
+  Ok(get_reader.get_type()? == ValueType::Function)
+}
+
+impl FromNapiValue for ImageDecoderInit<'_> {
+  unsafe fn from_napi_value(
+    env: napi::sys::napi_env,
+    value: napi::sys::napi_value,
+  ) -> Result<Self> {
+    unsafe { webidl::argument(env, value) }
+  }
+}
+
 /// Image decode options
-#[napi(object)]
+#[napi(object, object_from_js = false)]
 #[derive(Debug, Clone, Default)]
 pub struct ImageDecodeOptions {
   /// Frame index to decode (for animated images)
   pub frame_index: Option<u32>,
   /// Whether to only decode complete frames
   pub complete_frames_only: Option<bool>,
+}
+
+impl FromDictionary<'_> for ImageDecodeOptions {
+  const NAME: &'static str = "ImageDecodeOptions";
+
+  fn read(options: &Dictionary) -> Result<Self> {
+    let complete_frames_only = options.get("completeFramesOnly", boolean)?;
+    let frame_index = options.get("frameIndex", enforced_unsigned_long)?;
+    Ok(Self {
+      frame_index,
+      complete_frames_only,
+    })
+  }
 }
 
 /// Image decode result
@@ -1197,12 +1165,23 @@ impl ImageDecoder {
   }
 
   /// Decode the image (or a specific frame)
-  #[napi]
+  #[napi(ts_args_type = "this: this, options?: ImageDecodeOptions | undefined | null")]
   pub fn decode<'env>(
     &self,
     env: &'env Env,
     this: This,
-    options: Option<ImageDecodeOptions>,
+    options: Unknown,
+  ) -> Result<PromiseRaw<'env, ImageDecodeResult>> {
+    promise(env, || {
+      self.start_decode(env, this, ImageDecodeOptions::convert(options)?)
+    })
+  }
+
+  fn start_decode<'env>(
+    &self,
+    env: &'env Env,
+    this: This,
+    options: ImageDecodeOptions,
   ) -> Result<PromiseRaw<'env, ImageDecodeResult>> {
     // Get ready promise synchronously (before entering async context)
     let ready_promise: Promise<()> = {
@@ -1216,7 +1195,7 @@ impl ImageDecoder {
 
     let id = self.id;
     let inner = self.inner.clone();
-    let frame_index = options.as_ref().and_then(|o| o.frame_index).unwrap_or(0) as usize;
+    let frame_index = options.frame_index.unwrap_or(0) as usize;
     // Read now: a decode() made before the decoder fails rejects differently from one made
     // after (see `closed_error`), and one made before a reset() rejects (see `abort_if_reset`).
     // Like Chrome, the calls are handled in call order: what one finds can depend on the frames
@@ -1470,9 +1449,14 @@ impl ImageDecoder {
   }
 
   /// Check if a MIME type is supported
-  #[napi]
-  pub async fn is_type_supported(mime_type: String) -> bool {
-    parse_mime_type(&mime_type).is_ok()
+  #[napi(ts_args_type = "mimeType: string")]
+  pub fn is_type_supported<'env>(
+    env: &'env Env,
+    mime_type: Unknown,
+  ) -> Result<PromiseRaw<'env, bool>> {
+    promise(env, || {
+      PromiseRaw::resolve(env, parse_mime_type(&string(mime_type)?).is_ok())
+    })
   }
 }
 

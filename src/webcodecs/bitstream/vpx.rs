@@ -5,6 +5,11 @@ pub(super) fn is_vp8_key_frame(data: &[u8]) -> bool {
   data.len() >= 10 && data[0] & 1 == 0 && data[3..6] == [0x9d, 0x01, 0x2a]
 }
 
+/// Bit 4 of the frame tag is show_frame.
+pub(super) fn vp8_display_count(data: &[u8]) -> u32 {
+  u32::from(data.first().is_none_or(|tag| tag & 0x10 != 0))
+}
+
 pub(super) fn is_vp9_key_frame(data: &[u8]) -> bool {
   let first = match vp9_superframe(data) {
     Some(frames) => frames[0],
@@ -89,6 +94,13 @@ pub(super) fn vp9_display_count(data: &[u8]) -> u32 {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn vp8_display_events() {
+    assert_eq!(vp8_display_count(&[0x10, 0, 0]), 1);
+    assert_eq!(vp8_display_count(&[0x01, 0, 0]), 0);
+    assert_eq!(vp8_display_count(&[]), 1);
+  }
 
   #[test]
   fn vp9_display_events() {

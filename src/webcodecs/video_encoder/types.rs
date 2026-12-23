@@ -4,6 +4,9 @@ use napi::bindgen_prelude::*;
 use napi_derive::napi;
 
 use crate::codec::encoder::VideoCodec;
+use crate::webcodecs::webidl::{
+  Dictionary, FromDictionary, boolean, dictionary_arguments, unsigned_short,
+};
 use crate::webcodecs::{VideoColorSpaceInit, VideoEncoderConfig};
 
 /// Encoder state per WebCodecs spec
@@ -66,7 +69,7 @@ pub struct VideoDecoderConfigOutput {
 }
 
 /// AVC (H.264) encode options (W3C WebCodecs AVC Registration)
-#[napi(object)]
+#[napi(object, object_from_js = false)]
 #[derive(Debug, Clone, Default)]
 pub struct VideoEncoderEncodeOptionsForAvc {
   /// Per-frame quantizer (0-51, lower = higher quality)
@@ -74,7 +77,7 @@ pub struct VideoEncoderEncodeOptionsForAvc {
 }
 
 /// HEVC (H.265) encode options (W3C WebCodecs HEVC Registration)
-#[napi(object)]
+#[napi(object, object_from_js = false)]
 #[derive(Debug, Clone, Default)]
 pub struct VideoEncoderEncodeOptionsForHevc {
   /// Per-frame quantizer (0-51, lower = higher quality)
@@ -82,7 +85,7 @@ pub struct VideoEncoderEncodeOptionsForHevc {
 }
 
 /// VP9 encode options (W3C WebCodecs VP9 Registration)
-#[napi(object)]
+#[napi(object, object_from_js = false)]
 #[derive(Debug, Clone, Default)]
 pub struct VideoEncoderEncodeOptionsForVp9 {
   /// Per-frame quantizer (0-255, lower = higher quality)
@@ -90,7 +93,7 @@ pub struct VideoEncoderEncodeOptionsForVp9 {
 }
 
 /// AV1 encode options (W3C WebCodecs AV1 Registration)
-#[napi(object)]
+#[napi(object, object_from_js = false)]
 #[derive(Debug, Clone, Default)]
 pub struct VideoEncoderEncodeOptionsForAv1 {
   /// Per-frame quantizer (0-255, lower = higher quality)
@@ -98,7 +101,7 @@ pub struct VideoEncoderEncodeOptionsForAv1 {
 }
 
 /// Encode options per WebCodecs spec
-#[napi(object)]
+#[napi(object, object_from_js = false)]
 #[derive(Debug, Clone, Default)]
 pub struct VideoEncoderEncodeOptions {
   /// Force this frame to be a keyframe
@@ -112,6 +115,32 @@ pub struct VideoEncoderEncodeOptions {
   /// AV1 codec-specific options
   pub av1: Option<VideoEncoderEncodeOptionsForAv1>,
 }
+
+impl FromDictionary<'_> for VideoEncoderEncodeOptions {
+  const NAME: &'static str = "VideoEncoderEncodeOptions";
+
+  fn read(options: &Dictionary) -> Result<Self> {
+    let quantizer = |member, name| {
+      options.get(member, |codec| {
+        Dictionary::new(codec, name)?.get("quantizer", unsigned_short)
+      })
+    };
+    let av1 = quantizer("av1", "VideoEncoderEncodeOptionsForAv1")?;
+    let avc = quantizer("avc", "VideoEncoderEncodeOptionsForAvc")?;
+    let hevc = quantizer("hevc", "VideoEncoderEncodeOptionsForHevc")?;
+    let key_frame = options.get("keyFrame", boolean)?;
+    let vp9 = quantizer("vp9", "VideoEncoderEncodeOptionsForVp9")?;
+    Ok(Self {
+      key_frame,
+      avc: avc.map(|quantizer| VideoEncoderEncodeOptionsForAvc { quantizer }),
+      hevc: hevc.map(|quantizer| VideoEncoderEncodeOptionsForHevc { quantizer }),
+      vp9: vp9.map(|quantizer| VideoEncoderEncodeOptionsForVp9 { quantizer }),
+      av1: av1.map(|quantizer| VideoEncoderEncodeOptionsForAv1 { quantizer }),
+    })
+  }
+}
+
+dictionary_arguments!(VideoEncoderEncodeOptions);
 
 impl VideoEncoderEncodeOptions {
   /// The quantizer for `codec`. Members for other codecs do not count.

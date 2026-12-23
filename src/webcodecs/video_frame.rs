@@ -8,13 +8,16 @@ use crate::ffi::{
   AVColorPrimaries, AVColorRange, AVColorSpace, AVColorTransferCharacteristic, AVPixelFormat,
 };
 use crate::webcodecs::buffer_source::{self, RawBufferSource, TransferList};
+use crate::webcodecs::encoded_video_chunk::AlphaOption;
 use crate::webcodecs::error::{
-  dom_exception_for_rejection, enforce_range_long_long_optional,
-  enforce_range_unsigned_long_long_optional, invalid_state_error, not_supported_error,
-  take_pending_exception, throw_as_native_error, throw_invalid_state_error,
+  invalid_state_error, not_supported_error, throw_as_native_error, throw_invalid_state_error,
   throw_not_supported_error, type_error,
 };
-use crate::webcodecs::promise_reject::reject_with_type_error;
+use crate::webcodecs::webidl::{
+  Dictionary, FromDictionary, Instance, boolean, dictionary_arguments, double, enforced_long_long,
+  enforced_unsigned_long, enforced_unsigned_long_long, enumeration, nullable, promise, sequence,
+  string, unrestricted_double,
+};
 use napi::bindgen_prelude::*;
 use napi::threadsafe_function::UnknownReturnValue;
 use napi_derive::napi;
@@ -345,121 +348,15 @@ pub struct VideoColorSpaceInit {
   pub full_range: Option<bool>,
 }
 
-/// Helper to get a raw napi value from an object property
-unsafe fn get_raw_property(
-  env: napi::sys::napi_env,
-  obj: napi::sys::napi_value,
-  key: &str,
-) -> napi::sys::napi_value {
-  use napi::sys;
-  let mut result: sys::napi_value = std::ptr::null_mut();
-  let key_cstr = std::ffi::CString::new(key).unwrap();
-  unsafe { sys::napi_get_named_property(env, obj, key_cstr.as_ptr(), &mut result) };
-  result
-}
+impl FromDictionary<'_> for VideoColorSpaceInit {
+  const NAME: &'static str = "VideoColorSpaceInit";
 
-/// Helper to check if a napi value is null or undefined
-fn is_null_or_undefined(env: napi::sys::napi_env, value: napi::sys::napi_value) -> bool {
-  use napi::sys;
-  let mut result: sys::napi_valuetype = sys::ValueType::napi_undefined;
-  unsafe {
-    sys::napi_typeof(env, value, &mut result);
-  }
-  result == sys::ValueType::napi_null || result == sys::ValueType::napi_undefined
-}
-
-impl FromNapiValue for VideoColorSpaceInit {
-  unsafe fn from_napi_value(
-    env: napi::sys::napi_env,
-    value: napi::sys::napi_value,
-  ) -> Result<Self> {
-    let env_wrapper = Env::from_raw(env);
-    let obj = unsafe { Object::from_napi_value(env, value)? };
-
-    // Validate primaries - optional but must be valid if present
-    let primaries: Option<VideoColorPrimaries> = if obj.has_named_property("primaries")? {
-      let raw_val = unsafe { get_raw_property(env, value, "primaries") };
-      if is_null_or_undefined(env, raw_val) {
-        None
-      } else {
-        let s: String = unsafe { FromNapiValue::from_napi_value(env, raw_val)? };
-        match s.as_str() {
-          "bt709" => Some(VideoColorPrimaries::Bt709),
-          "bt470bg" => Some(VideoColorPrimaries::Bt470bg),
-          "smpte170m" => Some(VideoColorPrimaries::Smpte170m),
-          "bt2020" => Some(VideoColorPrimaries::Bt2020),
-          "smpte432" => Some(VideoColorPrimaries::Smpte432),
-          _ => {
-            env_wrapper.throw_type_error(&format!("Invalid primaries value: {}", s), None)?;
-            return Err(Error::new(Status::InvalidArg, "Invalid primaries value"));
-          }
-        }
-      }
-    } else {
-      None
-    };
-
-    // Validate transfer - optional but must be valid if present
-    let transfer: Option<VideoTransferCharacteristics> = if obj.has_named_property("transfer")? {
-      let raw_val = unsafe { get_raw_property(env, value, "transfer") };
-      if is_null_or_undefined(env, raw_val) {
-        None
-      } else {
-        let s: String = unsafe { FromNapiValue::from_napi_value(env, raw_val)? };
-        match s.as_str() {
-          "bt709" => Some(VideoTransferCharacteristics::Bt709),
-          "smpte170m" => Some(VideoTransferCharacteristics::Smpte170m),
-          "iec61966-2-1" => Some(VideoTransferCharacteristics::Iec6196621),
-          "srgb" => Some(VideoTransferCharacteristics::Srgb),
-          "linear" => Some(VideoTransferCharacteristics::Linear),
-          "pq" => Some(VideoTransferCharacteristics::Pq),
-          "hlg" => Some(VideoTransferCharacteristics::Hlg),
-          _ => {
-            env_wrapper.throw_type_error(&format!("Invalid transfer value: {}", s), None)?;
-            return Err(Error::new(Status::InvalidArg, "Invalid transfer value"));
-          }
-        }
-      }
-    } else {
-      None
-    };
-
-    // Validate matrix - optional but must be valid if present
-    let matrix: Option<VideoMatrixCoefficients> = if obj.has_named_property("matrix")? {
-      let raw_val = unsafe { get_raw_property(env, value, "matrix") };
-      if is_null_or_undefined(env, raw_val) {
-        None
-      } else {
-        let s: String = unsafe { FromNapiValue::from_napi_value(env, raw_val)? };
-        match s.as_str() {
-          "rgb" => Some(VideoMatrixCoefficients::Rgb),
-          "bt709" => Some(VideoMatrixCoefficients::Bt709),
-          "bt470bg" => Some(VideoMatrixCoefficients::Bt470bg),
-          "smpte170m" => Some(VideoMatrixCoefficients::Smpte170m),
-          "bt2020-ncl" => Some(VideoMatrixCoefficients::Bt2020Ncl),
-          _ => {
-            env_wrapper.throw_type_error(&format!("Invalid matrix value: {}", s), None)?;
-            return Err(Error::new(Status::InvalidArg, "Invalid matrix value"));
-          }
-        }
-      }
-    } else {
-      None
-    };
-
-    // fullRange is optional boolean - null/undefined is allowed
-    let full_range: Option<bool> = if obj.has_named_property("fullRange")? {
-      let raw_val = unsafe { get_raw_property(env, value, "fullRange") };
-      if is_null_or_undefined(env, raw_val) {
-        None
-      } else {
-        Some(unsafe { FromNapiValue::from_napi_value(env, raw_val)? })
-      }
-    } else {
-      None
-    };
-
-    Ok(VideoColorSpaceInit {
+  fn read(init: &Dictionary) -> Result<Self> {
+    let full_range = init.get("fullRange", nullable(boolean))?.flatten();
+    let matrix = init.get("matrix", nullable(enumeration))?.flatten();
+    let primaries = init.get("primaries", nullable(enumeration))?.flatten();
+    let transfer = init.get("transfer", nullable(enumeration))?.flatten();
+    Ok(Self {
       primaries,
       transfer,
       matrix,
@@ -467,6 +364,8 @@ impl FromNapiValue for VideoColorSpaceInit {
     })
   }
 }
+
+dictionary_arguments!(VideoColorSpaceInit);
 
 impl ToNapiValue for VideoColorSpaceInit {
   unsafe fn to_napi_value(env: napi::sys::napi_env, val: Self) -> Result<napi::sys::napi_value> {
@@ -821,17 +720,6 @@ pub struct DOMRectJSON {
   pub left: f64,
 }
 
-/// WebIDL `unrestricted double` conversion (ToNumber) of an optional member that defaults to 0.
-/// Errors thrown by `valueOf`, a Symbol or a BigInt stay pending and propagate.
-fn to_unrestricted_double(value: Option<Unknown>) -> Result<f64> {
-  match value {
-    Some(value) if value.get_type()? != ValueType::Undefined => {
-      value.coerce_to_number()?.get_double()
-    }
-    _ => Ok(0.0),
-  }
-}
-
 /// IDL order of the DOMRectReadOnly prototype members (napi-derive defines them alphabetically).
 const DOM_RECT_READ_ONLY_MEMBERS: [&str; 10] = [
   "x",
@@ -906,53 +794,29 @@ impl DOMRectReadOnly {
     constructor,
     ts_args_type = "x?: number | undefined | null, y?: number | undefined | null, width?: number | undefined | null, height?: number | undefined | null"
   )]
-  pub fn new(
-    x: Option<Unknown>,
-    y: Option<Unknown>,
-    width: Option<Unknown>,
-    height: Option<Unknown>,
-  ) -> Result<Self> {
+  pub fn new(x: Unknown, y: Unknown, width: Unknown, height: Unknown) -> Result<Self> {
+    let number = |value: Unknown| match value.get_type()? {
+      ValueType::Undefined => Ok(0.0),
+      _ => unrestricted_double(value),
+    };
     Ok(DOMRectReadOnly {
-      x: to_unrestricted_double(x)?,
-      y: to_unrestricted_double(y)?,
-      width: to_unrestricted_double(width)?,
-      height: to_unrestricted_double(height)?,
+      x: number(x)?,
+      y: number(y)?,
+      width: number(width)?,
+      height: number(height)?,
     })
   }
 
   /// Create a DOMRectReadOnly from a DOMRectInit dictionary (Geometry Interfaces `fromRect`)
   #[napi(js_name = "fromRect", ts_args_type = "other?: DOMRectInit")]
-  pub fn from_rect(env: Env, other: Option<Unknown>) -> Result<DOMRectReadOnly> {
-    // undefined and null convert to an empty dictionary.
-    let Some(other) = other else {
-      return Ok(DOMRectReadOnly {
-        x: 0.0,
-        y: 0.0,
-        width: 0.0,
-        height: 0.0,
-      });
-    };
-    if !matches!(other.get_type()?, ValueType::Object | ValueType::Function) {
-      return Err(throw_type_error(
-        env.raw(),
-        "The provided value is not of type 'DOMRectInit'.",
-      ));
-    }
-    let other = other.coerce_to_object()?;
-    let member = |name: &str| -> Result<f64> {
-      to_unrestricted_double(Some(other.get_named_property::<Unknown>(name)?))
-    };
-    // WebIDL reads dictionary members in lexicographic order.
-    let height = member("height")?;
-    let width = member("width")?;
-    let x = member("x")?;
-    let y = member("y")?;
-    Ok(DOMRectReadOnly {
+  pub fn from_rect(other: DOMRectInit) -> DOMRectReadOnly {
+    let (x, y, width, height) = other.values();
+    DOMRectReadOnly {
       x,
       y,
       width,
       height,
-    })
+    }
   }
 
   /// X coordinate
@@ -1033,7 +897,7 @@ fn throw_type_error(env: napi::sys::napi_env, message: &str) -> Error {
 }
 
 /// Options for creating a VideoFrame from an image source (VideoFrameInit per spec)
-#[napi(object)]
+#[napi(object, object_from_js = false)]
 pub struct VideoFrameInit {
   /// Timestamp in microseconds (required per spec when creating from VideoFrame)
   pub timestamp: Option<i64>,
@@ -1058,6 +922,7 @@ pub struct VideoFrameInit {
 /// Unified init type for VideoFrame constructor
 /// Handles both VideoFrameBufferInit (buffer) and VideoFrameInit (frame clone) cases
 /// Required field validation happens in constructor based on source type
+#[derive(Default)]
 pub struct VideoFrameConstructorInit {
   // Fields from VideoFrameBufferInit (required for buffer, optional for frame clone)
   pub format: Option<VideoPixelFormat>,
@@ -1073,130 +938,30 @@ pub struct VideoFrameConstructorInit {
   pub display_width: Option<u32>,
   pub display_height: Option<u32>,
   pub color_space: Option<VideoColorSpaceInit>,
-  pub metadata: Option<VideoFrameMetadata>,
   transfer: Option<TransferList>,
   // Only for frame clone (VideoFrameInit)
-  pub alpha: Option<String>,
+  pub alpha: Option<AlphaOption>,
 }
 
-/// Which WebIDL dictionary a VideoFrame init is. VideoFrameBufferInit has `colorSpace`;
-/// VideoFrameInit (VideoFrame and canvas sources) has none, so Chrome never reads it there.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum InitDictionary {
-  Buffer,
-  Image,
-}
+/// VideoFrameBufferInit, for a frame from a BufferSource.
+impl FromDictionary<'_> for VideoFrameConstructorInit {
+  const NAME: &'static str = "VideoFrameBufferInit";
 
-impl FromNapiValue for VideoFrameConstructorInit {
-  unsafe fn from_napi_value(
-    env: napi::sys::napi_env,
-    value: napi::sys::napi_value,
-  ) -> Result<Self> {
-    unsafe { Self::read(&Env::from_raw(env), value, InitDictionary::Buffer) }
-  }
-}
-
-impl VideoFrameConstructorInit {
-  /// Converts the init argument. An error is a pending JS exception.
-  unsafe fn read(
-    env: &Env,
-    value: napi::sys::napi_value,
-    dictionary: InitDictionary,
-  ) -> Result<Self> {
-    unsafe { Self::read_members(env.raw(), value, dictionary) }
-      .map_err(|error| throw_as_native_error(env, error))
-  }
-
-  unsafe fn read_members(
-    env: napi::sys::napi_env,
-    value: napi::sys::napi_value,
-    dictionary: InitDictionary,
-  ) -> Result<Self> {
-    let obj = unsafe { Object::from_napi_value(env, value)? };
-
-    // Parse format string (optional - only required for buffer constructor)
-    let format_str: Option<String> = obj.get("format")?;
-    let format = match format_str {
-      Some(s) => match s.as_str() {
-        "I420" => Some(VideoPixelFormat::I420),
-        "I420A" => Some(VideoPixelFormat::I420A),
-        "I422" => Some(VideoPixelFormat::I422),
-        "I422A" => Some(VideoPixelFormat::I422A),
-        "I444" => Some(VideoPixelFormat::I444),
-        "I444A" => Some(VideoPixelFormat::I444A),
-        "I420P10" => Some(VideoPixelFormat::I420P10),
-        "I420AP10" => Some(VideoPixelFormat::I420AP10),
-        "I422P10" => Some(VideoPixelFormat::I422P10),
-        "I422AP10" => Some(VideoPixelFormat::I422AP10),
-        "I444P10" => Some(VideoPixelFormat::I444P10),
-        "I444AP10" => Some(VideoPixelFormat::I444AP10),
-        "I420P12" => Some(VideoPixelFormat::I420P12),
-        "I422P12" => Some(VideoPixelFormat::I422P12),
-        "I444P12" => Some(VideoPixelFormat::I444P12),
-        "NV12" => Some(VideoPixelFormat::NV12),
-        "NV21" => Some(VideoPixelFormat::NV21),
-        "RGBA" => Some(VideoPixelFormat::RGBA),
-        "RGBX" => Some(VideoPixelFormat::RGBX),
-        "BGRA" => Some(VideoPixelFormat::BGRA),
-        "BGRX" => Some(VideoPixelFormat::BGRX),
-        _ => return Err(throw_type_error(env, &format!("Invalid format: {}", s))),
-      },
-      None => None,
-    };
-
-    // All fields optional - validation happens in constructor based on source type
-    // Parse timestamp and duration as f64 for WebIDL [EnforceRange] long long compliance
-    let env_wrapper = Env::from_raw(env);
-    let timestamp_f64: Option<f64> = obj.get("timestamp")?;
-    let timestamp = enforce_range_long_long_optional(&env_wrapper, timestamp_f64, "timestamp")?;
-    let duration_f64: Option<f64> = obj.get("duration")?;
-    let duration =
-      enforce_range_unsigned_long_long_optional(&env_wrapper, duration_f64, "duration")?
-        .map(|v| v.min(i64::MAX as u64) as i64);
-
-    // One reader serves both VideoFrameBufferInit and VideoFrameInit, so the members keep the
-    // order it always used. The checked members sit where WebIDL (lexicographic) order puts
-    // them relative to the others: displayHeight/displayWidth after codedWidth/codedHeight and
-    // before layout, rotation after flip. Before displayHeight, VideoFrameBufferInit has
-    // colorSpace and VideoFrameInit has alpha.
-    let unsigned_long = |name: &str| {
-      super::error::enforce_range_unsigned_long_optional(
-        &env_wrapper,
-        super::error::get_number_member(&obj, name)?,
-        name,
-      )
-    };
-    let coded_width = unsigned_long("codedWidth")?;
-    let coded_height = unsigned_long("codedHeight")?;
-    let mut color_space: Option<VideoColorSpaceInit> = None;
-    let mut alpha: Option<String> = None;
-    match dictionary {
-      InitDictionary::Buffer => color_space = obj.get("colorSpace")?,
-      InitDictionary::Image => alpha = obj.get("alpha")?,
-    }
-    // The sizes are WebIDL [EnforceRange] unsigned long: a plain u32 conversion would wrap -1
-    // or 2^32 + 1 into range instead of throwing. WebIDL converts dictionary members in
-    // lexicographic order and stops at the first failure, so displayHeight is read and checked
-    // before the displayWidth getter runs. null is 0.
-    let display_height = unsigned_long("displayHeight")?;
-    let display_width = unsigned_long("displayWidth")?;
-    let layout = webidl_member(&obj, "layout")?
-      .map(|layout| webidl_sequence(layout, "layout", plane_layout_from_js))
-      .transpose()?;
-    let visible_rect: Option<DOMRectInit> = obj.get("visibleRect")?;
-    let flip: Option<bool> = obj.get("flip")?;
-    // rotation is a WebIDL (restricted) double. null is 0, as for displayWidth/displayHeight.
-    let rotation: Option<f64> = super::error::get_number_member(&obj, "rotation")?;
-    if rotation.is_some_and(|rotation| !rotation.is_finite()) {
-      return Err(throw_type_error(env, "rotation must be a finite number"));
-    }
-    // VideoFrameInit has no colorSpace, but the canvas constructor still honours it: read it
-    // after the members Chrome reads.
-    if dictionary == InitDictionary::Image {
-      color_space = obj.get("colorSpace")?;
-    }
-
-    Ok(VideoFrameConstructorInit {
+  fn read(init: &Dictionary) -> Result<Self> {
+    let coded_height = init.get("codedHeight", enforced_unsigned_long)?;
+    let coded_width = init.get("codedWidth", enforced_unsigned_long)?;
+    let color_space = init.get("colorSpace", VideoColorSpaceInit::convert)?;
+    let display_height = init.get("displayHeight", enforced_unsigned_long)?;
+    let display_width = init.get("displayWidth", enforced_unsigned_long)?;
+    let duration = init.get("duration", enforced_unsigned_long_long)?;
+    let flip = init.get("flip", boolean)?;
+    let format = init.get("format", enumeration)?;
+    let layout = init.get("layout", |layout| sequence(layout, PlaneLayout::convert))?;
+    let rotation = init.get("rotation", double)?;
+    let timestamp = init.get("timestamp", enforced_long_long)?;
+    let transfer = init.get("transfer", TransferList::convert)?;
+    let visible_rect = init.get("visibleRect", DOMRectInit::convert)?;
+    Ok(Self {
       format,
       coded_width,
       coded_height,
@@ -1209,16 +974,36 @@ impl VideoFrameConstructorInit {
       display_width,
       display_height,
       color_space,
-      metadata: obj.get("metadata")?,
-      // VideoFrameInit has no transfer list.
-      transfer: match dictionary {
-        InitDictionary::Buffer => TransferList::read(&obj)?,
-        InitDictionary::Image => None,
-      },
-      alpha: match dictionary {
-        InitDictionary::Buffer => obj.get("alpha")?,
-        InitDictionary::Image => alpha,
-      },
+      transfer,
+      alpha: None,
+    })
+  }
+}
+
+impl VideoFrameConstructorInit {
+  /// VideoFrameInit, for a frame from another one or from a canvas.
+  fn from_image(value: Unknown) -> Result<Self> {
+    let init = Dictionary::new(value, "VideoFrameInit")?;
+    let alpha = init.get("alpha", enumeration)?;
+    let display_height = init.get("displayHeight", enforced_unsigned_long)?;
+    let display_width = init.get("displayWidth", enforced_unsigned_long)?;
+    let duration = init.get("duration", enforced_unsigned_long_long)?;
+    let flip = init.get("flip", boolean)?;
+    let rotation = init.get("rotation", double)?;
+    let timestamp = init.get("timestamp", enforced_long_long)?;
+    let visible_rect = init.get("visibleRect", DOMRectInit::convert)?;
+    Ok(Self {
+      timestamp,
+      duration,
+      visible_rect,
+      rotation,
+      flip,
+      display_width,
+      display_height,
+      // Not in the dictionary, but the canvas constructor honours it.
+      color_space: init.get("colorSpace", VideoColorSpaceInit::convert)?,
+      alpha,
+      ..Default::default()
     })
   }
 }
@@ -1234,7 +1019,7 @@ pub enum PredefinedColorSpace {
 }
 
 /// options for copyTo operation.
-#[napi(object)]
+#[napi(object, object_from_js = false)]
 #[derive(Debug, Clone)]
 pub struct VideoFrameCopyToOptions {
   /// target RGB color space.
@@ -1248,7 +1033,7 @@ pub struct VideoFrameCopyToOptions {
 }
 
 /// DOMRectInit for specifying regions
-#[napi(object, js_name = "DOMRectInit")]
+#[napi(object, object_from_js = false, js_name = "DOMRectInit")]
 #[derive(Debug, Clone)]
 pub struct DOMRectInit {
   pub x: Option<f64>,
@@ -1257,14 +1042,52 @@ pub struct DOMRectInit {
   pub height: Option<f64>,
 }
 
+impl DOMRectInit {
+  /// (x, y, width, height). A missing member is 0.
+  fn values(&self) -> (f64, f64, f64, f64) {
+    let [x, y, width, height] =
+      [self.x, self.y, self.width, self.height].map(Option::unwrap_or_default);
+    (x, y, width, height)
+  }
+}
+
+impl FromDictionary<'_> for DOMRectInit {
+  const NAME: &'static str = "DOMRectInit";
+
+  fn read(rect: &Dictionary) -> Result<Self> {
+    let height = rect.get("height", unrestricted_double)?;
+    let width = rect.get("width", unrestricted_double)?;
+    let x = rect.get("x", unrestricted_double)?;
+    let y = rect.get("y", unrestricted_double)?;
+    Ok(Self {
+      x,
+      y,
+      width,
+      height,
+    })
+  }
+}
+
+dictionary_arguments!(DOMRectInit);
+
 /// Layout information for a single plane per WebCodecs spec
-#[napi(object)]
+#[napi(object, object_from_js = false)]
 #[derive(Debug, Clone)]
 pub struct PlaneLayout {
   /// Byte offset from the start of the buffer to the start of the plane
   pub offset: u32,
   /// Number of bytes per row (stride)
   pub stride: u32,
+}
+
+impl FromDictionary<'_> for PlaneLayout {
+  const NAME: &'static str = "PlaneLayout";
+
+  fn read(plane: &Dictionary) -> Result<Self> {
+    let offset = plane.require("offset", enforced_unsigned_long)?;
+    let stride = plane.require("stride", enforced_unsigned_long)?;
+    Ok(Self { offset, stride })
+  }
 }
 
 /// PredefinedColorSpace values that Chrome knows but cannot copy to: NotSupportedError, not
@@ -1288,239 +1111,28 @@ struct CopyToOptions {
   unsupported_color_space: bool,
 }
 
-impl CopyToOptions {
-  /// Convert a VideoFrameCopyToOptions dictionary the way Chrome's bindings do. Members are read
-  /// once each, in lexicographic order (colorSpace, format, layout, rect), and an undefined member
-  /// is absent. Bad values give a "TypeError: ..." error. An exception from a getter, `toString`,
-  /// `valueOf` or the `layout` iterator stays pending.
-  fn from_js(value: Unknown) -> Result<Self> {
-    let mut options = VideoFrameCopyToOptions {
-      color_space: None,
-      format: None,
-      rect: None,
-      layout: None,
-    };
-    let mut unsupported_color_space = false;
-    let Some(dict) = webidl_dictionary(value, "VideoFrameCopyToOptions")? else {
-      return Ok(Self {
-        options,
-        unsupported_color_space,
-      });
-    };
-    if let Some(value) = webidl_member(&dict, "colorSpace")? {
-      let name = value.coerce_to_string()?;
-      match unsafe { PredefinedColorSpace::from_napi_value(name.value().env, name.raw()) } {
-        Ok(color_space) => options.color_space = Some(color_space),
-        Err(_) => {
-          let name = name.into_utf8()?.into_owned()?;
-          if !UNSUPPORTED_COPY_COLOR_SPACES.contains(&name.as_str()) {
-            return Err(invalid_enum_value(&name, "PredefinedColorSpace"));
-          }
-          unsupported_color_space = true;
-        }
-      }
-    }
-    if let Some(value) = webidl_member(&dict, "format")? {
-      let name = value.coerce_to_string()?;
-      match unsafe { VideoPixelFormat::from_napi_value(name.value().env, name.raw()) } {
-        Ok(format) => options.format = Some(format),
-        Err(_) => {
-          let name = name.into_utf8()?.into_owned()?;
-          return Err(invalid_enum_value(&name, "VideoPixelFormat"));
-        }
-      }
-    }
-    if let Some(value) = webidl_member(&dict, "layout")? {
-      options.layout = Some(webidl_sequence(value, "layout", plane_layout_from_js)?);
-    }
-    if let Some(value) = webidl_member(&dict, "rect")? {
-      options.rect = Some(dom_rect_init_from_js(value)?);
-    }
+impl FromDictionary<'_> for CopyToOptions {
+  const NAME: &'static str = "VideoFrameCopyToOptions";
+
+  fn read(options: &Dictionary) -> Result<Self> {
+    let color_space = options.get("colorSpace", |value| {
+      let name = value.coerce_to_string()?.to_unknown();
+      let supported = !UNSUPPORTED_COPY_COLOR_SPACES.contains(&string(name)?.as_str());
+      supported.then(|| enumeration(name)).transpose()
+    })?;
+    let format = options.get("format", enumeration)?;
+    let layout = options.get("layout", |layout| sequence(layout, PlaneLayout::convert))?;
+    let rect = options.get("rect", DOMRectInit::convert)?;
     Ok(Self {
-      options,
-      unsupported_color_space,
+      unsupported_color_space: matches!(color_space, Some(None)),
+      options: VideoFrameCopyToOptions {
+        color_space: color_space.flatten(),
+        format,
+        rect,
+        layout,
+      },
     })
   }
-}
-
-fn invalid_enum_value(value: &str, enum_name: &str) -> Error {
-  type_error(&format!(
-    "The provided value '{}' is not a valid enum value of type {}.",
-    value, enum_name
-  ))
-}
-
-/// WebIDL dictionary conversion: `None` (every member absent) for undefined or null, the object
-/// for an object or a function, and a TypeError for any other value.
-fn webidl_dictionary<'env>(value: Unknown<'env>, type_name: &str) -> Result<Option<Object<'env>>> {
-  match value.get_type()? {
-    ValueType::Undefined | ValueType::Null => Ok(None),
-    ValueType::Object | ValueType::Function => {
-      Ok(Some(Object::from_raw(value.value().env, value.raw())))
-    }
-    _ => Err(type_error(&format!(
-      "The provided value is not of type '{}'.",
-      type_name
-    ))),
-  }
-}
-
-/// A dictionary member, read once with [[Get]]; `None` when it is undefined.
-pub(crate) fn webidl_member<'env>(
-  dict: &Object<'env>,
-  name: &str,
-) -> Result<Option<Unknown<'env>>> {
-  let value: Unknown = dict.get_named_property(name)?;
-  Ok((value.get_type()? != ValueType::Undefined).then_some(value))
-}
-
-/// The `sequence<T>` member `name`, converted the way Chrome 155 does it:
-/// - A JS Array (not a Proxy) is read by index, and its `length` is read again before each entry.
-///   Like Chrome's fast path (WebIDL itself would iterate), its `@@iterator` and the array
-///   iterator's `next` are not used, even when page code replaced them.
-/// - Any other object goes through its `@@iterator`. Chrome reads each step's `value` before its
-///   `done`, converts the entry before the next step, and does not call `return()` when an entry
-///   fails.
-///
-/// A non-object, or an object without a callable `@@iterator`, is a TypeError. An exception from
-/// the iterator or from an entry stays pending.
-pub(crate) fn webidl_sequence<T>(
-  value: Unknown,
-  name: &str,
-  convert: impl Fn(Unknown) -> Result<T>,
-) -> Result<Vec<T>> {
-  let error = |message: &str| type_error(&format!("{name}: {message}"));
-  if !is_js_object(&value)? {
-    return Err(error(
-      "The provided value cannot be converted to a sequence.",
-    ));
-  }
-  let env = value.value().env;
-  let object = Object::from_raw(env, value.raw());
-  let mut entries = Vec::new();
-  if value.is_array()? {
-    let mut index = 0;
-    while index < object.get_array_length_unchecked()? {
-      entries.push(convert(object.get_element::<Unknown>(index)?)?);
-      index += 1;
-    }
-    return Ok(entries);
-  }
-
-  let method: Unknown = object.get_property(iterator_symbol(env)?)?;
-  match method.get_type()? {
-    ValueType::Function => {}
-    ValueType::Undefined | ValueType::Null => {
-      return Err(error(
-        "The object must have a callable @@iterator property.",
-      ));
-    }
-    _ => return Err(error("@@iterator must be a callable.")),
-  }
-  let iterator = call_with_no_arguments(env, value.raw(), method.raw())?;
-  if !is_js_object(&iterator)? {
-    return Err(error("Iterator object must be an object."));
-  }
-  let next: Unknown = Object::from_raw(env, iterator.raw()).get_named_property("next")?;
-  if next.get_type()? != ValueType::Function {
-    return Err(error("Expected next() function on iterator."));
-  }
-  loop {
-    let result = call_with_no_arguments(env, iterator.raw(), next.raw())?;
-    if !is_js_object(&result)? {
-      return Err(error("Expected iterator.next() to return an Object."));
-    }
-    let result = Object::from_raw(env, result.raw());
-    let entry: Unknown = result.get_named_property("value")?;
-    let done: Unknown = result.get_named_property("done")?;
-    if done.coerce_to_bool()? {
-      return Ok(entries);
-    }
-    entries.push(convert(entry)?);
-  }
-}
-
-/// One `PlaneLayout` dictionary: required `[EnforceRange] unsigned long` members, read in
-/// lexicographic order.
-fn plane_layout_from_js(value: Unknown) -> Result<PlaneLayout> {
-  let plane = webidl_dictionary(value, "PlaneLayout")?;
-  let member = |name: &str| -> Result<u32> {
-    let value = match &plane {
-      Some(plane) => webidl_member(plane, name)?,
-      None => None,
-    };
-    let Some(value) = value else {
-      return Err(type_error(&format!(
-        "PlaneLayout.{}: required member is undefined.",
-        name
-      )));
-    };
-    let number = value.coerce_to_number()?.get_double()?;
-    if !number.is_finite() {
-      return Err(type_error(&format!(
-        "PlaneLayout.{} is not of type 'unsigned long'.",
-        name
-      )));
-    }
-    let number = number.trunc();
-    if !(0.0..=f64::from(u32::MAX)).contains(&number) {
-      return Err(type_error(&format!(
-        "PlaneLayout.{} is outside the 'unsigned long' value range.",
-        name
-      )));
-    }
-    Ok(number as u32)
-  };
-  let offset = member("offset")?;
-  let stride = member("stride")?;
-  Ok(PlaneLayout { offset, stride })
-}
-
-/// Whether `value` is an ECMAScript Object (a function is one).
-fn is_js_object(value: &Unknown) -> Result<bool> {
-  Ok(matches!(
-    value.get_type()?,
-    ValueType::Object | ValueType::Function
-  ))
-}
-
-/// `function.call(this)`. A JS exception stays pending.
-fn call_with_no_arguments<'env>(
-  env: napi::sys::napi_env,
-  this: napi::sys::napi_value,
-  function: napi::sys::napi_value,
-) -> Result<Unknown<'env>> {
-  let mut result = std::ptr::null_mut();
-  napi::check_status!(unsafe {
-    napi::sys::napi_call_function(env, this, function, 0, std::ptr::null(), &mut result)
-  })?;
-  Ok(unsafe { Unknown::from_raw_unchecked(env, result) })
-}
-
-/// `DOMRectInit`: `unrestricted double` members that default to 0, read in lexicographic order.
-/// Null converts to the all-zero rect.
-fn dom_rect_init_from_js(value: Unknown) -> Result<DOMRectInit> {
-  let rect = webidl_dictionary(value, "DOMRectInit")?;
-  let member = |name: &str| -> Result<f64> {
-    let value = match &rect {
-      Some(rect) => webidl_member(rect, name)?,
-      None => None,
-    };
-    match value {
-      Some(value) => value.coerce_to_number()?.get_double(),
-      None => Ok(0.0),
-    }
-  };
-  let height = member("height")?;
-  let width = member("width")?;
-  let x = member("x")?;
-  let y = member("y")?;
-  Ok(DOMRectInit {
-    x: Some(x),
-    y: Some(y),
-    width: Some(width),
-    height: Some(height),
-  })
 }
 
 /// Rectangle for specifying a region
@@ -1842,7 +1454,7 @@ pub fn on_module_load(exports: Object, env: Env) -> Result<()> {
   super::event_target::install_callback_anchor_store(&env);
   super::buffer_source::capture_typed_array_set(&env)?;
   capture_buffer_flag_getters(&env)?;
-  capture_iterator_symbol(&env)?;
+  super::webidl::capture_iterator_symbol(&env)?;
   try_install_dom_rect_read_only_shape(&env, &exports);
   Ok(())
 }
@@ -1873,82 +1485,6 @@ fn capture_buffer_flag_getters(env: &Env) -> Result<()> {
   })?;
   BUFFER_FLAG_GETTERS.set(Some(getters));
   Ok(())
-}
-
-thread_local! {
-  // The `Symbol.iterator` refs of the envs on this thread, by env pointer. Each env's one cleanup
-  // hook removes its entry before the env goes away, so a reused pointer never finds a stale ref.
-  static ITERATOR_SYMBOLS: RefCell<HashMap<usize, napi::sys::napi_ref>> =
-    RefCell::new(HashMap::new());
-}
-
-/// Captures `Symbol.iterator` of `env`, once per env.
-fn capture_iterator_symbol(env: &Env) -> Result<()> {
-  use napi::sys;
-  let key = env.raw() as usize;
-  if ITERATOR_SYMBOLS.with(|symbols| symbols.borrow().contains_key(&key)) {
-    return Ok(());
-  }
-  let env = env.raw();
-  let mut global = std::ptr::null_mut();
-  napi::check_status!(unsafe { sys::napi_get_global(env, &mut global) })?;
-  let mut symbol = std::ptr::null_mut();
-  napi::check_status!(unsafe {
-    sys::napi_get_named_property(env, global, c"Symbol".as_ptr(), &mut symbol)
-  })?;
-  let mut kind = 0;
-  napi::check_status!(unsafe { sys::napi_typeof(env, symbol, &mut kind) })?;
-  let mut reference = std::ptr::null_mut();
-  if kind == sys::ValueType::napi_function {
-    let mut iterator = std::ptr::null_mut();
-    napi::check_status!(unsafe {
-      sys::napi_get_named_property(env, symbol, c"iterator".as_ptr(), &mut iterator)
-    })?;
-    napi::check_status!(unsafe { sys::napi_typeof(env, iterator, &mut kind) })?;
-    if kind == sys::ValueType::napi_symbol {
-      napi::check_status!(unsafe { sys::napi_create_reference(env, iterator, 1, &mut reference) })?;
-    }
-  }
-  unsafe extern "C" fn forget(env: *mut std::ffi::c_void) {
-    let _ = ITERATOR_SYMBOLS.try_with(|symbols| {
-      symbols.borrow_mut().remove(&(env as usize));
-    });
-  }
-  // Node deletes the references of an env when it tears the env down.
-  if let Err(error) =
-    napi::check_status!(unsafe { sys::napi_add_env_cleanup_hook(env, Some(forget), env.cast()) })
-  {
-    if !reference.is_null() {
-      unsafe { sys::napi_delete_reference(env, reference) };
-    }
-    return Err(error);
-  }
-  ITERATOR_SYMBOLS.with(|symbols| symbols.borrow_mut().insert(key, reference));
-  Ok(())
-}
-
-/// The `Symbol.iterator` captured for `env`.
-fn iterator_symbol<'env>(env: napi::sys::napi_env) -> Result<Unknown<'env>> {
-  let key = env as usize;
-  let reference = match ITERATOR_SYMBOLS.with(|symbols| symbols.borrow().get(&key).copied()) {
-    Some(reference) => reference,
-    // The load hook runs for every env, so this is only a fallback.
-    None => {
-      capture_iterator_symbol(&Env::from_raw(env))?;
-      ITERATOR_SYMBOLS
-        .with(|symbols| symbols.borrow().get(&key).copied())
-        .ok_or_else(|| Error::new(Status::GenericFailure, "Symbol.iterator missing"))?
-    }
-  };
-  if reference.is_null() {
-    return Err(Error::new(
-      Status::GenericFailure,
-      "Symbol.iterator was not a symbol when the module loaded",
-    ));
-  }
-  let mut symbol = std::ptr::null_mut();
-  napi::check_status!(unsafe { napi::sys::napi_get_reference_value(env, reference, &mut symbol) })?;
-  Ok(unsafe { Unknown::from_raw_unchecked(env, symbol) })
 }
 
 /// A reference to `Object.getOwnPropertyDescriptor(globalThis[class].prototype, key).get`, or null
@@ -2069,67 +1605,33 @@ fn parse_visible_rect(
   coded_height: u32,
   format: VideoPixelFormat,
 ) -> Result<(u32, u32, u32, u32)> {
-  let (x, y, width, height) = match override_rect {
-    Some(rect) => {
-      let x = rect.x.unwrap_or(default_rect.0);
-      let y = rect.y.unwrap_or(default_rect.1);
-      let width = rect.width.unwrap_or(default_rect.2);
-      let height = rect.height.unwrap_or(default_rect.3);
-      (x, y, width, height)
-    }
-    None => default_rect,
-  };
-
-  // Validate: values must be non-negative and finite
+  let (x, y, width, height) = override_rect.map_or(default_rect, DOMRectInit::values);
+  let error = |message: String| Err(type_error(&message));
+  if ![x, y, width, height].iter().all(|value| value.is_finite()) {
+    return error("visibleRect values must be finite".into());
+  }
+  // Like Chrome, drop the fractions before anything is checked.
+  let (x, y, width, height) = (x.trunc(), y.trunc(), width.trunc(), height.trunc());
   if x < 0.0 || y < 0.0 || width <= 0.0 || height <= 0.0 {
-    return Err(Error::new(
-      Status::InvalidArg,
-      "TypeError: visibleRect dimensions must be positive",
-    ));
-  }
-  if !x.is_finite() || !y.is_finite() || !width.is_finite() || !height.is_finite() {
-    return Err(Error::new(
-      Status::InvalidArg,
-      "TypeError: visibleRect values must be finite",
-    ));
+    return error("visibleRect dimensions must be positive".into());
   }
 
-  // Validate bounds on the raw doubles — computing x + width in u32 wraps
-  // for large inputs (e.g. x = 5e9 saturates to u32::MAX, then + 1 wraps to
-  // 0), admitting out-of-bounds rectangles that later read OOB in copyTo
+  // In f64: `x + width` can overflow u32, and an out-of-bounds rect must not pass.
   if x + width > f64::from(coded_width) {
-    return Err(Error::new(
-      Status::InvalidArg,
-      "TypeError: visibleRect.x + width exceeds codedWidth",
-    ));
+    return error("visibleRect.x + width exceeds codedWidth".into());
   }
   if y + height > f64::from(coded_height) {
-    return Err(Error::new(
-      Status::InvalidArg,
-      "TypeError: visibleRect.y + height exceeds codedHeight",
-    ));
+    return error("visibleRect.y + height exceeds codedHeight".into());
   }
 
-  // Verify alignment on the untruncated offsets: a fractional offset is not
-  // a multiple of the subsampling factor (x % 1 != 0 for RGBA too)
   let (h_factor, v_factor) = get_subsampling_factors(format);
   if x % f64::from(h_factor) != 0.0 || y % f64::from(v_factor) != 0.0 {
-    return Err(Error::new(
-      Status::InvalidArg,
-      format!(
-        "TypeError: visibleRect offset ({}, {}) not aligned for format {:?} (requires {}x{} alignment)",
-        x, y, format, h_factor, v_factor
-      ),
+    return error(format!(
+      "visibleRect offset ({x}, {y}) not aligned for format {format:?} (requires {h_factor}x{v_factor} alignment)"
     ));
   }
 
-  // Safe to truncate: validated finite, non-negative, in coded bounds
-  let x = x as u32;
-  let y = y as u32;
-  let width = width as u32;
-  let height = height as u32;
-
-  Ok((x, y, width, height))
+  Ok((x as u32, y as u32, width as u32, height as u32))
 }
 
 /// VideoFrame - represents a frame of video
@@ -2304,11 +1806,8 @@ impl VideoFrame {
       parse_display_size(init.display_width, init.display_height)
         .map_err(|message| type_error(&message))?
         .unwrap_or((visible_width, visible_height));
-    if !matches!(init.alpha.as_deref(), None | Some("keep") | Some("discard")) {
-      return Err(type_error("invalid alpha handling"));
-    }
     let mut pixels = data.to_vec();
-    if init.alpha.as_deref() == Some("discard") {
+    if init.alpha == Some(AlphaOption::Discard) {
       for alpha in pixels.iter_mut().skip(3).step_by(4) {
         *alpha = 0x3c00;
       }
@@ -2364,7 +1863,11 @@ impl VideoFrame {
     constructor,
     ts_args_type = "source: VideoFrame | AllowSharedBufferSource | CanvasLike, init?: VideoFrameBufferInit | VideoFrameInit"
   )]
-  pub fn new(env: Env, source: Unknown, init: Option<Unknown>) -> Result<Self> {
+  pub fn new(env: Env, source: Unknown, init: Unknown) -> Result<Self> {
+    Self::from_source(env, source, init).map_err(|error| throw_as_native_error(&env, error))
+  }
+
+  fn from_source(env: Env, source: Unknown, init: Unknown) -> Result<Self> {
     // Try VideoFrame first. This is a real `instanceof` check rather than a probe for
     // `codedWidth`: any object could carry that property, and unwrapping a non-VideoFrame
     // would blindly cast a foreign pointer to `&VideoFrame`.
@@ -2378,34 +1881,23 @@ impl VideoFrame {
       canvas_source(&source)
     };
     let not_a_source = || {
-      throw_type_error(
-        env.raw(),
+      type_error(
         "First argument must be a VideoFrame, a Canvas, or a BufferSource (an ArrayBuffer, SharedArrayBuffer, TypedArray or DataView)",
       )
     };
     if !is_video_frame && !is_buffer && canvas.is_none() {
       return Err(not_a_source());
     }
-    // The source picks the dictionary (VideoFrameInit or VideoFrameBufferInit), and WebIDL
-    // converts it before any constructor step below.
-    let dictionary = if is_buffer {
-      InitDictionary::Buffer
-    } else {
-      InitDictionary::Image
-    };
-    let init = match init {
-      Some(init) => Some(unsafe { VideoFrameConstructorInit::read(&env, init.raw(), dictionary)? }),
-      None => None,
+    // The source picks the dictionary, which is converted before any step below.
+    let init = match init.get_type()? {
+      ValueType::Undefined => None,
+      _ if is_buffer => Some(VideoFrameConstructorInit::convert(init)?),
+      _ => Some(VideoFrameConstructorInit::from_image(init)?),
     };
 
     if is_video_frame {
-      // It's a VideoFrame - unwrap and use frame clone path.
-      // `ClassInstance` is the only unwrap permitted inside a native call; `<&VideoFrame>`
-      // registers a native borrow, which napi only allows while the generated argument
-      // conversion is still in scope.
-      let source_instance =
-        unsafe { ClassInstance::<VideoFrame>::from_napi_value(env.raw(), source.raw())? };
-      let video_frame: &VideoFrame = &source_instance;
+      let source = Instance::<VideoFrame>::convert(source)?;
+      let video_frame: &VideoFrame = &source;
 
       // Check if source is closed and throw native DOMException
       {
@@ -2418,17 +1910,15 @@ impl VideoFrame {
         }
       }
 
-      return Self::new_from_video_frame(&env, video_frame, init)
-        .map_err(|error| throw_as_native_error(&env, error));
+      return Self::new_from_video_frame(&env, video_frame, init);
     }
 
     if let Some(source_obj) = canvas {
-      return Self::new_from_canvas(env, source_obj, init)
-        .map_err(|error| throw_as_native_error(&env, error));
+      return Self::new_from_canvas(env, source_obj, init);
     }
 
     let data = buffer_source()?.ok_or_else(not_a_source)?;
-    Self::new_from_buffer(env, &data, init).map_err(|error| throw_as_native_error(&env, error))
+    Self::new_from_buffer(env, &data, init)
   }
 
   /// Internal: Create VideoFrame from buffer data (VideoFrameBufferInit constructor form)
@@ -2638,7 +2128,7 @@ impl VideoFrame {
     // When alpha is "discard", we must set all alpha bytes to 255 (opaque)
     // per W3C spec: "When alpha is 'discard', the alpha plane should be discarded
     // and replaced with an opaque alpha value (255)."
-    let should_discard_alpha = init.alpha.as_ref().map(|a| a == "discard").unwrap_or(false);
+    let should_discard_alpha = init.alpha == Some(AlphaOption::Discard);
 
     let format = if should_discard_alpha {
       VideoPixelFormat::RGBX // Opaque format
@@ -2670,7 +2160,6 @@ impl VideoFrame {
       display_width: init.display_width,
       display_height: init.display_height,
       color_space: init.color_space, // Will default to sRGB in new_from_buffer
-      metadata: init.metadata,
       transfer: None,
       alpha: init.alpha,
     };
@@ -2689,11 +2178,8 @@ impl VideoFrame {
     // released: constructing a DOMException runs JS.
     let new_inner = source.with_inner(|source_inner| {
       // Check if alpha should be discarded per W3C spec
-      let should_discard_alpha = init
-        .as_ref()
-        .and_then(|i| i.alpha.as_ref())
-        .map(|a| a == "discard")
-        .unwrap_or(false);
+      let should_discard_alpha =
+        init.as_ref().and_then(|init| init.alpha) == Some(AlphaOption::Discard);
 
       let resource = if should_discard_alpha {
         source_inner.resource.discard_alpha()?
@@ -2841,7 +2327,6 @@ impl VideoFrame {
     duration_us: Option<i64>,
     rotation: f64,
     flip: bool,
-    color_space_init: Option<&VideoColorSpaceInit>,
   ) -> Self {
     let width = frame.width();
     let height = frame.height();
@@ -2850,25 +2335,7 @@ impl VideoFrame {
     let display_width = width;
     let display_height = height;
 
-    // Use provided colorSpace from decoder config, or extract from FFmpeg frame
-    // If colorSpace is empty (all None), extract from FFmpeg to get embedded bitstream values
-    let color_space = match color_space_init {
-      Some(init)
-        if init.primaries.is_some()
-          || init.transfer.is_some()
-          || init.matrix.is_some()
-          || init.full_range.is_some() =>
-      {
-        VideoColorSpace {
-          primaries: init.primaries,
-          transfer: init.transfer,
-          matrix: init.matrix,
-          full_range: init.full_range,
-        }
-      }
-      // No colorSpace provided or empty colorSpace - extract from FFmpeg frame
-      _ => color_space_from_frame(&frame),
-    };
+    let color_space = color_space_from_frame(&frame);
 
     let inner = VideoFrameInner {
       resource: VideoFrameResource::Software {
@@ -3167,7 +2634,7 @@ impl VideoFrame {
     let CopyToOptions {
       options,
       unsupported_color_space,
-    } = CopyToOptions::from_js(options)?;
+    } = CopyToOptions::convert(options)?;
     let options = Some(options);
     let guard = self
       .inner
@@ -3257,21 +2724,9 @@ impl VideoFrame {
     destination: Unknown,
     options: Unknown,
   ) -> Result<PromiseRaw<'env, Vec<PlaneLayout>>> {
-    // Like Chrome, every error (bad arguments included) rejects the promise; nothing throws.
-    match self.copy_into(env, destination, options) {
-      Ok(layouts) => PromiseRaw::resolve(env, layouts),
-      Err(error) => {
-        // An options getter, `toString` or `valueOf` threw: reject with what it threw.
-        if let Some(exception) = take_pending_exception(env)? {
-          return PromiseRaw::reject(env, exception);
-        }
-        match error.reason.strip_prefix("TypeError:") {
-          Some(message) => reject_with_type_error(env, message.trim_start()),
-          // Page code can break the global DOMException; that still rejects, never throws.
-          None => PromiseRaw::reject(env, dom_exception_for_rejection(env, error)?),
-        }
-      }
-    }
+    promise(env, || {
+      PromiseRaw::resolve(env, self.copy_into(env, destination, options)?)
+    })
   }
 
   /// The synchronous body of copyTo. The destination bytes are looked up after every options
@@ -3294,7 +2749,7 @@ impl VideoFrame {
     let CopyToOptions {
       options,
       unsupported_color_space,
-    } = CopyToOptions::from_js(options)?;
+    } = CopyToOptions::convert(options)?;
 
     // Get format, rect info and validate the options (brief lock)
     let (
@@ -3444,36 +2899,6 @@ impl VideoFrame {
     frame_height.div_ceil(sample_height)
   }
 
-  /// Validate custom layout for copyTo
-  fn validate_copy_layout(
-    layout: &[PlaneLayout],
-    format: VideoPixelFormat,
-    width: u32,
-  ) -> Result<()> {
-    let num_planes = Self::get_number_of_planes(format);
-
-    if layout.len() != num_planes as usize {
-      return Err(type_error(&format!(
-        "layout must have {} entries for format {:?}, got {}",
-        num_planes,
-        format,
-        layout.len()
-      )));
-    }
-
-    for (i, plane) in layout.iter().enumerate() {
-      let min_stride = Self::get_min_plane_stride(format, width, i as u32);
-      if plane.stride < min_stride {
-        return Err(type_error(&format!(
-          "stride {} for plane {} is less than minimum required stride {}",
-          plane.stride, i, min_stride
-        )));
-      }
-    }
-
-    Ok(())
-  }
-
   /// Copy cropped region from frame to buffer (row-by-row per plane)
   fn copy_cropped_data(
     frame: &Frame,
@@ -3565,31 +2990,48 @@ impl VideoFrame {
   }
 
   /// The planes of a `width` x `height` buffer and its size in bytes: `custom` once it is
-  /// checked, or tightly packed planes.
+  /// checked, or tightly packed planes. WebCodecs' "Compute Layout and Allocation Size".
   fn resolve_layout(
     format: VideoPixelFormat,
     width: u32,
     height: u32,
     custom: Option<Vec<PlaneLayout>>,
   ) -> Result<(Vec<PlaneLayout>, usize)> {
-    let layout = match custom {
-      Some(layout) => {
-        Self::validate_copy_layout(&layout, format, width)?;
-        layout
+    let packed = Self::get_plane_layouts(format, width, height);
+    let layout = custom.unwrap_or_else(|| packed.clone());
+    if layout.len() != packed.len() {
+      return Err(type_error(&format!(
+        "layout must have {} entries for format {format:?}, got {}",
+        packed.len(),
+        layout.len()
+      )));
+    }
+
+    let mut planes: Vec<Range<u32>> = Vec::with_capacity(layout.len());
+    for (index, (plane, packed)) in layout.iter().zip(&packed).enumerate() {
+      if plane.stride < packed.stride {
+        return Err(type_error(&format!(
+          "stride {} for plane {index} is less than minimum required stride {}",
+          plane.stride, packed.stride
+        )));
       }
-      None => Self::get_plane_layouts(format, width, height),
-    };
-    let size = (0u32..)
-      .zip(&layout)
-      .map(|(plane, PlaneLayout { offset, stride })| {
-        let rows = Self::get_plane_height(format, height, plane);
-        u64::from(*offset) + u64::from(*stride) * u64::from(rows)
-      })
-      .max()
-      .unwrap_or(0);
-    // Chrome sizes the buffer in 32 bits too.
-    let size = u32::try_from(size)
-      .map_err(|_| type_error("layout is too large: the planes end past 2^32 - 1 bytes"))?;
+      // Chrome sizes the buffer in 32 bits too.
+      let end = plane
+        .stride
+        .checked_mul(Self::get_plane_height(format, height, index as u32))
+        .and_then(|size| size.checked_add(plane.offset))
+        .ok_or_else(|| type_error("layout is too large: the planes end past 2^32 - 1 bytes"))?;
+      if let Some(other) = planes
+        .iter()
+        .position(|other| plane.offset < other.end && other.start < end)
+      {
+        return Err(type_error(&format!(
+          "layout planes {other} and {index} overlap"
+        )));
+      }
+      planes.push(plane.offset..end);
+    }
+    let size = planes.iter().map(|plane| plane.end).max().unwrap_or(0);
     Ok((layout, size as usize))
   }
 
@@ -3871,27 +3313,20 @@ impl VideoFrame {
 pub fn create_video_frame_from_rgba16_float(
   env: Env,
   data: Unknown,
-  init: VideoFrameConstructorInit,
+  init: Unknown,
 ) -> Result<VideoFrame> {
-  // Read the typed array only after `init` is converted: its getters may detach the buffer.
-  let data = unsafe { Uint16Array::from_napi_value(env.raw(), data.raw())? };
-  VideoFrame::from_rgba16_float(data, init).map_err(|error| {
-    match error.reason.strip_prefix("TypeError:") {
-      Some(message) => throw_type_error(env.raw(), message.trim_start()),
-      None => error,
-    }
-  })
-}
-
-/// Unwraps a VideoFrame argument after a real `instanceof` check, like the constructor does.
-fn video_frame_argument<'env>(
-  env: &Env,
-  value: Unknown<'env>,
-) -> Result<ClassInstance<'env, VideoFrame>> {
-  if !VideoFrame::instance_of(env, &value).unwrap_or(false) {
-    return Err(throw_type_error(env.raw(), "frame must be a VideoFrame"));
-  }
-  unsafe { ClassInstance::<VideoFrame>::from_napi_value(env.raw(), value.raw()) }
+  let create = || {
+    let init = Dictionary::new(init, "VideoFrameBufferInit")?;
+    let alpha = init.get("alpha", enumeration)?;
+    let init = VideoFrameConstructorInit {
+      alpha,
+      ..FromDictionary::read(&init)?
+    };
+    // Read the typed array only after `init` is converted: its getters may detach the buffer.
+    let data = unsafe { Uint16Array::from_napi_value(env.raw(), data.raw())? };
+    VideoFrame::from_rgba16_float(data, init)
+  };
+  create().map_err(|error| throw_as_native_error(&env, error))
 }
 
 /// Native image-consumer interop: copies the half-float bits of an RGBA16Float frame into a new
@@ -3902,8 +3337,8 @@ fn video_frame_argument<'env>(
   js_name = "copyVideoFrameRGBA16Float",
   ts_args_type = "frame: VideoFrame"
 )]
-pub fn copy_video_frame_rgba16_float(env: Env, frame: Unknown) -> Result<Uint16Array> {
-  video_frame_argument(&env, frame)?.copy_rgba16_float(env)
+pub fn copy_video_frame_rgba16_float(env: Env, frame: Instance<VideoFrame>) -> Result<Uint16Array> {
+  frame.copy_rgba16_float(env)
 }
 
 impl Drop for VideoFrame {
@@ -3926,10 +3361,9 @@ impl Drop for VideoFrame {
 )]
 pub fn register_video_frame_close_observer(
   env: Env,
-  frame: Unknown,
+  frame: Instance<VideoFrame>,
   callback: FunctionRef<(), UnknownReturnValue>,
 ) -> Result<()> {
-  let frame = video_frame_argument(&env, frame)?;
   if frame.closed()? {
     return throw_invalid_state_error(&env, "VideoFrame is closed");
   }
@@ -3949,7 +3383,7 @@ pub fn register_video_frame_close_observer(
   });
   let anchor = anchor?;
   if let Some(ref anchor) = anchor
-    && let Err(error) = super::event_target::link_holder(&env, frame.value, anchor)
+    && let Err(error) = super::event_target::link_holder(&env, frame.0.value, anchor)
   {
     // An unlinked holder keeps nothing alive: forget it so the next
     // registration makes a new one.
@@ -4005,6 +3439,30 @@ mod tests {
     let (padded, size) = VideoFrame::resolve_layout(format, 4, 4, Some(padded)).unwrap();
     assert_eq!(size, 30);
     assert_eq!(ranges(&padded), [0..16, 20..26, 27..29]);
+  }
+
+  #[test]
+  fn planes_must_not_overlap() {
+    let layout = |planes: [(u32, u32); 3]| {
+      let layout = planes
+        .map(|(offset, stride)| PlaneLayout { offset, stride })
+        .to_vec();
+      VideoFrame::resolve_layout(VideoPixelFormat::I420, 4, 4, Some(layout))
+        .map(|(_, size)| size)
+        .map_err(|error| error.reason.to_string())
+    };
+    // Planes may come in any order and touch.
+    assert_eq!(layout([(8, 4), (4, 2), (0, 2)]), Ok(24));
+    for (planes, pair) in [
+      ([(0, 4), (16, 2), (16, 2)], "1 and 2"),
+      ([(0, 4), (15, 2), (20, 2)], "0 and 1"),
+      ([(8, 4), (0, 2), (3, 2)], "1 and 2"),
+      // Interleaved, but the row of one plane includes the other.
+      ([(0, 4), (16, 4), (18, 4)], "1 and 2"),
+    ] {
+      let error = layout(planes).unwrap_err();
+      assert_eq!(error, format!("TypeError: layout planes {pair} overlap"));
+    }
   }
 
   #[test]

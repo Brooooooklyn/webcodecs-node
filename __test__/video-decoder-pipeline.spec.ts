@@ -3,15 +3,20 @@
  * and none is held back longer than the stream needs.
  */
 
+import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { readFileSync } from 'node:fs'
+
 import test from 'ava'
 
-import { VideoDecoder, VideoFrame } from '../index.js'
-import type { EncodedVideoChunk } from '../index.js'
+import { EncodedVideoChunk, VideoDecoder, VideoFrame } from '../index.js'
+import { h264Stream } from './helpers/h264-stream.js'
 import { waitFor } from './helpers/index.js'
 import {
   chunkData,
   collectingDecoder,
   copyChunk,
+  decodeVideo,
   encodeVideo,
   numberedFrame,
   planeAverages,
@@ -124,6 +129,68 @@ test('a flush() before configure() resolves after its frames, one after it with 
 })
 
 // ============================================================================
+// One frame per chunk
+// ============================================================================
+
+/** VP9 specification, annex B: the frames, then their sizes between two equal markers. */
+function superframe(frames: Uint8Array[]): Uint8Array {
+  const marker = 0b110_11_000 | (frames.length - 1)
+  const sizes = Uint32Array.from(frames, (frame) => frame.length)
+  return Buffer.concat([...frames, [marker], new Uint8Array(sizes.buffer), [marker]].map((part) => Buffer.from(part)))
+}
+
+for (const optimizeForLatency of [false, true]) {
+  test(`vp9: a chunk with several visible frames gives the last (optimizeForLatency ${optimizeForLatency})`, async (t) => {
+    const { config, chunks } = await encodeVideo(videoCodecs.vp9, 12)
+    const { decoder, frames, errors, timestamps, close } = collectingDecoder()
+    decoder.configure({ ...config, optimizeForLatency })
+    // One, two and three frames per chunk, and one that is followed by itself: show_existing_frame
+    // of the first reference slot, which the encoder writes to in every frame.
+    const again = new Uint8Array([0b10_00_1_000])
+    const groups = [[0], [1, 2], [3, 4, 5], [6, 7, 8]].map((group) => group.map((i) => chunkData(chunks[i])))
+    groups.push([chunkData(chunks[9]), again])
+    for (const [i, group] of groups.entries()) {
+      const data = group.length > 1 ? superframe(group) : group[0]
+      decoder.decode(new EncodedVideoChunk({ type: i === 0 ? 'key' : 'delta', timestamp: i * 1000, data }))
+    }
+    await decoder.flush()
+    t.deepEqual(errors, [])
+    t.deepEqual(timestamps(), ms(0, 5))
+    const averages = async (list: VideoFrame[]) => Promise.all(list.map(async (frame) => planeAverages(frame)))
+    const single = await decodeVideo({ config, chunks })
+    const last = [0, 2, 5, 8, 9]
+    t.deepEqual(await averages(frames), await averages(last.map((i) => single[i])))
+    for (const frame of single) frame.close()
+    close()
+  })
+}
+
+test('vp9: spatial layers give one frame per chunk, the one Chrome gives', async (t) => {
+  const fixture = JSON.parse(
+    readFileSync(new URL('./fixtures/vp9-spatial-layers.json', import.meta.url), 'utf8'),
+  ) as { chunks: string[]; frames: { width: number; height: number; sha256: string }[] }
+  const { decoder, frames, errors, timestamps, close } = collectingDecoder()
+  decoder.configure({ codec: 'vp09.00.10.08', hardwareAcceleration: 'prefer-software' })
+  for (const [i, data] of fixture.chunks.entries()) {
+    const type = i === 0 ? 'key' : 'delta'
+    decoder.decode(new EncodedVideoChunk({ type, timestamp: i * 1000, data: Buffer.from(data, 'base64') }))
+  }
+  await decoder.flush()
+  t.deepEqual(errors, [])
+  t.deepEqual(timestamps(), ms(0, fixture.chunks.length))
+  const actual = await Promise.all(
+    frames.map(async (frame) => {
+      const data = new Uint8Array(frame.allocationSize())
+      await frame.copyTo(data)
+      const { width, height } = frame.visibleRect!
+      return { width, height, sha256: createHash('sha256').update(data).digest('hex').slice(0, 16) }
+    }),
+  )
+  t.deepEqual(actual, fixture.frames)
+  close()
+})
+
+// ============================================================================
 // Latency
 // ============================================================================
 
@@ -185,17 +252,83 @@ test('H.264 with a B-pyramid the SPS does not announce loses no frame', async (t
   const video = await readVideo('small_buck_bunny.mp4', 42)
   video.config.description = withoutVui(video.config.description as Uint8Array)
   const expected = inOrder(video.chunks.map((chunk) => chunk.timestamp))
+  const refs = 4
 
-  const relaxed = await outputsPerChunk(video, false, () => 0)
-  t.deepEqual(relaxed.errors, [])
-  t.deepEqual(relaxed.timestamps, expected)
+  // Nothing is held back until a picture skips ahead of others, then one per reference frame.
+  for (const optimizeForLatency of [false, true]) {
+    const comesOut = (i: number) => (optimizeForLatency ? Math.max(Math.min(i + 1, 1), i + 1 - refs) : 0)
+    const { held, timestamps, errors } = await outputsPerChunk(video, optimizeForLatency, comesOut)
+    t.deepEqual(errors, [])
+    t.deepEqual(timestamps, expected)
+    if (optimizeForLatency) t.deepEqual([held[0], Math.max(...held)], [0, refs])
+  }
+})
 
-  // Nothing is held back until a picture skips ahead of others.
-  const { held, timestamps, errors } = await outputsPerChunk(video, true, (i) => (i === 0 ? 1 : i - 1))
-  t.deepEqual(errors, [])
-  t.is(held[0], 0)
-  t.is(Math.max(...held), 2)
-  t.deepEqual(timestamps, expected)
+// The deepest pyramid: seven pictures wait for the first of the small ones. And one with POCs in
+// steps of one, where the first picture that skips one does not stand out.
+const pyramid = [0, 32, 16, 8, 4, 2, 6, 12, 10, 14, 24, 20, 18, 22, 28, 26, 30, 64, 48, 40, 36, 34, 38, 44, 42, 46]
+const inStepsOfOne = [0, 2, 4, 1, 6, 3, 8, 5, 10, 7, 9]
+
+for (const [name, pocs, options] of [
+  ['a B-pyramid', pyramid, { refs: 5 }],
+  ['a pyramid of a Baseline stream', pyramid, { refs: 5, profile: 66 }],
+  ['more pictures out of order than reference frames', pyramid, { refs: 1 }],
+  ['B-frames with POCs in steps of one', inStepsOfOne, { refs: 2 }],
+] as const) {
+  test(`H.264: ${name} the SPS does not announce loses no frame`, async (t) => {
+    const video = { config: { codec: 'avc1.4d001e' }, chunks: h264Stream([...pocs], options) }
+    const { timestamps, errors } = await outputsPerChunk(video, false, () => 0)
+    t.deepEqual(errors, [])
+    t.deepEqual(timestamps, inOrder(pocs.map((poc) => poc * 1000)))
+  })
+}
+
+test('H.264: optimizeForLatency holds nothing back until a picture skips ahead of others', async (t) => {
+  // 12 pictures in order, then a pyramid
+  const pocs = [...Array.from({ length: 12 }, (_, i) => i * 2), ...pyramid.map((poc) => 24 + poc)]
+  for (const [refs, profile] of [
+    [5, 66],
+    [5, 77],
+  ]) {
+    const video = { config: { codec: 'avc1.4d001e' }, chunks: h264Stream(pocs, { refs, profile }) }
+    const { held, timestamps, errors } = await outputsPerChunk(video, true, (i) => Math.max(Math.min(i + 1, 13), i + 1 - refs))
+    t.deepEqual(errors, [])
+    t.deepEqual(held.slice(0, 13), Array(13).fill(0))
+    t.is(Math.max(...held), refs)
+    t.deepEqual(timestamps, inOrder(pocs.map((poc) => poc * 1000)))
+  }
+})
+
+test('H.264: frames that optimizeForLatency loses are in the log', (t) => {
+  // The pictures 1 and 3 come when 4 is out already, and nothing told that they would.
+  const chunks = h264Stream(inStepsOfOne, { refs: 2 }).map((chunk) => ({
+    type: chunk.type,
+    timestamp: chunk.timestamp,
+    data: Buffer.from(chunkData(chunk)).toString('base64'),
+  }))
+  const script = `
+    const { EncodedVideoChunk, VideoDecoder } = require('./index.js')
+    ;(async () => {
+      for (const optimizeForLatency of [false, true]) {
+        let frames = 0
+        const decoder = new VideoDecoder({ output: (frame) => { frames++; frame.close() }, error: console.error })
+        decoder.configure({ codec: 'avc1.4d001e', optimizeForLatency })
+        for (const { data, ...init } of ${JSON.stringify(chunks)})
+          decoder.decode(new EncodedVideoChunk({ ...init, data: Buffer.from(data, 'base64') }))
+        await decoder.flush()
+        console.log('frames ' + frames)
+      }
+    })()
+  `
+  const output = execFileSync(process.execPath, ['-e', script], {
+    encoding: 'utf8',
+    timeout: 60_000,
+    env: { ...process.env, WEBCODECS_LOG: 'webcodecs=warn', NO_COLOR: '1' },
+    stdio: ['ignore', 'pipe', 'inherit'],
+  })
+  const [relaxed, low] = output.split('frames 11\n')
+  t.is(relaxed, '')
+  t.regex(low, /no frame for some chunks.* chunks=2\nframes 9\n$/)
 })
 
 test('HEVC with B-frames comes out in order with optimizeForLatency', async (t) => {
@@ -306,16 +439,20 @@ test('a cropped H.264 stream has its visible size', async (t) => {
 // Key frames and NAL unit framing
 // ============================================================================
 
+/**
+ * The same picture each time: an H.264 encoder may code a new one with intra slices only, and a
+ * decoder can start from that.
+ */
+function stillFrame(n: number, width: number, height: number): VideoFrame {
+  const picture = numberedFrame(0, width, height)
+  const frame = new VideoFrame(picture, { timestamp: picture.timestamp + n * 1000 })
+  picture.close()
+  return frame
+}
+
 for (const [name, codec] of Object.entries(videoCodecs)) {
   test(`${name}: a delta frame marked as key is refused where a key frame is required`, async (t) => {
-    // The same picture each time: an H.264 encoder may code a new one with intra slices only, and
-    // a decoder can start from that.
-    const video = await encodeVideo(codec, 4, 0, (n, width, height) => {
-      const picture = numberedFrame(0, width, height)
-      const frame = new VideoFrame(picture, { timestamp: picture.timestamp + n * 1000 })
-      picture.close()
-      return frame
-    })
+    const video = await encodeVideo(codec, 4, 0, stillFrame)
     const { decoder, errors, timestamps, close } = collectingDecoder()
     const delta = video.chunks.findIndex((chunk) => chunk.type === 'delta')
     const wrong = copyChunk(video.chunks[delta], { type: 'key' })
@@ -338,6 +475,22 @@ for (const [name, codec] of Object.entries(videoCodecs)) {
     close()
   })
 }
+
+test('h264: a recovery point is a key frame, the start of a gradual refresh is not', async (t) => {
+  const { config, chunks } = await encodeVideo(videoCodecs.h264, 4, 0, stillFrame)
+  /** The P picture with a recovery point SEI message in front */
+  const chunk = (message: number[]) =>
+    copyChunk(chunks[2], { type: 'key', data: Buffer.concat([[0, 0, 0, message.length], message, chunkData(chunks[2])].map((part) => Buffer.from(part))) })
+  const { decoder, errors, timestamps, close } = collectingDecoder()
+  decoder.configure(config)
+  // recovery_frame_cnt 18, as x264 writes it with intra-refresh
+  t.throws(() => decoder.decode(chunk([6, 6, 2, 0x09, 0xc4, 0x80])), { name: 'DataError' })
+  decoder.decode(chunk([6, 6, 1, 0xc4, 0x80]))
+  await decoder.flush()
+  t.deepEqual(errors, [])
+  t.deepEqual(timestamps(), ms(2, 3))
+  close()
+})
 
 /** Rewrites 4-byte NAL unit lengths. */
 function withLengthSize(chunk: EncodedVideoChunk, size: number): EncodedVideoChunk {

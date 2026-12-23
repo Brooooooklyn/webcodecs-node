@@ -18,8 +18,8 @@ use crate::webcodecs::bitstream::{NalFraming, is_key_frame};
 use crate::webcodecs::codec_core::Codec;
 use crate::webcodecs::codec_object::CodecInit;
 use crate::webcodecs::encoded_video_chunk::InternalSlice;
-use crate::webcodecs::error::{throw_data_error, throw_type_error_unit};
-use crate::webcodecs::promise_reject::reject_with_type_error;
+use crate::webcodecs::error::{throw_data_error, throw_type_error_unit, type_error};
+use crate::webcodecs::webidl::{FromDictionary, Instance, promise};
 use crate::webcodecs::{CodecState, EncodedVideoChunk, EncodedVideoChunkType, VideoDecoderConfig};
 pub(crate) use config::DEVICES;
 use config::{DecoderPlan, invalid_config};
@@ -167,10 +167,14 @@ impl VideoDecoder {
 
   /// Decode an encoded video chunk
   #[napi]
-  pub fn decode(&self, env: Env, chunk: &EncodedVideoChunk) -> Result<()> {
+  pub fn decode(
+    &self,
+    env: Env,
+    #[napi(ts_arg_type = "EncodedVideoChunk")] chunk: Instance<EncodedVideoChunk>,
+  ) -> Result<()> {
     self.codec.check_configured(&env, "decode")?;
     if self.key_chunk_required.get() {
-      if let Some(message) = self.key_chunk_error(chunk) {
+      if let Some(message) = self.key_chunk_error(&chunk) {
         return throw_data_error(&env, message);
       }
       self.key_chunk_required.set(false);
@@ -219,24 +223,27 @@ impl VideoDecoder {
   ///
   /// W3C WebCodecs spec: Throws TypeError for invalid configs,
   /// returns { supported: false } for valid but unsupported configs.
-  #[napi]
+  #[napi(ts_args_type = "config: VideoDecoderConfig")]
   pub fn is_config_supported<'env>(
     env: &'env Env,
-    config: VideoDecoderConfig,
+    config: Unknown,
   ) -> Result<PromiseRaw<'env, VideoDecoderSupport>> {
-    // https://w3c.github.io/webcodecs/#dom-videodecoder-isconfigsupported
-    if let Some(message) = invalid_config(&config) {
-      return reject_with_type_error(env, &message);
-    }
-    env.spawn_future(async move {
-      // What configure() does: resolve the config, then open a decoder for it.
-      let supported = match DecoderPlan::resolve(&config) {
-        Ok(plan) => spawn_blocking(move || DecoderSession::open(plan).is_ok())
-          .await
-          .map_err(|error| Error::new(Status::GenericFailure, error.to_string()))?,
-        Err(_) => false,
-      };
-      Ok(VideoDecoderSupport { supported, config })
+    promise(env, || {
+      let config = VideoDecoderConfig::convert(config)?;
+      // https://w3c.github.io/webcodecs/#dom-videodecoder-isconfigsupported
+      if let Some(message) = invalid_config(&config) {
+        return Err(type_error(&message));
+      }
+      env.spawn_future(async move {
+        // What configure() does: resolve the config, then open a decoder for it.
+        let supported = match DecoderPlan::resolve(&config) {
+          Ok(plan) => spawn_blocking(move || DecoderSession::open(plan).is_ok())
+            .await
+            .map_err(|error| Error::new(Status::GenericFailure, error.to_string()))?,
+          Err(_) => false,
+        };
+        Ok(VideoDecoderSupport { supported, config })
+      })
     })
   }
 

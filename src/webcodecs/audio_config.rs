@@ -231,9 +231,6 @@ const FLAC_DEFAULT_LEVEL: u32 = 5;
 /// Settings for an encoder configuration. A combination that only the encoder
 /// itself can judge is found out by opening it.
 pub fn resolve_encoder(config: &AudioEncoderConfig) -> Result<AudioEncoderSettings, ConfigError> {
-  if let Some(message) = &config.conversion_error {
-    return Err(ConfigError::invalid(message.clone()));
-  }
   let format = Format::validate(
     config.codec.as_deref(),
     config.sample_rate,
@@ -434,11 +431,6 @@ fn decoder_settings(config: &AudioDecoderConfig) -> Result<AudioDecoderSettings,
     config.sample_rate,
     config.number_of_channels,
   )?;
-  if config.description_detached {
-    return Err(ConfigError::invalid(
-      "Invalid config; description is detached.",
-    ));
-  }
   let codec = format.supported_codec()?;
   if let AudioCodec::Aac { object_type } = codec
     && !object_type::is_decodable(object_type)
@@ -474,7 +466,6 @@ mod tests {
       opus: None,
       aac: None,
       flac: None,
-      conversion_error: None,
     }
   }
 
@@ -484,7 +475,6 @@ mod tests {
       sample_rate: Some(48_000.0),
       number_of_channels: Some(channels),
       description: description.map(<[u8]>::to_vec),
-      description_detached: false,
     }
   }
 
@@ -647,10 +637,6 @@ mod tests {
     }
     assert!(resolve_decoder(&decoder("opus", 3, Some(head))).is_ok());
     assert!(resolve_decoder(&decoder("opus", 2, None)).is_ok());
-
-    let mut detached = decoder("opus", 2, None);
-    detached.description_detached = true;
-    assert!(is_invalid(check_decoder(&detached)));
   }
 
   #[test]

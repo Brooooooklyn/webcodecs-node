@@ -9,8 +9,8 @@ use crate::webcodecs::audio_config::{ConfigError, fill_encoder_defaults, resolve
 use crate::webcodecs::codec_core::{Codec, CodecWork, unsupported};
 use crate::webcodecs::codec_object::CodecInit;
 use crate::webcodecs::codec_queue::Output;
-use crate::webcodecs::error::throw_type_error_unit;
-use crate::webcodecs::promise_reject::reject_with_type_error;
+use crate::webcodecs::error::{throw_type_error_unit, type_error};
+use crate::webcodecs::webidl::{FromDictionary, Instance, promise};
 use crate::webcodecs::{
   AudioData, AudioEncoderConfig, AudioEncoderSupport, CodecState, EncodedAudioChunk,
 };
@@ -242,7 +242,11 @@ impl AudioEncoder {
 
   /// Encode audio data
   #[napi]
-  pub fn encode(&self, env: Env, data: &AudioData) -> Result<()> {
+  pub fn encode(
+    &self,
+    env: Env,
+    #[napi(ts_arg_type = "AudioData")] data: Instance<AudioData>,
+  ) -> Result<()> {
     // W3C spec: throw TypeError if AudioData is closed
     if data.closed()? {
       return throw_type_error_unit(&env, "Cannot encode a closed AudioData");
@@ -284,26 +288,30 @@ impl AudioEncoder {
   ///
   /// W3C WebCodecs spec: Rejects with TypeError for invalid configs,
   /// returns { supported: false } for valid but unsupported configs.
-  #[napi]
+  #[napi(ts_args_type = "config: AudioEncoderConfig")]
   pub fn is_config_supported<'env>(
     env: &'env Env,
-    config: AudioEncoderConfig,
+    config: Unknown,
   ) -> Result<PromiseRaw<'env, AudioEncoderSupport>> {
-    // W3C WebCodecs spec: Validate config, reject with TypeError for invalid
-    // https://w3c.github.io/webcodecs/#dom-audioencoder-isconfigsupported
+    promise(env, || {
+      let config = AudioEncoderConfig::convert(config)?;
+      // W3C WebCodecs spec: Validate config, reject with TypeError for invalid
+      // https://w3c.github.io/webcodecs/#dom-audioencoder-isconfigsupported
 
-    let settings = match resolve_encoder(&config) {
-      Ok(settings) => Some(settings),
-      Err(ConfigError::Invalid(message)) => return reject_with_type_error(env, &message),
-      Err(ConfigError::Unsupported(_)) => None,
-    };
-    let mut config = config;
-    fill_encoder_defaults(&mut config);
+      let settings = match resolve_encoder(&config) {
+        Ok(settings) => Some(settings),
+        Err(ConfigError::Invalid(message)) => return Err(type_error(&message)),
+        Err(ConfigError::Unsupported(_)) => None,
+      };
+      let mut config = config;
+      fill_encoder_defaults(&mut config);
 
-    env.spawn_future(async move {
-      // The encoder itself decides about rates, channels, bitrates and options
-      let supported = settings.is_some_and(|settings| AudioEncoderSession::open(settings).is_ok());
-      Ok(AudioEncoderSupport { supported, config })
+      env.spawn_future(async move {
+        // The encoder itself decides about rates, channels, bitrates and options
+        let supported =
+          settings.is_some_and(|settings| AudioEncoderSession::open(settings).is_ok());
+        Ok(AudioEncoderSupport { supported, config })
+      })
     })
   }
 

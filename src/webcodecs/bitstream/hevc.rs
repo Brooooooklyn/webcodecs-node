@@ -212,6 +212,12 @@ fn hvcc_from_annexb(data: &[u8], complete: bool) -> Option<Vec<u8>> {
   Some(record)
 }
 
+/// RASL_N and RASL_R: a picture that is shown before the random access point it comes after, and can
+/// refer to some before that. A decoder that starts there leaves it out.
+pub(super) fn is_rasl(nal: &[u8]) -> bool {
+  matches!(nal_type(nal), 8 | 9)
+}
+
 /// The first picture is an IRAP picture (ITU-T H.265, table 7-1: types 16 to 23).
 pub(super) fn is_key_frame(nals: &[&[u8]]) -> Option<bool> {
   let mut types = nals.iter().map(|nal| nal_type(nal));

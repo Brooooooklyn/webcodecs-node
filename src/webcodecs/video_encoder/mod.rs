@@ -21,8 +21,8 @@ use napi_derive::napi;
 
 use crate::webcodecs::codec_core::Codec;
 use crate::webcodecs::codec_object::CodecInit;
-use crate::webcodecs::error::{throw_data_error, throw_type_error_unit};
-use crate::webcodecs::promise_reject::reject_with_type_error;
+use crate::webcodecs::error::{throw_data_error, throw_type_error_unit, type_error};
+use crate::webcodecs::webidl::{FromDictionary, Instance, promise};
 use crate::webcodecs::{VideoEncoderConfig, VideoFrame, VideoPixelFormat};
 
 pub(crate) use hardware::devices as hardware_devices;
@@ -140,7 +140,7 @@ impl VideoEncoder {
   pub fn encode(
     &self,
     env: Env,
-    frame: &VideoFrame,
+    #[napi(ts_arg_type = "VideoFrame")] frame: Instance<VideoFrame>,
     options: Option<VideoEncoderEncodeOptions>,
   ) -> Result<()> {
     // W3C spec: throw TypeError if frame is closed
@@ -257,19 +257,22 @@ impl VideoEncoder {
   ///
   /// W3C WebCodecs spec: Throws TypeError for invalid configs,
   /// returns { supported: false } for valid but unsupported configs.
-  #[napi]
+  #[napi(ts_args_type = "config: VideoEncoderConfig")]
   pub fn is_config_supported<'env>(
     env: &'env Env,
-    config: VideoEncoderConfig,
+    config: Unknown,
   ) -> Result<PromiseRaw<'env, VideoEncoderSupport>> {
-    // https://w3c.github.io/webcodecs/#dom-videoencoder-isconfigsupported
-    if let Some(message) = config::type_error(&config) {
-      return reject_with_type_error(env, message);
-    }
-    env.spawn_future(async move {
-      Ok(VideoEncoderSupport {
-        supported: config::resolve(&config).is_ok(),
-        config,
+    promise(env, || {
+      let config = VideoEncoderConfig::convert(config)?;
+      // https://w3c.github.io/webcodecs/#dom-videoencoder-isconfigsupported
+      if let Some(message) = config::type_error(&config) {
+        return Err(type_error(message));
+      }
+      env.spawn_future(async move {
+        Ok(VideoEncoderSupport {
+          supported: config::resolve(&config).is_ok(),
+          config,
+        })
       })
     })
   }

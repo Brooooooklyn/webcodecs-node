@@ -5,10 +5,11 @@
 
 use crate::codec::Packet;
 use crate::codec::audio::{EncodedAudio, EncodedData};
-use crate::webcodecs::buffer_source::{self, BufferSourceMember, TransferList};
+use crate::webcodecs::buffer_source::{self, BufferSource, TransferList};
 use crate::webcodecs::encoded_video_chunk::InternalSlice;
-use crate::webcodecs::error::{
-  enforce_range_long_long, enforce_range_unsigned_long_long_optional, throw_as_native_error,
+use crate::webcodecs::webidl::{
+  Dictionary, FromDictionary, boolean, dictionary_arguments, enforced_long_long,
+  enforced_unsigned_long, enforced_unsigned_long_long, enumeration, string,
 };
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
@@ -52,62 +53,24 @@ pub struct EncodedAudioChunkInit {
   pub data: Either<Vec<u8>, Packet>,
 }
 
-impl FromNapiValue for EncodedAudioChunkInit {
-  unsafe fn from_napi_value(
-    env: napi::sys::napi_env,
-    value: napi::sys::napi_value,
-  ) -> Result<Self> {
-    let env_wrapper = Env::from_raw(env);
-    let obj = unsafe { Object::from_napi_value(env, value)? };
+impl FromDictionary<'_> for EncodedAudioChunkInit {
+  const NAME: &'static str = "EncodedAudioChunkInit";
 
-    // Validate type - required field, must throw TypeError if missing
-    let chunk_type_value: Option<String> = obj.get("type")?;
-    let chunk_type = match chunk_type_value {
-      Some(ref s) if s == "key" => EncodedAudioChunkType::Key,
-      Some(ref s) if s == "delta" => EncodedAudioChunkType::Delta,
-      Some(s) => {
-        env_wrapper.throw_type_error(&format!("Invalid chunk type: {}", s), None)?;
-        return Err(Error::new(Status::InvalidArg, "Invalid chunk type"));
-      }
-      None => {
-        env_wrapper.throw_type_error("type is required", None)?;
-        return Err(Error::new(Status::InvalidArg, "type is required"));
-      }
-    };
-
-    // Validate timestamp - required field per WebIDL [EnforceRange] long long
-    // Accept f64 and manually convert per WebIDL spec to handle floating-point values
-    let timestamp_f64: Option<f64> = obj.get("timestamp")?;
-    let timestamp = match timestamp_f64 {
-      Some(ts) => enforce_range_long_long(&env_wrapper, ts, "timestamp")?,
-      None => {
-        env_wrapper.throw_type_error("timestamp is required", None)?;
-        return Err(Error::new(Status::InvalidArg, "timestamp is required"));
-      }
-    };
-
-    // Duration is optional per WebIDL [EnforceRange] unsigned long long
-    let duration_f64: Option<f64> = obj.get("duration")?;
-    let duration =
-      enforce_range_unsigned_long_long_optional(&env_wrapper, duration_f64, "duration")?
-        .map(|v| v.min(i64::MAX as u64) as i64);
-
-    let transfer =
-      TransferList::read(&obj).map_err(|error| throw_as_native_error(&env_wrapper, error))?;
-    // Validate data - required field, any BufferSource. Per W3C spec the chunk
-    // owns a copy of the bytes. The view is located with engine calls, not its
-    // (overridable) buffer/byteOffset/byteLength properties. Read last, so that
-    // no getter can change the bytes after they are copied.
-    let data = buffer_source::copy_required_data(env, &obj)?;
+  fn read(init: &Dictionary) -> Result<Self> {
+    let data = init.require("data", BufferSource::convert)?;
+    let duration = init.get("duration", enforced_unsigned_long_long)?;
+    let timestamp = init.require("timestamp", enforced_long_long)?;
+    let transfer = init.get("transfer", TransferList::convert)?;
+    let chunk_type = init.require("type", enumeration)?;
+    let data = Either::A(data.copy()?);
     if let Some(transfer) = transfer {
-      transfer.detach(&env_wrapper)?;
+      transfer.detach(&init.env())?;
     }
-
-    Ok(EncodedAudioChunkInit {
+    Ok(Self {
       chunk_type,
       timestamp,
       duration,
-      data: Either::A(data),
+      data,
     })
   }
 }
@@ -369,7 +332,7 @@ pub enum OpusApplication {
 }
 
 /// Opus encoder configuration (W3C WebCodecs Opus Registration)
-#[napi(object)]
+#[napi(object, object_from_js = false)]
 #[derive(Debug, Clone, Default)]
 pub struct OpusEncoderConfig {
   /// Bitstream format (default: "opus")
@@ -405,7 +368,7 @@ pub enum AacBitstreamFormat {
 }
 
 /// AAC encoder configuration (W3C WebCodecs AAC Registration)
-#[napi(object)]
+#[napi(object, object_from_js = false)]
 #[derive(Debug, Clone, Default)]
 pub struct AacEncoderConfig {
   /// Bitstream format (default: "aac")
@@ -413,7 +376,7 @@ pub struct AacEncoderConfig {
 }
 
 /// FLAC encoder configuration (W3C WebCodecs FLAC Registration)
-#[napi(object)]
+#[napi(object, object_from_js = false)]
 #[derive(Debug, Clone, Default)]
 pub struct FlacEncoderConfig {
   /// Block size (0 = auto, default: 0)
@@ -448,58 +411,79 @@ pub struct AudioEncoderConfig {
   pub aac: Option<AacEncoderConfig>,
   /// FLAC codec-specific configuration
   pub flac: Option<FlacEncoderConfig>,
-  /// Why a member could not be converted, such as an unknown enum value (W3C:
-  /// configure() throws a TypeError, isConfigSupported() rejects with one)
-  pub conversion_error: Option<String>,
 }
 
-impl FromNapiValue for AudioEncoderConfig {
-  unsafe fn from_napi_value(
-    env: napi::sys::napi_env,
-    value: napi::sys::napi_value,
-  ) -> Result<Self> {
-    let obj = unsafe { Object::from_napi_value(env, value)? };
+impl FromDictionary<'_> for OpusEncoderConfig {
+  const NAME: &'static str = "OpusEncoderConfig";
 
-    // All fields stored as Option - validation happens in configure() or isConfigSupported()
-    let codec: Option<String> = obj.get("codec")?;
-    let sample_rate: Option<f64> = obj.get("sampleRate")?;
-    let number_of_channels: Option<u32> = obj.get("numberOfChannels")?;
-    let bitrate: Option<f64> = obj.get("bitrate")?;
-
-    let mut conversion_error = None;
-    let bitrate_mode: Option<BitrateMode> = member(&obj, "bitrateMode", &mut conversion_error)?;
-    let opus: Option<OpusEncoderConfig> = member(&obj, "opus", &mut conversion_error)?;
-    let aac: Option<AacEncoderConfig> = member(&obj, "aac", &mut conversion_error)?;
-    let flac: Option<FlacEncoderConfig> = member(&obj, "flac", &mut conversion_error)?;
-
-    Ok(AudioEncoderConfig {
-      codec,
-      sample_rate,
-      number_of_channels,
-      bitrate,
-      bitrate_mode,
-      opus,
-      aac,
-      flac,
-      conversion_error,
+  fn read(config: &Dictionary) -> Result<Self> {
+    let application = config.get("application", enumeration)?;
+    let complexity = config.get("complexity", enforced_unsigned_long)?;
+    let format = config.get("format", enumeration)?;
+    let frame_duration = config.get("frameDuration", enforced_unsigned_long_long)?;
+    let packetlossperc = config.get("packetlossperc", enforced_unsigned_long)?;
+    let signal = config.get("signal", enumeration)?;
+    let usedtx = config.get("usedtx", boolean)?;
+    let useinbandfec = config.get("useinbandfec", boolean)?;
+    Ok(Self {
+      format,
+      signal,
+      application,
+      frame_duration: frame_duration.map(|duration| duration as f64),
+      complexity,
+      packetlossperc,
+      useinbandfec,
+      usedtx,
     })
   }
 }
 
-/// Read a member, leaving a value of the wrong type for the caller to report.
-/// Only an exception a getter threw is an error here.
-fn member<T: FromNapiValue + ValidateNapiValue>(
-  object: &Object,
-  name: &str,
-  conversion_error: &mut Option<String>,
-) -> Result<Option<T>> {
-  object.get(name).or_else(|error| {
-    if error.status == Status::PendingException {
-      return Err(error);
-    }
-    conversion_error.get_or_insert_with(|| format!("Invalid {name}: {}", error.reason));
-    Ok(None)
-  })
+impl FromDictionary<'_> for AacEncoderConfig {
+  const NAME: &'static str = "AacEncoderConfig";
+
+  fn read(config: &Dictionary) -> Result<Self> {
+    Ok(Self {
+      format: config.get("format", enumeration)?,
+    })
+  }
+}
+
+impl FromDictionary<'_> for FlacEncoderConfig {
+  const NAME: &'static str = "FlacEncoderConfig";
+
+  fn read(config: &Dictionary) -> Result<Self> {
+    let block_size = config.get("blockSize", enforced_unsigned_long)?;
+    let compress_level = config.get("compressLevel", enforced_unsigned_long)?;
+    Ok(Self {
+      block_size,
+      compress_level,
+    })
+  }
+}
+
+impl FromDictionary<'_> for AudioEncoderConfig {
+  const NAME: &'static str = "AudioEncoderConfig";
+
+  fn read(config: &Dictionary) -> Result<Self> {
+    let aac = config.get("aac", AacEncoderConfig::convert)?;
+    let bitrate = config.get("bitrate", enforced_unsigned_long_long)?;
+    let bitrate_mode = config.get("bitrateMode", enumeration)?;
+    let codec = config.require("codec", string)?;
+    let flac = config.get("flac", FlacEncoderConfig::convert)?;
+    let number_of_channels = config.require("numberOfChannels", enforced_unsigned_long)?;
+    let opus = config.get("opus", OpusEncoderConfig::convert)?;
+    let sample_rate = config.require("sampleRate", enforced_unsigned_long)?;
+    Ok(Self {
+      codec: Some(codec),
+      sample_rate: Some(f64::from(sample_rate)),
+      number_of_channels: Some(number_of_channels),
+      bitrate: bitrate.map(|bitrate| bitrate as f64),
+      bitrate_mode,
+      opus,
+      aac,
+      flac,
+    })
+  }
 }
 
 /// Audio decoder configuration (WebCodecs spec)
@@ -520,47 +504,32 @@ pub struct AudioDecoderConfig {
   /// Codec-specific description data (e.g., AudioSpecificConfig for AAC) - BufferSource per spec.
   /// A copy taken when the config was read.
   pub description: Option<Vec<u8>>,
-  /// The description's buffer was detached while the config was read
-  /// (W3C: such a config is invalid, so configure() and isConfigSupported()
-  /// throw a TypeError).
-  pub description_detached: bool,
 }
 
-impl FromNapiValue for AudioDecoderConfig {
-  unsafe fn from_napi_value(
-    env: napi::sys::napi_env,
-    value: napi::sys::napi_value,
-  ) -> Result<Self> {
-    let obj = unsafe { Object::from_napi_value(env, value)? };
+impl FromDictionary<'_> for AudioDecoderConfig {
+  const NAME: &'static str = "AudioDecoderConfig";
 
-    // All fields stored as Option - validation happens in configure() or isConfigSupported()
-    let codec: Option<String> = obj.get("codec")?;
-    let sample_rate: Option<f64> = obj.get("sampleRate")?;
-    let number_of_channels: Option<u32> = obj.get("numberOfChannels")?;
-    // Description: any BufferSource. It is read last, so the copy taken here
-    // already holds what earlier getters wrote (Chrome copies after reading
-    // every member).
-    let description: Unknown = obj.get_named_property("description")?;
-    let (description, description_detached) = match buffer_source::copy_member(env, &description)? {
-      BufferSourceMember::Copied(bytes) => (Some(bytes), false),
-      BufferSourceMember::Detached => (None, true),
-      BufferSourceMember::Absent => (None, false),
-      BufferSourceMember::NotBufferSource => {
-        let message = format!("description {}", buffer_source::NOT_A_BUFFER_SOURCE);
-        Env::from_raw(env).throw_type_error(&message, None)?;
-        return Err(Error::new(Status::InvalidArg, message));
-      }
-    };
-
-    Ok(AudioDecoderConfig {
-      codec,
-      sample_rate,
-      number_of_channels,
-      description,
-      description_detached,
+  fn read(config: &Dictionary) -> Result<Self> {
+    let codec = config.require("codec", string)?;
+    let description = config.get("description", BufferSource::convert)?;
+    let number_of_channels = config.require("numberOfChannels", enforced_unsigned_long)?;
+    let sample_rate = config.require("sampleRate", enforced_unsigned_long)?;
+    Ok(Self {
+      codec: Some(codec),
+      sample_rate: Some(f64::from(sample_rate)),
+      number_of_channels: Some(number_of_channels),
+      description: description
+        .map(|bytes| bytes.copy_description())
+        .transpose()?,
     })
   }
 }
+
+dictionary_arguments!(
+  AudioDecoderConfig,
+  AudioEncoderConfig,
+  EncodedAudioChunkInit
+);
 
 impl ToNapiValue for AudioEncoderConfig {
   unsafe fn to_napi_value(env: napi::sys::napi_env, val: Self) -> Result<napi::sys::napi_value> {
