@@ -17,11 +17,11 @@ mod resource;
 mod rgba16_float;
 
 pub(crate) use buffer_flags::capture_buffer_flag_getters;
-pub(crate) use color_space::color_range;
 pub use color_space::{
   VideoColorPrimaries, VideoColorSpace, VideoColorSpaceInit, VideoMatrixCoefficients,
   VideoTransferCharacteristics,
 };
+pub(crate) use color_space::{color_range, color_space_from_frame};
 pub(crate) use dom_rect::try_install_dom_rect_read_only_shape;
 pub use dom_rect::{DOMRectInit, DOMRectReadOnly};
 pub use layout::PlaneLayout;

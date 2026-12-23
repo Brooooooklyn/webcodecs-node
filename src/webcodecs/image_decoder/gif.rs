@@ -2,7 +2,7 @@
 
 use super::frame_cache::DecodedFrame;
 use super::frames::{Base, Drawn, ImageFrames, Outcome, Work, decode_drawn, timestamps};
-use super::pixels::{bgra_format, canvas, frame_fits, tag_rgb};
+use super::pixels::{bgra_format, canvas, frame_fits, tag_rgb, tag_srgb};
 use super::read::{Read, Unread};
 use super::tracks::ImageTrackData;
 use crate::webcodecs::gif_decoder::{self, GifDecoder};
@@ -76,6 +76,7 @@ impl GifFrames {
     }
     frame.set_pts(self.timestamps[i]);
     tag_rgb(&mut frame);
+    tag_srgb(&mut frame);
     let format = bgra_format(gif.links()[i].has_alpha);
     Drawn::Frame(DecodedFrame::new(frame, format, Some(duration(gif, i))))
   }

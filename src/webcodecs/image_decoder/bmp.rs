@@ -2,7 +2,7 @@
 
 use super::frame_cache::DecodedFrame;
 use super::frames::{ImageFrames, Outcome, Work};
-use super::pixels::{bgra_format, canvas, frame_fits, tag_rgb};
+use super::pixels::{bgra_format, canvas, frame_fits, tag_rgb, tag_srgb};
 use super::read::{Read, Unread};
 use super::tracks::ImageTrackData;
 use crate::codec::Frame;
@@ -47,5 +47,8 @@ fn draw(bmp: &BmpDecoder) -> Option<Frame> {
   bmp.decode(frame.plane_data_mut(0)?, stride).ok()?;
   frame.set_pts(0);
   tag_rgb(&mut frame);
+  if !bmp.has_profile() {
+    tag_srgb(&mut frame);
+  }
   Some(frame)
 }

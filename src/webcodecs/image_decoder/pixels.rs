@@ -3,9 +3,12 @@
 use super::frames::Base;
 use crate::codec::Frame;
 use crate::ffi::avutil::av_image_check_size;
-use crate::ffi::{AVColorRange, AVColorSpace, AVPixelFormat};
+use crate::ffi::{
+  AVColorPrimaries, AVColorRange, AVColorSpace, AVColorTransferCharacteristic, AVPixelFormat,
+};
 use crate::webcodecs::VideoPixelFormat;
 use crate::webcodecs::animation::Rows;
+use std::sync::Arc;
 
 /// The rows of a BGRA frame, `stride` bytes apart
 pub(super) fn rows(frame: &Frame) -> Option<Rows<'_>> {
@@ -50,6 +53,47 @@ pub(super) fn bgra_format(has_alpha: bool) -> VideoPixelFormat {
 pub(super) fn tag_rgb(frame: &mut Frame) {
   frame.set_colorspace(AVColorSpace::Rgb);
   frame.set_color_range(AVColorRange::Jpeg);
+}
+
+/// Tag a frame of a file that says nothing about its colours: like in Chrome, they are sRGB
+pub(super) fn tag_srgb(frame: &mut Frame) {
+  frame.set_color_primaries(AVColorPrimaries::Bt709);
+  frame.set_color_trc(AVColorTransferCharacteristic::Iec61966_2_1);
+}
+
+/// A YUV frame without the colours that its file gives it. Its samples mean nothing without matrix
+/// and range. Like in Chrome, the rest is what usually goes with these.
+pub(super) fn tagged_by_samples(frame: Arc<Frame>) -> Arc<Frame> {
+  let (primaries, transfer) = match (frame.colorspace(), frame.color_range()) {
+    (AVColorSpace::Bt709, _) => (
+      AVColorPrimaries::Bt709,
+      AVColorTransferCharacteristic::Bt709,
+    ),
+    (AVColorSpace::Bt2020Ncl, _) => (
+      AVColorPrimaries::Bt2020,
+      AVColorTransferCharacteristic::Bt2020_10,
+    ),
+    (AVColorSpace::Smpte170m, AVColorRange::Mpeg) => (
+      AVColorPrimaries::Smpte170m,
+      AVColorTransferCharacteristic::Smpte170m,
+    ),
+    // As in a JPEG
+    (AVColorSpace::Smpte170m | AVColorSpace::Rgb, _) => (
+      AVColorPrimaries::Bt709,
+      AVColorTransferCharacteristic::Iec61966_2_1,
+    ),
+    _ => (
+      AVColorPrimaries::Unspecified,
+      AVColorTransferCharacteristic::Unspecified,
+    ),
+  };
+  // Without memory for another AVFrame, the file's colours stay
+  let Ok(mut tagged) = frame.shallow_clone() else {
+    return frame;
+  };
+  tagged.set_color_primaries(primaries);
+  tagged.set_color_trc(transfer);
+  Arc::new(tagged)
 }
 
 /// Whether FFmpeg makes a frame of this size. av_frame_get_buffer fails a frame that

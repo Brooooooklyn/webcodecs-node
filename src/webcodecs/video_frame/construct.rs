@@ -300,21 +300,15 @@ impl VideoFrame {
     Self::from_inner(timestamp_us, duration_us, inner)
   }
 
-  /// Like `from_decoded`, for a frame that others have too (the cache of ImageDecoder). Without
-  /// `has_color_space` its colour space is unknown.
+  /// Like `from_decoded`, for a frame that others have too (the cache of ImageDecoder)
   pub(crate) fn from_shared(
     frame: Arc<Frame>,
     format: VideoPixelFormat,
     timestamp_us: i64,
     duration_us: Option<i64>,
-    has_color_space: bool,
+    color_space: VideoColorSpace,
     orientation: Orientation,
   ) -> Self {
-    let color_space = if has_color_space {
-      color_space_from_frame(&frame)
-    } else {
-      VideoColorSpace::default()
-    };
     let inner = VideoFrameInner {
       rotation: orientation.rotation.into(),
       flip: orientation.flip,

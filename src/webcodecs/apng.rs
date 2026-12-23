@@ -79,6 +79,8 @@ pub(crate) struct PngLayout {
   pub(crate) height: u32,
   /// What the header says about alpha and pixels (see `image_hints`)
   pub(crate) header: ImageHeader,
+  /// Whether no chunk says that the colours are not sRGB
+  pub(crate) srgb: bool,
   /// From the first eXIf chunk before the image data
   pub(crate) orientation: Orientation,
   pub(crate) repetition: Repetition,
@@ -291,6 +293,7 @@ pub(crate) fn parse_with(data: &[u8], memo: &mut CrcMemo) -> PngParse {
             return PngParse::Bad;
           };
           made.0.orientation = orientation.unwrap_or_default();
+          made.0.srgb = !iccp && kept.iter().all(|&(at, _)| says_srgb(&data[at + 4..]));
           raw_count = made.1;
           layout = Some(made.0);
           // Frame 0 is the IDAT image, unless acTL came without an fcTL before IDAT
@@ -514,6 +517,16 @@ fn chunk_length_rule(kind: &[u8; 4], length: u32) -> Rule {
   }
 }
 
+/// Whether a chunk, which starts with its type, leaves the colours at sRGB
+fn says_srgb(chunk: &[u8]) -> bool {
+  match chunk.first_chunk() {
+    Some(b"cHRM" | b"cICP") => false,
+    // 1 / 2.2
+    Some(b"gAMA") => chunk[4..].starts_with(&45455u32.to_be_bytes()),
+    _ => true,
+  }
+}
+
 /// The png crate's parse_ihdr
 fn read_ihdr(payload: &[u8]) -> Option<Ihdr> {
   let width = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
@@ -668,6 +681,7 @@ fn make_layout(
     width: info.width,
     height: info.height,
     header,
+    srgb: false,
     orientation: Orientation::default(),
     repetition,
     frames: Vec::new(),

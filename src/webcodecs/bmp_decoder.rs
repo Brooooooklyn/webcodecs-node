@@ -80,6 +80,7 @@ pub struct BmpDecoder<'a> {
   data_offset: u64,
   kind: Kind,
   palette: Palette,
+  has_profile: bool,
 }
 
 fn bytes(data: &[u8], at: u64, len: usize) -> Result<&[u8], BmpError> {
@@ -178,10 +179,12 @@ impl<'a> BmpDecoder<'a> {
       kind = packed(4, ARGB8888);
     }
     // A V5 header with an embedded ICC profile must hold the profile in the file
+    let mut has_profile = false;
     if header_size == 124 {
       bytes(data, 18, 120)?;
       let (offset, size) = (u32_at(data, 126)?, u32_at(data, 130)?);
-      if u32_at(data, 70)? == 0x4D42_4544 && offset != 0 && size != 0 {
+      has_profile = u32_at(data, 70)? == 0x4D42_4544 && offset != 0 && size != 0;
+      if has_profile {
         bytes(data, 14 + u64::from(offset), size as usize)?;
       }
     }
@@ -211,6 +214,7 @@ impl<'a> BmpDecoder<'a> {
       data_offset,
       kind,
       palette,
+      has_profile,
     })
   }
 
@@ -225,6 +229,11 @@ impl<'a> BmpDecoder<'a> {
   /// Chrome labels the image BGRA when true, BGRX when false
   pub fn has_alpha(&self) -> bool {
     matches!(self.kind, Kind::Packed { masks, .. } if masks[3].len != 0)
+  }
+
+  /// Whether the file has an ICC profile, which nothing here reads
+  pub fn has_profile(&self) -> bool {
+    self.has_profile
   }
 
   /// Decodes the pixels into `out` as unpremultiplied BGRA, top row first, in rows `stride` bytes

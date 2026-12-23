@@ -7,10 +7,12 @@ use super::frame_cache::DecodedFrame;
 use super::frames::{Outcome, Work};
 use super::init::{ColorSpaceConversion, ImageDecodeResult};
 use super::jpeg::{JpegFill, read_jpeg};
+use super::pixels::tagged_by_samples;
 use super::read::FrameCall;
 use super::state::ImageDecoderInner;
 use crate::ffi::AVCodecID;
 use crate::webcodecs::VideoFrame;
+use crate::webcodecs::video_frame::{VideoColorSpace, color_space_from_frame};
 use napi::bindgen_prelude::*;
 use parking_lot::Mutex;
 use std::sync::Arc;
@@ -153,15 +155,28 @@ fn decode_jpeg(
 /// The result shares the frame with the cache: no pixels are copied.
 fn decode_result(guard: &ImageDecoderInner, frame: DecodedFrame) -> ImageDecodeResult {
   let timestamp = frame.frame.pts();
-  // Per Chromium behavior: "default" extracts color space, "none" ignores it.
-  let extract_color_space = guard.color_space_conversion == ColorSpaceConversion::Default;
+  // Like in Chrome, 'none' leaves out what the file says about its colours
+  let (pixels, color_space) = match guard.color_space_conversion {
+    ColorSpaceConversion::None if frame.format.is_rgb() => {
+      (frame.frame, VideoColorSpace::default())
+    }
+    ColorSpaceConversion::None => {
+      let pixels = tagged_by_samples(frame.frame);
+      let color_space = color_space_from_frame(&pixels);
+      (pixels, color_space)
+    }
+    ColorSpaceConversion::Default => {
+      let color_space = color_space_from_frame(&frame.frame);
+      (frame.frame, color_space)
+    }
+  };
   ImageDecodeResult {
     image: VideoFrame::from_shared(
-      frame.frame,
+      pixels,
       frame.format,
       timestamp,
       frame.duration,
-      extract_color_space,
+      color_space,
       frame.orientation,
     ),
     complete: true,
