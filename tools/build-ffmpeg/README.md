@@ -57,6 +57,8 @@ Other changes to FFmpeg:
 - Broken input ends with an error, where a decoder waited for ever or a small file cost gigabytes or minutes: HEVC pictures
   that refer to themselves, truncated JPEG XL files or ones with a huge Exif box, and MP4 files with broken track IDs, edit
   lists or indexes.
+- The MP4 demuxer does not read the images of HEIF and AVIF files, which the addon does itself. It finds only the movie of
+  an animated AVIF.
 - The MP4 demuxer keeps the timestamps of fragments that have negative composition offsets. The MP4 muxer returns an error
   for timestamps that it cannot write instead of ending the process.
 

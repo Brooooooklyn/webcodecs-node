@@ -2,9 +2,16 @@
  * What a demuxer makes of wrong arguments and of an input that FFmpeg cannot read on.
  */
 
+import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+
 import test from 'ava'
 
 import { EncodedAudioChunk, MkvDemuxer, Mp4Demuxer, Mp4Muxer, WebMDemuxer } from '../index.js'
+import { demuxAll } from './helpers/containers.js'
+import { hasPatchedEncoders } from './helpers/ffmpeg-archive.js'
+
+const avif = (name: string) => new URL(`fixtures/avif/${name}.avif`, import.meta.url)
 
 /** An MP4 file in fragments, of which the last says that its samples are before the file. */
 function brokenAtTheEnd(): Buffer {
@@ -60,6 +67,39 @@ test('demuxAsync() tells the error callback once', async (t) => {
   await t.throwsAsync(demuxer.demuxAsync(), { message })
   t.deepEqual(errors, [message])
   demuxer.close()
+})
+
+test('an image is no movie', async (t) => {
+  // FFmpeg would make a track of each tile, and can take for ever with those of a broken file
+  for (const name of ['s8_420', 'a8_420', 'grid8_420', 'idat8_420a']) {
+    const demuxer = new Mp4Demuxer({ error: () => {} })
+    await t.throwsAsync(demuxer.loadBuffer(readFileSync(avif(name))), {
+      message: 'Failed to open buffer: The input is an AVIF or HEIF image, not an MP4 movie',
+    })
+    t.is(demuxer.state, 'unloaded')
+    await t.throwsAsync(demuxer.load(fileURLToPath(avif(name))), {
+      message: 'Failed to open file: The input is an AVIF or HEIF image, not an MP4 movie',
+    })
+    demuxer.close()
+  }
+})
+
+test('an animated AVIF has the tracks of its movie, not its still image', async (t) => {
+  const { tracks, video } = await demuxAll(Mp4Demuxer, readFileSync(avif('anim-loop3')))
+  if (hasPatchedEncoders()) {
+    t.deepEqual(
+      tracks.map(({ duration }) => duration),
+      [400_000],
+    )
+    t.is(video.length, 4)
+  } else {
+    // FFmpeg puts the image first
+    t.deepEqual(
+      tracks.map(({ duration }) => duration),
+      [undefined, 400_000],
+    )
+    t.is(video.length, 1)
+  }
 })
 
 for (const Demuxer of [Mp4Demuxer, WebMDemuxer, MkvDemuxer]) {

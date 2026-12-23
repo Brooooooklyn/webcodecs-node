@@ -27,6 +27,7 @@ use crate::ffi::{
   AVPixelFormat, AVSampleFormat, FFmpegError,
 };
 use std::ffi::CStr;
+use std::io::{self, Read, SeekFrom};
 use std::os::raw::c_int;
 use std::ptr::{self, NonNull};
 
@@ -37,7 +38,7 @@ use std::ptr::{self, NonNull};
 /// what it takes, and only that demuxer runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputContainer {
-  /// MP4, MOV, AVIF and the other files made of ISO base media boxes
+  /// MP4, MOV and the other files made of ISO base media boxes
   IsoBmff,
   /// Matroska and its subset WebM
   Matroska,
@@ -91,6 +92,45 @@ impl InputContainer {
     let box_type = head.get(4..8)?;
     boxes.contains(&box_type).then_some(Self::IsoBmff)
   }
+}
+
+/// Whether a file of ISO base media boxes is an AVIF or HEIF image: it has a `meta` box, but no
+/// movie.
+///
+/// FFmpeg without our patches makes a track of each picture and tile in it. Some broken images
+/// keep it busy for ever, and others take gigabytes.
+fn is_image(input: &mut impl InputStream) -> io::Result<bool> {
+  // An image has few boxes, and each costs a read of its own
+  const MAX_BOXES: usize = 1000;
+
+  let size = input.size()?;
+  let mut position = 0_u64;
+  let mut has_meta = false;
+  for _ in 0..MAX_BOXES {
+    let mut header = Vec::with_capacity(16);
+    input.seek(SeekFrom::Start(position))?;
+    input.by_ref().take(16).read_to_end(&mut header)?;
+    let Some((length, rest)) = header.split_first_chunk() else {
+      return Ok(has_meta);
+    };
+    let (kind, rest) = rest.split_at(rest.len().min(4));
+    if kind == b"moov" {
+      return Ok(false);
+    }
+    has_meta |= kind == b"meta";
+    let length = match u32::from_be_bytes(*length) {
+      1 => rest
+        .first_chunk()
+        .map_or(0, |long| u64::from_be_bytes(*long)),
+      short => u64::from(short),
+    };
+    // 0 stands for the rest of the file
+    if length < 8 || length >= size.saturating_sub(position) {
+      return Ok(has_meta);
+    }
+    position += length;
+  }
+  Ok(false)
 }
 
 /// Media type for stream identification
@@ -211,9 +251,17 @@ impl DemuxerContext {
 
   /// Open an input for demuxing
   pub fn open(
-    input: impl InputStream + 'static,
+    mut input: impl InputStream + 'static,
     container: InputContainer,
   ) -> Result<Self, CodecError> {
+    if container == InputContainer::IsoBmff && input.is_seekable() {
+      let image = is_image(&mut input).and_then(|image| input.rewind().map(|()| image));
+      if image.map_err(|error| CodecError::Container(error.to_string()))? {
+        return Err(CodecError::Container(
+          "The input is an AVIF or HEIF image, not an MP4 movie".into(),
+        ));
+      }
+    }
     let mut io = CustomIOContext::reader(input).map_err(CodecError::AllocationFailed)?;
 
     let format = unsafe { av_find_input_format(container.demuxer().as_ptr()) };
@@ -516,6 +564,47 @@ unsafe impl Send for DemuxerContext {}
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn an_image_has_a_meta_box_and_no_movie() {
+    fn file(boxes: &[(&[u8], u32, usize)]) -> BufferInput {
+      let mut data = Vec::new();
+      for &(kind, size, payload) in boxes {
+        data.extend(size.to_be_bytes());
+        data.extend(kind);
+        data.extend(vec![0; payload]);
+      }
+      BufferInput::new(data)
+    }
+    let ftyp: (&[u8], u32, usize) = (b"ftyp", 16, 8);
+    let meta: (&[u8], u32, usize) = (b"meta", 12, 4);
+    let moov: (&[u8], u32, usize) = (b"moov", 12, 4);
+    // Whose size is in 64 bits
+    let mut long = file(&[ftyp, (b"mdat", 1, 12), meta, moov]);
+    let mut data = Vec::new();
+    long.read_to_end(&mut data).unwrap();
+    data[31] = 20;
+
+    for (mut input, expected) in [
+      (file(&[ftyp, meta, (b"mdat", 0, 9)]), true),
+      (file(&[ftyp, (b"mdat", 9, 1), meta]), true),
+      // Longer than the file
+      (file(&[ftyp, (b"meta", 1000, 4)]), true),
+      (file(&[ftyp, meta, moov]), false),
+      (file(&[ftyp, moov, meta]), false),
+      (BufferInput::new(data[..36].to_vec()), false),
+      (BufferInput::new(data[..48].to_vec()), true),
+      (BufferInput::new(data), false),
+      (file(&[ftyp, (b"mdat", 7, 9), meta]), false),
+      (file(&[ftyp, (b"mdat", 0, 0), meta]), false),
+      (file(&[]), false),
+      (BufferInput::new(b"text".to_vec()), false),
+      (BufferInput::new(b"\0\0\0\x08me".to_vec()), false),
+      (file(&vec![meta; 1001]), false),
+    ] {
+      assert_eq!(is_image(&mut input).unwrap(), expected);
+    }
+  }
 
   #[test]
   fn test_media_type_conversion() {
