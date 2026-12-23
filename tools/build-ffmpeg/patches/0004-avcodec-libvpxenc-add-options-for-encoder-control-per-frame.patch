@@ -1,0 +1,507 @@
+Date: Wed, 23 Dec 2026 05:50:24 +0000
+Subject: avcodec/libvpxenc: add options for encoder control per frame
+
+frame_qp encodes a frame with the minimum and the maximum quantizer set to
+the requested one. The library only has 64 quantizers, so the q index is
+rounded up to the next one of these.
+
+live_config applies a new bit_rate, rc_max_rate, rc_min_rate or
+rc_buffer_size with vpx_codec_enc_config_set(), which does not cause a key
+frame.
+
+encoder_flush allows avcodec_flush_buffers(). The library accepts frames
+after a drain, so there is nothing to reset but the queues of the wrapper.
+
+temporal_layers uses the pattern of ts_layering_mode 2 and 3, with rates
+that follow the bitrate. The entropy contexts are only updated by the lowest
+layer, so that dropping the other ones does not change it. The wrapper
+inserts the periodic key frames, because the library would do so after the
+flags of the frame have been chosen.
+
+The SVC controls for ts-parameters are now set once the alpha encoder
+exists, because codecctl_intp() passes them on to it.
+---
+ libavcodec/libvpxenc.c | 343 ++++++++++++++++++++++++++++++++++++-----
+ 1 file changed, 305 insertions(+), 38 deletions(-)
+
+diff --git a/libavcodec/libvpxenc.c b/libavcodec/libvpxenc.c
+index 942e28d..3bc2302 100644
+--- a/libavcodec/libvpxenc.c
++++ b/libavcodec/libvpxenc.c
+@@ -147,6 +147,17 @@ typedef struct VPxEncoderContext {
+      * encounter a frame with ROI side data.
+      */
+     int roi_warned;
++
++    int frame_qp;
++    int live_config;
++    int encoder_flush;
++    int temporal_layers;
++    int min_quantizer, max_quantizer;   ///< limits for frames without a request
++    int base_min_quantizer;             ///< limit of the last frame of temporal layer 0
++    int gop_size;                       ///< key frame interval if the wrapper controls it, or 0
++    int gop_index;                      ///< frames since the last key frame
++    int64_t bit_rate, rc_max_rate, rc_min_rate; ///< rates in use
++    int rc_buffer_size;
+ #if CONFIG_LIBVPX_VP9_ENCODER && defined(VPX_CTRL_VP9E_SET_MAX_INTER_BITRATE_PCT)
+     vpx_svc_ref_frame_config_t ref_frame_config;
+ #endif
+@@ -1030,6 +1041,211 @@ static void set_vpx_defaults(AVCodecContext *avctx,
+     set_vp8_defaults(avctx, enccfg);
+ }
+ 
++/**
++ * Get the smallest quantizer of the library whose q index is not below the
++ * requested one. The library has 64 quantizers for all q indexes.
++ */
++static int get_quantizer(const AVCodecContext *avctx, int q_index)
++{
++    static const uint8_t vp8_q_index[] = {
++        0,   1,   2,   3,   4,   5,   7,   8,   9,   10,  12,  13,  15,  17,  18,  19,
++        20,  21,  23,  24,  25,  26,  27,  28,  29,  30,  31,  33,  35,  37,  39,  41,
++        43,  45,  47,  49,  51,  53,  55,  57,  59,  61,  64,  67,  70,  73,  76,  79,
++        82,  85,  88,  91,  94,  97,  100, 103, 106, 109, 112, 115, 118, 121, 124, 127,
++    };
++    int quantizer = 0;
++
++    if (IS_VP9(avctx)) // 0, 4, 8, ..., 244, 249, 255
++        return q_index <= 244 ? (q_index + 3) / 4 : q_index <= 249 ? 62 : 63;
++
++    while (vp8_q_index[quantizer] < q_index)
++        quantizer++;
++    return quantizer;
++}
++
++/**
++ * Set everything that follows from the rates in the codec context.
++ */
++static void set_rates(AVCodecContext *avctx, struct vpx_codec_enc_cfg *enccfg)
++{
++    VPxContext *ctx = avctx->priv_data;
++
++    if (avctx->bit_rate) {
++        enccfg->rc_target_bitrate = av_rescale_rnd(avctx->bit_rate, 1, 1000,
++                                                   AV_ROUND_NEAR_INF);
++#if CONFIG_LIBVPX_VP9_ENCODER
++        enccfg->ss_target_bitrate[0] = enccfg->rc_target_bitrate;
++#endif
++        enccfg->rc_2pass_vbr_minsection_pct =
++            avctx->rc_min_rate * 100LL / avctx->bit_rate;
++    }
++    if (avctx->rc_max_rate)
++        enccfg->rc_2pass_vbr_maxsection_pct =
++            avctx->rc_max_rate * 100LL / avctx->bit_rate;
++
++    if (avctx->rc_buffer_size)
++        enccfg->rc_buf_sz         =
++            avctx->rc_buffer_size * 1000LL / avctx->bit_rate;
++    if (avctx->rc_initial_buffer_occupancy)
++        enccfg->rc_buf_initial_sz =
++            avctx->rc_initial_buffer_occupancy * 1000LL / avctx->bit_rate;
++    enccfg->rc_buf_optimal_sz     = enccfg->rc_buf_sz * 5 / 6;
++
++    for (int i = 0; i < ctx->temporal_layers && ctx->temporal_layers > 1; i++) {
++        unsigned rate = enccfg->rc_target_bitrate *
++                        (uint64_t)ff_encode_temporal_bitrate(ctx->temporal_layers, i) / 100;
++
++        enccfg->ts_target_bitrate[i]    = rate;
++#if VPX_ENCODER_ABI_VERSION >= 12
++        enccfg->layer_target_bitrate[i] = rate;
++#endif
++    }
++
++    ctx->bit_rate       = avctx->bit_rate;
++    ctx->rc_max_rate    = avctx->rc_max_rate;
++    ctx->rc_min_rate    = avctx->rc_min_rate;
++    ctx->rc_buffer_size = avctx->rc_buffer_size;
++}
++
++/**
++ * Check the options for changes per frame, and set up the encoder for them.
++ */
++static av_cold int init_frame_options(AVCodecContext *avctx, struct vpx_codec_enc_cfg *enccfg)
++{
++    VPxContext *ctx = avctx->priv_data;
++    const int layers = ctx->temporal_layers;
++
++    if (!ctx->frame_qp && !ctx->live_config && !ctx->encoder_flush && layers == 1)
++        return 0;
++
++    if (enccfg->g_pass != VPX_RC_ONE_PASS) {
++        av_log(avctx, AV_LOG_ERROR, "frame_qp, live_config, encoder_flush and "
++               "temporal_layers are not supported in two-pass mode\n");
++        return AVERROR(EINVAL);
++    }
++
++    if (ctx->frame_qp) {
++        if (ctx->lossless == 1) {
++            av_log(avctx, AV_LOG_ERROR, "frame_qp cannot be combined with lossless coding\n");
++            return AVERROR(EINVAL);
++        }
++        /* A quantizer is requested by means of the quantizer limits, which the
++         * modes with a CQ level do not allow. With CBR, VP8 varies the
++         * quantizer within a frame. */
++        if (ctx->crf >= 0)
++            enccfg->rc_min_quantizer = enccfg->rc_max_quantizer = ctx->crf;
++        if (enccfg->rc_end_usage != VPX_CBR || IS_VP8(avctx))
++            enccfg->rc_end_usage = VPX_VBR;
++        ctx->min_quantizer = enccfg->rc_min_quantizer;
++        ctx->max_quantizer = enccfg->rc_max_quantizer;
++        ctx->aq_mode       = 0;
++    }
++
++    if (layers > 1) {
++        if (av_dict_count(ctx->vpx_ts_parameters)) {
++            av_log(avctx, AV_LOG_ERROR,
++                   "temporal_layers cannot be combined with ts-parameters\n");
++            return AVERROR(EINVAL);
++        }
++        ctx->ts_layer_flags = av_calloc(VPX_TS_MAX_PERIODICITY, sizeof(*ctx->ts_layer_flags));
++        if (!ctx->ts_layer_flags)
++            return AVERROR(ENOMEM);
++        set_temporal_layer_pattern(layers, enccfg, ctx->ts_layer_flags, &enccfg->ts_periodicity);
++        /* Nothing that the upper layers adapt may reach the lower ones. */
++        for (int i = 0; i < enccfg->ts_periodicity; i++)
++            if (enccfg->ts_layer_id[i])
++                ctx->ts_layer_flags[i] |= VP8_EFLAG_NO_UPD_ENTROPY;
++        /* For VP8 this only repeats what the flags do, but it also varies the
++         * quantizer within a frame. */
++        if (IS_VP9(avctx) || !ctx->frame_qp)
++            enccfg->g_error_resilient |= VPX_ERROR_RESILIENT_DEFAULT;
++#if VPX_ENCODER_ABI_VERSION >= 12
++        enccfg->temporal_layering_mode = VP9E_TEMPORAL_LAYERING_MODE_BYPASS;
++        enccfg->ss_number_layers       = 1;
++#endif
++    }
++
++    if (ctx->frame_qp || layers > 1) {
++        enccfg->g_lag_in_frames = 0;
++        /* The library repeats an earlier quantizer for the key frames that it
++         * inserts, and has already applied the flags for a layer then. */
++        ctx->gop_size       = FFMAX(enccfg->kf_max_dist, 1);
++        enccfg->kf_mode     = VPX_KF_DISABLED;
++        enccfg->kf_max_dist = INT_MAX;
++    }
++
++    return 0;
++}
++
++static int set_config(AVCodecContext *avctx, struct vpx_codec_enc_cfg enccfg)
++{
++    VPxContext *ctx = avctx->priv_data;
++    struct vpx_codec_ctx *encoders[] = { &ctx->encoder, &ctx->encoder_alpha };
++
++    for (int i = 0; i <= ctx->is_alpha; i++) {
++        enccfg.g_profile = encoders[i]->config.enc->g_profile;
++        if (vpx_codec_enc_config_set(encoders[i], &enccfg) != VPX_CODEC_OK) {
++            log_encoder_error(avctx, encoders[i], "Error reconfiguring encoder");
++            return AVERROR(EINVAL);
++        }
++    }
++    return 0;
++}
++
++/**
++ * Reconfigure the encoder for the quantizer that is requested for the frame,
++ * and for rates that have changed since the previous frame.
++ */
++static int update_config(AVCodecContext *avctx, const AVFrame *frame, int key)
++{
++    VPxContext *ctx = avctx->priv_data;
++    struct vpx_codec_enc_cfg enccfg = *ctx->encoder.config.enc;
++    int changed = 0, ret;
++
++    if (ctx->live_config &&
++        (ctx->bit_rate       != avctx->bit_rate    ||
++         ctx->rc_max_rate    != avctx->rc_max_rate ||
++         ctx->rc_min_rate    != avctx->rc_min_rate ||
++         ctx->rc_buffer_size != avctx->rc_buffer_size)) {
++        if (avctx->bit_rate <= 0) {
++            av_log(avctx, AV_LOG_ERROR, "Cannot change to a rate control without a bitrate\n");
++            return AVERROR(EINVAL);
++        }
++        set_rates(avctx, &enccfg);
++        changed = 1;
++    }
++
++    if (ctx->frame_qp) {
++        int min = ctx->min_quantizer, max = ctx->max_quantizer, q_index;
++
++        ret = ff_encode_get_frame_quantizer(avctx, frame, IS_VP9(avctx) ? 255 : 127, &q_index);
++        if (ret < 0)
++            return ret;
++        if (q_index >= 0)
++            min = max = get_quantizer(avctx, q_index);
++        if (enccfg.rc_min_quantizer != min || enccfg.rc_max_quantizer != max) {
++            enccfg.rc_min_quantizer = min;
++            enccfg.rc_max_quantizer = max;
++            changed = 1;
++        }
++
++        /* VP8 encodes a key frame with the lower limit of the previous frame
++         * of its layer, unless the layers are set up again. */
++        if (IS_VP8(avctx) && key && ctx->temporal_layers > 1 && min < ctx->base_min_quantizer) {
++            enccfg.ts_number_layers = 1;
++            ret = set_config(avctx, enccfg);
++            if (ret < 0)
++                return ret;
++            enccfg.ts_number_layers = ctx->temporal_layers;
++            changed = 1;
++        }
++        if (key || !ff_encode_temporal_id(ctx->temporal_layers, ctx->current_temporal_idx))
++            ctx->base_min_quantizer = min;
++    }
++
++    return changed ? set_config(avctx, enccfg) : 0;
++}
++
+ static av_cold int vpx_init(AVCodecContext *avctx,
+                             const struct vpx_codec_iface *iface)
+ {
+@@ -1112,16 +1328,10 @@ static av_cold int vpx_init(AVCodecContext *avctx,
+ #endif
+     }
+ 
+-    if (avctx->bit_rate) {
+-        enccfg.rc_target_bitrate = av_rescale_rnd(avctx->bit_rate, 1, 1000,
+-                                                  AV_ROUND_NEAR_INF);
+-#if CONFIG_LIBVPX_VP9_ENCODER
+-        enccfg.ss_target_bitrate[0] = enccfg.rc_target_bitrate;
+-#endif
+-    } else {
+-        // Set bitrate to default value. Also sets CRF to default if needed.
++    // Set bitrate to default value. Also sets CRF to default if needed.
++    if (!avctx->bit_rate)
+         set_vpx_defaults(avctx, &enccfg);
+-    }
++    set_rates(avctx, &enccfg);
+ 
+     if (avctx->codec_id == AV_CODEC_ID_VP9 && ctx->lossless == 1) {
+         enccfg.rc_min_quantizer =
+@@ -1150,12 +1360,6 @@ static av_cold int vpx_init(AVCodecContext *avctx,
+ 
+     //0-100 (0 => CBR, 100 => VBR)
+     enccfg.rc_2pass_vbr_bias_pct           = lrint(avctx->qcompress * 100);
+-    if (avctx->bit_rate)
+-        enccfg.rc_2pass_vbr_minsection_pct =
+-            avctx->rc_min_rate * 100LL / avctx->bit_rate;
+-    if (avctx->rc_max_rate)
+-        enccfg.rc_2pass_vbr_maxsection_pct =
+-            avctx->rc_max_rate * 100LL / avctx->bit_rate;
+ #if CONFIG_LIBVPX_VP9_ENCODER
+     if (avctx->codec_id == AV_CODEC_ID_VP9) {
+ #if VPX_ENCODER_ABI_VERSION >= 14
+@@ -1165,13 +1369,6 @@ static av_cold int vpx_init(AVCodecContext *avctx,
+     }
+ #endif
+ 
+-    if (avctx->rc_buffer_size)
+-        enccfg.rc_buf_sz         =
+-            avctx->rc_buffer_size * 1000LL / avctx->bit_rate;
+-    if (avctx->rc_initial_buffer_occupancy)
+-        enccfg.rc_buf_initial_sz =
+-            avctx->rc_initial_buffer_occupancy * 1000LL / avctx->bit_rate;
+-    enccfg.rc_buf_optimal_sz     = enccfg.rc_buf_sz * 5 / 6;
+     if (ctx->rc_undershoot_pct >= 0)
+         enccfg.rc_undershoot_pct = ctx->rc_undershoot_pct;
+     if (ctx->rc_overshoot_pct >= 0)
+@@ -1228,6 +1425,10 @@ static av_cold int vpx_init(AVCodecContext *avctx,
+                    en->key, en->value);
+     }
+ 
++    res = init_frame_options(avctx, &enccfg);
++    if (res < 0)
++        return res;
++
+     /* Construct Encoder Context */
+     res = vpx_codec_enc_init(&ctx->encoder, iface, &enccfg, flags);
+     if (res != VPX_CODEC_OK) {
+@@ -1237,6 +1438,15 @@ static av_cold int vpx_init(AVCodecContext *avctx,
+     }
+     dump_enc_cfg(avctx, &enccfg, AV_LOG_DEBUG);
+ 
++    if (ctx->is_alpha) {
++        enccfg_alpha = enccfg;
++        enccfg_alpha.g_profile = (flags & VPX_CODEC_USE_HIGHBITDEPTH) ? 2 : 0;
++        res = vpx_codec_enc_init(&ctx->encoder_alpha, iface, &enccfg_alpha, flags);
++        if (res != VPX_CODEC_OK) {
++            log_encoder_error(avctx, &ctx->encoder_alpha, "Failed to initialize alpha encoder");
++            return AVERROR(EINVAL);
++        }
++    }
+ #if CONFIG_LIBVPX_VP9_ENCODER
+     if (avctx->codec_id == AV_CODEC_ID_VP9 && enccfg.ts_number_layers > 1) {
+         memset(&svc_params, 0, sizeof(svc_params));
+@@ -1247,20 +1457,13 @@ static av_cold int vpx_init(AVCodecContext *avctx,
+         svc_params.scaling_factor_num[0] = enccfg.g_h;
+         svc_params.scaling_factor_den[0] = enccfg.g_h;
+ #if VPX_ENCODER_ABI_VERSION >= 12
+-        codecctl_int(avctx, VP9E_SET_SVC, 1);
+-        codecctl_intp(avctx, VP9E_SET_SVC_PARAMETERS, (int *)&svc_params);
++        if ((codecctl_int(avctx, VP9E_SET_SVC, 1) < 0 ||
++             codecctl_intp(avctx, VP9E_SET_SVC_PARAMETERS, (int *)&svc_params) < 0) &&
++            ctx->temporal_layers > 1)
++            return AVERROR_EXTERNAL;
+ #endif
+     }
+ #endif
+-    if (ctx->is_alpha) {
+-        enccfg_alpha = enccfg;
+-        enccfg_alpha.g_profile = (flags & VPX_CODEC_USE_HIGHBITDEPTH) ? 2 : 0;
+-        res = vpx_codec_enc_init(&ctx->encoder_alpha, iface, &enccfg_alpha, flags);
+-        if (res != VPX_CODEC_OK) {
+-            log_encoder_error(avctx, &ctx->encoder_alpha, "Failed to initialize alpha encoder");
+-            return AVERROR(EINVAL);
+-        }
+-    }
+ 
+     //codec control failures are currently treated only as warnings
+     av_log(avctx, AV_LOG_DEBUG, "vpx_codec_control\n");
+@@ -1434,6 +1637,17 @@ static int storeframe(AVCodecContext *avctx, struct FrameListData *cx_frame,
+             avctx->error[i] += cx_frame->sse[i + 1];
+         cx_frame->have_sse = 0;
+     }
++    if (ctx->temporal_layers > 1) {
++        /* A key frame that the library decided on restarts the pattern. */
++        if (pkt->flags & AV_PKT_FLAG_KEY)
++            ctx->current_temporal_idx = 0;
++        ret = ff_encode_add_temporal_id(pkt, ff_encode_temporal_id(ctx->temporal_layers,
++                                                                   ctx->current_temporal_idx));
++        if (ret < 0) {
++            av_packet_unref(pkt);
++            return ret;
++        }
++    }
+     if (alpha_cx_frame) {
+         side_data = av_packet_new_side_data(pkt,
+                                             AV_PKT_DATA_MATROSKA_BLOCKADDITIONAL,
+@@ -1786,7 +2000,7 @@ static int vpx_encode(AVCodecContext *avctx, AVPacket *pkt,
+     int layer_id_valid = 0;
+     unsigned long duration = 0;
+ 
+-    if (avctx->qmax >= 0 && enccfg->rc_max_quantizer != avctx->qmax) {
++    if (!ctx->frame_qp && avctx->qmax >= 0 && enccfg->rc_max_quantizer != avctx->qmax) {
+         struct vpx_codec_enc_cfg cfg = *enccfg;
+         cfg.rc_max_quantizer = avctx->qmax;
+         res = vpx_codec_enc_config_set(&ctx->encoder, &cfg);
+@@ -1824,8 +2038,12 @@ static int vpx_encode(AVCodecContext *avctx, AVPacket *pkt,
+             break;
+         }
+ #endif
+-        if (frame->pict_type == AV_PICTURE_TYPE_I)
++        if (frame->pict_type == AV_PICTURE_TYPE_I ||
++            ctx->gop_size && ctx->gop_index >= ctx->gop_size)
+             flags |= VPX_EFLAG_FORCE_KF;
++        res = update_config(avctx, frame, flags & VPX_EFLAG_FORCE_KF);
++        if (res < 0)
++            return res;
+         if (frame->metadata) {
+             AVDictionaryEntry* en = av_dict_get(frame->metadata, "vp8-flags", NULL, 0);
+             if (en) {
+@@ -1961,6 +2179,9 @@ static int vpx_encode(AVCodecContext *avctx, AVPacket *pkt,
+         }
+     }
+ 
++    if (coded_size > 0)
++        ctx->gop_index = pkt->flags & AV_PKT_FLAG_KEY ? 1 : ctx->gop_index + 1;
++
+     if (!frame && avctx->flags & AV_CODEC_FLAG_PASS1) {
+         unsigned int b64_size = AV_BASE64_SIZE(ctx->twopass_stats.sz);
+ 
+@@ -1972,7 +2193,9 @@ static int vpx_encode(AVCodecContext *avctx, AVPacket *pkt,
+         }
+         av_base64_encode(avctx->stats_out, b64_size, ctx->twopass_stats.buf,
+                          ctx->twopass_stats.sz);
+-    } else if (enccfg->ts_number_layers > 1 && ctx->ts_layer_flags) {
++    } else if (enccfg->ts_number_layers > 1 && ctx->ts_layer_flags &&
++               (coded_size || ctx->temporal_layers == 1)) {
++        // a frame that the encoder drops does not take a place in the pattern
+         ctx->current_temporal_idx = (ctx->current_temporal_idx + 1) % enccfg->ts_periodicity;
+     }
+ 
+@@ -1980,6 +2203,41 @@ static int vpx_encode(AVCodecContext *avctx, AVPacket *pkt,
+     return 0;
+ }
+ 
++/**
++ * Discard the frames that the encoder has not returned yet. The encoder goes
++ * on afterwards, and still predicts from the frames that it has returned.
++ */
++static av_cold void vpx_flush(AVCodecContext *avctx)
++{
++    VPxContext *ctx = avctx->priv_data;
++    struct vpx_codec_ctx *encoders[] = { &ctx->encoder, &ctx->encoder_alpha };
++    FrameData fd;
++
++    for (int i = 0; i <= ctx->is_alpha; i++) {
++        int pending;
++
++        do {
++            const struct vpx_codec_cx_pkt *pkt;
++            const void *iter = NULL;
++
++            pending = 0;
++            if (vpx_codec_encode(encoders[i], NULL, 0, 1, 0, ctx->deadline) != VPX_CODEC_OK) {
++                log_encoder_error(avctx, encoders[i], "Error flushing encoder");
++                break;
++            }
++            while (pkt = vpx_codec_get_cx_data(encoders[i], &iter))
++                pending |= pkt->kind == VPX_CODEC_CX_FRAME_PKT;
++        } while (pending);
++    }
++
++    free_frame_list(ctx->coded_frame_list);
++    free_frame_list(ctx->alpha_coded_frame_list);
++    ctx->coded_frame_list = ctx->alpha_coded_frame_list = NULL;
++    ctx->have_sse = 0;
++    while (av_fifo_read(ctx->fifo, &fd, 1) >= 0)
++        frame_data_uninit(&fd);
++}
++
+ #define OFFSET(x) offsetof(VPxContext, x)
+ #define VE AV_OPT_FLAG_VIDEO_PARAM | AV_OPT_FLAG_ENCODING_PARAM
+ 
+@@ -2013,6 +2271,11 @@ static int vpx_encode(AVCodecContext *avctx, AVPacket *pkt,
+     { "undershoot-pct",  "Datarate undershoot (min) target (%)", OFFSET(rc_undershoot_pct), AV_OPT_TYPE_INT, { .i64 = -1 }, -1, 100, VE }, \
+     { "overshoot-pct",   "Datarate overshoot (max) target (%)", OFFSET(rc_overshoot_pct), AV_OPT_TYPE_INT, { .i64 = -1 }, -1, 1000, VE }, \
+     { "ts-parameters",   "Temporal scaling configuration using a :-separated list of key=value parameters", OFFSET(vpx_ts_parameters), AV_OPT_TYPE_DICT, {.str=NULL},  0,  0, VE}, \
++    { "frame_qp",        "Encode each frame with the q index requested by AVFrame.quality; " \
++                         "disables lookahead and adaptive quantization", OFFSET(frame_qp), AV_OPT_TYPE_BOOL, {.i64 = 0}, 0, 1, VE}, \
++    { "live_config",     "Apply changes of the rates between frames",  OFFSET(live_config),     AV_OPT_TYPE_BOOL, {.i64 = 0}, 0, 1, VE}, \
++    { "encoder_flush",   "Accept frames again after avcodec_flush_buffers()", OFFSET(encoder_flush), AV_OPT_TYPE_BOOL, {.i64 = 0}, 0, 1, VE}, \
++    { "temporal_layers", "Number of temporal layers; more than one disables lookahead", OFFSET(temporal_layers), AV_OPT_TYPE_INT, {.i64 = 1}, 1, 3, VE}, \
+ 
+ #define LEGACY_OPTIONS \
+     {"speed", "", offsetof(VPxContext, cpu_used), AV_OPT_TYPE_INT, {.i64 = 1}, -16, 16, VE}, \
+@@ -2122,10 +2385,12 @@ const FFCodec ff_libvpx_vp8_encoder = {
+     .p.id           = AV_CODEC_ID_VP8,
+     .p.capabilities = AV_CODEC_CAP_DR1 | AV_CODEC_CAP_DELAY |
+                       AV_CODEC_CAP_OTHER_THREADS            |
+-                      AV_CODEC_CAP_ENCODER_REORDERED_OPAQUE,
++                      AV_CODEC_CAP_ENCODER_REORDERED_OPAQUE |
++                      AV_CODEC_CAP_ENCODER_FLUSH,
+     .priv_data_size = sizeof(VPxContext),
+     .init           = vp8_init,
+     FF_CODEC_ENCODE_CB(vpx_encode),
++    .flush          = vpx_flush,
+     .close          = vpx_free,
+     .caps_internal  = FF_CODEC_CAP_NOT_INIT_THREADSAFE |
+                       FF_CODEC_CAP_INIT_CLEANUP |
+@@ -2221,7 +2486,8 @@ const FFCodec ff_libvpx_vp9_encoder = {
+     .p.id           = AV_CODEC_ID_VP9,
+     .p.capabilities = AV_CODEC_CAP_DR1 | AV_CODEC_CAP_DELAY |
+                       AV_CODEC_CAP_OTHER_THREADS            |
+-                      AV_CODEC_CAP_ENCODER_REORDERED_OPAQUE,
++                      AV_CODEC_CAP_ENCODER_REORDERED_OPAQUE |
++                      AV_CODEC_CAP_ENCODER_FLUSH,
+     .p.profiles     = NULL_IF_CONFIG_SMALL(ff_vp9_profiles),
+     .p.priv_class   = &class_vp9,
+     .p.wrapper_name = "libvpx",
+@@ -2229,6 +2495,7 @@ const FFCodec ff_libvpx_vp9_encoder = {
+     .init           = vp9_init,
+     .color_ranges   = AVCOL_RANGE_MPEG | AVCOL_RANGE_JPEG,
+     FF_CODEC_ENCODE_CB(vpx_encode),
++    .flush          = vpx_flush,
+     .close          = vpx_free,
+     .caps_internal  = FF_CODEC_CAP_NOT_INIT_THREADSAFE |
+                       FF_CODEC_CAP_INIT_CLEANUP |

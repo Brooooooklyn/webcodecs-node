@@ -3,6 +3,8 @@
 //! Builds FFmpeg 9.0.2 and all codec dependencies from source for Linux/FreeBSD targets.
 //! Usage: cargo run --release --bin build-ffmpeg -- [OPTIONS]
 
+mod patches;
+
 use std::env;
 use std::fs;
 use std::io;
@@ -2241,6 +2243,11 @@ Cflags: -I${{includedir}}
 
     let source = self.source_dir.join("FFmpeg");
     self.git_clone_at_revision(FFMPEG_REPO, &self.ffmpeg_version, &source)?;
+    if patches::apply(&source, &patches_directory())? {
+      self.info("Applied the patches of webcodecs-node to FFmpeg");
+    } else {
+      self.info("The patches of webcodecs-node are already applied to FFmpeg");
+    }
 
     let prefix_str = self.prefix.to_string_lossy().to_string();
     let include_dir = self.prefix.join("include");
@@ -2248,6 +2255,8 @@ Cflags: -I${{includedir}}
 
     let mut args = vec![
       format!("--prefix={}", prefix_str),
+      // The patches are a part of the version
+      "--extra-version=webcodecs-node".to_string(),
       "--enable-static".to_string(),
       "--disable-shared".to_string(),
       "--enable-pic".to_string(),
@@ -2525,6 +2534,11 @@ Cflags: -I${{includedir}}
   }
 }
 
+/// The changes to FFmpeg, see README.md
+fn patches_directory() -> PathBuf {
+  Path::new(env!("CARGO_MANIFEST_DIR")).join("patches")
+}
+
 /// Print usage information
 fn print_usage() {
   eprintln!(
@@ -2726,7 +2740,7 @@ mod tests {
     values.iter().map(|value| (*value).to_string()).collect()
   }
 
-  fn run_git(directory: &Path, args: &[&str]) {
+  pub fn run_git(directory: &Path, args: &[&str]) {
     let status = Command::new("git")
       .args(args)
       .current_dir(directory)
@@ -2737,7 +2751,7 @@ mod tests {
     assert!(status.success(), "git {args:?} failed");
   }
 
-  fn temporary_directory(name: &str) -> PathBuf {
+  pub fn temporary_directory(name: &str) -> PathBuf {
     let nonce = SystemTime::now()
       .duration_since(UNIX_EPOCH)
       .unwrap()

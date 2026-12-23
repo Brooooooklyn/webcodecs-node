@@ -1,0 +1,2 @@
+# git apply compares the patches with files that have LF line endings
+*.patch -text
