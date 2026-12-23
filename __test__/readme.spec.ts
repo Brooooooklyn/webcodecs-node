@@ -45,6 +45,10 @@ test.before(async () => {
   muxer.close()
   writeFileSync(join(directory, 'video.mp4'), readFileSync(join(import.meta.dirname, 'fixtures/small_buck_bunny.mp4')))
   writeFileSync(join(directory, 'image.png'), readFileSync(join(import.meta.dirname, 'fixtures/test.png')))
+  writeFileSync(
+    join(directory, 'animation.gif'),
+    readFileSync(join(import.meta.dirname, 'fixtures/animated.gif')),
+  )
   process.chdir(directory)
 })
 

@@ -99,6 +99,9 @@ await decoder.flush()
 decoder.close()
 ```
 
+- Each chunk is one picture with everything that belongs to it. `decode()` throws `DataError` for a first key chunk of H.264 or H.265 whose parameter sets are neither in the chunk nor in the `description`, and two pictures in one chunk are an `EncodingError`.
+- A damaged chunk ends the decoder with an `EncodingError` when FFmpeg notices the damage. H.264 pictures that are lost to damage are only logged, see [Logging](#logging).
+
 Close every `VideoFrame` and `AudioData` when you are done with it. The garbage collector does it too, but much later, and does not know how large they are.
 
 ### Audio Encoding
@@ -135,7 +138,7 @@ await encoder.flush()
 encoder.close()
 ```
 
-`AudioData` with another sample rate, channel count or sample format than the config is converted. (Browsers refuse it.)
+`AudioData` with another sample rate, channel count or sample format than the config is converted. (Browsers refuse it.) Rates from 3000 to 768000 Hz are possible.
 
 ### Image Decoding
 
@@ -154,7 +157,25 @@ image.close()
 decoder.close()
 ```
 
-For animated images, `decoder.tracks.selectedTrack.frameCount` has the number of frames, and `decode({ frameIndex })` gives each of them.
+Animated GIF, PNG, WebP, AVIF and JPEG XL files have more frames:
+
+```typescript
+import { readFileSync } from 'node:fs'
+import { ImageDecoder } from '@napi-rs/webcodecs'
+
+const decoder = new ImageDecoder({ data: readFileSync('animation.gif'), type: 'image/gif' })
+
+await decoder.tracks.ready // the header is read, no frame is decoded yet
+const { frameCount, repetitionCount } = decoder.tracks.selectedTrack!
+for (let frameIndex = 0; frameIndex < frameCount; frameIndex++) {
+  const { image } = await decoder.decode({ frameIndex })
+  console.log(`${image.timestamp} us, for ${image.duration} us`)
+  image.close()
+}
+decoder.close()
+```
+
+Each frame is decoded when you ask for it. That is fastest in ascending order, because most frames build on the one before. A decoder keeps up to 64 MiB of decoded frames.
 
 When `data` is a `ReadableStream`, `ImageDecoder` keeps all of it in memory. Limit streams that you do not trust before you pass them on.
 
@@ -209,6 +230,7 @@ demuxer.close()
 ```
 
 - `load()` takes file names only, no URLs.
+- A damaged file ends in the state `'failed'`: every method then reports the same error, and only `close()` is left to call.
 - Audio may start at a negative timestamp: that is the delay of the encoder, which a player does not play.
 
 ### Container Muxing
@@ -282,6 +304,10 @@ muxer.close()
 - Call `read()` often: output that you do not read stays in memory, however much it is.
 - Every track needs a chunk, or a `description`, within the first 10 seconds of media.
 
+#### Errors of a Muxer
+
+Tracks and chunks that the file cannot hold are refused with an error, for example MP3 at a sample rate that MP3 does not have, or a timestamp that goes back too far. The muxer stays usable without them. Only an error in the middle of writing breaks the file: then the state is `'failed'`, and every method except `close()` throws the same error.
+
 ### VideoFrame from Canvas
 
 Create VideoFrames from `@napi-rs/canvas` for graphics, text rendering, or image compositing:
@@ -344,7 +370,7 @@ frame transport.
 
 ## Supported Codecs
 
-`isConfigSupported()` is the authority: it opens nothing, but knows what the encoders and decoders of this build can do.
+`isConfigSupported()` is the authority: it knows what the encoders and decoders of this build can do.
 
 ### Video
 
@@ -440,8 +466,12 @@ The hardware encoders and decoders of Linux and Windows are written against FFmp
 
 ### Latency Mode
 
-- `latencyMode: 'realtime'`: every chunk comes right after its frame. No lookahead, no B-frames.
-- `latencyMode: 'quality'` (the default): H.264 and H.265 look ahead and use B-frames where the profile has them, so their chunks come some frames later.
+- `latencyMode: 'quality'` (the default) takes more time for better pictures at the same rate: about 3 times the CPU time of `'realtime'` for VP9, several times for VP8, 1.2 times for H.264. H.265 also looks ahead and uses B-frames, so its chunks come some frames later. The chunks of the other codecs come right after their frames.
+- `latencyMode: 'realtime'` is for live video: every chunk comes right after its frame, for every codec but [AV1 on Windows x64](#platform-support), and there are no key frames but the first one and those that you ask for.
+
+A player can only seek to key frames. In quality mode there is one at least every 250 frames, every 128 for VP8, but none for AV1. Ask for more with `encode(frame, { keyFrame: true })`.
+
+`contentHint: 'text'` or `'detail'` tells the software encoders that the video shows a screen. Everything else is encoded as camera pictures.
 
 ### Bitrate
 
@@ -505,6 +535,7 @@ WebM and MKV store the alpha picture: create the muxer's track with `alpha: true
 - Outputs arrive while a `flush()` is pending. `flush()` resolves after the last of them.
 - When 32 MB or more in at least 4 outputs wait for their callback, the codec pauses until your code lets the event loop run. So never wait for a queue in a blocking loop.
 - `close()` and `reset()` drop all work that is queued. Call `flush()` first if you want its results.
+- A codec with work keeps the process alive until your code has got all results, like a file that is being read. An idle codec does not, so a program ends without `close()`. `process.exit()` ends at once.
 
 ## Errors
 
@@ -580,7 +611,9 @@ ImageDecoder supports all W3C spec options:
 
 **Note:** `desiredWidth` and `desiredHeight` follow Chrome, not the spec. A missing one, or a 0, is no error: the desired size is then ignored. Chrome decodes a JPEG at M/8 of its size (rounded up), where M = ⌊8 × √(desired area / image area)⌋, or 8 when the desired area is at least the image's. A JPEG scaled this way is BGRX. When even 1/8 is too large (M = 0), `tracks.ready` rejects with `InvalidStateError` and the decoder closes. Like Chrome, libjpeg-turbo scales the JPEG while it decodes it.
 
-**Note:** GIF and BMP are not decoded by FFmpeg, but by decoders that follow Chrome: Wuffs' rules for GIF, the `image` crate's for BMP. Every GIF frame is decoded; it lasts its delay (0 too) and starts when the frames before it end. A frame that fails to decode rejects with `RangeError`; once every frame failed, `decode()` rejects with `EncodingError` and the decoder closes.
+**Note:** GIF and BMP are not decoded by FFmpeg, but by decoders that follow Chrome: Wuffs' rules for GIF, the `image` crate's for BMP. A GIF frame lasts its delay (0 too) and starts when the frames before it end. A frame that fails to decode rejects with `RangeError`; once every frame failed, `decode()` rejects with `EncodingError` and the decoder closes.
+
+**Note:** AVIF and JPEG XL files are read by code of this package as well, FFmpeg only decodes the pictures in them. AVIF grids give the whole picture. As in Chrome, an AVIF may have up to 32768 pixels a side and 16384x16384 pixels in all.
 
 ## Web Platform Tests
 
@@ -626,7 +659,7 @@ WEBCODECS_LOG=trace node your-app.js
 | VERBOSE      | `debug`       |
 | DEBUG/TRACE  | `trace`       |
 
-Without `WEBCODECS_LOG` set, all logs are silently discarded.
+Without `WEBCODECS_LOG` set, all logs are silently discarded. A value that does not parse is reported on stderr and ignored.
 
 ## API Reference
 

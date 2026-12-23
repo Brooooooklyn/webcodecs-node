@@ -175,9 +175,12 @@ test('quality mode reorders frames in HEVC only, and has no early periodic key f
 // ---------------------------------------------------------------------------------------------
 
 test('bitrateMode defaults to variable, and constant is a different, constrained mode', async (t) => {
+  // The bytes of x264 depend on the timing of its threads when it has a rate to keep: each codes a
+  // slice, and looks at how large the others are so far. Pictures this low get one thread.
+  const size = { width: 160, height: 96, bitrate: 200_000 }
   for (const name of CODEC_NAMES) {
     const run = async (bitrateMode?: 'constant' | 'variable') => {
-      const handle = await encodeMovingFrames(configOf(name, { bitrateMode, latencyMode: 'realtime' }), 24)
+      const handle = await encodeMovingFrames(configOf(name, { ...size, bitrateMode, latencyMode: 'realtime' }), 24)
       assertNoErrors(t, handle)
       return handle.outputs.map((output) => Buffer.from(output.data).toString('base64'))
     }
