@@ -7,7 +7,9 @@ use crate::ffi::{
   AVPictureType, AVPixelFormat, AVSampleFormat,
   accessors::{
     ff_get_audio_buffer_size,
+    ffframe_add_full_roi,
     ffframe_attach_alpha,
+    ffframe_crop,
     ffframe_data,
     ffframe_extended_data_plane,
     ffframe_get_channel_layout,
@@ -899,6 +901,28 @@ impl Frame {
     ffi::check_error(ret)?;
 
     Ok(new_frame)
+  }
+
+  /// Narrow this reference to a rect of the picture. The samples stay shared and untouched;
+  /// the rect must start on a chroma sample.
+  pub fn crop(&mut self, x: u32, y: u32, width: u32, height: u32) -> Result<(), CodecError> {
+    let result = unsafe {
+      ffframe_crop(
+        self.as_mut_ptr(),
+        x as i32,
+        y as i32,
+        width as i32,
+        height as i32,
+      )
+    };
+    ffi::check_error(result)?;
+    Ok(())
+  }
+
+  /// Shift the quantizer of the whole picture by `num / den` of an encoder's quantizer range.
+  pub fn add_quantizer_offset(&mut self, num: i32, den: i32) -> Result<(), CodecError> {
+    ffi::check_error(unsafe { ffframe_add_full_roi(self.as_mut_ptr(), num, den) })?;
+    Ok(())
   }
 
   /// Wrap this frame in Arc<RwLock<>> for shared access.

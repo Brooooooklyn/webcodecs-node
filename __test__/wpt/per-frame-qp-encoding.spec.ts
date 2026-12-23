@@ -16,8 +16,9 @@ import {
   VideoEncoder,
   VideoEncoderEncodeOptions,
 } from '../../index.js'
-import type { VideoDecoderConfig, VideoEncoderConfig } from '../../standard.js'
-import { generateSolidColorI420Frame, TestColors } from '../helpers/frame-generator.js'
+import type { VideoEncoderConfig } from '../../standard.js'
+import { hasPatchedEncoders } from '../helpers/ffmpeg-archive.js'
+import { checkEncoderSupport, createDottedFrame, validateBlackDots } from '../helpers/wpt-frame-utils.js'
 
 // Reset hardware fallback state before each test
 test.beforeEach(() => {
@@ -121,95 +122,77 @@ async function runPerFrameQpTest(
   t: ExecutionContext,
   config: CodecTestConfig,
   qpRange: { min: number; max: number },
+  validateResult: boolean,
 ): Promise<void> {
-  // Check if encoder supports this config
-  const support = await VideoEncoder.isConfigSupported(config.encoderConfig)
-  if (!support.supported) {
-    t.pass(`${config.name} encoder not supported - skipping`)
-    return
-  }
+  const { encoderConfig } = config
+  // The libaom wrapper of FFmpeg takes a quantizer per frame only with our patches.
+  if (!(await checkEncoderSupport(t, encoderConfig, config.name !== 'AV1' || hasPatchedEncoders()))) return
 
   const framesToEncode = 12
-  let framesEncoded = 0
+  const errors: string[] = []
   let framesDecoded = 0
   const chunks: EncodedVideoChunk[] = []
-  let decoderConfig: VideoDecoderConfig | null = null
+  const corruptedFrames: number[] = []
 
   const encoder = new VideoEncoder({
-    output: (chunk, metadata) => {
-      framesEncoded++
-      chunks.push(chunk)
-      if (metadata?.decoderConfig && !decoderConfig) {
-        decoderConfig = metadata.decoderConfig as unknown as VideoDecoderConfig
-      }
-    },
-    error: (e) => {
-      t.fail(`Encoder error: ${e.message}`)
-    },
+    output: (chunk) => chunks.push(chunk),
+    error: (error) => errors.push(`encoder: ${error.message}`),
   })
-
-  encoder.configure(config.encoderConfig)
+  encoder.configure(encoderConfig)
 
   // Encode frames with varying QP values
   let qp = qpRange.min
   for (let i = 0; i < framesToEncode; i++) {
-    const frame = generateSolidColorI420Frame(
-      config.encoderConfig.width,
-      config.encoderConfig.height,
-      TestColors.blue,
-      i * 33333,
-    )
-
-    const encodeOptions: VideoEncoderEncodeOptions = { keyFrame: i === 0 }
+    const frame = createDottedFrame(encoderConfig.width, encoderConfig.height, i)
+    const encodeOptions: VideoEncoderEncodeOptions = { keyFrame: false }
     config.setQp(encodeOptions, qp)
-
     encoder.encode(frame, encodeOptions)
     frame.close()
-
     qp += 3
-    if (qp > qpRange.max) {
-      qp = qpRange.min
-    }
+    if (qp > qpRange.max) qp = qpRange.min
   }
-
   await encoder.flush()
-  encoder.close()
 
-  t.is(framesEncoded, framesToEncode, `${config.name}: all frames encoded`)
-  t.is(chunks.length, framesToEncode, `${config.name}: all chunks produced`)
-  t.truthy(decoderConfig, `${config.name}: decoderConfig received`)
-
-  // Decode all chunks to verify they are valid
+  const checks: Promise<void>[] = []
   const decoder = new VideoDecoder({
     output: (frame) => {
       framesDecoded++
-      frame.close()
+      const check = async () => {
+        // Check that we have intended number of dots and no more.
+        // Completely black frame shouldn't pass the test.
+        if (
+          (validateResult && !(await validateBlackDots(frame, frame.timestamp))) ||
+          (await validateBlackDots(frame, frame.timestamp + 1))
+        ) {
+          corruptedFrames.push(frame.timestamp)
+        }
+        frame.close()
+      }
+      checks.push(check())
     },
-    error: (e) => {
-      t.fail(`Decoder error: ${e.message}`)
-    },
+    error: (error) => errors.push(`decoder: ${error.message}`),
   })
-
   decoder.configure({
-    codec: config.encoderConfig.codec,
-    codedWidth: config.encoderConfig.width,
-    codedHeight: config.encoderConfig.height,
+    codec: encoderConfig.codec,
+    codedWidth: encoderConfig.width,
+    codedHeight: encoderConfig.height,
   })
-
-  for (const chunk of chunks) {
-    decoder.decode(chunk)
-  }
-
+  for (const chunk of chunks) decoder.decode(chunk)
   await decoder.flush()
-  decoder.close()
+  await Promise.all(checks)
 
+  encoder.close()
+  decoder.close()
+  t.deepEqual(errors, [])
+  t.is(chunks.length, framesToEncode, `${config.name}: all frames encoded`)
   t.is(framesDecoded, framesToEncode, `${config.name}: all frames decoded`)
+  t.deepEqual(corruptedFrames, [])
 }
 
 // Test each codec with full QP range
 for (const config of codecConfigs) {
   test(`Per-frame QP encoding: ${config.name} full range`, async (t) => {
-    await runPerFrameQpTest(t, config, config.qpRange)
+    await runPerFrameQpTest(t, config, config.qpRange, false)
   })
 }
 
@@ -217,8 +200,7 @@ for (const config of codecConfigs) {
 for (const config of codecConfigs) {
   test(`Per-frame QP encoding: ${config.name} good quality range`, async (t) => {
     // Use lower QP values for higher quality
-    const goodRange = { min: 1, max: Math.min(20, config.qpRange.max) }
-    await runPerFrameQpTest(t, config, goodRange)
+    await runPerFrameQpTest(t, config, { min: 1, max: 20 }, true)
   })
 }
 
@@ -226,142 +208,33 @@ for (const config of codecConfigs) {
 // Additional Per-Frame QP Tests
 // ============================================================================
 
-test('Per-frame QP: bitrateMode quantizer without codec-specific options', async (t) => {
-  // Verify that bitrateMode: 'quantizer' is accepted without per-frame QP options
-  const support = await VideoEncoder.isConfigSupported({
-    codec: 'vp8',
-    width: 320,
-    height: 200,
-    bitrateMode: 'quantizer',
-  })
-
-  t.true(support.supported, 'vp8 with bitrateMode quantizer is supported')
+test('Per-frame QP: VP8 has no quantizer option, so bitrateMode quantizer is not supported', async (t) => {
+  const config = { codec: 'vp8', width: 320, height: 200, bitrateMode: 'quantizer', framerate: 30 } as const
+  const support = await VideoEncoder.isConfigSupported(config)
+  t.false(support.supported)
   t.is(support.config?.bitrateMode, 'quantizer', 'bitrateMode preserved in config')
 })
 
-test('Per-frame QP: VP8 encoding with bitrateMode quantizer', async (t) => {
-  // VP8 doesn't have codec-specific quantizer option but should work with bitrateMode
-  const support = await VideoEncoder.isConfigSupported({
-    codec: 'vp8',
-    width: 320,
-    height: 200,
-    bitrateMode: 'quantizer',
-    framerate: 30,
-  })
-
-  if (!support.supported) {
-    t.pass('VP8 quantizer mode not supported')
-    return
-  }
-
-  const chunks: EncodedVideoChunk[] = []
-
-  const encoder = new VideoEncoder({
-    output: (chunk) => {
-      chunks.push(chunk)
-    },
-    error: (e) => {
-      t.fail(`Encoder error: ${e.message}`)
-    },
-  })
-
-  encoder.configure({
-    codec: 'vp8',
-    width: 320,
-    height: 200,
-    bitrateMode: 'quantizer',
-    framerate: 30,
-  })
-
-  for (let i = 0; i < 5; i++) {
-    const frame = generateSolidColorI420Frame(320, 200, TestColors.red, i * 33333)
-    encoder.encode(frame, { keyFrame: i === 0 })
-    frame.close()
-  }
-
-  await encoder.flush()
-  encoder.close()
-
-  t.is(chunks.length, 5, 'all frames encoded with quantizer mode')
-})
-
 test('Per-frame QP: varying QP affects output size', async (t) => {
-  // Higher QP should generally produce smaller chunks
-  const support = await VideoEncoder.isConfigSupported({
-    codec: 'vp09.00.10.08',
-    width: 320,
-    height: 200,
-    bitrateMode: 'quantizer',
-    framerate: 30,
-  })
-
-  if (!support.supported) {
-    t.pass('VP9 quantizer mode not supported')
-    return
+  const config = codecConfigs.find(({ name }) => name === 'VP9 Profile 0')!.encoderConfig
+  const sizeAt = async (quantizer: number) => {
+    let size = 0
+    const encoder = new VideoEncoder({
+      output: (chunk) => {
+        size += chunk.byteLength
+      },
+      error: (error) => t.fail(error.message),
+    })
+    encoder.configure(config)
+    for (let i = 0; i < 3; i++) {
+      const frame = createDottedFrame(320, 200, i)
+      encoder.encode(frame, { vp9: { quantizer } })
+      frame.close()
+    }
+    await encoder.flush()
+    encoder.close()
+    return size
   }
-
-  const lowQpChunks: EncodedVideoChunk[] = []
-  const highQpChunks: EncodedVideoChunk[] = []
-
-  // Encode with low QP (high quality)
-  const lowQpEncoder = new VideoEncoder({
-    output: (chunk) => lowQpChunks.push(chunk),
-    error: (e) => t.fail(`Low QP encoder error: ${e.message}`),
-  })
-
-  lowQpEncoder.configure({
-    codec: 'vp09.00.10.08',
-    width: 320,
-    height: 200,
-    bitrateMode: 'quantizer',
-    framerate: 30,
-  })
-
-  for (let i = 0; i < 3; i++) {
-    const frame = generateSolidColorI420Frame(320, 200, TestColors.blue, i * 33333)
-    lowQpEncoder.encode(frame, { keyFrame: i === 0, vp9: { quantizer: 10 } })
-    frame.close()
-  }
-
-  await lowQpEncoder.flush()
-  lowQpEncoder.close()
-
-  // Encode with high QP (low quality)
-  const highQpEncoder = new VideoEncoder({
-    output: (chunk) => highQpChunks.push(chunk),
-    error: (e) => t.fail(`High QP encoder error: ${e.message}`),
-  })
-
-  highQpEncoder.configure({
-    codec: 'vp09.00.10.08',
-    width: 320,
-    height: 200,
-    bitrateMode: 'quantizer',
-    framerate: 30,
-  })
-
-  for (let i = 0; i < 3; i++) {
-    const frame = generateSolidColorI420Frame(320, 200, TestColors.blue, i * 33333)
-    highQpEncoder.encode(frame, { keyFrame: i === 0, vp9: { quantizer: 200 } })
-    frame.close()
-  }
-
-  await highQpEncoder.flush()
-  highQpEncoder.close()
-
-  t.is(lowQpChunks.length, 3, 'low QP chunks produced')
-  t.is(highQpChunks.length, 3, 'high QP chunks produced')
-
-  // Compare total byte sizes
-  const lowQpSize = lowQpChunks.reduce((sum, c) => sum + c.byteLength, 0)
-  const highQpSize = highQpChunks.reduce((sum, c) => sum + c.byteLength, 0)
-
-  // Low QP should generally produce larger output (higher quality)
-  // Note: This may not always hold for all frames, so we just verify both work
-  t.true(lowQpSize > 0, 'low QP produces output')
-  t.true(highQpSize > 0, 'high QP produces output')
-
-  // Log sizes for debugging
-  t.log(`Low QP (10) total size: ${lowQpSize} bytes`)
-  t.log(`High QP (200) total size: ${highQpSize} bytes`)
+  const [low, high] = [await sizeAt(10), await sizeAt(200)]
+  t.true(low > high, `${low} bytes at quantizer 10, ${high} at 200`)
 })

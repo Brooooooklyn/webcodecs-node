@@ -21,6 +21,7 @@ pub mod codec_string;
 pub(crate) mod container_codec;
 pub(crate) mod decoded_frame;
 pub mod demuxer_base;
+pub(crate) mod description;
 mod encoded_audio_chunk;
 mod encoded_video_chunk;
 pub mod error;
@@ -64,11 +65,7 @@ pub use encoded_video_chunk::{
   EncodedVideoChunkType, HardwareAcceleration, HevcBitstreamFormat, HevcEncoderConfig, LatencyMode,
   VideoDecoderConfig, VideoEncoderBitrateMode, VideoEncoderConfig,
 };
-pub(crate) use encoded_video_chunk::{
-  convert_annexb_extradata_to_avcc, convert_annexb_extradata_to_hvcc, convert_avcc_to_annexb,
-  convert_obu_extradata_to_av1c, extract_avcc_from_avcc_packet, extract_hvcc_from_hvcc_packet,
-  is_av1c_extradata, is_avcc_format,
-};
+pub(crate) use encoded_video_chunk::{convert_avcc_to_annexb, is_avcc_format};
 pub use hardware::{
   HardwareAccelerator, get_available_hardware_accelerators, get_hardware_accelerators,
   get_preferred_hardware_accelerator, is_hardware_accelerator_available,

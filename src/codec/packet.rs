@@ -228,6 +228,26 @@ impl Packet {
     }
   }
 
+  /// A value from the string metadata an encoder attached to the packet.
+  pub fn string_metadata(&self, key: &str) -> Option<&str> {
+    let mut size: usize = 0;
+    let data = unsafe {
+      let kind = pkt_side_data_type::AV_PKT_DATA_STRINGS_METADATA;
+      let data = av_packet_get_side_data(self.as_ptr(), kind, &mut size);
+      if data.is_null() {
+        return None;
+      }
+      std::slice::from_raw_parts(data, size)
+    };
+    let mut strings = data.split(|byte| *byte == 0);
+    while let (Some(name), Some(value)) = (strings.next(), strings.next()) {
+      if name == key.as_bytes() {
+        return std::str::from_utf8(value).ok();
+      }
+    }
+    None
+  }
+
   /// Add Matroska BlockAdditional side data (used for VP9 alpha)
   ///
   /// This is used to attach alpha channel data to a packet for VP9 alpha.

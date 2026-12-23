@@ -97,6 +97,25 @@ unsafe extern "C" {
   pub fn sws_scale_frame(c: *mut SwsContext, dst: *mut AVFrame, src: *const AVFrame) -> c_int;
 
   // ========================================================================
+  // Color
+  // ========================================================================
+
+  /// Set the YUV coefficients and sample ranges (0 limited, 1 full) of both sides
+  pub fn sws_setColorspaceDetails(
+    c: *mut SwsContext,
+    inv_table: *const c_int,
+    srcRange: c_int,
+    table: *const c_int,
+    dstRange: c_int,
+    brightness: c_int,
+    contrast: c_int,
+    saturation: c_int,
+  ) -> c_int;
+
+  /// The coefficients for a SWS_CS_* color space
+  pub fn sws_getCoefficients(colorspace: c_int) -> *const c_int;
+
+  // ========================================================================
   // Format Support
   // ========================================================================
 
@@ -181,6 +200,16 @@ pub const SWS_BITEXACT: c_int = 0x80000;
 
 /// Enable error diffusion dithering
 pub const SWS_ERROR_DIFFUSION: c_int = 0x800000;
+
+// ============================================================================
+// Color Space Coefficients
+// ============================================================================
+
+pub const SWS_CS_ITU709: c_int = 1;
+pub const SWS_CS_FCC: c_int = 4;
+pub const SWS_CS_SMPTE170M: c_int = 5;
+pub const SWS_CS_SMPTE240M: c_int = 7;
+pub const SWS_CS_BT2020: c_int = 9;
 
 // ============================================================================
 // Helper Functions

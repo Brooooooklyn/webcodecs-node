@@ -2,7 +2,7 @@
  * Full Cycle Test (WPT)
  *
  * Ported from W3C Web Platform Tests:
- * https://github.com/web-platform-tests/wpt
+ * https://github.com/web-platform-tests/wpt/blob/master/webcodecs/full-cycle-test.https.any.js
  *
  * Tests end-to-end encoding and decoding cycles for all supported codecs.
  * Validates that frames can be encoded and then decoded with correct properties.
@@ -11,24 +11,21 @@
 import test, { type ExecutionContext } from 'ava'
 
 import {
-  EncodedVideoChunk,
   resetHardwareFallbackState,
+  type VideoColorSpaceInit,
   VideoDecoder,
   VideoEncoder,
-  VideoFrame,
-  type EncodedVideoChunkMetadata,
-  type VideoEncoderEncodeOptions,
-  type VideoColorPrimaries,
-  type VideoMatrixCoefficients,
-  type VideoTransferCharacteristics,
+  type VideoPixelFormat,
 } from '../../index.js'
-import type { VideoDecoderConfig, VideoEncoderConfig } from '../../standard.js'
+import type { VideoDecoderConfig } from '../../standard.js'
 
 import {
   checkEncoderSupport,
   createDottedFrame,
   createEncoderConfig,
   ENCODER_CONFIGS,
+  type EncoderVariantName,
+  validateBlackDots,
 } from '../helpers/wpt-frame-utils.js'
 
 // Reset hardware fallback state before each test
@@ -37,9 +34,26 @@ test.beforeEach(() => {
 })
 
 interface FullCycleOptions {
+  checkDescription?: boolean
   realTimeLatencyMode?: boolean
   stripDecoderConfigColorSpace?: boolean
   rateControl?: boolean
+}
+
+const FRAMES_TO_ENCODE = 16
+
+const VARIANT_NAMES: Record<EncoderVariantName, string> = {
+  av1: 'AV1',
+  av1_444_high: 'AV1 High 4:4:4',
+  vp8: 'VP8',
+  vp9_p0: 'VP9 Profile 0',
+  vp9_p2: 'VP9 Profile 2 (10-bit)',
+  vp9_444_p1: 'VP9 Profile 1 (4:4:4)',
+  vp9_444_p3: 'VP9 Profile 3 (10-bit 4:4:4)',
+  h264_avc: 'H.264 AVC',
+  h264_annexb: 'H.264 Annex B',
+  h265_hevc: 'H.265 HEVC',
+  h265_annexb: 'H.265 Annex B',
 }
 
 /**
@@ -47,405 +61,129 @@ interface FullCycleOptions {
  */
 async function runFullCycleTest(
   t: ExecutionContext,
-  encoderConfig: VideoEncoderConfig & { hasEmbeddedColorSpace?: boolean },
+  variant: EncoderVariantName,
   options: FullCycleOptions = {},
 ): Promise<void> {
-  // Check support first
-  await checkEncoderSupport(t, encoderConfig)
+  const config = createEncoderConfig(variant)
+  if (options.realTimeLatencyMode) config.latencyMode = 'realtime'
+  if (!(await checkEncoderSupport(t, config))) return
+  const { outputPixelFormat } = ENCODER_CONFIGS[variant] as { outputPixelFormat?: VideoPixelFormat }
 
-  const config = { ...encoderConfig }
-  if (options.realTimeLatencyMode) {
-    config.latencyMode = 'realtime'
-  }
-
-  const w = config.width!
-  const h = config.height!
-  const framesToEncode = 16
-  let framesEncoded = 0
+  const errors: string[] = []
+  const checks: Promise<void>[] = []
+  const encodedTimestamps: number[] = []
+  let encoderColorSpace: VideoColorSpaceInit = {}
   let framesDecoded = 0
-  let nextTs = 0
-  let encoderColorSpace: {
-    primaries?: string | null
-    transfer?: string | null
-    matrix?: string | null
-    fullRange?: boolean | null
-  } = {}
 
-  // Track frames for cleanup
-  const framesToClose: VideoFrame[] = []
-  let decoderConfigured = false
-
-  // Create decoder
   const decoder = new VideoDecoder({
-    output: (frame: VideoFrame) => {
-      framesToClose.push(frame)
+    output: (frame) => {
+      t.is(frame.visibleRect?.width, config.width, 'visibleRect.width')
+      t.is(frame.visibleRect?.height, config.height, 'visibleRect.height')
+      t.is(frame.timestamp, framesDecoded++, 'decode timestamp')
+      if (outputPixelFormat) t.is(frame.format, outputPixelFormat, 'decoded pixel format')
 
-      t.is(frame.visibleRect?.width, w, 'visibleRect.width')
-      t.is(frame.visibleRect?.height, h, 'visibleRect.height')
-
-      if (!options.realTimeLatencyMode) {
-        t.is(frame.timestamp, nextTs++, 'decode timestamp')
+      // The encoder is allowed to change the color space, but the decoder shouldn't change it
+      // after the fact.
+      const actual = frame.colorSpace
+      if (options.stripDecoderConfigColorSpace && config.codec.startsWith('vp09')) {
+        // A VP9 stream names its matrix only. Chrome derives the rest from it, which turns the
+        // transfer function of sRGB into the one of BT.709.
+        t.true(actual.primaries === null || actual.primaries === encoderColorSpace.primaries, 'primaries')
+        t.true(actual.transfer === null || actual.transfer === 'bt709', 'transfer')
+      } else {
+        t.is(actual.primaries, encoderColorSpace.primaries ?? null, 'colorSpace.primaries')
+        t.is(actual.transfer, encoderColorSpace.transfer ?? null, 'colorSpace.transfer')
       }
+      t.is(actual.matrix, encoderColorSpace.matrix ?? null, 'colorSpace.matrix')
+      t.is(actual.fullRange, encoderColorSpace.fullRange ?? null, 'colorSpace.fullRange')
 
-      // Verify color space matches encoder output
-      if (encoderColorSpace.primaries !== undefined) {
-        t.is(
-          frame.colorSpace.primaries,
-          (encoderColorSpace.primaries ?? null) as VideoColorPrimaries | null,
-          'colorSpace.primaries',
-        )
-        t.is(
-          frame.colorSpace.transfer,
-          (encoderColorSpace.transfer ?? null) as VideoTransferCharacteristics | null,
-          'colorSpace.transfer',
-        )
-        t.is(
-          frame.colorSpace.matrix,
-          (encoderColorSpace.matrix ?? null) as VideoMatrixCoefficients | null,
-          'colorSpace.matrix',
-        )
-        t.is(frame.colorSpace.fullRange, encoderColorSpace.fullRange ?? null, 'colorSpace.fullRange')
+      const check = async () => {
+        t.true(await validateBlackDots(frame, frame.timestamp), `frame doesn't match. ts: ${frame.timestamp}`)
+        frame.close()
       }
-
-      framesDecoded++
+      checks.push(check())
     },
-    error: (e: Error) => {
-      t.fail(`Decoder error: ${e.message}`)
-    },
+    error: (error) => errors.push(`decoder: ${error.message}`),
   })
 
-  const encodedTimestamps: number[] = []
   const encoder = new VideoEncoder({
-    output: (chunk: EncodedVideoChunk, metadata?: EncodedVideoChunkMetadata) => {
+    output: (chunk, metadata) => {
       const decoderConfig = metadata?.decoderConfig as VideoDecoderConfig | undefined
-
-      // Configure decoder on first chunk or when config changes
-      if (decoderConfig) {
-        const configWithHw: VideoDecoderConfig = {
+      if (decoderConfig && options.checkDescription) {
+        const isAnnexB = config.avc?.format === 'annexb' || config.hevc?.format === 'annexb'
+        if (isAnnexB) t.is(decoderConfig.description, undefined)
+        else if (config.avc || config.hevc) t.true(decoderConfig.description!.byteLength > 0)
+      }
+      // Issue a configure if there's a new config, or on the first chunk if testing rate control
+      if (options.rateControl ? chunk.timestamp === 0 : decoderConfig) {
+        if (!decoderConfig) return void errors.push('no decoderConfig')
+        encoderColorSpace = decoderConfig.colorSpace as VideoColorSpaceInit
+        decoder.configure({
           ...decoderConfig,
           hardwareAcceleration: config.hardwareAcceleration,
-        }
-
-        encoderColorSpace = decoderConfig.colorSpace || {}
-
-        // Strip color space if testing embedded bitstream color space
-        if (options.stripDecoderConfigColorSpace) {
-          configWithHw.colorSpace = {}
-        }
-
-        decoder.configure(configWithHw)
-        decoderConfigured = true
-      } else if (!decoderConfigured) {
-        // Fallback: configure decoder from encoder config if no decoderConfig provided
-        const fallbackConfig: VideoDecoderConfig = {
-          codec: config.codec,
-          codedWidth: w,
-          codedHeight: h,
-          hardwareAcceleration: config.hardwareAcceleration,
-        }
-        decoder.configure(fallbackConfig)
-        decoderConfigured = true
+          // Removes the color space provided by the encoder so that color space information in the
+          // underlying bitstream is exposed during decode.
+          ...(options.stripDecoderConfigColorSpace && { colorSpace: {} }),
+        })
       }
-
       decoder.decode(chunk)
-      framesEncoded++
       encodedTimestamps.push(chunk.timestamp)
     },
-    error: (e: Error) => {
-      t.fail(`Encoder error: ${e.message}`)
-    },
+    error: (error) => errors.push(`encoder: ${error.message}`),
   })
-
   encoder.configure(config)
 
-  // Encode frames
-  for (let i = 0; i < framesToEncode; i++) {
-    const frame = createDottedFrame(w, h, i)
-
-    // Verify frame has valid color space
+  for (let i = 0; i < FRAMES_TO_ENCODE; i++) {
+    const frame = createDottedFrame(config.width, config.height, i)
     t.not(frame.colorSpace.primaries, null, 'frame colorSpace.primaries')
     t.not(frame.colorSpace.transfer, null, 'frame colorSpace.transfer')
     t.not(frame.colorSpace.matrix, null, 'frame colorSpace.matrix')
     t.not(frame.colorSpace.fullRange, null, 'frame colorSpace.fullRange')
-
-    const keyframe = i % 5 === 0
-    const encodeOptions: VideoEncoderEncodeOptions = { keyFrame: keyframe }
-
-    encoder.encode(frame, encodeOptions)
-
-    // Apply rate control if requested
+    encoder.encode(frame, { keyFrame: i % 5 === 0 })
     if (i % 3 === 0 && options.rateControl) {
-      config.bitrate = Math.floor((config.bitrate || 1_000_000) * 0.9)
+      // reconfigure with a different rate
+      config.bitrate = config.bitrate! * 0.9
       encoder.configure(config)
     }
-
     frame.close()
   }
-
   await encoder.flush()
   await decoder.flush()
-
-  // Yield to event loop to let any pending NonBlocking callbacks complete.
-  // Decoder output callbacks use NonBlocking mode (ThreadsafeFunction) which
-  // schedules callbacks in libuv's Poll phase. The flush promise resolves in
-  // the microtask phase, so we need setImmediate (Check phase) to ensure all
-  // pending frame callbacks have run before asserting.
-  await new Promise((resolve) => setImmediate(resolve))
-
+  await Promise.all(checks)
   encoder.close()
   decoder.close()
 
-  // Cleanup frames
-  for (const frame of framesToClose) {
-    frame.close()
-  }
-
-  // Validate results
-  if (options.realTimeLatencyMode) {
-    t.true(framesEncoded > 0, 'frames_encoded > 0')
-  } else {
-    t.is(framesEncoded, framesToEncode, 'frames_encoded')
-    // Encoders with B-frames emit chunks in decode order, and each chunk carries
-    // the presentation timestamp of its own frame, so emitted timestamps are a
-    // permutation of the input timestamps rather than necessarily sequential.
+  t.deepEqual(errors, [])
+  const inOrder = Array.from({ length: FRAMES_TO_ENCODE }, (_, i) => i)
+  if (config.codec.startsWith('hvc1') && !options.realTimeLatencyMode) {
+    // Unlike the hardware encoders of browsers, x265 reorders frames in quality mode.
     t.deepEqual(
-      [...encodedTimestamps].sort((a, b) => a - b),
-      Array.from({ length: framesToEncode }, (_, i) => i),
-      'encode timestamps (sorted)',
+      encodedTimestamps.toSorted((a, b) => a - b),
+      inOrder,
+      'encode timestamps',
     )
+  } else {
+    t.deepEqual(encodedTimestamps, inOrder, 'encode timestamps')
   }
-  t.is(framesDecoded, framesEncoded, 'frames_decoded')
+  t.is(framesDecoded, FRAMES_TO_ENCODE, 'frames_decoded')
 }
 
-// ============================================================================
-// AV1 Tests
-// ============================================================================
-
-test.serial('Full cycle: AV1 - basic encoding and decoding', async (t) => {
-  const config = createEncoderConfig('av1')
-  await runFullCycleTest(t, {
-    ...config,
-    hasEmbeddedColorSpace: ENCODER_CONFIGS.av1.hasEmbeddedColorSpace,
+for (const [variant, name] of Object.entries(VARIANT_NAMES) as [EncoderVariantName, string][]) {
+  test.serial(`Full cycle: ${name} - basic encoding and decoding`, async (t) => {
+    await runFullCycleTest(t, variant, { checkDescription: true })
   })
-})
 
-test.serial('Full cycle: AV1 - realtime latency mode', async (t) => {
-  const config = createEncoderConfig('av1')
-  await runFullCycleTest(
-    t,
-    { ...config, hasEmbeddedColorSpace: ENCODER_CONFIGS.av1.hasEmbeddedColorSpace },
-    { realTimeLatencyMode: true },
-  )
-})
+  test.serial(`Full cycle: ${name} - realtime latency mode`, async (t) => {
+    await runFullCycleTest(t, variant, { realTimeLatencyMode: true })
+  })
 
-test.serial('Full cycle: AV1 - stripped color space', async (t) => {
-  const config = createEncoderConfig('av1')
-  if (ENCODER_CONFIGS.av1.hasEmbeddedColorSpace) {
-    await runFullCycleTest(t, { ...config, hasEmbeddedColorSpace: true }, { stripDecoderConfigColorSpace: true })
-  } else {
-    t.pass('Skipped: FFmpeg does not extract embedded color space')
+  if (ENCODER_CONFIGS[variant].hasEmbeddedColorSpace) {
+    test.serial(`Full cycle: ${name} - stripped color space`, async (t) => {
+      await runFullCycleTest(t, variant, { stripDecoderConfigColorSpace: true })
+    })
   }
-})
 
-// Skip: Rate control with mid-stream reconfiguration is covered in reconfiguring-encoder.spec.ts
-test.skip('Full cycle: AV1 - rate control', async (t) => {
-  const config = createEncoderConfig('av1')
-  await runFullCycleTest(
-    t,
-    { ...config, hasEmbeddedColorSpace: ENCODER_CONFIGS.av1.hasEmbeddedColorSpace },
-    { rateControl: true },
-  )
-})
-
-// ============================================================================
-// VP8 Tests
-// ============================================================================
-
-test.serial('Full cycle: VP8 - basic encoding and decoding', async (t) => {
-  const config = createEncoderConfig('vp8')
-  await runFullCycleTest(t, {
-    ...config,
-    hasEmbeddedColorSpace: ENCODER_CONFIGS.vp8.hasEmbeddedColorSpace,
+  test.serial(`Full cycle: ${name} - rate control`, async (t) => {
+    await runFullCycleTest(t, variant, { rateControl: true })
   })
-})
-
-test.serial('Full cycle: VP8 - realtime latency mode', async (t) => {
-  const config = createEncoderConfig('vp8')
-  await runFullCycleTest(
-    t,
-    { ...config, hasEmbeddedColorSpace: ENCODER_CONFIGS.vp8.hasEmbeddedColorSpace },
-    { realTimeLatencyMode: true },
-  )
-})
-
-// Skip: Rate control with mid-stream reconfiguration is covered in reconfiguring-encoder.spec.ts
-test.skip('Full cycle: VP8 - rate control', async (t) => {
-  const config = createEncoderConfig('vp8')
-  await runFullCycleTest(
-    t,
-    { ...config, hasEmbeddedColorSpace: ENCODER_CONFIGS.vp8.hasEmbeddedColorSpace },
-    { rateControl: true },
-  )
-})
-
-// ============================================================================
-// VP9 Tests
-// ============================================================================
-
-test.serial('Full cycle: VP9 Profile 0 - basic encoding and decoding', async (t) => {
-  const config = createEncoderConfig('vp9_p0')
-  await runFullCycleTest(t, {
-    ...config,
-    hasEmbeddedColorSpace: ENCODER_CONFIGS.vp9_p0.hasEmbeddedColorSpace,
-  })
-})
-
-test.serial('Full cycle: VP9 Profile 0 - realtime latency mode', async (t) => {
-  const config = createEncoderConfig('vp9_p0')
-  await runFullCycleTest(
-    t,
-    { ...config, hasEmbeddedColorSpace: ENCODER_CONFIGS.vp9_p0.hasEmbeddedColorSpace },
-    { realTimeLatencyMode: true },
-  )
-})
-
-test.serial('Full cycle: VP9 Profile 0 - stripped color space', async (t) => {
-  const config = createEncoderConfig('vp9_p0')
-  if (ENCODER_CONFIGS.vp9_p0.hasEmbeddedColorSpace) {
-    await runFullCycleTest(t, { ...config, hasEmbeddedColorSpace: true }, { stripDecoderConfigColorSpace: true })
-  } else {
-    t.pass('Skipped: FFmpeg does not extract embedded color space')
-  }
-})
-
-// Skip: Rate control with mid-stream reconfiguration is covered in reconfiguring-encoder.spec.ts
-test.skip('Full cycle: VP9 Profile 0 - rate control', async (t) => {
-  const config = createEncoderConfig('vp9_p0')
-  await runFullCycleTest(
-    t,
-    { ...config, hasEmbeddedColorSpace: ENCODER_CONFIGS.vp9_p0.hasEmbeddedColorSpace },
-    { rateControl: true },
-  )
-})
-
-test.serial('Full cycle: VP9 Profile 2 (10-bit) - basic encoding and decoding', async (t) => {
-  const config = createEncoderConfig('vp9_p2')
-  await runFullCycleTest(t, {
-    ...config,
-    hasEmbeddedColorSpace: ENCODER_CONFIGS.vp9_p2.hasEmbeddedColorSpace,
-  })
-})
-
-// ============================================================================
-// H.264 Tests
-// ============================================================================
-
-test.serial('Full cycle: H.264 AVC - basic encoding and decoding', async (t) => {
-  const config = createEncoderConfig('h264_avc')
-  await runFullCycleTest(t, {
-    ...config,
-    hasEmbeddedColorSpace: ENCODER_CONFIGS.h264_avc.hasEmbeddedColorSpace,
-  })
-})
-
-test.serial('Full cycle: H.264 AVC - realtime latency mode', async (t) => {
-  const config = createEncoderConfig('h264_avc')
-  await runFullCycleTest(
-    t,
-    { ...config, hasEmbeddedColorSpace: ENCODER_CONFIGS.h264_avc.hasEmbeddedColorSpace },
-    { realTimeLatencyMode: true },
-  )
-})
-
-test.serial('Full cycle: H.264 AVC - stripped color space', async (t) => {
-  const config = createEncoderConfig('h264_avc')
-  if (ENCODER_CONFIGS.h264_avc.hasEmbeddedColorSpace) {
-    await runFullCycleTest(t, { ...config, hasEmbeddedColorSpace: true }, { stripDecoderConfigColorSpace: true })
-  } else {
-    t.pass('Skipped: FFmpeg does not extract embedded color space')
-  }
-})
-
-// Skip: Rate control with mid-stream reconfiguration is covered in reconfiguring-encoder.spec.ts
-test.skip('Full cycle: H.264 AVC - rate control', async (t) => {
-  const config = createEncoderConfig('h264_avc')
-  await runFullCycleTest(
-    t,
-    { ...config, hasEmbeddedColorSpace: ENCODER_CONFIGS.h264_avc.hasEmbeddedColorSpace },
-    { rateControl: true },
-  )
-})
-
-test.serial('Full cycle: H.264 Annex B - basic encoding and decoding', async (t) => {
-  const config = createEncoderConfig('h264_annexb')
-  await runFullCycleTest(t, {
-    ...config,
-    hasEmbeddedColorSpace: ENCODER_CONFIGS.h264_annexb.hasEmbeddedColorSpace,
-  })
-})
-
-test.serial('Full cycle: H.264 Annex B - realtime latency mode', async (t) => {
-  const config = createEncoderConfig('h264_annexb')
-  await runFullCycleTest(
-    t,
-    { ...config, hasEmbeddedColorSpace: ENCODER_CONFIGS.h264_annexb.hasEmbeddedColorSpace },
-    { realTimeLatencyMode: true },
-  )
-})
-
-// ============================================================================
-// H.265 Tests
-// ============================================================================
-
-test.serial('Full cycle: H.265 HEVC - basic encoding and decoding', async (t) => {
-  const config = createEncoderConfig('h265_hevc')
-  await runFullCycleTest(t, {
-    ...config,
-    hasEmbeddedColorSpace: ENCODER_CONFIGS.h265_hevc.hasEmbeddedColorSpace,
-  })
-})
-
-test.serial('Full cycle: H.265 HEVC - realtime latency mode', async (t) => {
-  const config = createEncoderConfig('h265_hevc')
-  await runFullCycleTest(
-    t,
-    { ...config, hasEmbeddedColorSpace: ENCODER_CONFIGS.h265_hevc.hasEmbeddedColorSpace },
-    { realTimeLatencyMode: true },
-  )
-})
-
-test.serial('Full cycle: H.265 HEVC - stripped color space', async (t) => {
-  const config = createEncoderConfig('h265_hevc')
-  if (ENCODER_CONFIGS.h265_hevc.hasEmbeddedColorSpace) {
-    await runFullCycleTest(t, { ...config, hasEmbeddedColorSpace: true }, { stripDecoderConfigColorSpace: true })
-  } else {
-    t.pass('Skipped: FFmpeg does not extract embedded color space')
-  }
-})
-
-// Skip: Rate control with mid-stream reconfiguration is covered in reconfiguring-encoder.spec.ts
-test.skip('Full cycle: H.265 HEVC - rate control', async (t) => {
-  const config = createEncoderConfig('h265_hevc')
-  await runFullCycleTest(
-    t,
-    { ...config, hasEmbeddedColorSpace: ENCODER_CONFIGS.h265_hevc.hasEmbeddedColorSpace },
-    { rateControl: true },
-  )
-})
-
-test.serial('Full cycle: H.265 Annex B - basic encoding and decoding', async (t) => {
-  const config = createEncoderConfig('h265_annexb')
-  await runFullCycleTest(t, {
-    ...config,
-    hasEmbeddedColorSpace: ENCODER_CONFIGS.h265_annexb.hasEmbeddedColorSpace,
-  })
-})
-
-test.serial('Full cycle: H.265 Annex B - realtime latency mode', async (t) => {
-  const config = createEncoderConfig('h265_annexb')
-  await runFullCycleTest(
-    t,
-    { ...config, hasEmbeddedColorSpace: ENCODER_CONFIGS.h265_annexb.hasEmbeddedColorSpace },
-    { realTimeLatencyMode: true },
-  )
-})
+}

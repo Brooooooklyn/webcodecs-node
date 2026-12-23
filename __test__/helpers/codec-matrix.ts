@@ -132,6 +132,13 @@ export function getRecommendedBitrate(width: number, height: number, quality: Qu
   return BitrateTable[closestKey]?.[quality] ?? BitrateTable.vga[quality]
 }
 
+/** A frame beyond the size limit of its level is not supported, in Chrome neither. */
+function h264CodecString(width: number, height: number): string {
+  const macroblocks = Math.ceil(width / 16) * Math.ceil(height / 16)
+  if (macroblocks <= 1620) return CodecRegistry.h264.codecString
+  return macroblocks <= 8192 ? 'avc1.420028' : 'avc1.420034'
+}
+
 /**
  * Create an encoder configuration for a specific codec
  */
@@ -152,7 +159,7 @@ export function createEncoderConfig(
   const bitrate = options.bitrate ?? getRecommendedBitrate(width, height, quality)
 
   return {
-    codec: codecInfo.codecString,
+    codec: codec === 'h264' ? h264CodecString(width, height) : codecInfo.codecString,
     width,
     height,
     bitrate,

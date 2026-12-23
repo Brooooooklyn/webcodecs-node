@@ -10,10 +10,12 @@ use crate::ffi::accessors::ffpixfmt_describe;
 use crate::ffi::{
   AVCodecID, AVColorPrimaries, AVColorRange, AVColorSpace, AVColorTransferCharacteristic,
 };
+use crate::webcodecs::description::{
+  convert_annexb_extradata_to_avcc, convert_annexb_extradata_to_hvcc,
+};
 use crate::webcodecs::video_frame::{
   VideoColorPrimaries, VideoColorSpaceInit, VideoMatrixCoefficients, VideoTransferCharacteristics,
 };
-use crate::webcodecs::{convert_annexb_extradata_to_avcc, convert_annexb_extradata_to_hvcc};
 
 /// Length of the FLAC STREAMINFO block, which is FFmpeg's FLAC extradata.
 pub(crate) const FLAC_STREAMINFO_LEN: usize = 34;

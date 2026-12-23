@@ -6,10 +6,10 @@ This directory contains tests ported from the [W3C Web Platform Tests](https://g
 
 | Status      | Count |
 | ----------- | ----- |
-| **Passing** | 608   |
-| **Skipped** | 6     |
+| **Passing** | 686   |
+| **Skipped** | 0     |
 | **Failing** | 0     |
-| **Total**   | 614   |
+| **Total**   | 686   |
 
 ## Test Files Overview
 
@@ -78,13 +78,14 @@ This directory contains tests ported from the [W3C Web Platform Tests](https://g
 
 ### VideoEncoder Tests
 
-| File                                 | Tests                | Status       | Notes                              |
-| ------------------------------------ | -------------------- | ------------ | ---------------------------------- |
-| `video-encoder-behavior.spec.ts`     | 25 passing           | **Complete** | Encode, flush, reset, callbacks    |
-| `video-encoder-config.spec.ts`       | 42 passing           | **Complete** | isConfigSupported, configure       |
-| `video-encoder-orientation.spec.ts`  | 4 passing, 1 skipped | **Complete** | Rotation, flip in encoded output   |
-| `video-encoder-content-hint.spec.ts` | 7 passing            | **Complete** | contentHint config preservation    |
-| `per-frame-qp-encoding.spec.ts`      | 13 passing           | **Complete** | bitrateMode: 'quantizer', codec QP |
+| File                                 | Tests      | Status       | Notes                              |
+| ------------------------------------ | ---------- | ------------ | ---------------------------------- |
+| `video-encoder-behavior.spec.ts`     | 23 passing | **Complete** | Encode, flush, reset, callbacks    |
+| `video-encoder-config.spec.ts`       | 47 passing | **Complete** | isConfigSupported, configure       |
+| `video-encoder-orientation.spec.ts`  | 5 passing  | **Complete** | Rotation, flip in encoded output   |
+| `video-encoder-content-hint.spec.ts` | 7 passing  | **Complete** | contentHint config preservation    |
+| `video-encoder-rescaling.spec.ts`    | 10 passing | **Complete** | Frames of another size than config |
+| `per-frame-qp-encoding.spec.ts`      | 12 passing | **Complete** | bitrateMode: 'quantizer', codec QP |
 
 **Supported Video Codecs (Encoding):**
 
@@ -136,19 +137,16 @@ Every assertion of the first two is ported, for AV1, VP8, VP9, H.264 and H.265 (
 
 ### Full Cycle Tests (Encode/Decode Roundtrip)
 
-| File                      | Tests                 | Status       | Notes           |
-| ------------------------- | --------------------- | ------------ | --------------- |
-| `full-cycle-test.spec.ts` | 19 passing, 5 skipped | **Complete** | All codecs work |
+| File                      | Tests      | Status       | Notes           |
+| ------------------------- | ---------- | ------------ | --------------- |
+| `full-cycle-test.spec.ts` | 43 passing | **Complete** | All codecs work |
 
 **Test Variants:**
 
 - Basic encoding and decoding
 - Realtime latency mode
 - Stripped color space (test bitstream-embedded color space)
-
-**Skipped Tests:**
-
-- Rate control tests (dynamic bitrate reconfiguration) - covered by `reconfiguring-encoder.spec.ts`
+- Rate control (bitrate changes on the running encoder)
 
 ### Encoder Reconfiguration Tests
 
@@ -167,27 +165,15 @@ Tests dynamic encoder reconfiguration with:
 
 ### Temporal SVC Encoding Tests
 
-| File                            | Tests     | Status      | Notes                                    |
-| ------------------------------- | --------- | ----------- | ---------------------------------------- |
-| `temporal-svc-encoding.spec.ts` | 8 passing | **Passing** | L1Tx temporal layer metadata implemented |
+| File                            | Tests     | Status       | Notes                                |
+| ------------------------------- | --------- | ------------ | ------------------------------------ |
+| `temporal-svc-encoding.spec.ts` | 9 passing | **Complete** | The base layer is decoded on its own |
 
-**Implementation:**
-
-- `scalabilityMode` L1Tx modes populate `metadata.svc.temporalLayerId`
-- Temporal layer ID computed from output frame pattern per W3C spec
-- L1T2: [0, 1, 0, 1, ...], L1T3: [0, 2, 1, 2, 0, 2, 1, 2, ...]
-- Multi-spatial modes (L2T*, S*) not yet supported
-
-**Skipped WPT Assertions:**
-
-The following assertions from the original WPT are skipped because our implementation only computes temporal layer metadata. FFmpeg is NOT configured for actual SVC encoding, so base layer frames cannot be decoded independently:
-
-```javascript
-// WPT: assert_equals(frames_decoded, base_layer_frames);
-// WPT: assert_equals(corrupted_frames.length, 0, `corrupted_frames: ${corrupted_frames}`);
-```
-
-See: `src/webcodecs/video_encoder.rs` - temporal layer ID computed from frame pattern, not FFmpeg SVC
+- `metadata.svc.temporalLayerId` names real layers: L1T2 is [0, 1, 0, 1, ...], L1T3 is [0, 2, 1, 2, ...]
+- VP8 and VP9 have layers in every FFmpeg build, AV1 and H.264 only with the encoder patches. Without them the
+  test expects `isConfigSupported()` to say no (see `helpers/ffmpeg-archive.ts`); the same goes for the per-frame
+  quantizer of AV1
+- Modes with spatial layers (L2T*, S2T*, etc.) are not supported
 
 ---
 
@@ -219,6 +205,7 @@ VideoFrame `rotation` and `flip` properties are fully implemented:
 
 - `per-frame-qp-encoding.https.any.js` → `per-frame-qp-encoding.spec.ts` ✅
 - `video-encoder-content-hint.https.any.js` → `video-encoder-content-hint.spec.ts` ✅
+- `video-encoder-rescaling.https.any.js` → `video-encoder-rescaling.spec.ts` ✅
 
 ### H.264 Specific Tests
 
@@ -235,8 +222,8 @@ VideoFrame `rotation` and `flip` properties are fully implemented:
 
 ### Temporal SVC
 
-- L1Tx modes (L1T2, L1T3) populate `metadata.svc.temporalLayerId`
-- Multi-spatial modes (L2T*, S2T*, etc.) not yet supported
+- L1T2 and L1T3 are supported, see above
+- Modes with spatial layers (L2T*, S2T*, etc.) are not supported
 
 ---
 

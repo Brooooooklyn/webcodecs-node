@@ -1920,3 +1920,58 @@ int ffframe_convert_decoded(const AVFrame *src, AVFrame *dst, int unspecified_fu
   }
   return 0;
 }
+
+// ============================================================================
+// Encoder Properties
+// ============================================================================
+
+const char *ffcodec_get_name(const AVCodec *codec) {
+  return codec->name;
+}
+
+int ffcodec_get_capabilities(const AVCodec *codec) {
+  return codec->capabilities;
+}
+
+// 1 when the codec's private options include `name`. Works without a codec context.
+int ffcodec_has_option(const AVCodec *codec, const char *name) {
+  return codec->priv_class &&
+         av_opt_find((void *)&codec->priv_class, name, NULL, 0, AV_OPT_SEARCH_FAKE_OBJ) != NULL;
+}
+
+// 1 when the encoder takes frames in `pix_fmt`, or does not say which formats it takes.
+int ffcodec_supports_pix_fmt(const AVCodec *codec, int pix_fmt) {
+  const void *configs = NULL;
+  int count = 0;
+  if (avcodec_get_supported_config(NULL, codec, AV_CODEC_CONFIG_PIX_FORMAT, 0, &configs, &count) < 0 ||
+      !configs)
+    return 1;
+  const enum AVPixelFormat *formats = configs;
+  for (int i = 0; i < count; i++)
+    if (formats[i] == pix_fmt) return 1;
+  return 0;
+}
+
+// Add a region of interest that covers the whole frame, with the given quantizer offset.
+int ffframe_add_full_roi(AVFrame *frame, int offset_num, int offset_den) {
+  AVFrameSideData *data = av_frame_new_side_data(frame, AV_FRAME_DATA_REGIONS_OF_INTEREST,
+                                                 sizeof(AVRegionOfInterest));
+  if (!data) return AVERROR(ENOMEM);
+  AVRegionOfInterest *roi = (AVRegionOfInterest *)data->data;
+  *roi = (AVRegionOfInterest){
+      .self_size = sizeof(*roi),
+      .bottom = frame->height,
+      .right = frame->width,
+      .qoffset = {offset_num, offset_den},
+  };
+  return 0;
+}
+
+// Narrow the frame to a rect of itself without touching the samples.
+int ffframe_crop(AVFrame *frame, int x, int y, int width, int height) {
+  frame->crop_left = x;
+  frame->crop_top = y;
+  frame->crop_right = frame->width - x - width;
+  frame->crop_bottom = frame->height - y - height;
+  return av_frame_apply_cropping(frame, AV_FRAME_CROP_UNALIGNED);
+}

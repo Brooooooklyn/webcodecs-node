@@ -290,6 +290,9 @@ pub enum AVPixelFormat {
   Rgba = 26,
   Abgr = 27,
   Bgra = 28,
+  // The same with a padding byte instead of alpha
+  Rgb0 = 119,
+  Bgr0 = 121,
   // Image decoder formats with no WebCodecs equivalent (PNG 16-bit)
   Gray16be = 29,
   Ya16be = 109,
@@ -441,6 +444,8 @@ impl AVPixelFormat {
       26 => Self::Rgba,
       27 => Self::Abgr,
       28 => Self::Bgra,
+      119 => Self::Rgb0,
+      121 => Self::Bgr0,
       29 => Self::Gray16be,
       109 => Self::Ya16be,
       34 => Self::Rgb48be,
@@ -921,6 +926,9 @@ pub mod pkt_side_data_type {
 
   /// AV_PKT_DATA_QUALITY_STATS - quality statistics from encoder
   pub const AV_PKT_DATA_QUALITY_STATS: c_int = 8;
+
+  /// Key/value strings, each NUL-terminated ("key\0value\0")
+  pub const AV_PKT_DATA_STRINGS_METADATA: c_int = 13;
 
   /// This side data contains Matroska BlockAdditional data. It is used to
   /// store additional data needed for proper playback of VP9 alpha encoded

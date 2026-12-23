@@ -3,8 +3,11 @@
 //! Provides pixel format conversion and image scaling functionality.
 
 use crate::ffi::{
-  AVPixelFormat, SwsContext,
-  swscale::{sws_freeContext, sws_getContext, sws_scale},
+  AVColorSpace, AVPixelFormat, SwsContext,
+  swscale::{
+    SWS_CS_BT2020, SWS_CS_FCC, SWS_CS_ITU709, SWS_CS_SMPTE170M, SWS_CS_SMPTE240M, sws_freeContext,
+    sws_getCoefficients, sws_getContext, sws_scale, sws_setColorspaceDetails,
+  },
 };
 use std::ptr::NonNull;
 
@@ -165,6 +168,47 @@ impl Scaler {
       dst_format,
       ScaleAlgorithm::Bilinear,
     )
+  }
+
+  /// Convert with the YUV coefficients of `matrix` instead of BT.601. `src_full` and
+  /// `dst_full` tell which side holds full-range samples.
+  pub fn set_color(
+    &mut self,
+    matrix: AVColorSpace,
+    src_full: bool,
+    dst_full: bool,
+  ) -> CodecResult<()> {
+    let coefficients = match matrix {
+      AVColorSpace::Bt709 => SWS_CS_ITU709,
+      AVColorSpace::Fcc => SWS_CS_FCC,
+      AVColorSpace::Smpte240m => SWS_CS_SMPTE240M,
+      AVColorSpace::Bt2020Ncl | AVColorSpace::Bt2020Cl => SWS_CS_BT2020,
+      AVColorSpace::Rgb
+      | AVColorSpace::Unspecified
+      | AVColorSpace::Bt470bg
+      | AVColorSpace::Smpte170m
+      | AVColorSpace::Ycgco => SWS_CS_SMPTE170M,
+    };
+    let result = unsafe {
+      let table = sws_getCoefficients(coefficients);
+      sws_setColorspaceDetails(
+        self.ptr.as_ptr(),
+        table,
+        src_full as i32,
+        table,
+        dst_full as i32,
+        0,
+        1 << 16,
+        1 << 16,
+      )
+    };
+    if result < 0 {
+      return Err(CodecError::InvalidConfig(format!(
+        "No {:?} conversion from {:?} to {:?}",
+        matrix, self.src_format, self.dst_format
+      )));
+    }
+    Ok(())
   }
 
   /// Scale/convert a frame
