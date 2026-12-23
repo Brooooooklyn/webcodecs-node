@@ -7,9 +7,14 @@ use crate::ffi::accessors::{
   ffcodec_supports_pix_fmt,
 };
 use crate::ffi::avcodec::avcodec_find_encoder_by_name;
-use crate::ffi::{AVCodec, AVHWDeviceType, AVPixelFormat};
+use crate::ffi::{AVCodec, AVHWDeviceType, AVPixelFormat, AVRational};
 
 use super::settings::{RateControl, VideoCodec, VideoEncoderSettings};
+
+const MIN_RAV1E_DIMENSION: u32 = 16;
+
+/// Samples per second in one tile: MaxTileSizeRate in Annex A of the AV1 specification, as in rav1e.
+const MAX_AV1_TILE_RATE: f64 = 4096.0 * 2176.0 * 60.0 * 1.1;
 
 /// Which library or device API does the encoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -267,6 +272,24 @@ impl EncoderCandidate {
     Self::find(&format!("{codec}_{api}"), Some(device)).map(|(candidate, _)| candidate)
   }
 
+  /// The frame rate this encoder is told. rav1e aborts the process if AV1 demands more tiles for
+  /// the samples per second than the picture has rows of superblocks.
+  pub fn frame_rate(&self, settings: &VideoEncoderSettings) -> AVRational {
+    let rate = settings.encoder_frame_rate();
+    if self.backend != EncoderBackend::Rav1e {
+      return rate;
+    }
+    let samples = f64::from(settings.width.next_multiple_of(8))
+      * f64::from(settings.height.next_multiple_of(8));
+    let most_tiles = settings.height.div_ceil(64).min(64).next_power_of_two();
+    let fastest = MAX_AV1_TILE_RATE * f64::from(most_tiles) / samples;
+    if rate.as_f64() > fastest {
+      AVRational::new(fastest as i32, 1)
+    } else {
+      rate
+    }
+  }
+
   fn reason_against(
     &self,
     settings: &VideoEncoderSettings,
@@ -275,6 +298,14 @@ impl EncoderCandidate {
     let format = settings.pixel_format();
     if !codec.takes(format) {
       return Some(format!("{} does not encode {:?}", self.name, format));
+    }
+    if self.backend == EncoderBackend::Rav1e
+      && settings.width.min(settings.height) < MIN_RAV1E_DIMENSION
+    {
+      return Some(format!(
+        "{} encodes no picture smaller than {MIN_RAV1E_DIMENSION}x{MIN_RAV1E_DIMENSION}",
+        self.name
+      ));
     }
     if settings.rate_control == RateControl::Quantizer
       && self.capabilities.frame_quantizer == FrameQuantizer::Unsupported
@@ -337,6 +368,40 @@ mod tests {
     assert!(!codec.has_option(c"no_such_option"));
     assert!(codec.takes(AVPixelFormat::Yuv420p));
     assert!(!codec.takes(AVPixelFormat::Yuva420p));
+  }
+
+  #[test]
+  fn rav1e_is_not_asked_for_what_it_cannot_do() {
+    // Only the Windows x64 archive has rav1e. Any AV1 encoder answers the questions about formats.
+    let (any, codec) = ["libaom-av1", "librav1e"]
+      .iter()
+      .find_map(|name| EncoderCandidate::find(name, None))
+      .unwrap();
+    let rav1e = EncoderCandidate {
+      name: "librav1e",
+      backend: EncoderBackend::Rav1e,
+      capabilities: EncoderCapabilities::probe(&codec, EncoderBackend::Rav1e),
+      ..any
+    };
+    let mut settings = test_settings(VideoCodec::Av1);
+    assert_eq!(rav1e.reason_against(&settings, &codec), None);
+    (settings.width, settings.height) = (16, 16);
+    assert_eq!(rav1e.reason_against(&settings, &codec), None);
+    settings.height = 15;
+    assert!(rav1e.reason_against(&settings, &codec).is_some());
+    settings.height = 16;
+    assert_eq!(rav1e.frame_rate(&settings), AVRational::new(30, 1));
+    settings.frame_rate = Some(AVRational::new(1_000_000_000, 1));
+    for (width, height, fastest) in [(16, 16, 2_297_856), (320, 180, 39_962), (4096, 64, 2_244)] {
+      (settings.width, settings.height) = (width, height);
+      assert_eq!(rav1e.frame_rate(&settings).num, fastest);
+    }
+    (settings.width, settings.height) = (16, 16);
+    settings.temporal_layers = 2;
+    assert!(rav1e.reason_against(&settings, &codec).is_some());
+    settings.temporal_layers = 1;
+    settings.rate_control = RateControl::Quantizer;
+    assert!(rav1e.reason_against(&settings, &codec).is_some());
   }
 
   #[test]

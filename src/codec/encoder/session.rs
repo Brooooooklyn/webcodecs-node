@@ -383,7 +383,7 @@ impl OpenEncoder {
     let input_format = if nv12 { AVPixelFormat::Nv12 } else { planar };
 
     let mut context = CodecContext::new_encoder_by_name(encoder.name)?;
-    let rate = settings.encoder_frame_rate();
+    let rate = encoder.frame_rate(settings);
     unsafe {
       let ctx = context.as_mut_ptr();
       ffctx_set_width(ctx, settings.width as i32);
@@ -423,7 +423,7 @@ impl OpenEncoder {
   }
 
   fn set_rate(&mut self, settings: &VideoEncoderSettings) -> Result<(), SessionError> {
-    let rate = settings.encoder_frame_rate();
+    let rate = self.encoder.frame_rate(settings);
     unsafe { ffctx_set_framerate(self.context.as_mut_ptr(), rate.num, rate.den) };
     options::apply(
       &mut self.context,
