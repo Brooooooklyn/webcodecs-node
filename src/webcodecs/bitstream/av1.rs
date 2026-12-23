@@ -297,6 +297,48 @@ pub fn av1c(data: &[u8]) -> Option<Vec<u8>> {
   Some([&config.to_record()[..], &header.with_size()].concat())
 }
 
+/// The temporal units of a chunk, which should be one. Each starts with a temporal delimiter.
+pub fn temporal_units(chunk: &[u8]) -> impl Iterator<Item = &[u8]> {
+  let mut rest = Some(chunk);
+  std::iter::from_fn(move || {
+    let data = rest?;
+    let mut length = 0;
+    let mut has_content = false;
+    for obu in obus(data) {
+      if obu.kind() != OBU_TEMPORAL_DELIMITER {
+        has_content = true;
+      } else if has_content {
+        let (unit, tail) = data.split_at(length);
+        rest = Some(tail);
+        return Some(unit);
+      }
+      length += obu.data.len();
+    }
+    rest = None;
+    Some(data)
+  })
+}
+
+/// Whether the temporal unit shows a picture: one that it brings or one from before.
+pub(super) fn shows_frame(unit: &[u8]) -> bool {
+  let mut always_shown = false;
+  obus(unit).any(|obu| match (obu.kind(), obu.payload.first()) {
+    (OBU_SEQUENCE_HEADER, Some(first)) => {
+      always_shown = is_reduced_still_picture(*first);
+      false
+    }
+    // show_existing_frame, or show_frame behind the type
+    (OBU_FRAME_HEADER | OBU_FRAME, Some(first)) => always_shown || first & 0x90 != 0,
+    _ => false,
+  })
+}
+
+/// reduced_still_picture_header, from the first byte of a sequence header. The frame header has no
+/// type then, it is a key frame that is shown.
+fn is_reduced_still_picture(first: u8) -> bool {
+  first & 0x08 != 0
+}
+
 /// The first frame header of the temporal unit is a KEY_FRAME (AV1 specification, 5.9.2). A unit
 /// without a frame header, or that is no sequence of OBUs at all, is none.
 pub(super) fn is_key_frame(data: &[u8]) -> bool {
@@ -305,8 +347,7 @@ pub(super) fn is_key_frame(data: &[u8]) -> bool {
       continue;
     };
     match obu.kind() {
-      // reduced_still_picture_header: the frame header has no type then, it is a key frame.
-      OBU_SEQUENCE_HEADER if first & 0x08 != 0 => return true,
+      OBU_SEQUENCE_HEADER if is_reduced_still_picture(first) => return true,
       OBU_FRAME_HEADER | OBU_FRAME => {
         let show_existing_frame = first & 0x80 != 0;
         return !show_existing_frame && first >> 5 & 0x3 == 0;
@@ -363,6 +404,39 @@ mod tests {
       with_sequence_header(&FRAME, &HEADER),
       [&HEADER[..], &FRAME].concat()
     );
+  }
+
+  #[test]
+  fn a_chunk_is_split_at_its_delimiters() {
+    let units = |data: &[u8]| {
+      let units = temporal_units(data).map(<[u8]>::to_vec);
+      units.collect::<Vec<_>>()
+    };
+    let first = [&DELIMITER[..], &HEADER, &FRAME, &FRAME].concat();
+    let second = [&DELIMITER[..], &DELIMITER, &FRAME].concat();
+    assert_eq!(units(&first), [&first[..]]);
+    let both = [&first[..], &second].concat();
+    assert_eq!(units(&both), [&first[..], &second]);
+    // No delimiter in front, and something broken at the end
+    let odd = [&FRAME[..], &second, &[0xff, 1]].concat();
+    assert_eq!(units(&odd), [&FRAME[..], &odd[FRAME.len()..]]);
+    for data in [&[][..], &[0xff], &DELIMITER, &DELIMITER.repeat(3)] {
+      assert_eq!(units(data), [data]);
+    }
+  }
+
+  #[test]
+  fn units_that_show_a_frame() {
+    // show_existing_frame, a shown and a hidden inter frame, in an OBU_FRAME
+    for (first, expected) in [(0x80, true), (0x30, true), (0x20, false)] {
+      let unit = [0x12, 0, 0x32, 1, first];
+      assert_eq!(shows_frame(&unit), expected, "{first:x}");
+      let after_hidden = [&[0x32, 1, 0x20][..], &unit].concat();
+      assert_eq!(shows_frame(&after_hidden), expected, "{first:x}");
+    }
+    assert!(!shows_frame(&[&DELIMITER[..], &HEADER].concat()));
+    // A still picture, whose frame header starts with something else
+    assert!(shows_frame(&[0x0a, 2, 0x18, 0, 0x32, 1, 0]));
   }
 
   #[test]

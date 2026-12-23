@@ -77,6 +77,17 @@ pub struct H264Sps {
   pub chroma_format_idc: u8,
   pub luma_depth: u8,
   pub chroma_depth: u8,
+  /// `None` for a stream with several sets that differ in it.
+  pub slice_header: Option<SliceHeaderFormat>,
+}
+
+/// What an SPS says about the start of a slice header (7.3.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SliceHeaderFormat {
+  separate_planes: bool,
+  frame_num_bits: u32,
+  /// `None` when the header has no POC.
+  poc_lsb_bits: Option<u32>,
 }
 
 /// The profiles whose SPS has the chroma format, bit depths and scaling lists.
@@ -100,10 +111,11 @@ impl H264Sps {
     let level_idc = r.u8()?;
     let _seq_parameter_set_id = r.ue()?;
     let (mut chroma_format_idc, mut luma_depth, mut chroma_depth) = (1, 8, 8);
+    let mut separate_planes = false;
     if is_high_profile(profile_idc) {
       chroma_format_idc = u8::try_from(r.ue()?).ok().filter(|&idc| idc <= 3)?;
       if chroma_format_idc == 3 {
-        let _separate_colour_plane_flag = r.bit()?;
+        separate_planes = r.bit()?;
       }
       let mut depth = || Some(8 + u8::try_from(r.ue()?).ok().filter(|&bits| bits <= 6)?);
       luma_depth = depth()?;
@@ -117,12 +129,13 @@ impl H264Sps {
         }
       }
     }
-    let _log2_max_frame_num_minus4 = r.ue()?;
+    // log2_max_frame_num_minus4 and log2_max_pic_order_cnt_lsb_minus4
+    let counter_bits = |r: &mut BitReader| Some(4 + r.ue().filter(|&minus4| minus4 <= 12)?);
+    let frame_num_bits = counter_bits(&mut r)?;
+    let mut poc_lsb_bits = None;
     let poc_type = r.ue()?;
     match poc_type {
-      0 => {
-        r.ue()?;
-      }
+      0 => poc_lsb_bits = Some(counter_bits(&mut r)?),
       1 => {
         r.bit()?;
         r.se()?;
@@ -183,6 +196,34 @@ impl H264Sps {
       chroma_format_idc,
       luma_depth,
       chroma_depth,
+      slice_header: Some(SliceHeaderFormat {
+        separate_planes,
+        frame_num_bits,
+        poc_lsb_bits,
+      }),
+    })
+  }
+
+  /// One answer for several sets, any of which a picture may use. `None` when there is none, or one
+  /// that cannot be read.
+  pub fn of_all<'a>(sets: impl IntoIterator<Item = &'a [u8]>) -> Option<Self> {
+    let mut sets = sets.into_iter().map(Self::parse);
+    let first = sets.next()??;
+    sets.try_fold(first, |all, sps| {
+      let sps = sps?;
+      let both = all.reorder_depth.zip(sps.reorder_depth);
+      Some(Self {
+        width: all.width.max(sps.width),
+        height: all.height.max(sps.height),
+        reorder_depth: both.map(|(a, b)| a.max(b)),
+        max_reorder_depth: all.max_reorder_depth.max(sps.max_reorder_depth),
+        max_ref_frames: all.max_ref_frames.max(sps.max_ref_frames),
+        frames_only: all.frames_only && sps.frames_only,
+        slice_header: all
+          .slice_header
+          .filter(|_| all.slice_header == sps.slice_header),
+        ..all
+      })
     })
   }
 }
@@ -342,25 +383,79 @@ pub(super) fn push_units(record: &mut Vec<u8>, units: &[&[u8]]) -> Option<()> {
   Some(())
 }
 
-/// An IDR picture, a recovery point that holds from this picture on, or a picture with intra slices
-/// only (which Chrome refuses without the recovery point).
-pub(super) fn is_key_frame(nals: &[&[u8]]) -> Option<bool> {
-  let mut intra_only = None;
+/// The first picture is an IDR picture or a recovery point that holds from this picture on. Like
+/// Chrome this does not take intra slices for a key frame: the pictures after it may refer to some
+/// before it.
+pub(super) fn is_key_frame(nals: &[&[u8]]) -> bool {
+  let mut recovery_point = false;
   for nal in nals {
     match nal_type(nal) {
-      NAL_IDR => return Some(true),
-      NAL_SEI if sei_has_immediate_recovery(&nal[1..]) => return Some(true),
-      NAL_NON_IDR | NAL_PARTITION_A => {
-        let mut r = BitReader::of_nal_payload(&nal[1..], 16);
-        let _first_mb_in_slice = r.ue()?;
-        // 2, 4, 7 and 9: I and SI slices
-        let intra = matches!(r.ue()?, 2 | 4 | 7 | 9);
-        intra_only = Some(intra_only.unwrap_or(true) && intra);
-      }
+      NAL_IDR => return true,
+      NAL_NON_IDR | NAL_PARTITION_A => return recovery_point,
+      NAL_SEI => recovery_point |= sei_has_immediate_recovery(&nal[1..]),
       _ => {}
     }
   }
-  intra_only
+  false
+}
+
+/// What tells one picture from the next (7.4.1.2.4), as far as two frames need it.
+#[derive(Debug, PartialEq, Eq)]
+struct Picture {
+  is_idr: bool,
+  frame_num: u32,
+  /// bottom_field_flag of a field
+  field: Option<bool>,
+  poc_lsb: Option<u32>,
+}
+
+impl Picture {
+  /// The picture that a slice starts. `None` for one further down in its picture, and when the
+  /// header ends early.
+  fn started_by(slice: &[u8], sps: &H264Sps) -> Option<Self> {
+    let format = sps.slice_header?;
+    let mut r = BitReader::of_nal_payload(&slice[1..], 64);
+    let first_mb_in_slice = r.ue()?;
+    let _slice_type = r.ue()?;
+    let _pic_parameter_set_id = r.ue()?;
+    if format.separate_planes {
+      let _colour_plane_id = r.bits(2)?;
+    }
+    let frame_num = r.bits(format.frame_num_bits)?;
+    let is_field = !sps.frames_only && r.bit()?;
+    let field = if is_field { Some(r.bit()?) } else { None };
+    let is_idr = nal_type(slice) == NAL_IDR;
+    if is_idr {
+      let _idr_pic_id = r.ue()?;
+    }
+    let poc_lsb = match format.poc_lsb_bits {
+      Some(bits) => Some(r.bits(bits)?),
+      None => None,
+    };
+    (first_mb_in_slice == 0).then_some(Self {
+      is_idr,
+      frame_num,
+      field,
+      poc_lsb,
+    })
+  }
+}
+
+/// Whether the chunk has the pictures of more than one frame, of which a decoder would leave out all
+/// but the first. The redundant slices of a Baseline stream repeat their picture.
+pub(super) fn has_several_frames(nals: &[&[u8]], sps: &H264Sps) -> bool {
+  let slices = nals
+    .iter()
+    .filter(|nal| matches!(nal_type(nal), NAL_NON_IDR | NAL_IDR));
+  let mut pictures: Vec<_> = slices
+    .filter_map(|slice| Picture::started_by(slice, sps))
+    .collect();
+  pictures.dedup();
+  let fields = pictures.iter().map(|picture| match picture.field {
+    Some(_) => 1,
+    None => 2,
+  });
+  fields.sum::<usize>() > 2
 }
 
 /// A recovery point with a recovery_frame_cnt above 0 starts a gradual refresh: the pictures up to
@@ -527,6 +622,11 @@ mod tests {
         chroma_format_idc: 1,
         luma_depth: 8,
         chroma_depth: 8,
+        slice_header: Some(SliceHeaderFormat {
+          separate_planes: false,
+          frame_num_bits: 6,
+          poc_lsb_bits: Some(7),
+        }),
       })
     );
     let annexb = [&[0, 0, 0, 1], record.sps[0], &[0, 0, 0, 1], record.pps[0]].concat();

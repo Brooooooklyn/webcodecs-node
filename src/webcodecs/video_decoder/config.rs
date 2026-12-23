@@ -4,9 +4,9 @@
 use crate::codec::Frame;
 use crate::ffi::{AVCodecID, AVHWDeviceType};
 use crate::webcodecs::bitstream::h264::{Avcc, H264Sps};
-use crate::webcodecs::bitstream::hevc::Hvcc;
+use crate::webcodecs::bitstream::hevc::{Hvcc, check_picture_parameter_sets};
 use crate::webcodecs::bitstream::nal::has_start_code;
-use crate::webcodecs::bitstream::{CodecString, NalFraming};
+use crate::webcodecs::bitstream::{CodecString, NalFraming, description_nals};
 use crate::webcodecs::{HardwareAcceleration, VideoDecoderConfig, VideoFrame, VideoPixelFormat};
 use napi::bindgen_prelude::Result;
 
@@ -147,7 +147,7 @@ impl DecoderPlan {
         AVCodecID::H264 => {
           let avcc = Avcc::parse(description).ok_or("Failed to parse avcC.")?;
           framing = NalFraming::LengthPrefixed(avcc.length_size);
-          sps = combine_sps(&avcc.sps);
+          sps = H264Sps::of_all(avcc.sps);
         }
         AVCodecID::Hevc => {
           let hvcc = Hvcc::parse(description).ok_or("Failed to parse hvcC.")?;
@@ -155,6 +155,10 @@ impl DecoderPlan {
         }
         _ => {}
       }
+    }
+    if codec == AVCodecID::Hevc {
+      let nals = description_nals(codec, description.as_deref().unwrap_or_default());
+      check_picture_parameter_sets(&nals)?;
     }
 
     Ok(Self {
@@ -182,27 +186,6 @@ impl DecoderPlan {
       },
     })
   }
-}
-
-/// One answer for every SPS of an avcC: the chunks may use any of them.
-fn combine_sps(nals: &[&[u8]]) -> Option<H264Sps> {
-  let sets = nals
-    .iter()
-    .map(|nal| H264Sps::parse(nal))
-    .collect::<Option<Vec<_>>>()?;
-  let mut combined = *sets.first()?;
-  for sps in &sets[1..] {
-    combined.width = combined.width.max(sps.width);
-    combined.height = combined.height.max(sps.height);
-    combined.reorder_depth = combined
-      .reorder_depth
-      .zip(sps.reorder_depth)
-      .map(|(a, b)| a.max(b));
-    combined.max_reorder_depth = combined.max_reorder_depth.max(sps.max_reorder_depth);
-    combined.max_ref_frames = combined.max_ref_frames.max(sps.max_ref_frames);
-    combined.frames_only &= sps.frames_only;
-  }
-  Some(combined)
 }
 
 /// Whether FFmpeg has a decoder for what a codec string names.
