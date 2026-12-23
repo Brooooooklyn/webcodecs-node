@@ -11,7 +11,7 @@ use crate::webcodecs::codec_object::CodecInit;
 use crate::webcodecs::codec_queue::Output;
 use crate::webcodecs::encoded_audio_chunk::EncodedAudioChunkInner;
 use crate::webcodecs::error::{throw_data_error, throw_type_error_unit, type_error};
-use crate::webcodecs::webidl::{FromDictionary, Instance, promise};
+use crate::webcodecs::webidl::{FromDictionary, Instance, check_new, promise};
 use crate::webcodecs::{
   AudioData, AudioDecoderConfig, AudioDecoderSupport, CodecState, EncodedAudioChunk,
 };
@@ -145,6 +145,7 @@ impl AudioDecoder {
     )]
     init: CodecInit,
   ) -> Result<Self> {
+    check_new::<Self>(&env, &this)?;
     Ok(Self {
       codec: Codec::new(&env, this, init)?,
       key_chunk_required: Cell::new(true),

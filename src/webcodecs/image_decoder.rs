@@ -26,7 +26,8 @@ use crate::webcodecs::error::{
 use crate::webcodecs::gif_decoder::{self, GifDecoder};
 use crate::webcodecs::image_hints::PixelHint;
 use crate::webcodecs::webidl::{
-  self, Dictionary, FromDictionary, boolean, enforced_unsigned_long, enumeration, promise, string,
+  self, Dictionary, FromDictionary, boolean, check_new, enforced_unsigned_long, enumeration,
+  illegal_constructor, promise, string,
 };
 use crate::webcodecs::webp::{self, DemuxState};
 use crate::webcodecs::{VideoFrame, VideoPixelFormat};
@@ -182,6 +183,11 @@ pub struct ImageDecodeResult {
 
 #[napi]
 impl ImageDecodeResult {
+  #[napi(catch_unwind, constructor, skip_typescript)]
+  pub fn new(env: Env) -> Result<Self> {
+    Err(illegal_constructor(&env))
+  }
+
   /// Get the decoded image
   #[napi(catch_unwind, getter)]
   pub fn image(&self, env: Env) -> Result<VideoFrame> {
@@ -244,6 +250,11 @@ pub struct ImageTrack {
 
 #[napi]
 impl ImageTrack {
+  #[napi(catch_unwind, constructor, skip_typescript)]
+  pub fn new(env: Env) -> Result<Self> {
+    Err(illegal_constructor(&env))
+  }
+
   /// Whether this track is animated
   #[napi(catch_unwind, getter)]
   pub fn animated(&self) -> Result<bool> {
@@ -356,6 +367,11 @@ impl Clone for ImageTrackList {
 
 #[napi]
 impl ImageTrackList {
+  #[napi(catch_unwind, constructor, skip_typescript)]
+  pub fn new(env: Env) -> Result<Self> {
+    Err(illegal_constructor(&env))
+  }
+
   /// Get the number of tracks
   #[napi(catch_unwind, getter)]
   pub fn length(&self) -> Result<u32> {
@@ -688,6 +704,7 @@ impl ImageDecoder {
   /// ReadableStream input is buffered without a fixed size limit.
   #[napi(catch_unwind, constructor)]
   pub fn new<'env>(env: &'env Env, mut this: This, init: ImageDecoderInit<'env>) -> Result<Self> {
+    check_new::<Self>(env, &this)?;
     let id = NEXT_DECODER_ID.fetch_add(1, Ordering::Relaxed);
     let mut stream_handle = None;
     // Parse MIME type to codec ID - accept invalid types (will fail at decode time per W3C spec)

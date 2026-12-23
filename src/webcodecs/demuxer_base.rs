@@ -362,7 +362,7 @@ impl Source {
         ))));
       }
       if Some(stream_index) == audio {
-        return audio_chunk(packet, stream).map(|chunk| Some(DemuxerChunk::Audio(chunk)));
+        return Ok(Some(DemuxerChunk::Audio(audio_chunk(packet, stream))));
       }
     }
   }
@@ -881,7 +881,8 @@ macro_rules! demuxer_members {
     impl $class {
       /// Create a demuxer. It reads nothing before `load()` or `loadBuffer()`.
       #[napi(catch_unwind, constructor)]
-      pub fn new(init: $init) -> Result<Self> {
+      pub fn new(env: Env, this: This, init: $init) -> Result<Self> {
+        $crate::webcodecs::webidl::check_new::<Self>(&env, &this)?;
         Ok(Self {
           inner: Arc::new(DemuxerInner::new($container, init)),
         })
@@ -1089,8 +1090,8 @@ fn video_chunk(packet: Packet, time_base: (i32, i32)) -> EncodedVideoChunk {
   EncodedVideoChunk::from_demux_packet(packet, chunk_type, timestamp, dts_us, duration)
 }
 
-fn audio_chunk(packet: Packet, stream: &StreamInfo) -> Result<EncodedAudioChunk> {
-  EncodedAudioChunk::new(EncodedAudioChunkInit {
+fn audio_chunk(packet: Packet, stream: &StreamInfo) -> EncodedAudioChunk {
+  EncodedAudioChunk::from_init(EncodedAudioChunkInit {
     chunk_type: EncodedAudioChunkType::Key,
     timestamp: packet_timestamp(&packet, stream.time_base).saturating_add(priming_rounding(stream)),
     duration: packet_duration(&packet, stream.time_base),

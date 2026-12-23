@@ -8,8 +8,8 @@ use crate::ffi::AVSampleFormat;
 use crate::webcodecs::buffer_source::{self, BufferSource, TransferList};
 use crate::webcodecs::error::{invalid_state_error, native_range_error, throw_invalid_state_error};
 use crate::webcodecs::webidl::{
-  Dictionary, FromDictionary, dictionary_arguments, enforced_long_long, enforced_unsigned_long,
-  enumeration, float,
+  Dictionary, FromDictionary, check_new, dictionary_arguments, enforced_long_long,
+  enforced_unsigned_long, enumeration, float,
 };
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
@@ -338,7 +338,8 @@ impl AudioData {
   /// Create a new AudioData (W3C WebCodecs spec)
   /// Per spec, the constructor takes a single init object containing all parameters including data
   #[napi(catch_unwind, constructor)]
-  pub fn new(env: Env, init: AudioDataInit) -> Result<Self> {
+  pub fn new(env: Env, this: This, init: AudioDataInit) -> Result<Self> {
+    check_new::<Self>(&env, &this)?;
     // The frame keeps the rate as an integer: a rate that is negative, not a
     // number or below 1 would be stored as 0
     if !(1.0..=i32::MAX as f64).contains(&init.sample_rate) {

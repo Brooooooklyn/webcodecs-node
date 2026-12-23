@@ -7,7 +7,7 @@ use crate::codec::Packet;
 use crate::webcodecs::buffer_source::{self, BufferSource, TransferList};
 use crate::webcodecs::video_frame::VideoColorSpaceInit;
 use crate::webcodecs::webidl::{
-  Dictionary, FromDictionary, boolean, dictionary_arguments, double, enforced_long_long,
+  Dictionary, FromDictionary, boolean, check_new, dictionary_arguments, double, enforced_long_long,
   enforced_unsigned_long, enforced_unsigned_long_long, enumeration, string, unsigned_long,
 };
 use napi::bindgen_prelude::*;
@@ -185,7 +185,8 @@ pub struct EncodedVideoChunk {
 impl EncodedVideoChunk {
   /// Create a new EncodedVideoChunk
   #[napi(catch_unwind, constructor)]
-  pub fn new(init: EncodedVideoChunkInit) -> Result<Self> {
+  pub fn new(env: Env, this: This, init: EncodedVideoChunkInit) -> Result<Self> {
+    check_new::<Self>(&env, &this)?;
     let inner = EncodedVideoChunkInner {
       data: init.data,
       chunk_type: init.chunk_type,

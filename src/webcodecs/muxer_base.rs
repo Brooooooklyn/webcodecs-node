@@ -1533,7 +1533,8 @@ macro_rules! muxer_members {
     impl $class {
       /// Create a muxer. Its tracks come first, then the chunks.
       #[napi(catch_unwind, constructor)]
-      pub fn new(options: Option<$options>) -> Result<Self> {
+      pub fn new(env: Env, this: This, options: Option<$options>) -> Result<Self> {
+        $crate::webcodecs::webidl::check_new::<Self>(&env, &this)?;
         let inner = MuxerInner::new($format, options.unwrap_or_default().into())?;
         Ok(Self {
           inner: Mutex::new(Some(inner)),

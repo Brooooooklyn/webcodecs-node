@@ -14,9 +14,9 @@ use crate::webcodecs::error::{
   throw_not_supported_error, type_error,
 };
 use crate::webcodecs::webidl::{
-  Dictionary, FromDictionary, Instance, boolean, dictionary_arguments, double, enforced_long_long,
-  enforced_unsigned_long, enforced_unsigned_long_long, enumeration, nullable, promise, sequence,
-  string, unrestricted_double,
+  Dictionary, FromDictionary, Instance, boolean, check_new, dictionary_arguments, double,
+  enforced_long_long, enforced_unsigned_long, enforced_unsigned_long_long, enumeration, nullable,
+  promise, sequence, string, unrestricted_double,
 };
 use napi::bindgen_prelude::*;
 use napi::threadsafe_function::UnknownReturnValue;
@@ -407,7 +407,12 @@ pub struct VideoColorSpace {
 impl VideoColorSpace {
   /// Create a new VideoColorSpace
   #[napi(catch_unwind, constructor)]
-  pub fn new(init: Option<VideoColorSpaceInit>) -> Self {
+  pub fn new(env: Env, this: This, init: Option<VideoColorSpaceInit>) -> Result<Self> {
+    check_new::<Self>(&env, &this)?;
+    Ok(Self::from_init(init))
+  }
+
+  pub(crate) fn from_init(init: Option<VideoColorSpaceInit>) -> Self {
     match init {
       Some(init) => VideoColorSpace {
         primaries: init.primaries,
@@ -795,7 +800,15 @@ impl DOMRectReadOnly {
     constructor,
     ts_args_type = "x?: number | undefined | null, y?: number | undefined | null, width?: number | undefined | null, height?: number | undefined | null"
   )]
-  pub fn new(x: Unknown, y: Unknown, width: Unknown, height: Unknown) -> Result<Self> {
+  pub fn new(
+    env: Env,
+    this: This,
+    x: Unknown,
+    y: Unknown,
+    width: Unknown,
+    height: Unknown,
+  ) -> Result<Self> {
+    check_new::<Self>(&env, &this)?;
     let number = |value: Unknown| match value.get_type()? {
       ValueType::Undefined => Ok(0.0),
       _ => unrestricted_double(value),
@@ -1823,7 +1836,7 @@ impl VideoFrame {
       pixels: pixels.into(),
     };
     let color_space = match init.color_space {
-      Some(color) => VideoColorSpace::new(Some(color)),
+      Some(color) => VideoColorSpace::from_init(Some(color)),
       None => VideoColorSpace::srgb(),
     };
     Ok(Self::from_inner(VideoFrameInner {
@@ -1869,7 +1882,8 @@ impl VideoFrame {
     constructor,
     ts_args_type = "source: VideoFrame | AllowSharedBufferSource | CanvasLike, init?: VideoFrameBufferInit | VideoFrameInit"
   )]
-  pub fn new(env: Env, source: Unknown, init: Unknown) -> Result<Self> {
+  pub fn new(env: Env, this: This, source: Unknown, init: Unknown) -> Result<Self> {
+    check_new::<Self>(&env, &this)?;
     Self::from_source(env, source, init).map_err(|error| throw_as_native_error(&env, error))
   }
 
@@ -2001,7 +2015,7 @@ impl VideoFrame {
 
     // https://w3c.github.io/webcodecs/#videoframe-pick-color-space
     let color_space = if init.color_space.is_some() {
-      VideoColorSpace::new(init.color_space)
+      VideoColorSpace::from_init(init.color_space)
     } else if format.is_rgb() {
       VideoColorSpace::srgb()
     } else {
@@ -2556,7 +2570,7 @@ impl VideoFrame {
       .map_err(|_| Error::new(Status::GenericFailure, "Lock poisoned"))?;
     Ok(match guard.as_ref() {
       Some(inner) => inner.color_space.clone(),
-      None => VideoColorSpace::new(None),
+      None => VideoColorSpace::from_init(None),
     })
   }
 

@@ -8,7 +8,7 @@ use crate::codec::audio::{EncodedAudio, EncodedData};
 use crate::webcodecs::buffer_source::{self, BufferSource, TransferList};
 use crate::webcodecs::encoded_video_chunk::InternalSlice;
 use crate::webcodecs::webidl::{
-  Dictionary, FromDictionary, boolean, dictionary_arguments, enforced_long_long,
+  Dictionary, FromDictionary, boolean, check_new, dictionary_arguments, enforced_long_long,
   enforced_unsigned_long, enforced_unsigned_long_long, enumeration, string,
 };
 use napi::bindgen_prelude::*;
@@ -119,7 +119,12 @@ unsafe impl Sync for EncodedAudioChunk {}
 impl EncodedAudioChunk {
   /// Create a new EncodedAudioChunk
   #[napi(catch_unwind, constructor)]
-  pub fn new(init: EncodedAudioChunkInit) -> Result<Self> {
+  pub fn new(env: Env, this: This, init: EncodedAudioChunkInit) -> Result<Self> {
+    check_new::<Self>(&env, &this)?;
+    Ok(Self::from_init(init))
+  }
+
+  pub(crate) fn from_init(init: EncodedAudioChunkInit) -> Self {
     let inner = EncodedAudioChunkInner {
       // Only a demuxer makes a chunk of a packet, and containers take the delay off
       delay_us: matches!(init.data, Either::B(_)).then_some(0),
@@ -129,9 +134,9 @@ impl EncodedAudioChunk {
       duration_us: init.duration,
     };
 
-    Ok(Self {
+    Self {
       inner: Arc::new(RwLock::new(Some(inner))),
-    })
+    }
   }
 
   /// Wrap what an encoder made. Every audio packet decodes on its own.

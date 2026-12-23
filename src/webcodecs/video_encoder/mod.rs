@@ -22,7 +22,7 @@ use napi_derive::napi;
 use crate::webcodecs::codec_core::Codec;
 use crate::webcodecs::codec_object::CodecInit;
 use crate::webcodecs::error::{throw_data_error, throw_type_error_unit, type_error};
-use crate::webcodecs::webidl::{FromDictionary, Instance, promise};
+use crate::webcodecs::webidl::{FromDictionary, Instance, check_new, promise};
 use crate::webcodecs::{VideoEncoderConfig, VideoFrame, VideoPixelFormat};
 
 pub(crate) use hardware::devices as hardware_devices;
@@ -75,6 +75,7 @@ impl VideoEncoder {
     )]
     init: CodecInit,
   ) -> Result<Self> {
+    check_new::<Self>(&env, &this)?;
     Ok(Self {
       codec: Codec::new(&env, this, init)?,
       session_orientation: Cell::new(None),
