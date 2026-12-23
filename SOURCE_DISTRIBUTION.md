@@ -66,8 +66,9 @@ Before another release using this configuration:
    inputs, and build/install scripts. Include transitive components unless a
    documented exclusion applies; a directory of static `.a`/`.lib` files and
    headers is not Corresponding Source.
-3. Capture exact revisions and modifications. Unix x264 is unpinned; most
-   dependency clones reuse an existing directory without revision validation.
+3. Capture exact revisions and modifications. Unix x264 was an unpinned clone
+   in the archives up to `ffmpeg-n9.0.2-brotli111`; most dependency clones reuse
+   an existing directory without revision validation.
    LAME's archive has no input checksum. The build script modifies FFmpeg's
    generated `config.h` for Zig, emits compiler wrappers/toolchain files, and
    rewrites pkg-config files. Preserve those instructions and the actual

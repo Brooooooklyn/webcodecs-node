@@ -16,6 +16,9 @@ use std::process::{Command, Stdio};
 // Version constants
 const DEFAULT_FFMPEG_VERSION: &str = "n9.0.2";
 const X264_REPO: &str = "https://code.videolan.org/videolan/x264.git";
+/// x264 has no tags. This is the commit that vcpkg builds for Windows. 0480cb05 holds a constant bit
+/// rate better with the slices of `tune=zerolatency`, and has 10-bit SIMD code for arm64.
+const X264_COMMIT: &str = "31e19f92f00c7003fa115047ce50978bc98c3a0d";
 const X265_REPO: &str = "https://bitbucket.org/multicoreware/x265_git.git";
 const X265_BRANCH: &str = "Release_4.1";
 const VPX_REPO: &str = "https://chromium.googlesource.com/webm/libvpx";
@@ -764,7 +767,11 @@ Cflags: -I${{includedir}}{}
         // CMAKE_OSX_ARCHITECTURES to the host arch, which would build arm64
         // objects regardless of the compiler's -arch flag.
         if !self.is_native_build() {
-          args.push(format!("-DCMAKE_OSX_ARCHITECTURES={}", cross.arch));
+          let arch = match cross.arch.as_str() {
+            "aarch64" => "arm64",
+            arch => arch,
+          };
+          args.push(format!("-DCMAKE_OSX_ARCHITECTURES={arch}"));
         }
       }
     }
@@ -848,10 +855,27 @@ Cflags: -I${{includedir}}{}
     self.run_command_visible(&mut cmd)
   }
 
+  /// Get a specific commit of a repository, which needs no tag.
+  fn git_fetch_commit(&self, url: &str, commit: &str, dest: &Path) -> io::Result<()> {
+    if !dest.exists() {
+      self.run_command_visible(Command::new("git").args(["init", "--quiet"]).arg(dest))?;
+      for args in [
+        ["fetch", "--depth=1", url, commit],
+        ["checkout", "--quiet", "--detach", commit],
+      ] {
+        self.run_command_visible(Command::new("git").arg("-C").arg(dest).args(args))?;
+      }
+    }
+    self.check_revision(commit, dest)
+  }
+
   /// Clone a repository at a specific revision and reject stale source reuse.
   fn git_clone_at_revision(&self, url: &str, revision: &str, dest: &Path) -> io::Result<()> {
     self.git_clone(url, Some(revision), dest)?;
+    self.check_revision(revision, dest)
+  }
 
+  fn check_revision(&self, revision: &str, dest: &Path) -> io::Result<()> {
     let resolve_revision = |revision: &str| -> io::Result<String> {
       let output = Command::new("git")
         .arg("-C")
@@ -1120,7 +1144,7 @@ Cflags: -I${{includedir}}{}
     self.info("Building x264...");
 
     let source = self.source_dir.join("x264");
-    self.git_clone(X264_REPO, None, &source)?;
+    self.git_fetch_commit(X264_REPO, X264_COMMIT, &source)?;
 
     let prefix_str = self.prefix.to_string_lossy();
     let mut args = vec![
@@ -2926,6 +2950,24 @@ mod tests {
       .git_clone_at_revision(&repository_url, "n9.0", &checkout)
       .unwrap_err();
     assert!(error.to_string().contains("not requested revision n9.0"));
+
+    let output = Command::new("git")
+      .args(["rev-parse", "HEAD"])
+      .current_dir(&repository)
+      .output()
+      .unwrap();
+    let commit = String::from_utf8(output.stdout).unwrap();
+    let by_commit = root.join("by-commit");
+    context
+      .git_fetch_commit(&repository_url, commit.trim(), &by_commit)
+      .unwrap();
+    assert_eq!(
+      fs::read_to_string(by_commit.join("version")).unwrap(),
+      "n9.0\n"
+    );
+    assert!(context
+      .git_fetch_commit(&repository_url, commit.trim(), &checkout)
+      .is_err());
 
     fs::remove_dir_all(root).unwrap();
   }
