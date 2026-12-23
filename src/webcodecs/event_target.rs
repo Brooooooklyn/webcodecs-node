@@ -307,8 +307,8 @@ impl EventListeners {
       .and_then(|listener| {
         let mut once = Object::new(env)?;
         once.set("once", true)?;
-        let add: Function<FnArgs<(&str, Function<(), ()>, Object)>, Unknown> =
-          signal.get_named_property("addEventListener")?;
+        type Arguments<'a> = FnArgs<(&'a str, Function<'a, (), ()>, Object<'a>)>;
+        let add: Function<Arguments, Unknown> = signal.get_named_property("addEventListener")?;
         add.apply(signal, ("abort", listener, once).into())
       });
     if listened.is_err() {
