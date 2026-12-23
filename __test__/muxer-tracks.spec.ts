@@ -22,6 +22,7 @@ import {
   WebMMuxer,
 } from '../index.js'
 import { boxes, chunkData, demuxAll, findBox } from './helpers/containers.js'
+import { hasPatchedEncoders } from './helpers/ffmpeg-archive.js'
 import { decodeAudio, decodeVideo, encodeAudio, encodeVideo, HEIGHT, WIDTH } from './helpers/media.js'
 
 const fixture = (name: string) => readFileSync(join(import.meta.dirname, 'fixtures', name))
@@ -31,6 +32,7 @@ const webm = { Muxer: WebMMuxer, Demuxer: WebMDemuxer }
 const mkv = { Muxer: MkvMuxer, Demuxer: MkvDemuxer }
 
 const H264 = 'avc1.42001E'
+const HEVC = 'hvc1.1.6.L93.B0'
 const VP9 = 'vp09.00.10.08'
 const AV1 = 'av01.0.04M.08'
 const AAC = 'mp4a.40.2'
@@ -103,6 +105,35 @@ for (const { name, Muxer, Demuxer, options } of LAYOUTS) {
     })
   }
 
+  test(`${name}: B-frames that start late, long after the first chunks are written`, async (t) => {
+    const intra = 20
+    const video = await encodeVideo(
+      { codec: HEVC, latencyMode: 'quality' },
+      {
+        timestamps: Array.from({ length: 48 }, (_, i) => i * 40_000),
+        keyFrames: Array.from({ length: intra }, (_, i) => i),
+      },
+    )
+    const times = timestamps(video.map(({ chunk }) => chunk))
+    t.deepEqual(times.slice(0, intra), sorted(times).slice(0, intra))
+    t.notDeepEqual(times, sorted(times), 'the encoder makes B-frames')
+
+    const muxer = new Muxer(options)
+    muxer.addVideoTrack({ codec: HEVC, ...size, framerate: 25 })
+    for (const { chunk, metadata } of video) muxer.addVideoChunk(plainVideo(chunk), metadata)
+    const file = muxer.finalize()
+    muxer.close()
+    const result = await demuxAll(Demuxer, file)
+    t.deepEqual(milliseconds(timestamps(result.video)), milliseconds(times))
+    t.deepEqual(milliseconds(await decodeVideo(result.videoConfig!, result.video)), milliseconds(sorted(times)))
+    const other = await readWithMediabunny(file)
+    t.deepEqual(
+      other.packets.map((packet) => Math.round(packet.timestamp * 1000)),
+      milliseconds(times),
+      'as another reader sees it',
+    )
+  })
+
   test(`${name}: a stream that starts later keeps its start, and its tracks stay in sync`, async (t) => {
     const start = 5_000_000
     const video = await encodeVideo({ codec: H264 }, { timestamps: [0, 1, 2, 3].map((i) => start + i * 40_000) })
@@ -140,6 +171,50 @@ for (const { name, Muxer, Demuxer, options } of LAYOUTS) {
     t.true(steps.every((step, i) => Math.abs(step - (i * 1024 * 1_000_000) / 48_000) <= 1000))
   })
 }
+
+// CMAF files have no edit list: a frame shown before its decode time has a negative offset. FFmpeg
+// reads the times of such fragments right only with one of the patches.
+const testNegativeOffsets = hasPatchedEncoders() ? test : test.failing
+testNegativeOffsets('Mp4Demuxer: fragments with negative composition offsets', async (t) => {
+  const source = await demuxAll(Mp4Demuxer, fixture('wpt/h264_sei.mp4'))
+  const { codec, codedWidth, codedHeight, description } = source.videoConfig!
+  const muxer = new Mp4Muxer({ fragmented: true })
+  muxer.addVideoTrack({ codec, width: codedWidth!, height: codedHeight!, description })
+  for (const chunk of source.video) muxer.addVideoChunk(chunk)
+  const file = Buffer.from(muxer.finalize())
+  muxer.close()
+
+  // The edit list skips the time by which every offset is too large. Take it from the offsets.
+  const elst = findBox(file, 'moov/trak/edts/elst')!
+  const start = file.readUInt32BE(elst.end - 8)
+  t.true(start > 0)
+  file.write('free', findBox(file, 'moov/trak/edts')!.start + 4, 'latin1')
+  let negative = 0
+  for (const moof of boxes(file).filter((box) => box.type === 'moof')) {
+    const traf = boxes(file, moof.body, moof.end).find((box) => box.type === 'traf')!
+    for (const trun of boxes(file, traf.body, traf.end).filter((box) => box.type === 'trun')) {
+      const flags = file.readUInt32BE(trun.body) & 0xffffff
+      t.true((flags & 0x800) !== 0, 'has composition offsets')
+      file[trun.body] = 1
+      const fields = [0x100, 0x200, 0x400, 0x800].filter((flag) => (flags & flag) !== 0).length
+      for (let at = trun.end; at > trun.end - file.readUInt32BE(trun.body + 4) * fields * 4; at -= fields * 4) {
+        const offset = file.readInt32BE(at - 4) - start
+        if (offset < 0) negative++
+        file.writeInt32BE(offset, at - 4)
+      }
+    }
+  }
+  t.true(negative > 0)
+
+  const other = await readWithMediabunny(file)
+  t.deepEqual(
+    other.packets.map((packet) => Math.round(packet.timestamp * 1000)),
+    milliseconds(timestamps(source.video)),
+    'as another reader sees it',
+  )
+  const result = await demuxAll(Mp4Demuxer, file)
+  t.deepEqual(milliseconds(timestamps(result.video)), milliseconds(timestamps(source.video)))
+})
 
 for (const { Muxer, Demuxer } of [mp4, mkv]) {
   test(`${Muxer.name}: uneven frame times stay uneven`, async (t) => {
@@ -214,7 +289,10 @@ for (const { Muxer, Demuxer } of [mp4, mkv]) {
       // AAC-LC, 48 kHz, stereo
       t.deepEqual([...result.audioConfig!.description!.subarray(0, 2)], [0x11, 0x90])
       t.not(chunkData(result.audio[0])[0], 0xff)
-      const expected = await decodeAudio({ codec: AAC, ...stereo, description: raw[0].metadata!.decoderConfig!.description }, raw.map((a) => a.chunk))
+      const expected = await decodeAudio(
+        { codec: AAC, ...stereo, description: raw[0].metadata!.decoderConfig!.description },
+        raw.map((a) => a.chunk),
+      )
       t.is(await decodeAudio(result.audioConfig!, result.audio), expected)
     }
   })
@@ -375,7 +453,9 @@ for (const { Muxer } of [webm, mkv]) {
       const alpha = await encodeVideo({ codec }, { timestamps: timestamps.map((time) => time + 1) })
       const pictures = alpha.map(({ chunk }) => chunkData(chunk))
       // The picture alone, as browsers have it, and with the BlockAddID that FFmpeg puts before it
-      const withId = pictures.map((data) => new Uint8Array(Buffer.concat([Buffer.from([0, 0, 0, 0, 0, 0, 0, 1]), data])))
+      const withId = pictures.map(
+        (data) => new Uint8Array(Buffer.concat([Buffer.from([0, 0, 0, 0, 0, 0, 0, 1]), data])),
+      )
       for (const sideData of [pictures, withId]) {
         for (const alpha of [undefined, true]) {
           const muxer = new Muxer()

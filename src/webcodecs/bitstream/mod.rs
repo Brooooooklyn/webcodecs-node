@@ -69,6 +69,40 @@ pub fn description(
   }
 }
 
+/// Pictures that can come before one that is shown earlier, as the parameter sets in extradata (a
+/// record or Annex B) say. `None` when they do not.
+pub fn reorder_depth(codec: AVCodecID, extradata: &[u8]) -> Option<u8> {
+  let depths: Vec<Option<u8>> = match codec {
+    AVCodecID::H264 => {
+      let sets = match h264::Avcc::parse(extradata) {
+        Some(record) => record.sps,
+        None => nal::annexb_nals(extradata),
+      };
+      let parsed = sets.iter().filter_map(|nal| H264Sps::parse(nal));
+      parsed.map(|sps| sps.reorder_depth).collect()
+    }
+    AVCodecID::Hevc => {
+      let sets: Vec<&[u8]> = match hevc::Hvcc::parse(extradata) {
+        Some(record) => record.parameter_sets().collect(),
+        None => nal::annexb_nals(extradata),
+      };
+      let of_base = |nal: &&&[u8]| hevc::nal_type(nal) == hevc::NAL_SPS && hevc::layer(nal) == 0;
+      let parsed = sets
+        .iter()
+        .filter(of_base)
+        .filter_map(|nal| hevc::HevcSps::parse(nal));
+      parsed.map(|sps| sps.reorder_depth).collect()
+    }
+    _ => Vec::new(),
+  };
+  // One that does not say leaves it open for the stream.
+  depths
+    .into_iter()
+    .collect::<Option<Vec<_>>>()?
+    .into_iter()
+    .max()
+}
+
 #[cfg(test)]
 mod tests {
   use super::bits::Bits;

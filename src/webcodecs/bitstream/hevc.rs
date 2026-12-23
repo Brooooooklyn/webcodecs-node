@@ -73,6 +73,84 @@ impl<'a> Hvcc<'a> {
   }
 }
 
+/// The parts of a sequence parameter set that the hvcC record repeats, and how far the stream
+/// reorders its pictures.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HevcSps {
+  sub_layers_minus1: u8,
+  id_nesting: bool,
+  /// Profile, tier, compatibility and constraint flags, level
+  profile_tier_level: [u8; 12],
+  chroma_format_idc: u8,
+  luma_depth_minus8: u8,
+  chroma_depth_minus8: u8,
+  /// Pictures that can precede a picture in decoding order and follow it in output order. `None`
+  /// when the set ends early.
+  pub reorder_depth: Option<u8>,
+}
+
+impl HevcSps {
+  /// Parse an SPS NAL unit of the base layer (ITU-T H.265, 7.3.2.2.1).
+  pub fn parse(nal: &[u8]) -> Option<Self> {
+    let mut reader = BitReader::of_nal_payload(nal.get(2..)?, 4096);
+    let _sps_video_parameter_set_id = reader.bits(4)?;
+    let sub_layers_minus1 = reader.bits(3)? as u8;
+    let id_nesting = reader.bit()?;
+    let mut profile_tier_level = [0; 12];
+    for byte in &mut profile_tier_level {
+      *byte = reader.u8()?;
+    }
+    let sub_layer_flags: Vec<(bool, bool)> = (0..sub_layers_minus1)
+      .map(|_| Some((reader.bit()?, reader.bit()?)))
+      .collect::<Option<_>>()?;
+    if sub_layers_minus1 > 0 {
+      reader.skip(2 * (8 - usize::from(sub_layers_minus1)));
+    }
+    for (has_profile, has_level) in sub_layer_flags {
+      reader.skip(88 * usize::from(has_profile) + 8 * usize::from(has_level));
+    }
+    let _sps_seq_parameter_set_id = reader.ue()?;
+    let chroma_format_idc = u8::try_from(reader.ue()?).ok().filter(|&idc| idc <= 3)?;
+    if chroma_format_idc == 3 {
+      let _separate_colour_plane_flag = reader.bit()?;
+    }
+    let _width = reader.ue()?;
+    let _height = reader.ue()?;
+    if reader.bit()? {
+      for _ in 0..4 {
+        let _conformance_window = reader.ue()?;
+      }
+    }
+    let mut depth_minus8 = || u8::try_from(reader.ue()?).ok().filter(|&bits| bits <= 8);
+    Some(Self {
+      sub_layers_minus1,
+      id_nesting,
+      profile_tier_level,
+      chroma_format_idc,
+      luma_depth_minus8: depth_minus8()?,
+      chroma_depth_minus8: depth_minus8()?,
+      reorder_depth: num_reorder_pics(&mut reader, sub_layers_minus1),
+    })
+  }
+}
+
+/// sps_max_num_reorder_pics of the highest sub-layer, which is the last in the list.
+fn num_reorder_pics(reader: &mut BitReader, sub_layers_minus1: u8) -> Option<u8> {
+  let _log2_max_pic_order_cnt_lsb_minus4 = reader.ue()?;
+  let for_every_sub_layer = reader.bit()?;
+  let mut last = 0;
+  for _ in 0..if for_every_sub_layer {
+    sub_layers_minus1 + 1
+  } else {
+    1
+  } {
+    let _max_dec_pic_buffering_minus1 = reader.ue()?;
+    last = reader.ue()?;
+    let _max_latency_increase_plus1 = reader.ue()?;
+  }
+  u8::try_from(last).ok().filter(|&pictures| pictures <= 16)
+}
+
 /// Whether extradata is a record rather than Annex B. Files older than the standard have records
 /// of version 0, whose next byte (the profile) is not 0 as in a start code.
 pub fn is_hvcc(extradata: &[u8]) -> bool {
@@ -110,49 +188,19 @@ fn hvcc_from_annexb(data: &[u8], complete: bool) -> Option<Vec<u8>> {
     return None;
   }
 
-  let base_sps = sps.iter().find(|nal| layer(nal) == 0)?;
-  let mut reader = BitReader::of_nal_payload(base_sps.get(2..)?, 4096);
-  let _sps_video_parameter_set_id = reader.bits(4)?;
-  let sub_layers_minus1 = reader.bits(3)? as u8;
-  let id_nesting = reader.bit()?;
-  // Profile, tier, compatibility and constraint flags, level: 12 bytes, as in the record.
-  let profile_tier_level = (0..12).map(|_| reader.u8()).collect::<Option<Vec<_>>>()?;
-  let sub_layer_flags: Vec<(bool, bool)> = (0..sub_layers_minus1)
-    .map(|_| Some((reader.bit()?, reader.bit()?)))
-    .collect::<Option<_>>()?;
-  if sub_layers_minus1 > 0 {
-    reader.skip(2 * (8 - usize::from(sub_layers_minus1)));
-  }
-  for (has_profile, has_level) in sub_layer_flags {
-    reader.skip(88 * usize::from(has_profile) + 8 * usize::from(has_level));
-  }
-  let _sps_seq_parameter_set_id = reader.ue()?;
-  let chroma_format_idc = u8::try_from(reader.ue()?).ok().filter(|&idc| idc <= 3)?;
-  if chroma_format_idc == 3 {
-    let _separate_colour_plane_flag = reader.bit()?;
-  }
-  let _width = reader.ue()?;
-  let _height = reader.ue()?;
-  if reader.bit()? {
-    for _ in 0..4 {
-      let _conformance_window = reader.ue()?;
-    }
-  }
-  let mut depth_minus8 = || u8::try_from(reader.ue()?).ok().filter(|&bits| bits <= 8);
-  let luma_depth_minus8 = depth_minus8()?;
-  let chroma_depth_minus8 = depth_minus8()?;
+  let format = HevcSps::parse(sps.iter().find(|nal| layer(nal) == 0)?)?;
 
   let mut record = vec![1];
-  record.extend(profile_tier_level);
+  record.extend(format.profile_tier_level);
   // Spatial segmentation and parallelism are unknown, which is 0.
   record.extend([0xf0, 0, 0xfc]);
-  record.push(0xfc | chroma_format_idc);
+  record.push(0xfc | format.chroma_format_idc);
   // The fields hold 3 bits: a stream of 16 bits says so in its SPS only.
-  record.push(0xf8 | luma_depth_minus8 & 7);
-  record.push(0xf8 | chroma_depth_minus8 & 7);
+  record.push(0xf8 | format.luma_depth_minus8 & 7);
+  record.push(0xf8 | format.chroma_depth_minus8 & 7);
   // Unknown average and constant frame rate; 4-byte lengths.
   record.extend([0, 0]);
-  record.push((sub_layers_minus1 + 1) << 3 | u8::from(id_nesting) << 2 | 3);
+  record.push((format.sub_layers_minus1 + 1) << 3 | u8::from(format.id_nesting) << 2 | 3);
   let arrays = [(NAL_VPS, vps), (NAL_SPS, sps), (NAL_PPS, pps)];
   let arrays = arrays.iter().filter(|(_, nals)| !nals.is_empty());
   record.push(arrays.clone().count() as u8);

@@ -17,6 +17,7 @@ use crate::webcodecs::bitstream::av1::is_av1c;
 use crate::webcodecs::bitstream::codec_string::codec_of;
 use crate::webcodecs::bitstream::hevc::{self, Hvcc};
 use crate::webcodecs::bitstream::nal::{length_prefixed_nals, to_annexb};
+use crate::webcodecs::bitstream::reorder_depth;
 use crate::webcodecs::buffer_source::{BufferSourceCopy, Uint8ArrayCopy};
 use crate::webcodecs::encoded_audio_chunk::EncodedAudioChunk;
 use crate::webcodecs::encoded_video_chunk::{EncodedVideoChunk, EncodedVideoChunkType};
@@ -941,6 +942,14 @@ impl MuxerInner {
     if !video.track.has_chunks {
       video.track.has_chunks = true;
       video.first_duration = duration;
+      if let Some(depth) = video
+        .track
+        .extradata
+        .as_deref()
+        .and_then(|sets| reorder_depth(video.track.codec_id, sets))
+      {
+        video.order.declare_depth(depth);
+      }
       video.alpha |= packet.get_matroska_blockadditional().is_some();
     }
     self.state = MuxerState::Muxing;

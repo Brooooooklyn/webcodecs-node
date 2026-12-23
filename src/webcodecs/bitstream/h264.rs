@@ -358,7 +358,9 @@ fn sei_has_recovery_point(payload: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
   use super::super::bits::Bits;
+  use super::super::reorder_depth as declared_depth;
   use super::*;
+  use crate::ffi::AVCodecID;
 
   /// An SPS up to its vui_parameters_present_flag: 320x240, POC type 0.
   fn sps(profile: u32, constraints: u32, poc_type: u32) -> Bits {
@@ -463,6 +465,10 @@ mod tests {
         chroma_depth: 8,
       })
     );
+    let annexb = [&[0, 0, 0, 1], record.sps[0], &[0, 0, 0, 1], record.pps[0]].concat();
+    for extradata in [&p3[..], &annexb] {
+      assert_eq!(declared_depth(AVCodecID::H264, extradata), Some(2));
+    }
     let interlaced = [
       0x67, 0x64, 0x00, 0x15, 0xac, 0xd9, 0x41, 0x41, 0x0f, 0xcb, 0x80, 0x88, 0x00, 0x00, 0x03,
       0x00, 0x08, 0x00, 0x00, 0x03, 0x00, 0xa0, 0xf8, 0xa1, 0x4c, 0xb0,

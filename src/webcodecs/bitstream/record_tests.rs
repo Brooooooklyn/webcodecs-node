@@ -3,7 +3,7 @@
 use std::ffi::{c_int, c_void};
 use std::ptr;
 
-use super::description;
+use super::{description, reorder_depth};
 use crate::codec::Frame;
 use crate::codec::encoder::{
   Chroma, EncoderCandidate, EncoderPlan, EncoderSession, FrameParams, LevelVariant, VideoCodec,
@@ -175,6 +175,28 @@ fn parameter_sets_inside_a_key_frame() {
   }
   let (key_frame, extradata) = encode(settings(VideoCodec::Av1, 0, 8, Chroma::Yuv420));
   assert_eq!(av1c(None, &key_frame), av1c(extradata.as_deref(), &[]));
+}
+
+#[test]
+fn parameter_sets_say_how_far_pictures_are_reordered() {
+  for realtime in [true, false] {
+    let (_, extradata) = encode(VideoEncoderSettings {
+      realtime,
+      global_header: true,
+      ..test_settings(VideoCodec::Hevc)
+    });
+    let extradata = extradata.unwrap();
+    // x265 makes a pyramid of B-frames.
+    let depth = Some(if realtime { 0 } else { 2 });
+    assert_eq!(reorder_depth(AVCodecID::Hevc, &extradata), depth);
+    let record = hvcc(Some(&extradata), &[]).unwrap();
+    assert_eq!(reorder_depth(AVCodecID::Hevc, &record), depth);
+    for length in 0..record.len() {
+      let _ = reorder_depth(AVCodecID::Hevc, &record[..length]);
+    }
+  }
+  assert_eq!(reorder_depth(AVCodecID::H264, &[]), None);
+  assert_eq!(reorder_depth(AVCodecID::Av1, &[0x81, 0, 0, 0]), None);
 }
 
 #[test]
