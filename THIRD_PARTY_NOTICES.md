@@ -48,7 +48,7 @@ FFmpeg's licensing explanation identifies IJG-derived codec files requiring
 this attribution, and so does the IJG License of libjpeg-turbo. The build recipe
 modifies libavcodec (the core of its encoder API, some of its wrappers for
 codec libraries and the HEVC decoder), the MP4 demuxer and muxer of libavformat,
-and x265 (its rate control, encoder and build files). Each file in
+and x265 (its encoder and build files). Each file in
 `tools/build-ffmpeg/patches` states what is changed, why, and when. The archives
 of the FFmpeg releases up to `ffmpeg-n9.0.2-brotli111` were built without these
 changes, and without dav1d except for Windows. `vendor/libjpeg-turbo` is an

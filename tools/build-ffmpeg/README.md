@@ -63,8 +63,6 @@ Other changes to FFmpeg:
 Changes to x265:
 
 - It builds with CMake 4 and with the clang of Apple.
-- The end of an encode with several frame threads does not wait for ever any more. As x265 has no options that can be looked
-  up, `x265_version_str` ends with `+flushfix` in the patched library.
 - The field `m_bframeDelayTime` is initialized.
 
 ### Change a patch

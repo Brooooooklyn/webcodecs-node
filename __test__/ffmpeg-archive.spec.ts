@@ -7,7 +7,6 @@
 
 import test from 'ava'
 
-import { encodeMovingFrames } from './helpers/encode.js'
 import {
   av1Encoder,
   encodesVp9HighBitDepth,
@@ -27,21 +26,8 @@ test('AV1 is decoded by dav1d on Windows, and everywhere with our patches', (t) 
   t.is(hasDav1d(), windows || hasPatchedEncoders())
 })
 
-test('an archive has all of our patches or none', async (t) => {
+test('an archive has all of our patches or none', (t) => {
   t.is(hasOpusPrediction(), hasPatchedEncoders())
-  // x265 writes its version into the stream. We only let a patched one use frame threads.
-  const { outputs } = await encodeMovingFrames(
-    {
-      codec: 'hvc1.1.6.L93.B0',
-      width: 64,
-      height: 64,
-      hardwareAcceleration: 'prefer-software',
-      hevc: { format: 'annexb' },
-    },
-    1,
-  )
-  const [, version] = /x265 \(build \d+\) - ([^:]*):/.exec(Buffer.from(outputs[0].data).toString('latin1')) ?? []
-  t.is(version?.endsWith('+flushfix'), hasPatchedEncoders(), version)
 })
 
 test('libvpx has high bit depth, on Windows only since our patches', (t) => {

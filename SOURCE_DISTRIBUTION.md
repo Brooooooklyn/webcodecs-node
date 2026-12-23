@@ -79,9 +79,9 @@ Before another release using this configuration:
    under the license of the files that they change (FFmpeg: LGPL 2.1 or later,
    and its wrappers for x264 and x265 link GPL libraries; x265: GPL 2 or
    later). FFmpeg reports the version `n9.0.2-webcodecs-node` if it is built
-   with them, and the version of x265 ends with `+flushfix`; the archives of the
-   releases `ffmpeg-n9.0.2` and `ffmpeg-n9.0.2-brotli111` are built without,
-   except for the CMake policy settings of x265 in the Unix archives.
+   with them; the archives of the releases `ffmpeg-n9.0.2` and
+   `ffmpeg-n9.0.2-brotli111` are built without, except for the CMake policy
+   settings of x265 in the Unix archives.
    The Corresponding Source needs the patches of the commit that built the
    archive, which its GitHub release names.
    libjpeg-turbo is vendored in `vendor/libjpeg-turbo` as an unmodified copy
