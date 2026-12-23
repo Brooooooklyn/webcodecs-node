@@ -855,6 +855,14 @@ const AVInputFormat* fffmt_get_iformat(const AVFormatContext* ctx) {
     return ctx->iformat;
 }
 
+void fffmt_set_io_callbacks(AVFormatContext* ctx,
+                            int (*io_open)(AVFormatContext*, AVIOContext**, const char*, int,
+                                           AVDictionary**),
+                            int (*io_close2)(AVFormatContext*, AVIOContext*)) {
+    ctx->io_open = io_open;
+    ctx->io_close2 = io_close2;
+}
+
 int fffmt_get_oformat_flags(const AVFormatContext* ctx) {
     return ctx->oformat ? ctx->oformat->flags : 0;
 }
@@ -888,6 +896,14 @@ void ffstream_set_time_base(AVStream* stream, int num, int den) {
 void ffstream_get_avg_frame_rate(const AVStream* stream, int* num, int* den) {
     *num = stream->avg_frame_rate.num;
     *den = stream->avg_frame_rate.den;
+}
+
+void ffstream_set_avg_frame_rate(AVStream* stream, int num, int den) {
+    stream->avg_frame_rate = (AVRational){ num, den };
+}
+
+int ffstream_get_disposition(const AVStream* stream) {
+    return stream->disposition;
 }
 
 int64_t ffstream_get_duration(const AVStream* stream) {
@@ -1069,9 +1085,29 @@ void ffcodecpar_set_sample_aspect_ratio(AVCodecParameters* par, int num, int den
     par->sample_aspect_ratio.den = den;
 }
 
+int ffcodecpar_get_profile(const AVCodecParameters* par) {
+    return par->profile;
+}
+
+int ffcodecpar_get_level(const AVCodecParameters* par) {
+    return par->level;
+}
+
 /* ============================================================================
  * AVIOContext Accessors
  * ============================================================================ */
+
+/* avio_context_free() does not free the buffer, which FFmpeg may have replaced */
+void fffio_free(AVIOContext** ctx) {
+    if (*ctx) {
+        av_freep(&(*ctx)->buffer);
+    }
+    avio_context_free(ctx);
+}
+
+int fffio_get_error(const AVIOContext* ctx) {
+    return ctx->error;
+}
 
 void* fffio_get_opaque(AVIOContext* ctx) {
     return ctx ? ctx->opaque : NULL;

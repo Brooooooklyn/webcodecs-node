@@ -1,16 +1,19 @@
 //! Demuxer Base - Shared types and traits for container demuxers
 //!
-//! This module provides common functionality for Mp4Demuxer, WebMDemuxer, and MkvDemuxer
-//! to eliminate code duplication across the three implementations.
+//! Mp4Demuxer, WebMDemuxer and MkvDemuxer are the same class for different
+//! containers. `demuxer_members!` gives each of them its members, over the shared
+//! `DemuxerInner`.
 
-use crate::codec::demuxer::{DemuxerContext, MediaType, StreamInfo};
-use crate::codec::io_buffer::BufferSource;
-use crate::ffi::{AV_NOPTS_VALUE, AVCodecID};
+use crate::codec::demuxer::{DemuxerContext, InputContainer, MediaType, StreamInfo};
+use crate::codec::{CodecError, Packet};
+use crate::ffi::AV_NOPTS_VALUE;
 use crate::webcodecs::buffer_source;
+use crate::webcodecs::container_codec::{codec_string, description};
 use crate::webcodecs::encoded_audio_chunk::{
   EncodedAudioChunk, EncodedAudioChunkInit, EncodedAudioChunkType,
 };
 use crate::webcodecs::encoded_video_chunk::{EncodedVideoChunk, EncodedVideoChunkType};
+use crate::webcodecs::video_frame::VideoColorSpaceInit;
 use futures::executor::block_on;
 use napi::bindgen_prelude::*;
 use napi::threadsafe_function::{
@@ -18,39 +21,9 @@ use napi::threadsafe_function::{
 };
 use napi_derive::napi;
 use std::any::Any;
-use std::marker::PhantomData;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-
-// ============================================================================
-// Lock Helper Macros
-// ============================================================================
-
-/// Helper macro to acquire mutable lock, returning error on failure.
-/// Use in methods that modify demuxer state.
-macro_rules! with_demuxer_inner_mut {
-  ($self:expr) => {
-    $self
-      .inner
-      .lock()
-      .map_err(|_| Error::new(Status::GenericFailure, "Lock poisoned"))?
-  };
-}
-
-/// Helper macro to acquire immutable lock, returning error on failure.
-/// Use in methods that only read demuxer state.
-macro_rules! with_demuxer_inner {
-  ($self:expr) => {
-    $self
-      .inner
-      .lock()
-      .map_err(|_| Error::new(Status::GenericFailure, "Lock poisoned"))?
-  };
-}
-
-pub(crate) use with_demuxer_inner;
-pub(crate) use with_demuxer_inner_mut;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 // ============================================================================
 // Callback Type Aliases
@@ -185,6 +158,8 @@ pub struct DemuxerVideoDecoderConfig {
   pub coded_height: u32,
   /// Codec-specific description data (avcC/hvcC)
   pub description: Option<Uint8Array>,
+  /// Colour space, when the container or the bitstream says it
+  pub color_space: Option<VideoColorSpaceInit>,
 }
 
 /// Audio decoder configuration exposed to JavaScript
@@ -200,17 +175,11 @@ pub struct DemuxerAudioDecoderConfig {
   pub description: Option<Uint8Array>,
 }
 
-/// Chunk type for async iteration
-///
-/// This type is used as the yield value for demuxer async iteration.
-/// It contains either a video chunk or an audio chunk, indicated by `chunk_type`.
-pub struct DemuxerChunk {
-  /// Chunk type: "video" or "audio"
-  pub chunk_type: String,
-  /// Video chunk (present when chunk_type is "video")
-  pub video_chunk: Option<EncodedVideoChunk>,
-  /// Audio chunk (present when chunk_type is "audio")
-  pub audio_chunk: Option<EncodedAudioChunk>,
+/// A chunk from either selected track, the value that async iteration yields:
+/// `{ chunkType: 'video', videoChunk }` or `{ chunkType: 'audio', audioChunk }`.
+pub enum DemuxerChunk {
+  Video(EncodedVideoChunk),
+  Audio(EncodedAudioChunk),
 }
 
 impl ToNapiValue for DemuxerChunk {
@@ -229,15 +198,15 @@ impl ToNapiValue for DemuxerChunk {
 
     let mut obj = unsafe { Object::from_napi_value(env, raw_obj)? };
 
-    // Set fields
-    obj.set("chunkType", val.chunk_type)?;
-
-    if let Some(video_chunk) = val.video_chunk {
-      obj.set("videoChunk", video_chunk)?;
-    }
-
-    if let Some(audio_chunk) = val.audio_chunk {
-      obj.set("audioChunk", audio_chunk)?;
+    match val {
+      Self::Video(chunk) => {
+        obj.set("chunkType", "video")?;
+        obj.set("videoChunk", chunk)?;
+      }
+      Self::Audio(chunk) => {
+        obj.set("chunkType", "audio")?;
+        obj.set("audioChunk", chunk)?;
+      }
     }
 
     unsafe { Object::to_napi_value(env, obj) }
@@ -245,48 +214,84 @@ impl ToNapiValue for DemuxerChunk {
 }
 
 // ============================================================================
-// DemuxerFormat Trait - Format-specific behavior
+// Constructor options
 // ============================================================================
 
-/// Trait for format-specific demuxer behavior
-pub trait DemuxerFormat: Send + Sync + 'static {
-  /// Convert video codec ID to WebCodecs codec string
-  ///
-  /// The extradata parameter contains codec-specific configuration data
-  /// (e.g., avcC for H.264, hvcC for HEVC) that can be parsed to extract
-  /// profile/level information for more accurate codec strings.
-  fn codec_id_to_video_string(codec_id: AVCodecID, extradata: Option<&[u8]>) -> String;
+/// The dictionary that every demuxer constructor takes.
+#[derive(Clone)]
+pub struct DemuxerInit {
+  video_output: Option<VideoOutputCallback>,
+  audio_output: Option<AudioOutputCallback>,
+  error: ErrorCallback,
+}
 
-  /// Convert audio codec ID to WebCodecs codec string
-  ///
-  /// The extradata parameter contains codec-specific configuration data
-  /// (e.g., AudioSpecificConfig for AAC) that can be parsed to extract
-  /// profile information.
-  fn codec_id_to_audio_string(codec_id: AVCodecID, extradata: Option<&[u8]>) -> String;
+/// A thread-safe handle to a callback. Its queue is bounded, so a slow consumer
+/// slows the demuxer down instead of piling up chunks.
+fn thread_safe<T: ToNapiValue + JsValuesTupleIntoVec + 'static>(
+  callback: Function<T, UnknownReturnValue>,
+) -> Result<Arc<ThreadsafeFunction<T, UnknownReturnValue, T, Status, false, true, 64>>> {
+  callback
+    .build_threadsafe_function()
+    .callee_handled::<false>()
+    .weak::<true>()
+    .max_queue_size::<64>()
+    .build()
+    .map(Arc::new)
+}
+
+impl FromNapiValue for DemuxerInit {
+  unsafe fn from_napi_value(
+    env: napi::sys::napi_env,
+    value: napi::sys::napi_value,
+  ) -> Result<Self> {
+    let init = unsafe { Object::from_napi_value(env, value)? };
+
+    // A value that is not a function counts as no callback
+    let video_output = init
+      .get_named_property::<Option<Function<EncodedVideoChunk, UnknownReturnValue>>>("videoOutput")
+      .unwrap_or_default()
+      .map(thread_safe)
+      .transpose()?;
+    let audio_output = init
+      .get_named_property::<Option<Function<EncodedAudioChunk, UnknownReturnValue>>>("audioOutput")
+      .unwrap_or_default()
+      .map(thread_safe)
+      .transpose()?;
+
+    let Ok(error) = init.get_named_property::<Function<Error, UnknownReturnValue>>("error") else {
+      let message = "error callback is required";
+      Env::from_raw(env).throw_type_error(message, None)?;
+      return Err(Error::new(Status::InvalidArg, message));
+    };
+
+    Ok(Self {
+      video_output,
+      audio_output,
+      error: thread_safe(error)?,
+    })
+  }
 }
 
 // ============================================================================
-// DemuxerInner - Generic demuxer implementation
+// DemuxerInner - Shared demuxer implementation
 // ============================================================================
 
-/// Internal state for generic demuxer
-pub struct DemuxerInner<F: DemuxerFormat> {
+/// Internal state of a demuxer
+pub struct DemuxerInner {
+  /// What the class reads. Any other input is an error.
+  container: InputContainer,
   /// FFmpeg demuxer context
-  pub demuxer: Option<DemuxerContext>,
-  /// Current state
-  pub state: DemuxerState,
+  demuxer: Option<DemuxerContext>,
+  state: DemuxerState,
   /// Parsed track information
-  pub tracks: Vec<DemuxerTrackInfo>,
+  tracks: Vec<DemuxerTrackInfo>,
   /// Selected video track index
-  pub selected_video_track: Option<i32>,
+  selected_video_track: Option<i32>,
   /// Selected audio track index
-  pub selected_audio_track: Option<i32>,
-  /// Video output callback
-  pub video_callback: Option<VideoOutputCallback>,
-  /// Audio output callback
-  pub audio_callback: Option<AudioOutputCallback>,
-  /// Error callback
-  pub error_callback: Option<ErrorCallback>,
+  selected_audio_track: Option<i32>,
+  /// None once closed. A callback often refers to its demuxer, and neither is
+  /// collected for as long as the callback is held here.
+  callbacks: Option<DemuxerInit>,
   /// Whether a callback-based demux()/demuxAsync() session currently owns the
   /// packet stream. FFmpeg packet reads are serialized by the mutex, but the
   /// JavaScript callbacks happen after that mutex is released. Without an
@@ -295,30 +300,35 @@ pub struct DemuxerInner<F: DemuxerFormat> {
   callback_demux_active: bool,
   /// Set while a load runs, after a source is loaded, and after close().
   load_claim: LoadClaim,
-  /// Phantom data for format type
-  _format: PhantomData<F>,
 }
 
-impl<F: DemuxerFormat> DemuxerInner<F> {
+impl DemuxerInner {
   /// Create a new demuxer inner state
-  pub fn new(
-    video_callback: Option<VideoOutputCallback>,
-    audio_callback: Option<AudioOutputCallback>,
-    error_callback: ErrorCallback,
-  ) -> Self {
+  pub fn new(container: InputContainer, init: DemuxerInit) -> Self {
     Self {
+      container,
       demuxer: None,
       state: DemuxerState::Unloaded,
       tracks: Vec::new(),
       selected_video_track: None,
       selected_audio_track: None,
-      video_callback,
-      audio_callback,
-      error_callback: Some(error_callback),
+      callbacks: Some(init),
       callback_demux_active: false,
       load_claim: LoadClaim::default(),
-      _format: PhantomData,
     }
+  }
+
+  /// Why no packet can be read in this state.
+  fn check_readable(&self) -> Result<()> {
+    let reason = match self.state {
+      DemuxerState::Ready | DemuxerState::Demuxing => return Ok(()),
+      DemuxerState::Unloaded => "Demuxer is not ready. Call load() first.",
+      DemuxerState::EndOfStream => {
+        "Demuxer is at the end of the stream. Call seek() to read again."
+      }
+      DemuxerState::Closed => "Demuxer is closed",
+    };
+    Err(Error::new(Status::GenericFailure, reason))
   }
 
   /// Reserve the packet stream for one callback-based demux session.
@@ -333,12 +343,7 @@ impl<F: DemuxerFormat> DemuxerInner<F> {
     // Async iteration reads one packet at a time and leaves the shared state in
     // Demuxing after yielding. It does not own a persistent callback session,
     // so a callback demux may resume from that idle iterator state.
-    if self.state != DemuxerState::Ready && self.state != DemuxerState::Demuxing {
-      return Err(Error::new(
-        Status::GenericFailure,
-        "Demuxer is not ready for a callback demux operation",
-      ));
-    }
+    self.check_readable()?;
 
     self.callback_demux_active = true;
     Ok(())
@@ -358,68 +363,36 @@ impl<F: DemuxerFormat> DemuxerInner<F> {
     self.load_claim.clone()
   }
 
-  /// Fails unless no source was loaded yet (and the demuxer is not closed).
-  fn check_unloaded(&self) -> Result<()> {
-    if self.state != DemuxerState::Unloaded {
-      return Err(already_loaded_error());
+  /// Take the source that a load has opened.
+  fn finish_load(&mut self, demuxer: DemuxerContext) -> Result<()> {
+    match self.state {
+      DemuxerState::Unloaded => {}
+      DemuxerState::Closed => {
+        return Err(Error::new(
+          Status::GenericFailure,
+          "Demuxer was closed before it finished loading",
+        ));
+      }
+      _ => return Err(already_loaded_error()),
     }
-    Ok(())
-  }
 
-  /// Load from a file path
-  pub fn load_file(&mut self, path: &str) -> Result<()> {
-    self.check_unloaded()?;
-
-    let demuxer = DemuxerContext::open_file(path).map_err(|e| {
-      Error::new(
-        Status::GenericFailure,
-        format!("Failed to open file: {}", e),
-      )
-    })?;
-
-    self.finish_load(demuxer);
-    Ok(())
-  }
-
-  /// Load from a buffer
-  ///
-  /// The source must own its bytes (for example a `Vec<u8>`): the demuxer
-  /// reads them on worker threads for as long as it is open, so it must never
-  /// point into a JS buffer that JS can detach or resize.
-  pub fn load_buffer(&mut self, source: impl BufferSource + 'static) -> Result<()> {
-    self.check_unloaded()?;
-
-    let demuxer = DemuxerContext::open_buffer(source).map_err(|e| {
-      Error::new(
-        Status::GenericFailure,
-        format!("Failed to open buffer: {}", e),
-      )
-    })?;
-
-    self.finish_load(demuxer);
-    Ok(())
-  }
-
-  /// Complete the load process (shared between file and buffer loading)
-  fn finish_load(&mut self, demuxer: DemuxerContext) {
-    // Parse track info using format-specific codec string conversion
-    let tracks = parse_tracks::<F>(demuxer.streams());
-
-    // Select first video and audio tracks by default
-    let selected_video_track = tracks
-      .iter()
-      .find(|t| t.track_type == "video")
-      .map(|t| t.index);
-    let selected_audio_track = tracks
-      .iter()
-      .find(|t| t.track_type == "audio")
-      .map(|t| t.index);
+    // Cover art is a video stream to FFmpeg, but not something to play
+    let first = |media_type| {
+      let mut streams = demuxer.streams().iter();
+      streams
+        .find(|s| s.media_type == media_type && !s.attached_picture)
+        .map(|s| s.index)
+    };
+    let selected_video_track = first(MediaType::Video);
+    let selected_audio_track = first(MediaType::Audio);
+    let tracks = demuxer.streams().iter().map(track_info).collect();
 
     self.demuxer = Some(demuxer);
     self.tracks = tracks;
     self.selected_video_track = selected_video_track;
     self.selected_audio_track = selected_audio_track;
     self.state = DemuxerState::Ready;
+    Ok(())
   }
 
   /// Get all tracks
@@ -437,17 +410,15 @@ impl<F: DemuxerFormat> DemuxerInner<F> {
     let demuxer = self.demuxer.as_ref()?;
     let video_index = self.selected_video_track?;
 
-    demuxer.get_stream(video_index).map(|s| {
-      let codec = F::codec_id_to_video_string(s.codec_id, s.extradata.as_deref());
-      let description = s.extradata.as_ref().map(|d| Uint8Array::new(d.clone()));
-
-      DemuxerVideoDecoderConfig {
-        codec,
+    demuxer
+      .get_stream(video_index)
+      .map(|s| DemuxerVideoDecoderConfig {
+        codec: codec_string(s),
         coded_width: s.width.unwrap_or(0),
         coded_height: s.height.unwrap_or(0),
-        description,
-      }
-    })
+        description: description(s).map(Uint8Array::new),
+        color_space: s.color.to_webcodecs(),
+      })
   }
 
   /// Get audio decoder configuration for the selected audio track
@@ -455,17 +426,14 @@ impl<F: DemuxerFormat> DemuxerInner<F> {
     let demuxer = self.demuxer.as_ref()?;
     let audio_index = self.selected_audio_track?;
 
-    demuxer.get_stream(audio_index).map(|s| {
-      let codec = F::codec_id_to_audio_string(s.codec_id, s.extradata.as_deref());
-      let description = s.extradata.as_ref().map(|d| Uint8Array::new(d.clone()));
-
-      DemuxerAudioDecoderConfig {
-        codec,
+    demuxer
+      .get_stream(audio_index)
+      .map(|s| DemuxerAudioDecoderConfig {
+        codec: codec_string(s),
         sample_rate: s.sample_rate.unwrap_or(0),
         number_of_channels: s.channels.unwrap_or(0),
-        description,
-      }
-    })
+        description: description(s).map(Uint8Array::new),
+      })
   }
 
   /// Select a video track by index
@@ -522,27 +490,14 @@ impl<F: DemuxerFormat> DemuxerInner<F> {
       .as_mut()
       .ok_or_else(|| Error::new(Status::GenericFailure, "Demuxer not loaded"))?;
 
-    // Convert microseconds to stream time base if a specific stream is selected
-    // FFmpeg's av_seek_frame expects:
-    // - AV_TIME_BASE (microseconds) when stream_index is -1
-    // - Stream time base units when stream_index >= 0
-    let timestamp = if stream_index >= 0 {
-      if let Some(stream) = demuxer.get_stream(stream_index) {
-        let (num, den) = stream.time_base;
-        if num > 0 && den > 0 {
-          // Convert: timestamp_us * den / (1_000_000 * num)
-          // Use i128 to avoid overflow for large timestamps
-          let ts = (timestamp_us as i128) * (den as i128) / (1_000_000i128 * num as i128);
-          ts as i64
-        } else {
-          timestamp_us
-        }
-      } else {
-        timestamp_us
+    // FFmpeg takes a time in the stream's time base, or in microseconds when no
+    // stream is named
+    let timestamp = match demuxer.get_stream(stream_index).map(|s| s.time_base) {
+      Some((num @ 1.., den @ 1..)) => {
+        let ticks = i128::from(timestamp_us) * i128::from(den) / (1_000_000 * i128::from(num));
+        saturate(ticks)
       }
-    } else {
-      // stream_index is -1, FFmpeg uses AV_TIME_BASE (microseconds)
-      timestamp_us
+      _ => timestamp_us,
     };
 
     demuxer
@@ -565,124 +520,38 @@ impl<F: DemuxerFormat> DemuxerInner<F> {
   /// This is a blocking operation and should be called from a blocking context
   /// (e.g., `tokio::task::spawn_blocking`).
   pub fn read_next_chunk(&mut self) -> Result<Option<DemuxerChunk>> {
-    if self.state != DemuxerState::Ready
-      && self.state != DemuxerState::Demuxing
-      && self.state != DemuxerState::EndOfStream
-    {
-      return Err(Error::new(
-        Status::GenericFailure,
-        "Demuxer is not ready. Call load() first.",
-      ));
-    }
-
-    // If we've reached end of stream, return None
     if self.state == DemuxerState::EndOfStream {
       return Ok(None);
     }
+    self.check_readable()?;
 
-    let video_index = self.selected_video_track;
-    let audio_index = self.selected_audio_track;
-
-    // Get stream time bases for timestamp conversion
-    let video_time_base = video_index.and_then(|idx| {
-      self
-        .demuxer
-        .as_ref()
-        .and_then(|d| d.get_stream(idx).map(|s| s.time_base))
-    });
-    let audio_time_base = audio_index.and_then(|idx| {
-      self
-        .demuxer
-        .as_ref()
-        .and_then(|d| d.get_stream(idx).map(|s| s.time_base))
-    });
-
+    let Some(demuxer) = self.demuxer.as_mut() else {
+      self.state = DemuxerState::EndOfStream;
+      return Ok(None);
+    };
     self.state = DemuxerState::Demuxing;
 
     loop {
-      let demuxer = match self.demuxer.as_mut() {
-        Some(d) => d,
-        None => {
-          self.state = DemuxerState::EndOfStream;
-          return Ok(None);
-        }
+      let Some((packet, stream_index)) = demuxer
+        .read_packet()
+        .map_err(|e| Error::new(Status::GenericFailure, format!("Demuxer error: {e}")))?
+      else {
+        self.state = DemuxerState::EndOfStream;
+        return Ok(None);
       };
-
-      match demuxer.read_packet() {
-        Ok(Some((packet, stream_index))) => {
-          if Some(stream_index) == video_index {
-            // Process video packet
-            let dts = packet.dts();
-            let timestamp = convert_packet_timestamp(packet.pts(), dts, video_time_base);
-            let duration = if packet.duration() > 0 {
-              Some(convert_timestamp(packet.duration(), video_time_base))
-            } else {
-              None
-            };
-
-            let chunk_type = if packet.is_key() {
-              EncodedVideoChunkType::Key
-            } else {
-              EncodedVideoChunkType::Delta
-            };
-
-            let dts_us = if dts == AV_NOPTS_VALUE {
-              None
-            } else {
-              Some(convert_timestamp(dts, video_time_base))
-            };
-            let chunk =
-              EncodedVideoChunk::from_demux_packet(packet, chunk_type, timestamp, dts_us, duration);
-            return Ok(Some(DemuxerChunk {
-              chunk_type: "video".to_string(),
-              video_chunk: Some(chunk),
-              audio_chunk: None,
-            }));
-          } else if Some(stream_index) == audio_index {
-            // Process audio packet
-            let timestamp = convert_packet_timestamp(packet.pts(), packet.dts(), audio_time_base);
-            let duration = if packet.duration() > 0 {
-              Some(convert_timestamp(packet.duration(), audio_time_base))
-            } else {
-              None
-            };
-
-            let init = EncodedAudioChunkInit {
-              chunk_type: EncodedAudioChunkType::Key,
-              timestamp,
-              duration,
-              data: Either::B(packet),
-            };
-
-            match EncodedAudioChunk::new(init) {
-              Ok(chunk) => {
-                return Ok(Some(DemuxerChunk {
-                  chunk_type: "audio".to_string(),
-                  video_chunk: None,
-                  audio_chunk: Some(chunk),
-                }));
-              }
-              Err(e) => {
-                return Err(Error::new(
-                  Status::GenericFailure,
-                  format!("Failed to create audio chunk: {}", e),
-                ));
-              }
-            }
-          }
-          // Continue loop to skip packets from unselected tracks
-        }
-        Ok(None) => {
-          // End of stream
-          self.state = DemuxerState::EndOfStream;
-          return Ok(None);
-        }
-        Err(e) => {
-          return Err(Error::new(
-            Status::GenericFailure,
-            format!("Demuxer error: {}", e),
-          ));
-        }
+      // A stream that is not selected, or one that appeared after the header
+      // and that no track stands for
+      let Some(stream) = demuxer.get_stream(stream_index) else {
+        continue;
+      };
+      if Some(stream_index) == self.selected_video_track {
+        return Ok(Some(DemuxerChunk::Video(video_chunk(
+          packet,
+          stream.time_base,
+        ))));
+      }
+      if Some(stream_index) == self.selected_audio_track {
+        return audio_chunk(packet, stream.time_base).map(|chunk| Some(DemuxerChunk::Audio(chunk)));
       }
     }
   }
@@ -690,6 +559,7 @@ impl<F: DemuxerFormat> DemuxerInner<F> {
   /// Close the demuxer and release resources
   pub fn close(&mut self) {
     self.demuxer = None;
+    self.callbacks = None;
     self.tracks.clear();
     self.selected_video_track = None;
     self.selected_audio_track = None;
@@ -706,20 +576,188 @@ impl<F: DemuxerFormat> DemuxerInner<F> {
 }
 
 // ============================================================================
+// The JavaScript classes
+// ============================================================================
+
+/// Lock a demuxer's state.
+pub fn lock_inner(inner: &Mutex<DemuxerInner>) -> Result<MutexGuard<'_, DemuxerInner>> {
+  inner
+    .lock()
+    .map_err(|_| Error::new(Status::GenericFailure, "Lock poisoned"))
+}
+
+/// Run `task` on a blocking thread: FFmpeg reads and waits there.
+pub async fn run_blocking<T: Send + 'static>(
+  task: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+  tokio::task::spawn_blocking(task)
+    .await
+    .map_err(|e| Error::new(Status::GenericFailure, format!("Task error: {}", e)))?
+}
+
+/// The members of a demuxer class. The classes differ in their name, their
+/// documentation and the container they accept.
+macro_rules! demuxer_members {
+  ($class:ident, $init:ident, $container:expr) => {
+    pub type $init = DemuxerInit;
+
+    impl AsyncGenerator for $class {
+      type Yield = DemuxerChunk;
+      type Next = ();
+      type Return = ();
+
+      fn next(
+        &mut self,
+        _value: Option<Self::Next>,
+      ) -> impl Future<Output = Result<Option<Self::Yield>>> + Send + 'static {
+        let inner = self.inner.clone();
+        run_blocking(move || lock_inner(&inner)?.read_next_chunk())
+      }
+    }
+
+    #[napi]
+    impl $class {
+      /// Create a demuxer. It reads nothing before `load()` or `loadBuffer()`.
+      #[napi(constructor)]
+      pub fn new(init: $init) -> Result<Self> {
+        let inner = DemuxerInner::new($container, init);
+        Ok(Self {
+          load_claim: inner.load_claim(),
+          inner: Arc::new(Mutex::new(inner)),
+        })
+      }
+
+      /// Load a file
+      ///
+      /// `path` is always the name of a local file. It is never read as a URL.
+      #[napi(ts_return_type = "Promise<void>")]
+      pub fn load<'env>(&self, env: &'env Env, path: String) -> Result<PromiseRaw<'env, ()>> {
+        load_file_from_js(env, &self.inner, &self.load_claim, path)
+      }
+
+      /// Load a file that is already in memory
+      ///
+      /// The bytes are copied when this is called, so the caller may reuse,
+      /// detach or resize the buffer afterwards.
+      #[napi(ts_args_type = "data: Uint8Array", ts_return_type = "Promise<void>")]
+      pub fn load_buffer<'env>(
+        &self,
+        env: &'env Env,
+        data: Unknown,
+      ) -> Result<PromiseRaw<'env, ()>> {
+        load_buffer_from_js(env, &self.inner, &self.load_claim, data)
+      }
+
+      /// Get all tracks
+      #[napi(getter)]
+      pub fn tracks(&self) -> Result<Vec<DemuxerTrackInfo>> {
+        Ok(lock_inner(&self.inner)?.get_tracks())
+      }
+
+      /// Get container duration in microseconds
+      #[napi(getter)]
+      pub fn duration(&self) -> Result<Option<i64>> {
+        Ok(lock_inner(&self.inner)?.get_duration())
+      }
+
+      /// Get video decoder configuration for the selected video track
+      #[napi(getter)]
+      pub fn video_decoder_config(&self) -> Result<Option<DemuxerVideoDecoderConfig>> {
+        Ok(lock_inner(&self.inner)?.get_video_decoder_config())
+      }
+
+      /// Get audio decoder configuration for the selected audio track
+      #[napi(getter)]
+      pub fn audio_decoder_config(&self) -> Result<Option<DemuxerAudioDecoderConfig>> {
+        Ok(lock_inner(&self.inner)?.get_audio_decoder_config())
+      }
+
+      /// Select a video track by index
+      #[napi]
+      pub fn select_video_track(&self, track_index: i32) -> Result<()> {
+        lock_inner(&self.inner)?.select_video_track(track_index)
+      }
+
+      /// Select an audio track by index
+      #[napi]
+      pub fn select_audio_track(&self, track_index: i32) -> Result<()> {
+        lock_inner(&self.inner)?.select_audio_track(track_index)
+      }
+
+      /// Start demuxing packets
+      ///
+      /// If count is specified, reads up to that many packets.
+      /// Otherwise, reads all packets until end of stream.
+      #[napi]
+      pub fn demux(&self, count: Option<u32>) -> Result<()> {
+        lock_inner(&self.inner)?.begin_callback_demux()?;
+        let inner = self.inner.clone();
+        std::thread::spawn(move || {
+          // The error callback has already been told of any failure
+          let _ = demux_with_callbacks(&inner, count.unwrap_or(u32::MAX));
+        });
+        Ok(())
+      }
+
+      /// Demux packets asynchronously (awaitable version of demux)
+      ///
+      /// If count is specified, reads up to that many packets.
+      /// Otherwise, reads all packets until end of stream.
+      /// Returns a Promise that resolves when demuxing is complete.
+      ///
+      /// This method is useful when you want to wait for demuxing to finish
+      /// before proceeding with other operations.
+      ///
+      /// Note: For streaming use cases, prefer the async iterator pattern:
+      /// `for await (const chunk of demuxer) { ... }`
+      #[napi]
+      pub async fn demux_async(&self, count: Option<u32>) -> Result<()> {
+        lock_inner(&self.inner)?.begin_callback_demux()?;
+        let inner = self.inner.clone();
+        run_blocking(move || demux_with_callbacks(&inner, count.unwrap_or(u32::MAX))).await
+      }
+
+      /// Seek to a timestamp in microseconds
+      #[napi]
+      pub fn seek(&self, timestamp_us: i64) -> Result<()> {
+        lock_inner(&self.inner)?.seek(timestamp_us)
+      }
+
+      /// Close the demuxer and release resources
+      #[napi]
+      pub fn close(&self) -> Result<()> {
+        lock_inner(&self.inner)?.close();
+        Ok(())
+      }
+
+      /// Get the current state of the demuxer
+      #[napi(getter)]
+      pub fn state(&self) -> Result<String> {
+        Ok(lock_inner(&self.inner)?.state_string().to_string())
+      }
+    }
+  };
+}
+
+pub(crate) use demuxer_members;
+
+// ============================================================================
 // Helper Functions
 // ============================================================================
 
 /// `load(path)` for every demuxer.
-pub fn load_file_from_js<'env, F: DemuxerFormat>(
+pub fn load_file_from_js<'env>(
   env: &'env Env,
-  inner: &Arc<Mutex<DemuxerInner<F>>>,
+  inner: &Arc<Mutex<DemuxerInner>>,
   claim: &LoadClaim,
   path: String,
 ) -> Result<PromiseRaw<'env, ()>> {
   if !claim.try_claim() {
     return env.spawn_future(async move { Err::<(), _>(already_loaded_error()) });
   }
-  spawn_load(env, inner, claim, move |demuxer| demuxer.load_file(&path))
+  spawn_load(env, inner, claim, "file", move |container| {
+    DemuxerContext::open_file(&path, container)
+  })
 }
 
 /// `loadBuffer(data)` for every demuxer.
@@ -729,9 +767,9 @@ pub fn load_file_from_js<'env, F: DemuxerFormat>(
 /// it. A call that will be rejected (another load still running, a source
 /// already loaded, or the demuxer closed) is rejected before that copy, so it
 /// does not first copy the whole input.
-pub fn load_buffer_from_js<'env, F: DemuxerFormat>(
+pub fn load_buffer_from_js<'env>(
   env: &'env Env,
-  inner: &Arc<Mutex<DemuxerInner<F>>>,
+  inner: &Arc<Mutex<DemuxerInner>>,
   claim: &LoadClaim,
   data: Unknown,
 ) -> Result<PromiseRaw<'env, ()>> {
@@ -757,32 +795,43 @@ pub fn load_buffer_from_js<'env, F: DemuxerFormat>(
       return Err(error);
     }
   };
-  spawn_load(env, inner, claim, move |demuxer| demuxer.load_buffer(bytes))
+  spawn_load(env, inner, claim, "buffer", move |container| {
+    DemuxerContext::open_buffer(bytes, container)
+  })
 }
 
 /// Run a claimed load on a blocking thread. When it fails and the demuxer is
 /// still unloaded, give the claim back, so a later load may try again.
-fn spawn_load<'env, F: DemuxerFormat>(
+fn spawn_load<'env>(
   env: &'env Env,
-  inner: &Arc<Mutex<DemuxerInner<F>>>,
+  inner: &Arc<Mutex<DemuxerInner>>,
   claim: &LoadClaim,
-  load: impl FnOnce(&mut DemuxerInner<F>) -> Result<()> + Send + 'static,
+  source: &'static str,
+  open: impl FnOnce(InputContainer) -> std::result::Result<DemuxerContext, CodecError> + Send + 'static,
 ) -> Result<PromiseRaw<'env, ()>> {
   let inner = inner.clone();
   let claim = claim.clone();
   env.spawn_future(async move {
-    tokio::task::spawn_blocking(move || {
-      let mut guard = inner
-        .lock()
-        .map_err(|_| Error::new(Status::GenericFailure, "Lock poisoned"))?;
-      let result = load(&mut guard);
+    run_blocking(move || {
+      // Opened without the lock: getters and close() must not make the JS
+      // thread wait for a slow disk
+      let container = lock_inner(&inner)?.container;
+      let opened = open(container);
+      let mut guard = lock_inner(&inner)?;
+      let result = opened
+        .map_err(|e| {
+          Error::new(
+            Status::GenericFailure,
+            format!("Failed to open {source}: {e}"),
+          )
+        })
+        .and_then(|demuxer| guard.finish_load(demuxer));
       if guard.state == DemuxerState::Unloaded {
         claim.set(false);
       }
       result
     })
     .await
-    .map_err(|e| Error::new(Status::GenericFailure, format!("Task error: {}", e)))?
   })
 }
 
@@ -790,10 +839,7 @@ fn spawn_load<'env, F: DemuxerFormat>(
 /// JavaScript callback is queued. Callback queues are bounded, so a slow
 /// consumer applies backpressure without making getters, seek(), or close()
 /// wait behind the entire media stream.
-pub fn demux_with_callbacks<F: DemuxerFormat>(
-  inner: &Arc<Mutex<DemuxerInner<F>>>,
-  max_packets: u32,
-) -> Result<()> {
+pub fn demux_with_callbacks(inner: &Arc<Mutex<DemuxerInner>>, max_packets: u32) -> Result<()> {
   let result = catch_unwind(AssertUnwindSafe(|| {
     demux_with_callbacks_inner(inner, max_packets)
   }));
@@ -816,13 +862,9 @@ pub fn demux_with_callbacks<F: DemuxerFormat>(
         "Demux worker panicked: {}",
         panic_payload_message(payload.as_ref())
       );
-      let error_callback = inner.lock().ok().and_then(|guard| {
-        (guard.state != DemuxerState::Closed)
-          .then(|| guard.error_callback.clone())
-          .flatten()
-      });
-      if let Some(callback) = error_callback {
-        let _ = callback.call(
+      let callbacks = inner.lock().ok().and_then(|guard| guard.callbacks.clone());
+      if let Some(callbacks) = callbacks {
+        let _ = callbacks.error.call(
           Error::new(Status::GenericFailure, message.clone()),
           ThreadsafeFunctionCallMode::Blocking,
         );
@@ -842,65 +884,47 @@ fn panic_payload_message(payload: &(dyn Any + Send)) -> String {
   }
 }
 
-fn demux_with_callbacks_inner<F: DemuxerFormat>(
-  inner: &Arc<Mutex<DemuxerInner<F>>>,
-  max_packets: u32,
-) -> Result<()> {
+fn demux_with_callbacks_inner(inner: &Arc<Mutex<DemuxerInner>>, max_packets: u32) -> Result<()> {
   for _ in 0..max_packets {
-    let (next, video_callback, audio_callback, error_callback) = {
-      let mut guard = inner
-        .lock()
-        .map_err(|_| Error::new(Status::GenericFailure, "Lock poisoned"))?;
-      let next = guard.read_next_chunk();
-      (
-        next,
-        guard.video_callback.clone(),
-        guard.audio_callback.clone(),
-        guard.error_callback.clone(),
-      )
+    let (next, callbacks) = {
+      let mut guard = lock_inner(inner)?;
+      let Some(callbacks) = guard.callbacks.clone() else {
+        // close() cancels the session, which is not a failure to report
+        break;
+      };
+      (guard.read_next_chunk(), callbacks)
     };
 
     match next {
       Ok(Some(chunk)) => {
-        if let Some(video_chunk) = chunk.video_chunk {
-          if let Some(callback) = video_callback
-            && let Err(error) = block_on(callback.call_async(video_chunk))
-          {
-            let message = format!("Video output callback failed: {}", error);
-            if let Some(callback) = error_callback {
-              let _ =
-                block_on(callback.call_async(Error::new(Status::GenericFailure, message.clone())));
+        let (kind, result) = match chunk {
+          DemuxerChunk::Video(chunk) => (
+            "Video",
+            (callbacks.video_output).map(|callback| block_on(callback.call_async(chunk))),
+          ),
+          DemuxerChunk::Audio(chunk) => (
+            "Audio",
+            (callbacks.audio_output).map(|callback| block_on(callback.call_async(chunk))),
+          ),
+        };
+        if let Some(Err(error)) = result {
+          // napi reports an exception, which Node.js has already handed to
+          // 'uncaughtException', only as a call that never returned
+          let message = match error.status {
+            Status::GenericFailure => {
+              format!("{kind} output callback failed: it threw an exception")
             }
-            return Err(Error::new(Status::GenericFailure, message));
-          }
-        } else if let Some(audio_chunk) = chunk.audio_chunk
-          && let Some(callback) = audio_callback
-          && let Err(error) = block_on(callback.call_async(audio_chunk))
-        {
-          let message = format!("Audio output callback failed: {}", error);
-          if let Some(callback) = error_callback {
-            let _ =
-              block_on(callback.call_async(Error::new(Status::GenericFailure, message.clone())));
-          }
+            _ => format!("{kind} output callback failed: {error}"),
+          };
+          let error = Error::new(Status::GenericFailure, message.clone());
+          let _ = block_on(callbacks.error.call_async(error));
           return Err(Error::new(Status::GenericFailure, message));
         }
       }
       Ok(None) => break,
       Err(error) => {
-        // close() is an intentional cancellation, not a demux failure. Avoid
-        // surfacing the next read's state check through the error callback.
-        let closed = inner
-          .lock()
-          .map(|guard| guard.state == DemuxerState::Closed)
-          .unwrap_or(false);
-        if closed {
-          break;
-        }
-
         let message = error.reason.clone();
-        if let Some(callback) = error_callback {
-          let _ = block_on(callback.call_async(error));
-        }
+        let _ = block_on(callbacks.error.call_async(error));
         return Err(Error::new(Status::GenericFailure, message));
       }
     }
@@ -909,166 +933,75 @@ fn demux_with_callbacks_inner<F: DemuxerFormat>(
   Ok(())
 }
 
-/// Parse stream info into track info using format-specific codec conversion
-fn parse_tracks<F: DemuxerFormat>(streams: &[StreamInfo]) -> Vec<DemuxerTrackInfo> {
-  streams
-    .iter()
-    .map(|s| {
-      let track_type = match s.media_type {
-        MediaType::Video => "video".to_string(),
-        MediaType::Audio => "audio".to_string(),
-        MediaType::Subtitle => "subtitle".to_string(),
-        MediaType::Data => "data".to_string(),
-      };
-
-      let codec = if s.media_type == MediaType::Video {
-        F::codec_id_to_video_string(s.codec_id, s.extradata.as_deref())
-      } else {
-        F::codec_id_to_audio_string(s.codec_id, s.extradata.as_deref())
-      };
-
-      // Calculate duration in microseconds from stream duration and time base
-      // Use checked arithmetic to prevent overflow
-      let duration = s.duration.and_then(|d| {
-        let (num, den) = s.time_base;
-        if den != 0 {
-          // d * 1_000_000 * num / den - use checked arithmetic
-          d.checked_mul(1_000_000)
-            .and_then(|v| v.checked_mul(num as i64))
-            .map(|v| v / den as i64)
-        } else {
-          Some(d)
-        }
-      });
-
-      DemuxerTrackInfo {
-        index: s.index,
-        track_type,
-        codec,
-        duration,
-        coded_width: s.width,
-        coded_height: s.height,
-        sample_rate: s.sample_rate,
-        number_of_channels: s.channels,
-      }
-    })
-    .collect()
-}
-
-/// Convert timestamp from stream time base to microseconds
-///
-/// Uses checked arithmetic to prevent overflow for large timestamps.
-/// On overflow, saturates to i64::MAX or i64::MIN based on sign.
-pub fn convert_timestamp(ts: i64, time_base: Option<(i32, i32)>) -> i64 {
-  match time_base {
-    Some((num, den)) if den != 0 => {
-      // ts * 1_000_000 * num / den - use checked arithmetic
-      ts.checked_mul(1_000_000)
-        .and_then(|v| v.checked_mul(num as i64))
-        .map(|v| v / den as i64)
-        .unwrap_or_else(|| {
-          tracing::warn!(target: "webcodecs", "Timestamp overflow during conversion, saturating");
-          if ts > 0 { i64::MAX } else { i64::MIN }
-        })
-    }
-    _ => ts, // Assume already in microseconds
-  }
-}
-
-/// Resolve a packet's presentation timestamp and convert it to microseconds.
-///
-/// FFmpeg uses `AV_NOPTS_VALUE` when a timestamp is unavailable. Prefer PTS,
-/// fall back to DTS when only decode timing is known, and use zero when the
-/// packet has neither so the sentinel never leaks through the WebCodecs API.
-fn convert_packet_timestamp(pts: i64, dts: i64, time_base: Option<(i32, i32)>) -> i64 {
-  let timestamp = if pts != AV_NOPTS_VALUE {
-    pts
-  } else if dts != AV_NOPTS_VALUE {
-    dts
-  } else {
-    0
+/// What JavaScript sees of a stream.
+fn track_info(stream: &StreamInfo) -> DemuxerTrackInfo {
+  let track_type = match stream.media_type {
+    MediaType::Video => "video",
+    MediaType::Audio => "audio",
+    MediaType::Subtitle => "subtitle",
+    MediaType::Data => "data",
   };
-
-  convert_timestamp(timestamp, time_base)
+  DemuxerTrackInfo {
+    index: stream.index,
+    track_type: track_type.to_string(),
+    codec: codec_string(stream),
+    duration: stream
+      .duration
+      .map(|duration| to_microseconds(duration, stream.time_base)),
+    coded_width: stream.width,
+    coded_height: stream.height,
+    sample_rate: stream.sample_rate,
+    number_of_channels: stream.channels,
+  }
 }
 
-// ============================================================================
-// Common Codec String Parsing Functions
-// ============================================================================
-
-/// Parse H.264 avcC extradata to generate codec string
-///
-/// avcC format: [version, profile_idc, profile_compat, level_idc, ...]
-pub fn parse_h264_codec_string(extradata: Option<&[u8]>) -> String {
-  if let Some(data) = extradata.filter(|d| d.len() >= 4 && d[0] == 1) {
-    // avcC format: version(1), profile(1), compat(1), level(1)
-    let profile = data[1];
-    let compat = data[2];
-    let level = data[3];
-    return format!("avc1.{:02X}{:02X}{:02X}", profile, compat, level);
-  }
-  "avc1.42001E".to_string() // Default: Baseline profile, level 3.0
+fn video_chunk(packet: Packet, time_base: (i32, i32)) -> EncodedVideoChunk {
+  let chunk_type = if packet.is_key() {
+    EncodedVideoChunkType::Key
+  } else {
+    EncodedVideoChunkType::Delta
+  };
+  let dts = packet.dts();
+  let dts_us = (dts != AV_NOPTS_VALUE).then(|| to_microseconds(dts, time_base));
+  let timestamp = packet_timestamp(&packet, time_base);
+  let duration = packet_duration(&packet, time_base);
+  EncodedVideoChunk::from_demux_packet(packet, chunk_type, timestamp, dts_us, duration)
 }
 
-/// Parse HEVC hvcC extradata to generate codec string
-///
-/// hvcC format: [configurationVersion, general_profile_space/tier_flag/profile_idc, ...]
-pub fn parse_hevc_codec_string(extradata: Option<&[u8]>) -> String {
-  // hvcC structure: configurationVersion (1) + general_profile_space/tier/idc (1) + ...
-  // Minimum 23 bytes for full header, but we can parse partial
-  if let Some(data) = extradata.filter(|d| d.len() >= 13 && d[0] == 1) {
-    // Byte 1: general_profile_space (2 bits) | general_tier_flag (1 bit) | general_profile_idc (5 bits)
-    let general_profile_idc = data[1] & 0x1F;
-    let general_tier_flag = (data[1] >> 5) & 0x01;
-    // Byte 12 (index 12): general_level_idc
-    let general_level_idc = data[12];
-    let tier = if general_tier_flag == 1 { "H" } else { "L" };
-    return format!(
-      "hev1.{}.6.{}{}.B0",
-      general_profile_idc, tier, general_level_idc
-    );
-  }
-  "hev1.1.6.L93.B0".to_string() // Default fallback
+fn audio_chunk(packet: Packet, time_base: (i32, i32)) -> Result<EncodedAudioChunk> {
+  EncodedAudioChunk::new(EncodedAudioChunkInit {
+    chunk_type: EncodedAudioChunkType::Key,
+    timestamp: packet_timestamp(&packet, time_base),
+    duration: packet_duration(&packet, time_base),
+    data: Either::B(packet),
+  })
 }
 
-/// Parse VP9 extradata to generate codec string
-///
-/// VP9CodecConfigurationRecord: [profile, level, bitDepth, ...]
-pub fn parse_vp9_codec_string(extradata: Option<&[u8]>) -> String {
-  // VP9CodecConfigurationRecord in MP4 (vpcC box):
-  // version (1) + flags (3) + profile (1) + level (1) + bitDepth (4 bits) + ...
-  if let Some(data) = extradata.filter(|d| d.len() >= 8) {
-    let profile = data[4];
-    let level = data[5];
-    // bitDepth is in the high 4 bits of byte 6
-    let bit_depth = (data[6] >> 4) & 0x0F;
-    // Use 08/10/12 bit depth encoding
-    let bit_depth_code = match bit_depth {
-      8 => 8,
-      10 => 10,
-      12 => 12,
-      _ => 8, // default to 8-bit
-    };
-    return format!("vp09.{:02}.{:02}.{:02}", profile, level, bit_depth_code);
-  }
-  "vp09.00.10.08".to_string() // Default: Profile 0, level 1.0, 8-bit
+fn saturate(value: i128) -> i64 {
+  value.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
 }
 
-/// Parse AAC AudioSpecificConfig to generate codec string
+/// Convert `value` from a stream's time base to microseconds.
 ///
-/// AudioSpecificConfig: first 5 bits are audioObjectType
-pub fn parse_aac_codec_string(extradata: Option<&[u8]>) -> String {
-  // AudioSpecificConfig: audioObjectType in first 5 bits
-  if let Some(data) = extradata.filter(|d| !d.is_empty()) {
-    let object_type = (data[0] >> 3) & 0x1F;
-    return match object_type {
-      2 => "mp4a.40.2".to_string(),   // AAC-LC
-      5 => "mp4a.40.5".to_string(),   // HE-AAC (SBR)
-      29 => "mp4a.40.29".to_string(), // HE-AAC v2 (PS)
-      _ => format!("mp4a.40.{}", object_type),
-    };
+/// A file can hold any 64-bit time, so the result saturates.
+fn to_microseconds(value: i64, time_base: (i32, i32)) -> i64 {
+  match time_base {
+    (num, den @ 1..) => saturate(i128::from(value) * 1_000_000 * i128::from(num) / i128::from(den)),
+    _ => value,
   }
-  "mp4a.40.2".to_string() // Default: AAC-LC
+}
+
+/// The presentation time of a packet in microseconds. FFmpeg may know only the
+/// decode time, or (in a broken file) neither, which becomes 0.
+fn packet_timestamp(packet: &Packet, time_base: (i32, i32)) -> i64 {
+  let known = [packet.pts(), packet.dts()]
+    .into_iter()
+    .find(|&timestamp| timestamp != AV_NOPTS_VALUE);
+  to_microseconds(known.unwrap_or(0), time_base)
+}
+
+fn packet_duration(packet: &Packet, time_base: (i32, i32)) -> Option<i64> {
+  (packet.duration() > 0).then(|| to_microseconds(packet.duration(), time_base))
 }
 
 #[cfg(test)]
@@ -1076,99 +1009,32 @@ mod tests {
   use super::*;
 
   #[test]
-  fn test_convert_timestamp_normal() {
-    // 30fps: time_base = 1/30, so 90 ticks = 3 seconds = 3_000_000 us
-    assert_eq!(convert_timestamp(90, Some((1, 30))), 3_000_000);
-  }
-
-  #[test]
-  fn test_convert_timestamp_microseconds() {
-    // Already in microseconds (1/1000000)
+  fn timestamps_convert_to_microseconds() {
+    assert_eq!(to_microseconds(90, (1, 30)), 3_000_000);
+    assert_eq!(to_microseconds(1_000_000, (1, 1_000_000)), 1_000_000);
+    // no usable time base
+    assert_eq!(to_microseconds(1000, (1, 0)), 1000);
+    // the product leaves 64 bits, the result does not
     assert_eq!(
-      convert_timestamp(1_000_000, Some((1, 1_000_000))),
-      1_000_000
+      to_microseconds(1 << 60, (1, 1_000_000_000)),
+      ((1i128 << 60) / 1000) as i64
     );
+    assert_eq!(to_microseconds(i64::MAX, (1, 1)), i64::MAX);
+    assert_eq!(to_microseconds(i64::MIN + 1, (i32::MAX, 1)), i64::MIN);
   }
 
   #[test]
-  fn test_convert_timestamp_overflow_protection() {
-    // Large timestamp that would overflow without checked arithmetic
-    // i64::MAX / 1_000_000 is still huge, but this tests the path
-    let result = convert_timestamp(i64::MAX / 1000, Some((1, 1)));
-    // Positive overflow saturates rather than wrapping.
-    assert_eq!(result, i64::MAX);
+  fn packet_timestamp_prefers_pts() {
+    let mut packet = Packet::new().unwrap();
+    assert_eq!(packet_timestamp(&packet, (1, 30)), 0);
+    packet.set_dts(60);
+    assert_eq!(packet_timestamp(&packet, (1, 30)), 2_000_000);
+    packet.set_pts(90);
+    assert_eq!(packet_timestamp(&packet, (1, 30)), 3_000_000);
   }
 
   #[test]
-  fn test_convert_timestamp_zero_denominator() {
-    // Zero denominator should return original
-    assert_eq!(convert_timestamp(1000, Some((1, 0))), 1000);
-  }
-
-  #[test]
-  fn test_convert_packet_timestamp_prefers_pts() {
-    assert_eq!(convert_packet_timestamp(90, 60, Some((1, 30))), 3_000_000);
-  }
-
-  #[test]
-  fn test_convert_packet_timestamp_falls_back_to_dts() {
-    assert_eq!(
-      convert_packet_timestamp(AV_NOPTS_VALUE, 60, Some((1, 30))),
-      2_000_000
-    );
-  }
-
-  #[test]
-  fn test_convert_packet_timestamp_defaults_to_zero() {
-    assert_eq!(
-      convert_packet_timestamp(AV_NOPTS_VALUE, AV_NOPTS_VALUE, Some((1, 30))),
-      0
-    );
-  }
-
-  #[test]
-  fn test_parse_h264_codec_string() {
-    // Valid avcC with High profile, level 4.0
-    let extradata = vec![1, 0x64, 0x00, 0x28]; // version, profile=100, compat=0, level=40
-    assert_eq!(parse_h264_codec_string(Some(&extradata)), "avc1.640028");
-
-    // Invalid extradata
-    assert_eq!(parse_h264_codec_string(None), "avc1.42001E");
-    assert_eq!(parse_h264_codec_string(Some(&[0, 0, 0, 0])), "avc1.42001E");
-  }
-
-  #[test]
-  fn test_parse_hevc_codec_string() {
-    // Default without extradata
-    assert_eq!(parse_hevc_codec_string(None), "hev1.1.6.L93.B0");
-  }
-
-  #[test]
-  fn test_parse_vp9_codec_string() {
-    // Default without extradata
-    assert_eq!(parse_vp9_codec_string(None), "vp09.00.10.08");
-  }
-
-  #[test]
-  fn test_parse_aac_codec_string() {
-    // AAC-LC (object type 2)
-    let aac_lc = vec![0x10]; // 0x10 >> 3 = 2
-    assert_eq!(parse_aac_codec_string(Some(&aac_lc)), "mp4a.40.2");
-
-    // HE-AAC (object type 5)
-    let he_aac = vec![0x28]; // 0x28 >> 3 = 5
-    assert_eq!(parse_aac_codec_string(Some(&he_aac)), "mp4a.40.5");
-
-    // HE-AAC v2 (object type 29)
-    let he_aac_v2 = vec![0xE8]; // 0xE8 >> 3 = 29
-    assert_eq!(parse_aac_codec_string(Some(&he_aac_v2)), "mp4a.40.29");
-
-    // Default
-    assert_eq!(parse_aac_codec_string(None), "mp4a.40.2");
-  }
-
-  #[test]
-  fn test_demuxer_state_strings() {
+  fn demuxer_state_strings() {
     assert_eq!(DemuxerState::Unloaded.as_str(), "unloaded");
     assert_eq!(DemuxerState::Ready.as_str(), "ready");
     assert_eq!(DemuxerState::Demuxing.as_str(), "demuxing");

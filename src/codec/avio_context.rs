@@ -1,449 +1,359 @@
-//! Custom I/O context wrapper for FFmpeg's AVIO system
-//!
-//! Provides safe wrappers for custom I/O operations (memory/streaming buffers).
+//! FFmpeg AVIOContext over the byte sources and sinks of `io_buffer`.
 
-use super::io_buffer::{BufferSource, MemoryBuffer, ReadOnlyBuffer, StreamingBuffer};
-use crate::ffi::avformat::{
-  AVIOContext, avio_alloc_context, avio_context_free, avio_flush, seek_whence,
+use super::io_buffer::{InputStream, MemoryBuffer, StreamingBuffer};
+use crate::ffi::AVDictionary;
+use crate::ffi::accessors::{
+  fffio_free, fffio_get_error, fffio_get_opaque, fffio_set_seekable, fffmt_get_pb,
+  fffmt_set_io_callbacks,
 };
-use crate::ffi::avutil::av_malloc;
-use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::raw::{c_int, c_void};
-use std::ptr::NonNull;
+use crate::ffi::avformat::{
+  AVFormatContext, AVIOContext, avio_alloc_context, avio_flag, avio_flush, seek_whence,
+};
+use crate::ffi::avutil::{av_free, av_malloc};
+use crate::ffi::error::{AVERROR_EINVAL, AVERROR_ENOMEM, AVERROR_EOF};
+use std::ffi::CStr;
+use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::os::raw::{c_char, c_int, c_void};
+use std::ptr::{self, NonNull};
 
-/// Default buffer size for AVIO operations (32KB)
-const DEFAULT_BUFFER_SIZE: usize = 32 * 1024;
+/// Size of FFmpeg's buffer in front of the callbacks (32KB)
+const BUFFER_SIZE: usize = 32 * 1024;
 
-/// I/O mode for the custom context
-pub enum IoMode {
-  /// Buffer-based output (muxer writes to memory buffer)
-  BufferWrite(Box<MemoryBuffer>),
-  /// Buffer-based input (demuxer reads from an owned read-only buffer)
-  BufferRead(Box<ReadOnlyBuffer>),
-  /// Streaming output (muxer writes to streaming buffer)
-  StreamingWrite(Box<StreamingBuffer>),
+const AVIO_SEEKABLE_NORMAL: c_int = 1;
+
+const AVERROR_EIO: c_int = -5;
+const AVERROR_EACCES: c_int = -13;
+
+/// What an AVIOContext reads or writes.
+enum IoTarget {
+  Input(Input),
+  Memory(MemoryBuffer),
+  Streaming(StreamingBuffer),
 }
 
-/// Custom I/O context wrapper
-///
-/// Wraps FFmpeg's AVIOContext for custom I/O operations.
-/// Handles memory management and provides safe callbacks.
+struct Input {
+  stream: Box<dyn InputStream>,
+  /// Where `stream` reads to. FFmpeg's own buffer may not be initialized, and
+  /// has to stay as it is at the end of the file: FFmpeg seeks back in it.
+  buffer: Box<[u8]>,
+}
+
+/// An AVIOContext and the target behind it.
 pub struct CustomIOContext {
-  /// Pointer to the AVIOContext
   ptr: NonNull<AVIOContext>,
-  /// FFmpeg I/O buffer (allocated with av_malloc, freed by avio_context_free)
-  /// We keep this field for potential debugging, but don't manually free it.
-  #[allow(dead_code)]
-  buffer: *mut u8,
+  /// Owned; the AVIOContext's opaque pointer points to it too.
+  target: NonNull<IoTarget>,
 }
 
 impl CustomIOContext {
-  /// Create a new custom I/O context for writing to a memory buffer
-  pub fn new_buffer_write() -> Result<Self, String> {
-    Self::new_buffer_write_with_capacity(DEFAULT_BUFFER_SIZE)
-  }
-
-  /// Create a new custom I/O context for writing to a memory buffer with pre-allocated capacity
-  pub fn new_buffer_write_with_capacity(capacity: usize) -> Result<Self, String> {
-    let buffer = MemoryBuffer::with_capacity(capacity);
-    Self::create_write_context(IoMode::BufferWrite(Box::new(buffer)))
-  }
-
-  /// Create a new custom I/O context for reading from a memory buffer
-  ///
-  /// The source must own its bytes (see `BufferSource`).
-  pub fn new_buffer_read(source: impl BufferSource + 'static) -> Result<Self, String> {
-    let buffer = ReadOnlyBuffer::new(source);
-    Self::create_read_context(IoMode::BufferRead(Box::new(buffer)))
-  }
-
-  /// Create a new custom I/O context for streaming output
-  pub fn new_streaming_write(capacity: usize) -> Result<Self, String> {
-    let buffer = StreamingBuffer::new(capacity);
-    Self::create_write_context(IoMode::StreamingWrite(Box::new(buffer)))
-  }
-
-  /// Create a write context with the given mode
-  fn create_write_context(mode: IoMode) -> Result<Self, String> {
-    let buffer_size = DEFAULT_BUFFER_SIZE;
-
-    // Allocate FFmpeg buffer
-    let buffer = unsafe { av_malloc(buffer_size) } as *mut u8;
-    if buffer.is_null() {
-      return Err("Failed to allocate AVIO buffer".to_string());
-    }
-
-    // Determine if we need read callback (for faststart support in buffer mode)
-    // Check before boxing since Box::new() moves the value
-    let needs_read = matches!(mode, IoMode::BufferWrite(_));
-
-    // Box the mode to get a stable pointer
-    let mut boxed_mode = Box::new(mode);
-    let opaque = boxed_mode.as_mut() as *mut IoMode as *mut c_void;
-
-    let read_cb: Option<crate::ffi::avformat::ReadPacketFn> = if needs_read {
-      Some(read_callback)
-    } else {
-      None
+  /// Read from `input`.
+  pub fn reader(input: impl InputStream + 'static) -> Result<Self, &'static str> {
+    let seekable = input.is_seekable();
+    let input = Input {
+      stream: Box::new(input),
+      buffer: vec![0; 2 * BUFFER_SIZE].into(),
     };
+    Self::new(IoTarget::Input(input), false, seekable)
+  }
 
-    // Create the AVIO context
+  /// Write to memory. The muxer can seek back.
+  pub fn memory_writer() -> Result<Self, &'static str> {
+    Self::new(IoTarget::Memory(MemoryBuffer::new()), true, true)
+  }
+
+  /// Write to a queue that is read while the muxer still writes.
+  pub fn streaming_writer(chunk_size: usize) -> Result<Self, &'static str> {
+    let target = IoTarget::Streaming(StreamingBuffer::new(chunk_size));
+    Self::new(target, true, false)
+  }
+
+  fn new(target: IoTarget, write: bool, seekable: bool) -> Result<Self, &'static str> {
+    let buffer = unsafe { av_malloc(BUFFER_SIZE) } as *mut u8;
+    if buffer.is_null() {
+      return Err("AVIO buffer");
+    }
+    let target = Box::into_raw(Box::new(target));
     let ptr = unsafe {
       avio_alloc_context(
         buffer,
-        buffer_size as c_int,
-        1, // write_flag = 1 for writing
-        opaque,
-        read_cb,                   // read_packet - needed for faststart in buffer mode
-        Some(write_callback),      // write_packet
-        Some(seek_callback_write), // seek
+        BUFFER_SIZE as c_int,
+        c_int::from(write),
+        target.cast(),
+        (!write).then_some(read_callback as _),
+        write.then_some(write_callback as _),
+        seekable.then_some(seek_callback as _),
       )
     };
-
-    if ptr.is_null() {
-      // Free the buffer on failure
-      unsafe { crate::ffi::avutil::av_free(buffer as *mut c_void) };
-      return Err("Failed to allocate AVIOContext".to_string());
-    }
-
-    // Set seekable flag for buffer mode (required for future faststart support in MP4)
-    // BufferWrite mode supports seeking (and reading back), StreamingWrite does not
-    if needs_read {
-      unsafe { fffio_set_seekable(ptr, AVIO_SEEKABLE_NORMAL) };
-    }
-
-    // Leak the boxed mode - will be reclaimed in Drop
-    let _ = Box::into_raw(boxed_mode);
-
-    Ok(Self {
-      ptr: unsafe { NonNull::new_unchecked(ptr) },
-      buffer,
-    })
-  }
-
-  /// Create a read context with the given mode
-  fn create_read_context(mode: IoMode) -> Result<Self, String> {
-    let buffer_size = DEFAULT_BUFFER_SIZE;
-
-    // Allocate FFmpeg buffer
-    let buffer = unsafe { av_malloc(buffer_size) } as *mut u8;
-    if buffer.is_null() {
-      return Err("Failed to allocate AVIO buffer".to_string());
-    }
-
-    // Box the mode to get a stable pointer
-    let mut boxed_mode = Box::new(mode);
-    let opaque = boxed_mode.as_mut() as *mut IoMode as *mut c_void;
-
-    // Create the AVIO context
-    let ptr = unsafe {
-      avio_alloc_context(
-        buffer,
-        buffer_size as c_int,
-        0, // write_flag = 0 for reading
-        opaque,
-        Some(read_callback),      // read_packet
-        None,                     // write_packet - not needed for reading
-        Some(seek_callback_read), // seek
-      )
+    let Some(ptr) = NonNull::new(ptr) else {
+      unsafe {
+        av_free(buffer.cast());
+        drop(Box::from_raw(target));
+      }
+      return Err("AVIOContext");
     };
-
-    if ptr.is_null() {
-      // Free the buffer on failure
-      unsafe { crate::ffi::avutil::av_free(buffer as *mut c_void) };
-      return Err("Failed to allocate AVIOContext".to_string());
-    }
-
-    // Leak the boxed mode - will be reclaimed in Drop
-    let _ = Box::into_raw(boxed_mode);
-
-    Ok(Self {
-      ptr: unsafe { NonNull::new_unchecked(ptr) },
-      buffer,
-    })
+    let seekable = if seekable { AVIO_SEEKABLE_NORMAL } else { 0 };
+    unsafe { fffio_set_seekable(ptr.as_ptr(), seekable) };
+    // SAFETY: Box::into_raw never returns null
+    let target = unsafe { NonNull::new_unchecked(target) };
+    Ok(Self { ptr, target })
   }
 
-  /// Get the raw AVIOContext pointer
+  /// The AVIOContext, valid while `self` lives.
   pub fn as_ptr(&self) -> *mut AVIOContext {
     self.ptr.as_ptr()
   }
 
-  /// Flush the I/O context
-  pub fn flush(&self) {
-    unsafe { avio_flush(self.ptr.as_ptr()) };
+  /// The error that a read or write met, which FFmpeg may have reported as a
+  /// plain end of file.
+  pub fn error(&self) -> Option<c_int> {
+    let code = unsafe { fffio_get_error(self.as_ptr()) };
+    (code < 0 && code != AVERROR_EOF).then_some(code)
   }
 
-  /// Take the output buffer data (for buffer write mode)
-  ///
-  /// Returns the data and clears the buffer.
-  /// Returns None if not in buffer write mode.
-  pub fn take_buffer_data(&mut self) -> Option<Vec<u8>> {
-    self.flush();
+  /// Write what FFmpeg still buffers to the target.
+  pub fn flush(&mut self) {
+    unsafe { avio_flush(self.as_ptr()) };
+  }
 
-    // Get the opaque pointer from the AVIO context
-    // Note: We need to access the mode through the opaque pointer
-    // This is safe because we own the context and the mode
-    unsafe {
-      let avio_ptr = self.ptr.as_ptr();
-      // The opaque is stored at the beginning of AVIOContext
-      // We access it through the callback mechanism
-      let opaque = get_avio_opaque(avio_ptr);
-      if !opaque.is_null() {
-        let mode = &mut *(opaque as *mut IoMode);
-        match mode {
-          IoMode::BufferWrite(buf) => Some(buf.take_data()),
-          _ => None,
-        }
-      } else {
-        None
-      }
+  fn target(&mut self) -> &mut IoTarget {
+    // SAFETY: `self` owns the target, and FFmpeg only uses it inside a call
+    // that was given the AVIOContext.
+    unsafe { self.target.as_mut() }
+  }
+
+  /// The first bytes of the input, as far as it can be read again.
+  pub fn input_head(&mut self) -> Vec<u8> {
+    let mut head = Vec::new();
+    if let IoTarget::Input(input) = self.target()
+      && input.stream.rewind().is_ok()
+    {
+      // Only used to explain an error that is already known
+      let _ = input.stream.as_mut().take(16).read_to_end(&mut head);
+    }
+    head
+  }
+
+  /// Take the written bytes. `None` unless this writes to memory.
+  pub fn take_memory(&mut self) -> Option<Vec<u8>> {
+    match self.target() {
+      IoTarget::Memory(buffer) => Some(buffer.take_bytes()),
+      _ => None,
     }
   }
 
-  /// Get a handle to the streaming buffer (for streaming write mode)
-  ///
-  /// Returns None if not in streaming write mode.
-  pub fn get_streaming_handle(&self) -> Option<super::io_buffer::StreamingBufferHandle> {
-    unsafe {
-      let opaque = get_avio_opaque(self.ptr.as_ptr());
-      if !opaque.is_null() {
-        let mode = &*(opaque as *const IoMode);
-        match mode {
-          IoMode::StreamingWrite(buf) => Some(buf.clone_handle()),
-          _ => None,
-        }
-      } else {
-        None
-      }
+  /// The queue. `None` unless this writes to one.
+  pub fn streaming_buffer(&mut self) -> Option<StreamingBuffer> {
+    match self.target() {
+      IoTarget::Streaming(buffer) => Some(buffer.clone()),
+      _ => None,
     }
   }
 
-  /// Finish streaming (for streaming write mode)
-  ///
-  /// Signals that no more data will be written.
-  pub fn finish_streaming(&self) {
-    self.flush();
-    unsafe {
-      let opaque = get_avio_opaque(self.ptr.as_ptr());
-      if !opaque.is_null() {
-        let mode = &*(opaque as *const IoMode);
-        if let IoMode::StreamingWrite(buf) = mode {
-          buf.finish();
-        }
-      }
-    }
+  /// Hand the AVIOContext to FFmpeg, which gives it back to `close_stream`.
+  fn into_raw(self) -> *mut AVIOContext {
+    std::mem::ManuallyDrop::new(self).as_ptr()
   }
 
-  /// Get the current size of the buffer (for buffer modes)
-  pub fn buffer_size(&self) -> Option<usize> {
-    unsafe {
-      let opaque = get_avio_opaque(self.ptr.as_ptr());
-      if !opaque.is_null() {
-        let mode = &*(opaque as *const IoMode);
-        match mode {
-          IoMode::BufferWrite(buf) => Some(buf.len()),
-          IoMode::BufferRead(buf) => Some(buf.len()),
-          IoMode::StreamingWrite(_) => None,
-        }
-      } else {
-        None
-      }
-    }
+  /// # Safety
+  /// `ptr` must come from `into_raw`, once.
+  unsafe fn from_raw(ptr: NonNull<AVIOContext>) -> Option<Self> {
+    let target = NonNull::new(unsafe { fffio_get_opaque(ptr.as_ptr()) }.cast())?;
+    Some(Self { ptr, target })
   }
 }
 
 impl Drop for CustomIOContext {
   fn drop(&mut self) {
+    let mut ptr = self.ptr.as_ptr();
     unsafe {
-      // Get the opaque pointer before freeing the context
-      let opaque = get_avio_opaque(self.ptr.as_ptr());
-
-      // Free the AVIO context - this DOES free the buffer according to FFmpeg docs:
-      // "The buffer is freed automatically on avio_context_free()"
-      // So we must NOT call av_free(self.buffer) afterwards to avoid double-free.
-      let mut ptr = self.ptr.as_ptr();
-      avio_context_free(&mut ptr);
-
-      // Note: self.buffer is now invalid - avio_context_free freed it.
-      // Do NOT call av_free(self.buffer) here!
-
-      // Reclaim and drop the boxed mode
-      if !opaque.is_null() {
-        let _ = Box::from_raw(opaque as *mut IoMode);
-      }
+      fffio_free(&mut ptr);
+      drop(Box::from_raw(self.target.as_ptr()));
     }
   }
 }
 
-// SAFETY: The CustomIOContext owns all its resources and can be safely sent
-// between threads. The FFmpeg context is only accessed through our safe API.
+// SAFETY: the context and its target are owned, and only used through `self`
 unsafe impl Send for CustomIOContext {}
 
-// ============================================================================
-// FFmpeg Callbacks
-// ============================================================================
-
-/// Get the opaque pointer from an AVIOContext
+/// Make `ctx` open no file or URL by itself, whatever the media names.
+///
+/// The one thing it may open is its own output, for reading: the MP4 muxer
+/// moves its data that way to make room for the `moov` atom.
 ///
 /// # Safety
-/// This accesses the internal structure of AVIOContext which is opaque.
-/// We rely on the fact that 'opaque' is stored at a known offset.
-#[inline]
-unsafe fn get_avio_opaque(ctx: *mut AVIOContext) -> *mut c_void {
-  // The opaque pointer is stored in the AVIOContext structure
-  // We need to access it through the C accessor or by knowing the offset
-  // For now, we'll use a simple approach: store it separately
-  // This is implemented via a C accessor function
-  unsafe { fffio_get_opaque(ctx) }
+/// `ctx` must be a valid format context.
+pub unsafe fn restrict_io(ctx: *mut AVFormatContext) {
+  unsafe { fffmt_set_io_callbacks(ctx, open_stream, close_stream) };
 }
 
-// Declare the C accessor functions
-unsafe extern "C" {
-  fn fffio_get_opaque(ctx: *mut AVIOContext) -> *mut c_void;
-  fn fffio_set_seekable(ctx: *mut AVIOContext, seekable: c_int);
-}
-
-/// AVIO_SEEKABLE_NORMAL - indicates normal seekable I/O
-const AVIO_SEEKABLE_NORMAL: c_int = 1;
-
-/// Write callback for FFmpeg custom I/O
-unsafe extern "C" fn write_callback(opaque: *mut c_void, buf: *const u8, buf_size: c_int) -> c_int {
-  if opaque.is_null() || buf.is_null() || buf_size <= 0 {
-    return -1;
+unsafe extern "C" fn open_stream(
+  ctx: *mut AVFormatContext,
+  pb: *mut *mut AVIOContext,
+  url: *const c_char,
+  flags: c_int,
+  _options: *mut *mut AVDictionary,
+) -> c_int {
+  let own_url = url.is_null() || unsafe { *url } == 0;
+  let own = unsafe { fffmt_get_pb(ctx) };
+  if own_url && flags == avio_flag::READ && !own.is_null() {
+    // SAFETY: every format context of this crate has an AVIOContext made by
+    // `CustomIOContext::new`, whose opaque pointer is an IoTarget.
+    let target = unsafe { fffio_get_opaque(own).cast::<IoTarget>().as_ref() };
+    if let Some(IoTarget::Memory(buffer)) = target {
+      return match CustomIOContext::reader(buffer.reader()) {
+        Ok(reader) => {
+          unsafe { *pb = reader.into_raw() };
+          0
+        }
+        Err(_) => AVERROR_ENOMEM,
+      };
+    }
   }
+  if !own_url {
+    let url = unsafe { CStr::from_ptr(url) };
+    tracing::warn!(target: "webcodecs", "Refused to open {url:?}, which the media refers to");
+  }
+  AVERROR_EACCES
+}
 
-  // SAFETY: opaque was checked for null above, and it was set by us to point to a valid IoMode
-  let mode = unsafe { &mut *(opaque as *mut IoMode) };
-  // SAFETY: buf was checked for null above, buf_size is valid
-  let data = unsafe { std::slice::from_raw_parts(buf, buf_size as usize) };
+unsafe extern "C" fn close_stream(_ctx: *mut AVFormatContext, pb: *mut AVIOContext) -> c_int {
+  // SAFETY: FFmpeg only closes what `open_stream` opened
+  drop(NonNull::new(pb).and_then(|pb| unsafe { CustomIOContext::from_raw(pb) }));
+  0
+}
 
-  let result = match mode {
-    IoMode::BufferWrite(buffer) => buffer.write(data),
-    IoMode::StreamingWrite(buffer) => buffer.write_nonblocking(data),
-    IoMode::BufferRead(_) => return -1, // Can't write to read buffer
-  };
-
-  match result {
-    Ok(n) => n as c_int,
-    Err(_) => -1,
+/// The AVERROR code for `error`.
+fn error_code(error: &io::Error) -> c_int {
+  match error.kind() {
+    ErrorKind::OutOfMemory => AVERROR_ENOMEM,
+    ErrorKind::InvalidInput => AVERROR_EINVAL,
+    // Windows codes are not errno values
+    _ if cfg!(unix) => error.raw_os_error().map_or(AVERROR_EIO, |code| -code),
+    _ => AVERROR_EIO,
   }
 }
 
-/// Read callback for FFmpeg custom I/O
-///
-/// This callback supports reading from:
-/// - BufferRead: normal read mode for demuxing
-/// - BufferWrite: allows reading back written data for faststart support
 unsafe extern "C" fn read_callback(opaque: *mut c_void, buf: *mut u8, buf_size: c_int) -> c_int {
-  if opaque.is_null() || buf.is_null() || buf_size <= 0 {
-    return -1;
-  }
-
-  // SAFETY: opaque was checked for null above, and it was set by us to point to a valid IoMode
-  let mode = unsafe { &mut *(opaque as *mut IoMode) };
-  // SAFETY: buf was checked for null above, buf_size is valid
-  let data = unsafe { std::slice::from_raw_parts_mut(buf, buf_size as usize) };
-
-  let result = match mode {
-    IoMode::BufferRead(buffer) => buffer.read(data),
-    // BufferWrite also supports reading for faststart (FFmpeg needs to read back written data)
-    IoMode::BufferWrite(buffer) => buffer.read(data),
-    IoMode::StreamingWrite(_) => return -1, // Streaming doesn't support read-back
+  // SAFETY: opaque is the IoTarget that `CustomIOContext::new` set
+  let target = unsafe { opaque.cast::<IoTarget>().as_mut() };
+  let (Some(IoTarget::Input(input)), Ok(len @ 1..)) = (target, usize::try_from(buf_size)) else {
+    return AVERROR_EINVAL;
   };
-
-  match result {
-    Ok(0) => crate::ffi::error::AVERROR_EOF, // EOF
-    Ok(n) => n as c_int,
-    Err(_) => -1,
+  let Input { stream, buffer } = input;
+  let len = len.min(buffer.len());
+  loop {
+    match stream.read(&mut buffer[..len]) {
+      Ok(0) => return AVERROR_EOF,
+      Ok(count) => {
+        // SAFETY: FFmpeg gives a buffer of buf_size bytes, and count <= len
+        unsafe { ptr::copy_nonoverlapping(buffer.as_ptr(), buf, count.min(len)) };
+        return count.min(len) as c_int;
+      }
+      Err(error) if error.kind() == ErrorKind::Interrupted => {}
+      Err(error) => return error_code(&error),
+    }
   }
 }
 
-/// Seek callback for write mode
-unsafe extern "C" fn seek_callback_write(opaque: *mut c_void, offset: i64, whence: c_int) -> i64 {
-  if opaque.is_null() {
-    return -1;
-  }
-
-  // Handle AVSEEK_SIZE - return total size
-  if whence == seek_whence::AVSEEK_SIZE {
-    // SAFETY: opaque was checked for null above
-    let mode = unsafe { &*(opaque as *const IoMode) };
-    return match mode {
-      IoMode::BufferWrite(buffer) => buffer.len() as i64,
-      IoMode::StreamingWrite(_) => -1, // Streaming doesn't support size query
-      IoMode::BufferRead(_) => -1,
-    };
-  }
-
-  // SAFETY: opaque was checked for null above
-  let mode = unsafe { &mut *(opaque as *mut IoMode) };
-
-  let seek_from = match whence {
-    0 => SeekFrom::Start(offset as u64), // SEEK_SET
-    1 => SeekFrom::Current(offset),      // SEEK_CUR
-    2 => SeekFrom::End(offset),          // SEEK_END
-    _ => return -1,
+unsafe extern "C" fn write_callback(opaque: *mut c_void, buf: *const u8, buf_size: c_int) -> c_int {
+  // SAFETY: opaque is the IoTarget that `CustomIOContext::new` set
+  let target = unsafe { opaque.cast::<IoTarget>().as_mut() };
+  let (Some(target), Ok(len @ 1..)) = (target, usize::try_from(buf_size)) else {
+    return AVERROR_EINVAL;
   };
-
-  match mode {
-    IoMode::BufferWrite(buffer) => match buffer.seek(seek_from) {
-      Ok(pos) => pos as i64,
-      Err(_) => -1,
-    },
-    IoMode::StreamingWrite(_) => -1, // Streaming doesn't support seeking
-    IoMode::BufferRead(_) => -1,
-  }
+  // SAFETY: FFmpeg gives buf_size initialized bytes
+  let data = unsafe { std::slice::from_raw_parts(buf, len) };
+  let result = match target {
+    IoTarget::Memory(buffer) => buffer.write_all(data),
+    IoTarget::Streaming(buffer) => buffer.write_all(data),
+    IoTarget::Input(_) => return AVERROR_EINVAL,
+  };
+  result.map_or_else(|error| error_code(&error), |()| buf_size)
 }
 
-/// Seek callback for read mode
-unsafe extern "C" fn seek_callback_read(opaque: *mut c_void, offset: i64, whence: c_int) -> i64 {
-  if opaque.is_null() {
-    return -1;
-  }
-
-  // Handle AVSEEK_SIZE - return total size
-  if whence == seek_whence::AVSEEK_SIZE {
-    // SAFETY: opaque was checked for null above
-    let mode = unsafe { &*(opaque as *const IoMode) };
-    return match mode {
-      IoMode::BufferRead(buffer) => buffer.len() as i64,
-      _ => -1,
-    };
-  }
-
-  // SAFETY: opaque was checked for null above
-  let mode = unsafe { &mut *(opaque as *mut IoMode) };
-
-  let seek_from = match whence {
-    0 => SeekFrom::Start(offset as u64), // SEEK_SET
-    1 => SeekFrom::Current(offset),      // SEEK_CUR
-    2 => SeekFrom::End(offset),          // SEEK_END
-    _ => return -1,
+unsafe extern "C" fn seek_callback(opaque: *mut c_void, offset: i64, whence: c_int) -> i64 {
+  // SAFETY: opaque is the IoTarget that `CustomIOContext::new` set
+  let stream: &mut dyn InputStream = match unsafe { opaque.cast::<IoTarget>().as_mut() } {
+    Some(IoTarget::Input(input)) => input.stream.as_mut(),
+    Some(IoTarget::Memory(buffer)) => buffer,
+    _ => return AVERROR_EINVAL.into(),
   };
-
-  match mode {
-    IoMode::BufferRead(buffer) => match buffer.seek(seek_from) {
-      Ok(pos) => pos as i64,
-      Err(_) => -1,
+  let result = match whence & !seek_whence::AVSEEK_FORCE {
+    seek_whence::AVSEEK_SIZE => stream.size(),
+    seek_whence::SEEK_SET => match u64::try_from(offset) {
+      Ok(offset) => stream.seek(SeekFrom::Start(offset)),
+      Err(_) => return AVERROR_EINVAL.into(),
     },
-    _ => -1,
-  }
+    seek_whence::SEEK_CUR => stream.seek(SeekFrom::Current(offset)),
+    seek_whence::SEEK_END => stream.seek(SeekFrom::End(offset)),
+    _ => return AVERROR_EINVAL.into(),
+  };
+  result.map_or_else(
+    |error| error_code(&error).into(),
+    |position| i64::try_from(position).unwrap_or(AVERROR_EINVAL.into()),
+  )
 }
 
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::codec::io_buffer::BufferInput;
+  use crate::ffi::avformat::{avformat_alloc_context, avformat_free_context};
 
   #[test]
-  fn test_buffer_write_creation() {
-    let ctx = CustomIOContext::new_buffer_write();
-    assert!(ctx.is_ok());
+  fn callbacks_check_their_arguments() {
+    let mut io = CustomIOContext::reader(BufferInput::new(vec![1, 2, 3])).unwrap();
+    let opaque = (io.target() as *mut IoTarget).cast();
+    let mut buf = [0; 8];
+    unsafe {
+      assert_eq!(read_callback(opaque, buf.as_mut_ptr(), 0), AVERROR_EINVAL);
+      assert_eq!(read_callback(opaque, buf.as_mut_ptr(), 8), 3);
+      assert_eq!(read_callback(opaque, buf.as_mut_ptr(), 8), AVERROR_EOF);
+      // FFmpeg still seeks back in it
+      assert_eq!(buf[..3], [1, 2, 3]);
+      assert_eq!(write_callback(opaque, buf.as_ptr(), 8), AVERROR_EINVAL);
+      assert_eq!(seek_callback(opaque, 0, seek_whence::AVSEEK_SIZE), 3);
+      assert_eq!(seek_callback(opaque, 1, seek_whence::SEEK_SET), 1);
+      assert!(seek_callback(opaque, -1, seek_whence::SEEK_SET) < 0);
+      assert!(seek_callback(opaque, i64::MAX, seek_whence::SEEK_END) < 0);
+      assert_eq!(read_callback(opaque, buf.as_mut_ptr(), 1), 1);
+    }
+    assert_eq!(buf[0], 2);
   }
 
   #[test]
-  fn test_buffer_read_creation() {
-    let data = vec![1, 2, 3, 4, 5];
-    let ctx = CustomIOContext::new_buffer_read(data);
-    assert!(ctx.is_ok());
+  fn restricted_context_opens_only_its_own_memory() {
+    unsafe {
+      let ctx = avformat_alloc_context();
+      restrict_io(ctx);
+      let mut pb = ptr::null_mut();
+      let open = |url: &CStr, flags, pb: &mut *mut AVIOContext| {
+        open_stream(ctx, pb, url.as_ptr(), flags, ptr::null_mut())
+      };
+      // no I/O of its own
+      assert_eq!(open(c"", avio_flag::READ, &mut pb), AVERROR_EACCES);
+
+      let input = CustomIOContext::reader(BufferInput::new(vec![0; 4])).unwrap();
+      crate::ffi::accessors::fffmt_set_pb(ctx, input.as_ptr());
+      assert_eq!(open(c"", avio_flag::READ, &mut pb), AVERROR_EACCES);
+      assert_eq!(
+        open(c"/etc/hostname", avio_flag::READ, &mut pb),
+        AVERROR_EACCES
+      );
+
+      let memory = CustomIOContext::memory_writer().unwrap();
+      crate::ffi::accessors::fffmt_set_pb(ctx, memory.as_ptr());
+      assert_eq!(
+        open(c"/etc/hostname", avio_flag::READ, &mut pb),
+        AVERROR_EACCES
+      );
+      assert_eq!(open(c"", avio_flag::WRITE, &mut pb), AVERROR_EACCES);
+      assert!(pb.is_null());
+      assert_eq!(open(c"", avio_flag::READ, &mut pb), 0);
+      assert_eq!(close_stream(ctx, pb), 0);
+
+      crate::ffi::accessors::fffmt_set_pb(ctx, ptr::null_mut());
+      avformat_free_context(ctx);
+    }
   }
 }

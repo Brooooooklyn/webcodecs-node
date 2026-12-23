@@ -607,7 +607,8 @@ export declare class ImageTrackList {
 /**
  * MKV Demuxer for reading encoded video and audio from Matroska container
  *
- * MKV supports almost any video and audio codec.
+ * MKV supports almost any video and audio codec. WebM files are Matroska
+ * files, so this reads them too.
  *
  * This type implements JavaScript's async iterable protocol.
  * It can be used with `for await...of` loops.
@@ -615,26 +616,59 @@ export declare class ImageTrackList {
  * @see https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Iteration_protocols#the_async_iterator_and_async_iterable_protocols
  */
 export declare class MkvDemuxer {
+  /** Create a demuxer. It reads nothing before `load()` or `loadBuffer()`. */
   constructor(init: MkvDemuxerInit)
+  /**
+   * Load a file
+   *
+   * `path` is always the name of a local file. It is never read as a URL.
+   */
   load(path: string): Promise<void>
   /**
-   * Load an MKV from a buffer
+   * Load a file that is already in memory
    *
    * The bytes are copied when this is called, so the caller may reuse,
    * detach or resize the buffer afterwards.
    */
   loadBuffer(data: Uint8Array): Promise<void>
+  /** Get all tracks */
   get tracks(): Array<DemuxerTrackInfo>
+  /** Get container duration in microseconds */
   get duration(): number | null
+  /** Get video decoder configuration for the selected video track */
   get videoDecoderConfig(): DemuxerVideoDecoderConfig | null
+  /** Get audio decoder configuration for the selected audio track */
   get audioDecoderConfig(): DemuxerAudioDecoderConfig | null
+  /** Select a video track by index */
   selectVideoTrack(trackIndex: number): void
+  /** Select an audio track by index */
   selectAudioTrack(trackIndex: number): void
+  /**
+   * Start demuxing packets
+   *
+   * If count is specified, reads up to that many packets.
+   * Otherwise, reads all packets until end of stream.
+   */
   demux(count?: number | undefined | null): void
-  /** Demux packets asynchronously (awaitable version of demux) */
+  /**
+   * Demux packets asynchronously (awaitable version of demux)
+   *
+   * If count is specified, reads up to that many packets.
+   * Otherwise, reads all packets until end of stream.
+   * Returns a Promise that resolves when demuxing is complete.
+   *
+   * This method is useful when you want to wait for demuxing to finish
+   * before proceeding with other operations.
+   *
+   * Note: For streaming use cases, prefer the async iterator pattern:
+   * `for await (const chunk of demuxer) { ... }`
+   */
   demuxAsync(count?: number | undefined | null): Promise<void>
+  /** Seek to a timestamp in microseconds */
   seek(timestampUs: number): void
+  /** Close the demuxer and release resources */
   close(): void
+  /** Get the current state of the demuxer */
   get state(): string
 }
 
@@ -659,27 +693,48 @@ export declare class MkvDemuxer {
  * ```
  */
 export declare class MkvMuxer {
-  /** Create a new MKV muxer */
+  /** Create a muxer. Its tracks come first, then the chunks. */
   constructor(options?: MkvMuxerOptions | undefined | null)
   /**
    * Add a video track to the muxer
    *
-   * MKV supports H.264, H.265, VP8, VP9, AV1, and many other video codecs.
+   * Must be called before adding any chunks.
    */
   addVideoTrack(config: MkvVideoTrackConfig): void
   /**
    * Add an audio track to the muxer
    *
-   * MKV supports AAC, Opus, Vorbis, FLAC, MP3, AC3, and many other audio codecs.
+   * Must be called before adding any chunks.
    */
   addAudioTrack(config: MkvAudioTrackConfig): void
-  /** Add an encoded video chunk to the muxer */
+  /**
+   * Add an encoded video chunk to the muxer
+   *
+   * Chunks come in decode order, as from a VideoEncoder's output callback.
+   * Pass the metadata of that callback too: the decoderConfig of the first
+   * chunk brings the codec description and the colour space.
+   */
   addVideoChunk(chunk: EncodedVideoChunk, metadata?: EncodedVideoChunkMetadataJs | undefined | null): void
-  /** Add an encoded audio chunk to the muxer */
+  /**
+   * Add an encoded audio chunk to the muxer
+   *
+   * The chunk and its metadata come from an AudioEncoder's output callback.
+   */
   addAudioChunk(chunk: EncodedAudioChunk, metadata?: EncodedAudioChunkMetadataJs | undefined | null): void
-  /** Flush any buffered data */
+  /**
+   * Flush any buffered data
+   *
+   * Only needed in streaming mode, to read what was added so far. The file
+   * header is written by then, so a track without a chunk has to have its
+   * description in the track config.
+   */
   flush(): void
-  /** Finalize the muxer and return the MKV data */
+  /**
+   * Finalize the muxer and return the file
+   *
+   * After calling this, no more chunks can be added.
+   * In streaming mode the result is empty, and `read()` returns the rest.
+   */
   finalize(): Uint8Array
   /**
    * Read available data from streaming buffer (streaming mode only)
@@ -692,7 +747,12 @@ export declare class MkvMuxer {
   get isStreaming(): boolean
   /** Check if streaming is finished (streaming mode only) */
   get isFinished(): boolean
-  /** Close the muxer and release resources */
+  /**
+   * Close the muxer and release resources
+   *
+   * This is called automatically when the muxer is garbage collected,
+   * but can be called explicitly to release resources early.
+   */
   close(): void
   /** Get the current state of the muxer */
   get state(): string
@@ -734,12 +794,16 @@ export declare class MkvMuxer {
  * @see https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Iteration_protocols#the_async_iterator_and_async_iterable_protocols
  */
 export declare class Mp4Demuxer {
-  /** Create a new MP4 demuxer */
+  /** Create a demuxer. It reads nothing before `load()` or `loadBuffer()`. */
   constructor(init: Mp4DemuxerInit)
-  /** Load an MP4 file from a path */
+  /**
+   * Load a file
+   *
+   * `path` is always the name of a local file. It is never read as a URL.
+   */
   load(path: string): Promise<void>
   /**
-   * Load an MP4 from a buffer
+   * Load a file that is already in memory
    *
    * The bytes are copied when this is called, so the caller may reuse,
    * detach or resize the buffer afterwards.
@@ -805,7 +869,7 @@ export declare class Mp4Demuxer {
  * ```
  */
 export declare class Mp4Muxer {
-  /** Create a new MP4 muxer */
+  /** Create a muxer. Its tracks come first, then the chunks. */
   constructor(options?: Mp4MuxerOptions | undefined | null)
   /**
    * Add a video track to the muxer
@@ -822,24 +886,30 @@ export declare class Mp4Muxer {
   /**
    * Add an encoded video chunk to the muxer
    *
-   * The chunk should come from a VideoEncoder's output callback.
-   * If metadata contains decoderConfig.description, it will be used to update
-   * the codec extradata (useful for extracting avcC/hvcC from the encoder).
+   * Chunks come in decode order, as from a VideoEncoder's output callback.
+   * Pass the metadata of that callback too: the decoderConfig of the first
+   * chunk brings the codec description and the colour space.
    */
   addVideoChunk(chunk: EncodedVideoChunk, metadata?: EncodedVideoChunkMetadataJs | undefined | null): void
   /**
    * Add an encoded audio chunk to the muxer
    *
-   * The chunk should come from an AudioEncoder's output callback.
+   * The chunk and its metadata come from an AudioEncoder's output callback.
    */
   addAudioChunk(chunk: EncodedAudioChunk, metadata?: EncodedAudioChunkMetadataJs | undefined | null): void
-  /** Flush any buffered data */
+  /**
+   * Flush any buffered data
+   *
+   * Only needed in streaming mode, to read what was added so far. The file
+   * header is written by then, so a track without a chunk has to have its
+   * description in the track config.
+   */
   flush(): void
   /**
-   * Finalize the muxer and return the MP4 data
+   * Finalize the muxer and return the file
    *
    * After calling this, no more chunks can be added.
-   * Returns the complete MP4 file as a Uint8Array.
+   * In streaming mode the result is empty, and `read()` returns the rest.
    */
   finalize(): Uint8Array
   /**
@@ -1189,26 +1259,59 @@ export declare class VideoFrame {
  * @see https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Iteration_protocols#the_async_iterator_and_async_iterable_protocols
  */
 export declare class WebMDemuxer {
+  /** Create a demuxer. It reads nothing before `load()` or `loadBuffer()`. */
   constructor(init: WebMDemuxerInit)
+  /**
+   * Load a file
+   *
+   * `path` is always the name of a local file. It is never read as a URL.
+   */
   load(path: string): Promise<void>
   /**
-   * Load a WebM from a buffer
+   * Load a file that is already in memory
    *
    * The bytes are copied when this is called, so the caller may reuse,
    * detach or resize the buffer afterwards.
    */
   loadBuffer(data: Uint8Array): Promise<void>
+  /** Get all tracks */
   get tracks(): Array<DemuxerTrackInfo>
+  /** Get container duration in microseconds */
   get duration(): number | null
+  /** Get video decoder configuration for the selected video track */
   get videoDecoderConfig(): DemuxerVideoDecoderConfig | null
+  /** Get audio decoder configuration for the selected audio track */
   get audioDecoderConfig(): DemuxerAudioDecoderConfig | null
+  /** Select a video track by index */
   selectVideoTrack(trackIndex: number): void
+  /** Select an audio track by index */
   selectAudioTrack(trackIndex: number): void
+  /**
+   * Start demuxing packets
+   *
+   * If count is specified, reads up to that many packets.
+   * Otherwise, reads all packets until end of stream.
+   */
   demux(count?: number | undefined | null): void
-  /** Demux packets asynchronously (awaitable version of demux) */
+  /**
+   * Demux packets asynchronously (awaitable version of demux)
+   *
+   * If count is specified, reads up to that many packets.
+   * Otherwise, reads all packets until end of stream.
+   * Returns a Promise that resolves when demuxing is complete.
+   *
+   * This method is useful when you want to wait for demuxing to finish
+   * before proceeding with other operations.
+   *
+   * Note: For streaming use cases, prefer the async iterator pattern:
+   * `for await (const chunk of demuxer) { ... }`
+   */
   demuxAsync(count?: number | undefined | null): Promise<void>
+  /** Seek to a timestamp in microseconds */
   seek(timestampUs: number): void
+  /** Close the demuxer and release resources */
   close(): void
+  /** Get the current state of the demuxer */
   get state(): string
 }
 
@@ -1233,27 +1336,48 @@ export declare class WebMDemuxer {
  * ```
  */
 export declare class WebMMuxer {
-  /** Create a new WebM muxer */
+  /** Create a muxer. Its tracks come first, then the chunks. */
   constructor(options?: WebMMuxerOptions | undefined | null)
   /**
    * Add a video track to the muxer
    *
-   * WebM supports VP8, VP9, and AV1 video codecs.
+   * Must be called before adding any chunks.
    */
   addVideoTrack(config: WebMVideoTrackConfig): void
   /**
    * Add an audio track to the muxer
    *
-   * WebM supports Opus and Vorbis audio codecs.
+   * Must be called before adding any chunks.
    */
   addAudioTrack(config: WebMAudioTrackConfig): void
-  /** Add an encoded video chunk to the muxer */
+  /**
+   * Add an encoded video chunk to the muxer
+   *
+   * Chunks come in decode order, as from a VideoEncoder's output callback.
+   * Pass the metadata of that callback too: the decoderConfig of the first
+   * chunk brings the codec description and the colour space.
+   */
   addVideoChunk(chunk: EncodedVideoChunk, metadata?: EncodedVideoChunkMetadataJs | undefined | null): void
-  /** Add an encoded audio chunk to the muxer */
+  /**
+   * Add an encoded audio chunk to the muxer
+   *
+   * The chunk and its metadata come from an AudioEncoder's output callback.
+   */
   addAudioChunk(chunk: EncodedAudioChunk, metadata?: EncodedAudioChunkMetadataJs | undefined | null): void
-  /** Flush any buffered data */
+  /**
+   * Flush any buffered data
+   *
+   * Only needed in streaming mode, to read what was added so far. The file
+   * header is written by then, so a track without a chunk has to have its
+   * description in the track config.
+   */
   flush(): void
-  /** Finalize the muxer and return the WebM data */
+  /**
+   * Finalize the muxer and return the file
+   *
+   * After calling this, no more chunks can be added.
+   * In streaming mode the result is empty, and `read()` returns the rest.
+   */
   finalize(): Uint8Array
   /**
    * Read available data from streaming buffer (streaming mode only)
@@ -1266,7 +1390,12 @@ export declare class WebMMuxer {
   get isStreaming(): boolean
   /** Check if streaming is finished (streaming mode only) */
   get isFinished(): boolean
-  /** Close the muxer and release resources */
+  /**
+   * Close the muxer and release resources
+   *
+   * This is called automatically when the muxer is garbage collected,
+   * but can be called explicitly to release resources early.
+   */
   close(): void
   /** Get the current state of the muxer */
   get state(): string
@@ -1454,6 +1583,8 @@ export interface DemuxerVideoDecoderConfig {
   codedHeight: number
   /** Codec-specific description data (avcC/hvcC) */
   description?: Uint8Array
+  /** Colour space, when the container or the bitstream says it */
+  colorSpace?: VideoColorSpaceInit
 }
 
 /** DOMRectInit for specifying regions */
@@ -1587,7 +1718,10 @@ export interface MkvAudioTrackConfig {
   sampleRate: number
   /** Number of audio channels */
   numberOfChannels: number
-  /** Codec-specific description data */
+  /**
+   * Codec-specific description data
+   * Default: that of the decoderConfig that comes with the first chunk
+   */
   description?: AllowSharedBufferSource
 }
 
@@ -1609,8 +1743,13 @@ export interface MkvVideoTrackConfig {
   height: number
   /** Frame rate (frames per second) */
   framerate?: number
-  /** Codec-specific description data */
+  /**
+   * Codec-specific description data
+   * Default: that of the decoderConfig that comes with the first chunk
+   */
   description?: AllowSharedBufferSource
+  /** Whether the video has alpha channel (VP8 and VP9) */
+  alpha?: boolean
 }
 
 /** Audio track configuration for MP4 muxer */
@@ -1621,7 +1760,10 @@ export interface Mp4AudioTrackConfig {
   sampleRate: number
   /** Number of audio channels */
   numberOfChannels: number
-  /** Codec-specific description data (esds for AAC, etc.) */
+  /**
+   * Codec-specific description data (esds for AAC, etc.)
+   * Default: that of the decoderConfig that comes with the first chunk
+   */
   description?: AllowSharedBufferSource
 }
 
@@ -1633,8 +1775,8 @@ export interface Mp4MuxerOptions {
    */
   fastStart?: boolean
   /**
-   * Use fragmented MP4 for streaming output
-   * When true, uses frag_keyframe+empty_moov+default_base_moof
+   * Write the media data in fragments, each starting at a key frame
+   * Required for streaming output mode
    */
   fragmented?: boolean
   /** Enable streaming output mode */
@@ -1651,7 +1793,10 @@ export interface Mp4VideoTrackConfig {
   height: number
   /** Frame rate (frames per second) */
   framerate?: number
-  /** Codec-specific description data (avcC/hvcC/av1C from encoder metadata) */
+  /**
+   * Codec-specific description data (avcC/hvcC/av1C from encoder metadata)
+   * Default: that of the decoderConfig that comes with the first chunk
+   */
   description?: AllowSharedBufferSource
   /**
    * HEVC sample-entry override. Default picks "hvc1" when the hvcC
@@ -1760,6 +1905,8 @@ export interface VideoDecoderConfigJs {
   codedWidth?: number
   /** Coded height */
   codedHeight?: number
+  /** Colour space, written into the container when this comes with the first chunk */
+  colorSpace?: VideoColorSpaceInit
 }
 
 /** Decoder configuration output (for passing to decoder) */
@@ -1932,7 +2079,10 @@ export interface WebMAudioTrackConfig {
   sampleRate: number
   /** Number of audio channels */
   numberOfChannels: number
-  /** Codec-specific description data */
+  /**
+   * Codec-specific description data
+   * Default: that of the decoderConfig that comes with the first chunk
+   */
   description?: AllowSharedBufferSource
 }
 
@@ -1954,8 +2104,11 @@ export interface WebMVideoTrackConfig {
   height: number
   /** Frame rate (frames per second) */
   framerate?: number
-  /** Codec-specific description data */
+  /**
+   * Codec-specific description data
+   * Default: that of the decoderConfig that comes with the first chunk
+   */
   description?: AllowSharedBufferSource
-  /** Whether the video has alpha channel (VP9 alpha support) */
+  /** Whether the video has alpha channel (VP8 and VP9) */
   alpha?: boolean
 }

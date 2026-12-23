@@ -4,9 +4,10 @@
 
 use super::avformat::{
   AVCodecParameters, AVFormatContext, AVIOContext, AVInputFormat, AVOutputFormat, AVStream,
+  IoCloseFn, IoOpenFn,
 };
 use super::types::*;
-use std::os::raw::{c_int, c_uint};
+use std::os::raw::{c_int, c_uint, c_void};
 
 unsafe extern "C" {
   /// Convert a rect of `src` to RGBA (dst_bgr = 0) or BGRA. Tags are AVCOL_* values; -1 = use src's.
@@ -318,6 +319,7 @@ unsafe extern "C" {
   pub fn fffmt_get_oformat(ctx: *const AVFormatContext) -> *const AVOutputFormat;
   pub fn fffmt_get_iformat(ctx: *const AVFormatContext) -> *const AVInputFormat;
   pub fn fffmt_get_oformat_flags(ctx: *const AVFormatContext) -> c_int;
+  pub fn fffmt_set_io_callbacks(ctx: *mut AVFormatContext, io_open: IoOpenFn, io_close2: IoCloseFn);
 
   // ========================================================================
   // AVStream Accessors
@@ -329,6 +331,8 @@ unsafe extern "C" {
   pub fn ffstream_get_time_base(stream: *const AVStream, num: *mut c_int, den: *mut c_int);
   pub fn ffstream_set_time_base(stream: *mut AVStream, num: c_int, den: c_int);
   pub fn ffstream_get_avg_frame_rate(stream: *const AVStream, num: *mut c_int, den: *mut c_int);
+  pub fn ffstream_set_avg_frame_rate(stream: *mut AVStream, num: c_int, den: c_int);
+  pub fn ffstream_get_disposition(stream: *const AVStream) -> c_int;
   pub fn ffstream_get_duration(stream: *const AVStream) -> i64;
   pub fn ffstream_get_nb_frames(stream: *const AVStream) -> i64;
   pub fn ffstream_get_start_time(stream: *const AVStream) -> i64;
@@ -378,6 +382,17 @@ unsafe extern "C" {
     den: *mut c_int,
   );
   pub fn ffcodecpar_set_sample_aspect_ratio(par: *mut AVCodecParameters, num: c_int, den: c_int);
+  pub fn ffcodecpar_get_profile(par: *const AVCodecParameters) -> c_int;
+  pub fn ffcodecpar_get_level(par: *const AVCodecParameters) -> c_int;
+
+  // ========================================================================
+  // AVIOContext Accessors
+  // ========================================================================
+
+  pub fn fffio_free(ctx: *mut *mut AVIOContext);
+  pub fn fffio_get_opaque(ctx: *mut AVIOContext) -> *mut c_void;
+  pub fn fffio_get_error(ctx: *const AVIOContext) -> c_int;
+  pub fn fffio_set_seekable(ctx: *mut AVIOContext, seekable: c_int);
 }
 
 // ============================================================================

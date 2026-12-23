@@ -1,0 +1,638 @@
+/**
+ * What the muxers make of a track: its timestamps, its codec description, its
+ * colours and alpha, and what happens when something is missing or wrong.
+ */
+
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+
+import test from 'ava'
+import { ALL_FORMATS, BufferSource, EncodedPacketSink, Input } from 'mediabunny'
+
+import {
+  AudioDecoder,
+  EncodedAudioChunk,
+  EncodedVideoChunk,
+  MkvDemuxer,
+  MkvMuxer,
+  Mp4Demuxer,
+  Mp4Muxer,
+  type VideoColorSpaceInit,
+  WebMDemuxer,
+  WebMMuxer,
+} from '../index.js'
+import { boxes, chunkData, demuxAll, findBox } from './helpers/containers.js'
+import { decodeAudio, decodeVideo, encodeAudio, encodeVideo, HEIGHT, WIDTH } from './helpers/media.js'
+
+const fixture = (name: string) => readFileSync(join(import.meta.dirname, 'fixtures', name))
+
+const mp4 = { Muxer: Mp4Muxer, Demuxer: Mp4Demuxer }
+const webm = { Muxer: WebMMuxer, Demuxer: WebMDemuxer }
+const mkv = { Muxer: MkvMuxer, Demuxer: MkvDemuxer }
+
+const H264 = 'avc1.42001E'
+const VP9 = 'vp09.00.10.08'
+const AV1 = 'av01.0.04M.08'
+const AAC = 'mp4a.40.2'
+const size = { width: WIDTH, height: HEIGHT }
+const stereo = { sampleRate: 48_000, numberOfChannels: 2 }
+
+/** The same chunk as an application makes it, with only what WebCodecs knows of. */
+function plainVideo(chunk: EncodedVideoChunk): EncodedVideoChunk {
+  const { type, timestamp, duration } = chunk
+  return new EncodedVideoChunk({ type, timestamp, duration: duration ?? undefined, data: chunkData(chunk) })
+}
+
+function plainAudio(chunk: EncodedAudioChunk, data = chunkData(chunk)): EncodedAudioChunk {
+  const { type, timestamp, duration } = chunk
+  return new EncodedAudioChunk({ type, timestamp, duration: duration ?? undefined, data })
+}
+
+const timestamps = (chunks: { timestamp: number }[]) => chunks.map((chunk) => chunk.timestamp)
+
+/** Milliseconds, which every container keeps. */
+const milliseconds = (times: number[]) => times.map((time) => Math.round(time / 1000))
+
+const sorted = (times: number[]) => times.toSorted((a, b) => a - b)
+
+/** What another implementation reads from the file, in decode order. */
+async function readWithMediabunny(file: Uint8Array) {
+  const input = new Input({ source: new BufferSource(new Uint8Array(file)), formats: ALL_FORMATS })
+  const track = (await input.getPrimaryVideoTrack())!
+  const packets = []
+  for await (const packet of new EncodedPacketSink(track).packets()) packets.push(packet)
+  return { track, packets }
+}
+
+// ============================================================================
+// Timestamps
+// ============================================================================
+
+const LAYOUTS = [
+  { ...mp4, name: 'MP4', options: {} },
+  { ...mp4, name: 'fast start MP4', options: { fastStart: true } },
+  { ...mp4, name: 'fragmented MP4', options: { fragmented: true } },
+  { ...mkv, name: 'MKV', options: {} },
+  { ...mkv, name: 'live MKV', options: { live: true } },
+]
+
+for (const { name, Muxer, Demuxer, options } of LAYOUTS) {
+  for (const kind of ['a demuxer', 'an application']) {
+    test(`${name}: B-frames from ${kind} keep their presentation order`, async (t) => {
+      // Decode order 0 4 2 1 3 ..., the deepest reordering of the fixtures
+      const source = await demuxAll(Mp4Demuxer, fixture('wpt/h264_sei.mp4'))
+      const { codec, codedWidth, codedHeight, description } = source.videoConfig!
+      const muxer = new Muxer(options)
+      muxer.addVideoTrack({ codec, width: codedWidth!, height: codedHeight!, description })
+      for (const chunk of source.video) muxer.addVideoChunk(kind === 'a demuxer' ? chunk : plainVideo(chunk))
+      const file = muxer.finalize()
+      muxer.close()
+
+      const result = await demuxAll(Demuxer, file)
+      t.not(source.video[1].timestamp, sorted(timestamps(source.video))[1])
+      t.deepEqual(milliseconds(timestamps(result.video)), milliseconds(timestamps(source.video)))
+      const decoded = await decodeVideo(result.videoConfig!, result.video)
+      t.deepEqual(milliseconds(decoded), milliseconds(sorted(timestamps(source.video))))
+
+      const other = await readWithMediabunny(file)
+      t.deepEqual(
+        other.packets.map((packet) => Math.round(packet.timestamp * 1000)),
+        milliseconds(timestamps(source.video)),
+        'as another reader sees it',
+      )
+    })
+  }
+
+  test(`${name}: a stream that starts later keeps its start, and its tracks stay in sync`, async (t) => {
+    const start = 5_000_000
+    const video = await encodeVideo({ codec: H264 }, { timestamps: [0, 1, 2, 3].map((i) => start + i * 40_000) })
+    const audio = await encodeAudio({ codec: 'opus' }, start + 60_000)
+    const muxer = new Muxer(options)
+    muxer.addVideoTrack({ codec: H264, ...size })
+    muxer.addAudioTrack({ codec: 'opus', ...stereo })
+    for (const { chunk, metadata } of video) muxer.addVideoChunk(chunk, metadata)
+    for (const { chunk, metadata } of audio) muxer.addAudioChunk(chunk, metadata)
+    const result = await demuxAll(Demuxer, muxer.finalize())
+    muxer.close()
+    t.deepEqual(milliseconds(timestamps(result.video)), milliseconds(timestamps(video.map((v) => v.chunk))))
+    t.deepEqual(milliseconds(timestamps(result.audio)), milliseconds(timestamps(audio.map((a) => a.chunk))))
+  })
+
+  test(`${name}: audio that starts before zero stays in sync with the video`, async (t) => {
+    // AAC encoders start one frame early
+    const video = await encodeVideo({ codec: H264 })
+    const audio = (await encodeAudio({ codec: AAC })).map(({ chunk, metadata }, i) => {
+      const timestamp = Math.round(((i - 1) * 1024 * 1_000_000) / 48_000)
+      return { chunk: new EncodedAudioChunk({ type: 'key', timestamp, data: chunkData(chunk) }), metadata }
+    })
+    const muxer = new Muxer(options)
+    muxer.addVideoTrack({ codec: H264, ...size })
+    muxer.addAudioTrack({ codec: AAC, ...stereo })
+    for (const { chunk, metadata } of video) muxer.addVideoChunk(chunk, metadata)
+    for (const { chunk, metadata } of audio) muxer.addAudioChunk(chunk, metadata)
+    const result = await demuxAll(Demuxer, muxer.finalize())
+    muxer.close()
+    // Matroska has no negative time: there both tracks move
+    const offset = result.video[0].timestamp - result.audio[0].timestamp
+    t.true(Math.abs(offset - 21_333) <= 500, `${offset}`)
+    t.is(result.audio.length, audio.length)
+    const steps = timestamps(result.audio).map((time) => time - result.audio[0].timestamp)
+    t.true(steps.every((step, i) => Math.abs(step - (i * 1024 * 1_000_000) / 48_000) <= 1000))
+  })
+}
+
+for (const { Muxer, Demuxer } of [mp4, mkv]) {
+  test(`${Muxer.name}: uneven frame times stay uneven`, async (t) => {
+    const times = [0, 40_000, 50_000, 450_000, 460_000, 900_000]
+    const video = await encodeVideo({ codec: AV1 }, { timestamps: times })
+    const muxer = new Muxer()
+    muxer.addVideoTrack({ codec: AV1, ...size })
+    for (const { chunk, metadata } of video) muxer.addVideoChunk(plainVideo(chunk), metadata)
+    const result = await demuxAll(Demuxer, muxer.finalize())
+    muxer.close()
+    t.deepEqual(milliseconds(timestamps(result.video)), milliseconds(times))
+  })
+}
+
+// ============================================================================
+// Descriptions
+// ============================================================================
+
+for (const { Muxer, Demuxer } of [mp4, mkv]) {
+  for (const [codec, format] of [
+    [H264, { avc: { format: 'annexb' } }],
+    ['hev1.1.6.L93.B0', { hevc: { format: 'annexb' } }],
+  ] as const) {
+    test(`${Muxer.name}: Annex B ${codec} needs no description`, async (t) => {
+      const video = await encodeVideo({ codec, ...format } as Parameters<typeof encodeVideo>[0])
+      t.is(video[0].metadata?.decoderConfig?.description, undefined)
+      for (const options of Muxer === Mp4Muxer ? [{}, { fragmented: true }] : [{}]) {
+        const muxer = new Muxer(options)
+        muxer.addVideoTrack({ codec, ...size })
+        for (const { chunk } of video) muxer.addVideoChunk(plainVideo(chunk))
+        const result = await demuxAll(Demuxer, muxer.finalize())
+        muxer.close()
+        t.is(result.videoConfig!.description![0], 1, 'an avcC or hvcC record')
+        t.is((await decodeVideo(result.videoConfig!, result.video)).length, video.length)
+      }
+    })
+  }
+
+  test(`${Muxer.name}: AV1 needs no description, and a wrong one is put right`, async (t) => {
+    const video = await encodeVideo({ codec: AV1 })
+    const wrong = new Uint8Array([0x81, 0x1f, 0x7c, 0])
+    const plain = video.map(({ chunk }) => plainVideo(chunk))
+    const own = video.map(({ chunk }) => chunk)
+    const records = []
+    for (const [chunks, description] of [[plain], [plain, wrong], [own]] as const) {
+      const muxer = new Muxer()
+      muxer.addVideoTrack({ codec: AV1, ...size, description })
+      for (const chunk of chunks) muxer.addVideoChunk(chunk)
+      const result = await demuxAll(Demuxer, muxer.finalize())
+      muxer.close()
+      t.is((await decodeVideo(result.videoConfig!, result.video)).length, video.length)
+      const record = result.videoConfig!.description!
+      t.is(record[0], 0x81)
+      // Profile 0, a level below 5, main tier, 8 bits, 4:2:0
+      t.true(record[1] < 12, `level ${record[1]}`)
+      t.is(record[2] & 0b1111_1100, 0b0000_1100)
+      records.push(Buffer.from(record).toString('hex'))
+    }
+    t.is(new Set(records).size, 1)
+  })
+
+  test(`${Muxer.name}: AAC from ADTS frames and from raw frames without a description`, async (t) => {
+    const raw = await encodeAudio({ codec: AAC })
+    const adts = await encodeAudio({ codec: AAC, aac: { format: 'adts' } })
+    t.is(chunkData(adts[0].chunk)[0], 0xff)
+    for (const audio of [raw, adts]) {
+      const muxer = new Muxer()
+      muxer.addAudioTrack({ codec: AAC, ...stereo })
+      for (const { chunk } of audio) muxer.addAudioChunk(plainAudio(chunk))
+      const result = await demuxAll(Demuxer, muxer.finalize())
+      muxer.close()
+      // AAC-LC, 48 kHz, stereo
+      t.deepEqual([...result.audioConfig!.description!.subarray(0, 2)], [0x11, 0x90])
+      t.not(chunkData(result.audio[0])[0], 0xff)
+      const expected = await decodeAudio({ codec: AAC, ...stereo, description: raw[0].metadata!.decoderConfig!.description }, raw.map((a) => a.chunk))
+      t.is(await decodeAudio(result.audioConfig!, result.audio), expected)
+    }
+  })
+
+  test(`${Muxer.name}: Opus without a description`, async (t) => {
+    const audio = await encodeAudio({ codec: 'opus' })
+    const muxer = new Muxer()
+    muxer.addAudioTrack({ codec: 'opus', ...stereo })
+    for (const { chunk } of audio) muxer.addAudioChunk(plainAudio(chunk))
+    const result = await demuxAll(Demuxer, muxer.finalize())
+    muxer.close()
+    t.is(Buffer.from(result.audioConfig!.description!).subarray(0, 8).toString(), 'OpusHead')
+    t.is(result.audio.length, audio.length)
+    t.true((await decodeAudio(result.audioConfig!, result.audio)) > 20_000)
+  })
+
+  test(`${Muxer.name}: a description that cannot be made up is an error, before anything is written`, (t) => {
+    const muxer = new Muxer()
+    muxer.addVideoTrack({ codec: H264, ...size })
+    muxer.addAudioTrack({ codec: 'flac', ...stereo })
+    const video = (...data: number[]) =>
+      muxer.addVideoChunk(new EncodedVideoChunk({ type: 'key', timestamp: 0, data: Uint8Array.from(data) }))
+    const audio = (description?: Uint8Array) => {
+      const chunk = new EncodedAudioChunk({ type: 'key', timestamp: 0, data: new Uint8Array(8) })
+      muxer.addAudioChunk(chunk, description && { decoderConfig: { codec: 'flac', description } })
+    }
+    t.throws(() => video(0, 0, 0, 2, 0x65, 0x88), { message: /H\.264 track has no description/ })
+    t.throws(() => video(0, 0, 0, 1, 0x41, 0x9a), { message: /H\.264 track has no description/ })
+    t.throws(() => audio(), { message: /FLAC track needs a description/ })
+    t.throws(() => audio(new Uint8Array(20)), { message: /no STREAMINFO/ })
+    t.is(muxer.state, 'configuring')
+    // The muxer is still good
+    t.notThrows(() => video(0, 0, 0, 1, 0x67, 0x42, 0, 0x1e, 1, 0, 0, 0, 1, 0x68, 0xce, 0, 0, 1, 0x65, 0x88))
+    t.is(muxer.state, 'muxing')
+    muxer.close()
+  })
+}
+
+test('Annex B chunks do not fit a track with length-prefixed NAL units', async (t) => {
+  const [{ metadata }] = await encodeVideo({ codec: H264, avc: { format: 'avc' } }, { timestamps: [0] })
+  const [{ chunk }] = await encodeVideo({ codec: H264, avc: { format: 'annexb' } }, { timestamps: [0] })
+  for (const muxer of [new Mp4Muxer(), new MkvMuxer()]) {
+    muxer.addVideoTrack({ codec: H264, ...size, description: metadata!.decoderConfig!.description })
+    t.throws(() => muxer.addVideoChunk(plainVideo(chunk)), { message: /looks like Annex B/ })
+    muxer.close()
+  }
+})
+
+test('Vorbis needs its three headers', (t) => {
+  for (const muxer of [new WebMMuxer(), new MkvMuxer()]) {
+    muxer.addAudioTrack({ codec: 'vorbis', ...stereo })
+    const chunk = new EncodedAudioChunk({ type: 'key', timestamp: 0, data: new Uint8Array(8) })
+    t.throws(() => muxer.addAudioChunk(chunk), { message: /Vorbis track needs a description/ })
+    muxer.close()
+  }
+})
+
+test('A stream that changes its description: MP4 holds both, the others say no', async (t) => {
+  const first = await encodeVideo({ codec: H264, avc: { format: 'avc' } }, { timestamps: [0, 40_000] })
+  const second = await encodeVideo(
+    { codec: H264, avc: { format: 'avc' }, width: 320, height: 240 },
+    { timestamps: [80_000, 120_000] },
+  )
+  const fill = (muxer: Mp4Muxer | MkvMuxer) => {
+    muxer.addVideoTrack({ codec: H264, ...size })
+    for (const { chunk, metadata } of first) muxer.addVideoChunk(chunk, metadata)
+    for (const { chunk, metadata } of second) muxer.addVideoChunk(chunk, metadata)
+    return muxer.finalize()
+  }
+
+  const result = await demuxAll(Mp4Demuxer, fill(new Mp4Muxer()))
+  t.is((await decodeVideo(result.videoConfig!, result.video)).length, 4)
+
+  t.throws(() => fill(new Mp4Muxer({ fragmented: true })), { message: /changed mid-stream.*fragmented MP4/ })
+  t.throws(() => fill(new MkvMuxer()), { message: /changed mid-stream.*Matroska/ })
+})
+
+test('The same description again is no change', async (t) => {
+  const audio = await encodeAudio({ codec: 'flac' })
+  const { decoderConfig } = audio[0].metadata!
+  const muxer = new MkvMuxer()
+  muxer.addAudioTrack({ codec: 'flac', ...stereo })
+  for (const { chunk } of audio) muxer.addAudioChunk(chunk, { decoderConfig })
+  const result = await demuxAll(MkvDemuxer, muxer.finalize())
+  muxer.close()
+  t.is(result.audio.length, audio.filter(({ chunk }) => chunk.byteLength > 0).length)
+})
+
+for (const [codec, bytes] of [
+  ['pcm-u8', 1],
+  ['pcm-s16', 2],
+  ['pcm-s24', 3],
+  ['pcm-s32', 4],
+  ['pcm-f32', 4],
+] as const) {
+  test(`MkvMuxer: ${codec} keeps its sample format`, async (t) => {
+    const data = Uint8Array.from({ length: 480 * 2 * bytes }, (_, i) => i)
+    const muxer = new MkvMuxer()
+    muxer.addAudioTrack({ codec, ...stereo })
+    for (const timestamp of [0, 10_000]) {
+      muxer.addAudioChunk(new EncodedAudioChunk({ type: 'key', timestamp, duration: 10_000, data }))
+    }
+    const result = await demuxAll(MkvDemuxer, muxer.finalize())
+    muxer.close()
+    t.is(result.audioConfig!.codec, codec)
+    t.deepEqual(chunkData(result.audio[1]), data)
+    if ((await AudioDecoder.isConfigSupported(result.audioConfig!)).supported) {
+      t.is(await decodeAudio(result.audioConfig!, result.audio), 960)
+    }
+  })
+}
+
+test('mp4a.6B and mp4a.69 are MP3', async (t) => {
+  const audio = await encodeAudio({ codec: 'mp3' })
+  for (const codec of ['mp4a.6B', 'mp4a.69']) {
+    const muxer = new Mp4Muxer()
+    muxer.addAudioTrack({ codec, ...stereo })
+    for (const { chunk } of audio) muxer.addAudioChunk(chunk)
+    const result = await demuxAll(Mp4Demuxer, muxer.finalize())
+    muxer.close()
+    t.is(result.audioConfig!.codec, 'mp3')
+    t.is(result.audio.length, audio.length)
+  }
+})
+
+// ============================================================================
+// Colours and alpha
+// ============================================================================
+
+const HDR: VideoColorSpaceInit = { primaries: 'bt2020', transfer: 'pq', matrix: 'bt2020-ncl', fullRange: false }
+
+for (const { Muxer, Demuxer, codec } of [
+  { ...mp4, codec: AV1 },
+  { ...webm, codec: VP9 },
+  { ...mkv, codec: H264 },
+]) {
+  test(`${Muxer.name}: the colour space of the first chunk is in the container`, async (t) => {
+    const video = await encodeVideo({ codec }, { timestamps: [0, 40_000] })
+    const muxer = new Muxer()
+    muxer.addVideoTrack({ codec, ...size })
+    for (const { chunk, metadata } of video) {
+      const decoderConfig = metadata?.decoderConfig && { ...metadata.decoderConfig, colorSpace: HDR }
+      muxer.addVideoChunk(chunk, { decoderConfig })
+    }
+    const file = muxer.finalize()
+    muxer.close()
+    t.like((await demuxAll(Demuxer, file)).videoConfig!.colorSpace, HDR)
+    const { track } = await readWithMediabunny(file)
+    t.like(await track.getColorSpace(), HDR, 'as another reader sees it')
+  })
+}
+
+for (const { Muxer } of [webm, mkv]) {
+  for (const codec of ['vp8', VP9]) {
+    test(`${Muxer.name}: the alpha channel of ${codec} is in the file`, async (t) => {
+      const timestamps = [0, 40_000, 80_000]
+      const video = await encodeVideo({ codec }, { timestamps })
+      const alpha = await encodeVideo({ codec }, { timestamps: timestamps.map((time) => time + 1) })
+      const pictures = alpha.map(({ chunk }) => chunkData(chunk))
+      // The picture alone, as browsers have it, and with the BlockAddID that FFmpeg puts before it
+      const withId = pictures.map((data) => new Uint8Array(Buffer.concat([Buffer.from([0, 0, 0, 0, 0, 0, 0, 1]), data])))
+      for (const sideData of [pictures, withId]) {
+        for (const alpha of [undefined, true]) {
+          const muxer = new Muxer()
+          muxer.addVideoTrack({ codec, ...size, alpha })
+          for (const [i, { chunk, metadata }] of video.entries()) {
+            muxer.addVideoChunk(chunk, { ...metadata, alphaSideData: sideData[i] })
+          }
+          const { track, packets } = await readWithMediabunny(muxer.finalize())
+          muxer.close()
+          t.true(await track.canBeTransparent())
+          t.deepEqual(
+            packets.map((packet) => packet.sideData.alpha),
+            pictures,
+          )
+        }
+      }
+    })
+  }
+
+  test(`${Muxer.name}: what a VideoEncoder with alpha makes`, async (t) => {
+    const video = await encodeVideo({ codec: VP9, alpha: 'keep' }, { timestamps: [0, 40_000] })
+    const muxer = new Muxer()
+    muxer.addVideoTrack({ codec: VP9, ...size })
+    for (const { chunk, metadata } of video) muxer.addVideoChunk(chunk, metadata)
+    const { track, packets } = await readWithMediabunny(muxer.finalize())
+    muxer.close()
+    t.true(await track.canBeTransparent())
+    // Each is a VP9 frame, which starts with the bits 10
+    t.deepEqual(
+      packets.map((packet) => packet.sideData.alpha![0] >> 6),
+      [2, 2],
+    )
+  })
+}
+
+test('Mp4Muxer: alphaSideData is an error, since MP4 has no place for it', async (t) => {
+  const [{ chunk, metadata }] = await encodeVideo({ codec: AV1 }, { timestamps: [0] })
+  const muxer = new Mp4Muxer()
+  muxer.addVideoTrack({ codec: AV1, ...size })
+  t.throws(() => muxer.addVideoChunk(chunk, { ...metadata, alphaSideData: new Uint8Array(4) }), {
+    message: /cannot hold alphaSideData/,
+  })
+  t.is(muxer.state, 'configuring')
+  muxer.close()
+})
+
+// ============================================================================
+// Files and states
+// ============================================================================
+
+test('Mp4Muxer: fastStart puts the moov box first and changes nothing else', async (t) => {
+  const video = await encodeVideo({ codec: 'hev1.1.6.L93.B0' })
+  const audio = await encodeAudio({ codec: AAC })
+  const write = (fastStart: boolean) => {
+    const muxer = new Mp4Muxer({ fastStart })
+    muxer.addVideoTrack({ codec: 'hev1.1.6.L93.B0', ...size })
+    muxer.addAudioTrack({ codec: AAC, ...stereo })
+    for (const { chunk, metadata } of video) muxer.addVideoChunk(chunk, metadata)
+    for (const { chunk, metadata } of audio) muxer.addAudioChunk(chunk, metadata)
+    const file = muxer.finalize()
+    muxer.close()
+    return file
+  }
+  const [plain, fast] = [write(false), write(true)]
+  const order = (file: Uint8Array) =>
+    boxes(file)
+      .map((box) => box.type)
+      .filter((type) => type !== 'free')
+  t.deepEqual(order(plain), ['ftyp', 'mdat', 'moov'])
+  t.deepEqual(order(fast), ['ftyp', 'moov', 'mdat'])
+  t.truthy(findBox(fast, 'moov/trak/mdia/minf/stbl/stsd/hvc1'))
+  const [before, after] = [await demuxAll(Mp4Demuxer, plain), await demuxAll(Mp4Demuxer, fast)]
+  for (const kind of ['video', 'audio'] as const) {
+    t.deepEqual(after[kind].map(chunkData), before[kind].map(chunkData))
+    t.deepEqual(timestamps(after[kind]), timestamps(before[kind]))
+  }
+})
+
+test('Mp4Muxer: an audio file in fragments has more than one', async (t) => {
+  const audio = await encodeAudio({ codec: AAC })
+  const muxer = new Mp4Muxer({ fragmented: true, streaming: {} })
+  muxer.addAudioTrack({ codec: AAC, ...stereo })
+  let read = 0
+  for (let i = 0; i < 6; i++) {
+    for (const [k, { chunk, metadata }] of audio.entries()) {
+      const timestamp = Math.round(((i * audio.length + k) * 1024 * 1_000_000) / 48_000)
+      muxer.addAudioChunk(
+        new EncodedAudioChunk({ type: 'key', timestamp, duration: 21_333, data: chunkData(chunk) }),
+        metadata,
+      )
+    }
+    read += muxer.read()?.length ?? 0
+  }
+  // Three seconds of audio went in, so most of it can be read before the end
+  t.true(read > 6 * audio.reduce((bytes, { chunk }) => bytes + chunk.byteLength, 0) * 0.5, `${read}`)
+  muxer.finalize()
+  muxer.close()
+})
+
+test('Mp4Muxer: streaming without fragments is an error from the start', (t) => {
+  t.throws(() => new Mp4Muxer({ streaming: {} }), { message: /Use fragmented: true/ })
+})
+
+for (const { Muxer, options, description, sampleRate, codec } of [
+  // Not allowed in MP4 at this rate
+  { Muxer: Mp4Muxer, options: {}, codec: 'mp3', sampleRate: 8_000 },
+  { Muxer: Mp4Muxer, options: { fragmented: true }, codec: 'mp3', sampleRate: 8_000 },
+  // Not the three headers
+  { Muxer: MkvMuxer, options: {}, codec: 'vorbis', sampleRate: 48_000, description: new Uint8Array([1, 2, 3]) },
+]) {
+  test(`${Muxer.name} ${JSON.stringify(options)}: a header that cannot be written ends the muxer, not the process`, (t) => {
+    const muxer = new Muxer(options)
+    muxer.addAudioTrack({ codec, sampleRate, numberOfChannels: 1, description })
+    const chunk = new EncodedAudioChunk({ type: 'key', timestamp: 0, data: new Uint8Array(100) })
+    const message = /^Failed to write header/
+    t.throws(() => muxer.addAudioChunk(chunk), { message })
+    t.throws(() => muxer.addAudioChunk(chunk), { message })
+    t.throws(() => muxer.flush(), { message })
+    t.throws(() => muxer.finalize(), { message })
+    t.throws(() => muxer.finalize(), { message })
+    muxer.close()
+    t.is(muxer.state, 'closed')
+    t.throws(() => muxer.finalize(), { message: 'Muxer is closed' })
+  })
+}
+
+test('Tracks with impossible numbers are refused', (t) => {
+  const muxer = new MkvMuxer()
+  t.throws(() => muxer.addVideoTrack({ codec: 'vp8', width: 0, height: 96 }), { message: /Invalid video track size/ })
+  t.throws(() => muxer.addVideoTrack({ codec: 'vp8', width: 96, height: 2 ** 31 }), {
+    message: /Invalid video track size/,
+  })
+  t.throws(() => muxer.addAudioTrack({ codec: 'opus', sampleRate: 0, numberOfChannels: 2 }), {
+    message: /Invalid sample rate/,
+  })
+  t.throws(() => muxer.addAudioTrack({ codec: 'opus', sampleRate: 48_000, numberOfChannels: 0 }), {
+    message: /Invalid number of channels/,
+  })
+  t.throws(() => muxer.finalize(), { message: 'No tracks added to muxer' })
+  t.notThrows(() => muxer.addVideoTrack({ codec: 'vp8', ...size }))
+  muxer.close()
+})
+
+test('A track whose first chunk comes very late', async (t) => {
+  const audio = await encodeAudio({ codec: 'opus' })
+  const late = 20_000_000
+  const [{ chunk, metadata }] = await encodeVideo({ codec: H264, avc: { format: 'avc' } }, { timestamps: [late] })
+  const { description } = metadata!.decoderConfig!
+  const start = (muxer: Mp4Muxer | MkvMuxer, trackDescription?: typeof description) => {
+    muxer.addVideoTrack({ codec: H264, ...size, description: trackDescription })
+    muxer.addAudioTrack({ codec: 'opus', ...stereo })
+    for (let second = 0; second < 40; second++) {
+      const data = chunkData(audio[0].chunk)
+      muxer.addAudioChunk(new EncodedAudioChunk({ type: 'key', timestamp: second * 500_000, data }))
+    }
+    return muxer
+  }
+
+  for (const [Demuxer, muxer] of [
+    [Mp4Demuxer, start(new Mp4Muxer())],
+    [Mp4Demuxer, start(new Mp4Muxer({ fragmented: true }), description)],
+    [MkvDemuxer, start(new MkvMuxer(), description)],
+  ] as const) {
+    muxer.addVideoChunk(chunk, metadata)
+    const result = await demuxAll(Demuxer, muxer.finalize())
+    muxer.close()
+    t.deepEqual(milliseconds(timestamps(result.video)), [late / 1000])
+    t.is((await decodeVideo(result.videoConfig!, result.video)).length, 1)
+    t.is(result.audio.length, 40)
+  }
+
+  // Their header has to have the description, so it waits
+  for (const [Demuxer, options, muxer] of [
+    [Mp4Demuxer, 'fragmented', start(new Mp4Muxer({ fragmented: true }))],
+    [MkvDemuxer, 'MKV', start(new MkvMuxer())],
+  ] as const) {
+    t.throws(() => muxer.flush(), { message: /video track has neither a chunk nor a description/ })
+    muxer.addVideoChunk(chunk, metadata)
+    const result = await demuxAll(Demuxer, muxer.finalize())
+    muxer.close()
+    t.is((await decodeVideo(result.videoConfig!, result.video)).length, 1, options)
+  }
+
+  // It never came: the audio is still a file
+  for (const [Demuxer, muxer] of [
+    [Mp4Demuxer, start(new Mp4Muxer())],
+    [Mp4Demuxer, start(new Mp4Muxer({ fragmented: true }))],
+    [MkvDemuxer, start(new MkvMuxer())],
+  ] as const) {
+    const result = await demuxAll(Demuxer, muxer.finalize())
+    muxer.close()
+    t.is(result.audio.length, 40)
+    t.is(result.tracks.length, 1)
+  }
+})
+
+test('A file with a track that never gets a chunk, and one without any chunk', async (t) => {
+  const audio = await encodeAudio({ codec: AAC })
+  const [{ metadata }] = await encodeVideo({ codec: H264, avc: { format: 'avc' } }, { timestamps: [0] })
+  for (const { name, Muxer, Demuxer, options } of LAYOUTS) {
+    for (const start of [0, -21_333]) {
+      const muxer = new Muxer(options)
+      muxer.addVideoTrack({ codec: H264, ...size, description: metadata!.decoderConfig!.description })
+      muxer.addAudioTrack({ codec: AAC, ...stereo })
+      for (const { chunk, metadata } of audio) {
+        const data = chunkData(chunk)
+        const timestamp = chunk.timestamp + start
+        muxer.addAudioChunk(new EncodedAudioChunk({ type: 'key', timestamp, duration: 21_333, data }), metadata)
+      }
+      const result = await demuxAll(Demuxer, muxer.finalize())
+      muxer.close()
+      t.is(result.audio.length, audio.length, `${name} from ${start}`)
+    }
+
+    const empty = new Muxer(options)
+    empty.addAudioTrack({ codec: 'opus', ...stereo })
+    // A file, or an error that says why
+    if (name.includes('MKV') || name.includes('fragmented')) {
+      t.throws(() => empty.finalize(), { message: 'Cannot finalize: no chunk was added' }, name)
+    } else {
+      t.true(empty.finalize().length > 0, name)
+    }
+    empty.close()
+  }
+})
+
+test('A description that comes after flush() wrote the header', async (t) => {
+  const audio = await encodeAudio({ codec: 'opus' })
+  const muxer = new MkvMuxer({ live: true, streaming: {} })
+  const other = Uint8Array.from(audio[0].metadata!.decoderConfig!.description!)
+  other[10] ^= 1
+  muxer.addVideoTrack({ codec: 'vp8', ...size })
+  muxer.addAudioTrack({ codec: 'opus', ...stereo, description: other })
+  muxer.addVideoChunk(new EncodedVideoChunk({ type: 'key', timestamp: 0, data: new Uint8Array(20) }))
+  muxer.flush()
+  t.true(muxer.read()!.length > 0)
+  // The track config had one, which is in use
+  t.notThrows(() => muxer.addAudioChunk(audio[0].chunk, audio[0].metadata))
+  muxer.close()
+})
+
+test('flush() in streaming mode makes what was added readable', async (t) => {
+  const video = await encodeVideo({ codec: VP9 }, { timestamps: [0, 40_000] })
+  const audio = await encodeAudio({ codec: 'opus' })
+  const muxer = new WebMMuxer({ live: true, streaming: {} })
+  muxer.addVideoTrack({ codec: VP9, ...size })
+  muxer.addAudioTrack({ codec: 'opus', ...stereo, description: audio[0].metadata!.decoderConfig!.description })
+  muxer.flush()
+  t.is(muxer.state, 'configuring')
+  muxer.addVideoChunk(video[0].chunk, video[0].metadata)
+  // Still waiting for the audio track
+  t.falsy(muxer.read())
+  muxer.flush()
+  t.true(muxer.read()!.length > 0)
+  muxer.addVideoChunk(video[1].chunk, video[1].metadata)
+  muxer.finalize()
+  t.throws(() => muxer.finalize(), { message: 'Muxer already finalized' })
+  t.throws(() => muxer.addVideoChunk(video[1].chunk), { message: 'Muxer is not in muxing state' })
+  muxer.close()
+})

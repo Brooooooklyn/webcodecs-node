@@ -6,13 +6,13 @@
 pub mod audio_buffer;
 pub mod avio_context;
 pub mod context;
+pub mod decode_order;
 pub mod demuxer;
 pub mod frame;
 pub mod hwdevice;
 pub mod hwframes;
 pub mod io_buffer;
 pub mod jpeg;
-pub mod mp4_faststart;
 pub mod muxer;
 pub mod packet;
 pub mod resampler;
@@ -227,6 +227,10 @@ pub enum CodecError {
 
   #[error("Hardware acceleration error: {0}")]
   HardwareError(String),
+
+  /// A container that cannot be read or written, in words for the user
+  #[error("{0}")]
+  Container(String),
 }
 
 pub type CodecResult<T> = Result<T, CodecError>;
