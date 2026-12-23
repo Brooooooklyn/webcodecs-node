@@ -48,7 +48,7 @@ pub enum AudioSampleFormat {
 
 impl AudioSampleFormat {
   /// Convert from FFmpeg sample format
-  pub fn from_av_format(format: AVSampleFormat) -> Option<Self> {
+  pub(crate) fn from_av_format(format: AVSampleFormat) -> Option<Self> {
     match format {
       AVSampleFormat::U8 => Some(AudioSampleFormat::U8),
       AVSampleFormat::S16 => Some(AudioSampleFormat::S16),
@@ -63,7 +63,7 @@ impl AudioSampleFormat {
   }
 
   /// Convert to FFmpeg sample format
-  pub fn to_av_format(&self) -> AVSampleFormat {
+  pub(crate) fn to_av_format(self) -> AVSampleFormat {
     match self {
       AudioSampleFormat::U8 => AVSampleFormat::U8,
       AudioSampleFormat::S16 => AVSampleFormat::S16,
@@ -77,7 +77,7 @@ impl AudioSampleFormat {
   }
 
   /// Get bytes per sample
-  pub fn bytes_per_sample(&self) -> usize {
+  pub(crate) fn bytes_per_sample(&self) -> usize {
     match self {
       AudioSampleFormat::U8 | AudioSampleFormat::U8Planar => 1,
       AudioSampleFormat::S16 | AudioSampleFormat::S16Planar => 2,
@@ -89,7 +89,7 @@ impl AudioSampleFormat {
   }
 
   /// Check if this is a planar format
-  pub fn is_planar(&self) -> bool {
+  pub(crate) fn is_planar(&self) -> bool {
     matches!(
       self,
       AudioSampleFormat::U8Planar
@@ -437,7 +437,7 @@ impl AudioData {
   }
 
   /// Create an AudioData from an internal Frame (for decoder output)
-  pub fn from_internal(frame: Frame, timestamp_us: i64) -> Self {
+  pub(crate) fn from_internal(frame: Frame, timestamp_us: i64) -> Self {
     let av_format = frame.sample_format();
     let format = AudioSampleFormat::from_av_format(av_format).unwrap_or(AudioSampleFormat::F32);
 
@@ -831,7 +831,7 @@ impl AudioData {
   // ========================================================================
 
   /// Access the internal frame for encoding
-  pub fn with_frame<F, R>(&self, f: F) -> Result<R>
+  pub(crate) fn with_frame<F, R>(&self, f: F) -> Result<R>
   where
     F: FnOnce(&Frame) -> R,
   {
@@ -848,36 +848,6 @@ impl AudioData {
       Some(_) => Err(invalid_state_error("AudioData is closed")),
       None => Err(invalid_state_error("AudioData is closed")),
     }
-  }
-
-  /// Get raw sample data for encoding (copies to interleaved format)
-  pub fn get_data_vec(&self) -> Result<Vec<u8>> {
-    let inner = self
-      .inner
-      .lock()
-      .map_err(|_| Error::new(Status::GenericFailure, "Lock poisoned"))?;
-
-    let inner = inner
-      .as_ref()
-      .ok_or_else(|| invalid_state_error("AudioData is closed"))?;
-
-    // Acquire read lock on the shared frame
-    let frame_guard = inner.frame.read();
-
-    let num_frames = frame_guard.nb_samples() as usize;
-    let channels = frame_guard.channels() as usize;
-    let bytes_per_sample = inner.format.bytes_per_sample();
-    let total_size = num_frames * channels * bytes_per_sample;
-
-    let mut buffer = vec![0u8; total_size];
-    frame_guard.copy_audio_to_buffer(&mut buffer).map_err(|e| {
-      Error::new(
-        Status::GenericFailure,
-        format!("Failed to copy audio: {}", e),
-      )
-    })?;
-
-    Ok(buffer)
   }
 }
 

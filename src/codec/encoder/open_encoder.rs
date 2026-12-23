@@ -3,15 +3,14 @@
 use std::sync::Arc;
 
 use crate::codec::{
-  CodecContext, CodecError, CodecResult, Frame, HwDeviceContext, HwFrameConfig, HwFrameContext,
-  Packet, Sink,
+  CodecContext, CodecError, CodecResult, Frame, HwDeviceContext, HwFrameContext, Packet, Sink,
 };
 use crate::ffi::accessors::{
   ffctx_set_bit_rate, ffctx_set_framerate, ffctx_set_height, ffctx_set_pix_fmt, ffctx_set_qmax,
   ffctx_set_rc_buffer_size, ffctx_set_rc_max_rate, ffctx_set_time_base, ffctx_set_width,
 };
 use crate::ffi::log::QuietLog;
-use crate::ffi::{AVHWDeviceType, AVPictureType, AVPixelFormat, AVRational};
+use crate::ffi::{AVHWDeviceType, AVPixelFormat, AVRational};
 
 use super::backend::{EncoderBackend, EncoderCandidate, FrameQuantizer};
 use super::options::{self, DEFAULT_Q_INDEX, DEFAULT_QP, EncoderOption, ROI_BASE_QP};
@@ -281,11 +280,7 @@ impl OpenEncoder {
     params: &FrameParams,
     settings: &VideoEncoderSettings,
   ) -> CodecResult<()> {
-    frame.set_pict_type(if params.key_frame {
-      AVPictureType::I
-    } else {
-      AVPictureType::None
-    });
+    frame.force_key_frame(params.key_frame);
     frame.set_color_primaries(params.color.primaries);
     frame.set_color_trc(params.color.transfer);
     frame.set_colorspace(params.color.matrix);
@@ -448,18 +443,8 @@ fn attach_surfaces(
   settings: &VideoEncoderSettings,
 ) -> CodecResult<HwFrameContext> {
   let device = HwDeviceContext::new(AVHWDeviceType::Vaapi)?;
-  let frames = HwFrameContext::new(
-    &device,
-    HwFrameConfig {
-      width: settings.width,
-      height: settings.height,
-      sw_format: AVPixelFormat::Nv12,
-      hw_format: None,
-      // Grows with the surfaces the encoder holds.
-      pool_size: 0,
-    },
-  )?;
-  context.set_hw_frames(frames.clone());
-  context.set_hw_device(device);
+  let frames = HwFrameContext::new(&device, settings.width, settings.height)?;
+  context.set_hw_frames(&frames);
+  context.set_hw_device(&device);
   Ok(frames)
 }

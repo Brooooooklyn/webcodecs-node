@@ -3,19 +3,19 @@
 //! Provides encoding and decoding functionality with RAII cleanup.
 
 use crate::ffi::{
-  self, AVCodec, AVCodecContext, AVCodecID, AVFrame, AVHWDeviceType, AVPixelFormat, AVRational,
+  self, AVCodec, AVCodecContext, AVCodecID, AVFrame, AVHWDeviceType, AVPixelFormat,
   accessors::{
     ffctx_get_extradata, ffctx_get_extradata_size, ffctx_get_frame_size, ffctx_get_has_b_frames,
-    ffctx_get_height, ffctx_get_opaque, ffctx_get_pix_fmt, ffctx_get_sample_rate,
-    ffctx_get_time_base, ffctx_get_width, ffctx_set_get_buffer, ffctx_set_has_b_frames,
-    ffctx_set_height, ffctx_set_hw_device_ctx, ffctx_set_hw_frames_ctx, ffctx_set_pix_fmt,
-    ffctx_set_thread_count, ffctx_set_thread_type, ffctx_set_width, ffframe_get_opaque,
+    ffctx_get_height, ffctx_get_opaque, ffctx_get_pix_fmt, ffctx_get_width, ffctx_set_get_buffer,
+    ffctx_set_has_b_frames, ffctx_set_height, ffctx_set_hw_device_ctx, ffctx_set_hw_frames_ctx,
+    ffctx_set_pix_fmt, ffctx_set_thread_count, ffctx_set_thread_type, ffctx_set_width,
+    ffframe_get_opaque,
   },
   avcodec::{
     avcodec_alloc_context3, avcodec_default_get_buffer2, avcodec_find_decoder,
-    avcodec_find_decoder_by_name, avcodec_find_encoder, avcodec_find_encoder_by_name,
-    avcodec_flush_buffers, avcodec_free_context, avcodec_open2, avcodec_receive_frame,
-    avcodec_receive_packet, avcodec_send_frame, avcodec_send_packet,
+    avcodec_find_decoder_by_name, avcodec_find_encoder_by_name, avcodec_flush_buffers,
+    avcodec_free_context, avcodec_open2, avcodec_receive_frame, avcodec_receive_packet,
+    avcodec_send_frame, avcodec_send_packet,
   },
   avutil::{av_opt_set_int, opt_flag},
   error::{AVERROR_EAGAIN, AVERROR_EOF, AVERROR_OPTION_NOT_FOUND},
@@ -71,23 +71,12 @@ pub struct CodecContext {
   started_pictures: Option<Box<StartedPictures>>,
   codec: *const AVCodec,
   codec_type: CodecType,
-  hw_device: Option<HwDeviceContext>,
-  hw_frames: Option<HwFrameContext>,
 }
 
 impl CodecContext {
   // ========================================================================
   // Encoder Creation
   // ========================================================================
-
-  /// Create a new encoder context for the given codec ID
-  pub fn new_encoder(codec_id: AVCodecID) -> CodecResult<Self> {
-    let codec = unsafe { avcodec_find_encoder(codec_id.as_raw()) };
-    if codec.is_null() {
-      return Err(CodecError::EncoderNotFound(codec_id));
-    }
-    Self::from_codec(codec, CodecType::Encoder)
-  }
 
   /// Create a new encoder context by codec name (e.g., "libx264", "h264_videotoolbox")
   pub fn new_encoder_by_name(name: &str) -> CodecResult<Self> {
@@ -152,7 +141,7 @@ impl CodecContext {
     }
     let device = HwDeviceContext::new(hw)?;
     let mut ctx = Self::from_codec(native_decoder(codec_id), CodecType::Decoder)?;
-    ctx.set_hw_device(device);
+    ctx.set_hw_device(&device);
     unsafe { ffi::accessors::ffctx_set_hw_get_format(ctx.as_mut_ptr(), pix_fmt) };
     Ok(ctx)
   }
@@ -165,8 +154,6 @@ impl CodecContext {
         started_pictures: None,
         codec,
         codec_type,
-        hw_device: None,
-        hw_frames: None,
       })
       .ok_or(CodecError::AllocationFailed("AVCodecContext"))
   }
@@ -317,31 +304,19 @@ impl CodecContext {
     Ok(())
   }
 
-  /// Set hardware device context for hardware-accelerated encoding/decoding
-  pub fn set_hw_device(&mut self, hw_device: HwDeviceContext) {
-    unsafe {
-      ffctx_set_hw_device_ctx(self.ptr.as_ptr(), hw_device.as_ptr());
-    }
-    self.hw_device = Some(hw_device);
+  /// The device to encode or decode on. FFmpeg takes a reference to it.
+  pub fn set_hw_device(&mut self, hw_device: &HwDeviceContext) {
+    unsafe { ffctx_set_hw_device_ctx(self.ptr.as_ptr(), hw_device.as_ptr()) }
   }
 
-  /// Set hardware frames context for hardware-accelerated encoding
-  ///
-  /// This must be called BEFORE opening the encoder when using hardware frames.
-  /// The hw_frames_ctx tells the encoder that input frames will be GPU-resident
-  /// and belong to this specific hardware frames pool.
-  ///
-  /// This also updates the encoder's pixel format to match the hardware format,
-  /// which is required by FFmpeg for hardware encoding with hw_frames_ctx.
-  pub fn set_hw_frames(&mut self, hw_frames: HwFrameContext) {
+  /// Makes an encoder take surfaces of the pool, to which FFmpeg takes a reference, instead of
+  /// frames in memory. Call it before `open()`.
+  pub fn set_hw_frames(&mut self, hw_frames: &HwFrameContext) {
     unsafe {
-      // Set the encoder's pix_fmt to the hardware format
-      // FFmpeg requires ctx->pix_fmt to match hw_frames_ctx->format
-      ffctx_set_pix_fmt(self.ptr.as_ptr(), hw_frames.hw_format().as_raw());
-      // Attach the hardware frames context
+      // FFmpeg wants the format of the pool here too.
+      ffctx_set_pix_fmt(self.ptr.as_ptr(), HwFrameContext::FORMAT.as_raw());
       ffctx_set_hw_frames_ctx(self.ptr.as_ptr(), hw_frames.as_ptr());
     }
-    self.hw_frames = Some(hw_frames);
   }
 
   /// Open the codec (must be called after configuration)
@@ -593,12 +568,6 @@ impl CodecContext {
     self.ptr.as_ptr()
   }
 
-  /// Get codec type
-  #[inline]
-  pub fn codec_type(&self) -> CodecType {
-    self.codec_type
-  }
-
   /// Get configured width
   pub fn width(&self) -> u32 {
     unsafe { ffctx_get_width(self.as_ptr()) as u32 }
@@ -621,11 +590,6 @@ impl CodecContext {
       28 => AVPixelFormat::Bgra,
       _ => AVPixelFormat::None,
     }
-  }
-
-  /// Get configured sample rate (for audio)
-  pub fn sample_rate(&self) -> u32 {
-    unsafe { ffctx_get_sample_rate(self.as_ptr()) as u32 }
   }
 
   /// The sample rates the codec says it takes; empty when it does not say
@@ -655,16 +619,6 @@ impl CodecContext {
       } else {
         Some(std::slice::from_raw_parts(ptr, size as usize))
       }
-    }
-  }
-
-  /// Get configured time base
-  pub fn time_base(&self) -> AVRational {
-    unsafe {
-      let mut num: i32 = 0;
-      let mut den: i32 = 0;
-      ffctx_get_time_base(self.as_ptr(), &mut num, &mut den);
-      AVRational::new(num, den)
     }
   }
 }

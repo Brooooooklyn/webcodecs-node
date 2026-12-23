@@ -23,12 +23,8 @@ pub(super) fn decode_still(codec_id: AVCodecID, data: &[u8]) -> Result<Frame> {
   let mut context = CodecContext::new_decoder(codec_id).map_err(decode_failed)?;
   context
     .configure_decoder(&DecoderConfig {
-      codec_id,
       thread_count: 1,
-      extradata: None,
-      low_latency: false,
-      width: None,
-      height: None,
+      ..Default::default()
     })
     .map_err(decode_failed)?;
   if codec_id == AVCodecID::Png {
@@ -72,12 +68,9 @@ pub(super) fn create_image_decoder(
 
   context
     .configure_decoder(&DecoderConfig {
-      codec_id,
-      thread_count: 0,
       extradata,
       low_latency: true,
-      width: None,
-      height: None,
+      ..Default::default()
     })
     .map_err(|e| {
       Error::new(

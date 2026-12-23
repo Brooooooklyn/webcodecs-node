@@ -13,62 +13,12 @@ use std::os::raw::c_int;
 /// End of file / stream reached
 pub const AVERROR_EOF: c_int = fferrtag(b'E', b'O', b'F', b' ');
 
-/// Bitstream filter not found
-pub const AVERROR_BSF_NOT_FOUND: c_int = fferrtag(0xF8, b'B', b'S', b'F');
-
-/// Internal bug (should never happen)
-pub const AVERROR_BUG: c_int = fferrtag(b'B', b'U', b'G', b'!');
-
-/// Buffer too small
-pub const AVERROR_BUFFER_TOO_SMALL: c_int = fferrtag(b'B', b'U', b'F', b'S');
-
-/// Decoder not found
-pub const AVERROR_DECODER_NOT_FOUND: c_int = fferrtag(0xF8, b'D', b'E', b'C');
-
-/// Demuxer not found
-pub const AVERROR_DEMUXER_NOT_FOUND: c_int = fferrtag(0xF8, b'D', b'E', b'M');
-
-/// Encoder not found
-pub const AVERROR_ENCODER_NOT_FOUND: c_int = fferrtag(0xF8, b'E', b'N', b'C');
-
-/// Exit requested
-pub const AVERROR_EXIT: c_int = fferrtag(b'E', b'X', b'I', b'T');
-
-/// External error
-pub const AVERROR_EXTERNAL: c_int = fferrtag(b'E', b'X', b'T', b' ');
-
-/// Filter not found
-pub const AVERROR_FILTER_NOT_FOUND: c_int = fferrtag(0xF8, b'F', b'I', b'L');
-
 /// Invalid data found
+#[cfg(test)]
 pub const AVERROR_INVALIDDATA: c_int = fferrtag(b'I', b'N', b'D', b'A');
-
-/// Muxer not found
-pub const AVERROR_MUXER_NOT_FOUND: c_int = fferrtag(0xF8, b'M', b'U', b'X');
 
 /// Option not found
 pub const AVERROR_OPTION_NOT_FOUND: c_int = fferrtag(0xF8, b'O', b'P', b'T');
-
-/// Not yet implemented
-pub const AVERROR_PATCHWELCOME: c_int = fferrtag(b'P', b'A', b'W', b'E');
-
-/// Protocol not found
-pub const AVERROR_PROTOCOL_NOT_FOUND: c_int = fferrtag(0xF8, b'P', b'R', b'O');
-
-/// Stream not found
-pub const AVERROR_STREAM_NOT_FOUND: c_int = fferrtag(0xF8, b'S', b'T', b'R');
-
-/// Unknown error
-pub const AVERROR_UNKNOWN: c_int = fferrtag(b'U', b'N', b'K', b'N');
-
-/// Experimental feature
-pub const AVERROR_EXPERIMENTAL: c_int = -0x2bb2afa8;
-
-/// Input changed between calls
-pub const AVERROR_INPUT_CHANGED: c_int = -0x636e6701;
-
-/// Output changed between calls
-pub const AVERROR_OUTPUT_CHANGED: c_int = -0x636e6702;
 
 // POSIX error codes (negated) - platform specific
 // Note: FFmpeg negates errno values, so we need platform-specific values
@@ -138,44 +88,6 @@ impl FFmpegError {
       Self { code, message }
     }
   }
-
-  /// Create error with custom message
-  pub fn new(code: c_int, message: impl Into<String>) -> Self {
-    Self {
-      code,
-      message: message.into(),
-    }
-  }
-
-  /// Check if this is EAGAIN (resource temporarily unavailable)
-  #[inline]
-  pub fn is_eagain(&self) -> bool {
-    self.code == AVERROR_EAGAIN
-  }
-
-  /// Check if this is EOF
-  #[inline]
-  pub fn is_eof(&self) -> bool {
-    self.code == AVERROR_EOF
-  }
-
-  /// Check if this error indicates "would block" (EAGAIN or EOF)
-  #[inline]
-  pub fn would_block(&self) -> bool {
-    self.is_eagain() || self.is_eof()
-  }
-
-  /// Check if this is an invalid argument error
-  #[inline]
-  pub fn is_invalid(&self) -> bool {
-    self.code == AVERROR_EINVAL
-  }
-
-  /// Check if this is an out of memory error
-  #[inline]
-  pub fn is_oom(&self) -> bool {
-    self.code == AVERROR_ENOMEM
-  }
 }
 
 impl fmt::Debug for FFmpegError {
@@ -232,32 +144,9 @@ pub fn check_error_except_eagain(ret: c_int) -> FFmpegResult<Option<c_int>> {
   }
 }
 
-/// Check FFmpeg return code, ignoring EAGAIN and EOF
-///
-/// Returns Ok(Some(value)) if >= 0, Ok(None) if EAGAIN/EOF, Err otherwise
-#[inline]
-pub fn check_error_except_eagain_eof(ret: c_int) -> FFmpegResult<Option<c_int>> {
-  if ret >= 0 {
-    Ok(Some(ret))
-  } else if ret == AVERROR_EAGAIN || ret == AVERROR_EOF {
-    Ok(None)
-  } else {
-    Err(FFmpegError::from_code(ret))
-  }
-}
-
 // ============================================================================
 // Error Message Helper
 // ============================================================================
-
-/// Get error message for an FFmpeg error code
-pub fn get_error_message(code: c_int) -> String {
-  let mut buf = [0 as std::os::raw::c_char; 256];
-  unsafe {
-    super::avutil::av_strerror(code, buf.as_mut_ptr(), buf.len());
-    CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned()
-  }
-}
 
 #[cfg(test)]
 mod tests {

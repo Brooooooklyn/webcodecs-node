@@ -56,8 +56,6 @@ unsafe extern "C" {
   pub fn JxlDecoderSubscribeEvents(dec: *mut JxlDecoder, events: c_int) -> c_int;
   /// The decoder reads `data` until JxlDecoderReleaseInput
   pub fn JxlDecoderSetInput(dec: *mut JxlDecoder, data: *const u8, size: usize) -> c_int;
-  /// Returns how many bytes of the input the decoder has not read
-  pub fn JxlDecoderReleaseInput(dec: *mut JxlDecoder) -> usize;
   pub fn JxlDecoderProcessInput(dec: *mut JxlDecoder) -> c_int;
   pub fn JxlDecoderGetBasicInfo(dec: *const JxlDecoder, info: *mut JxlBasicInfo) -> c_int;
   pub fn JxlDecoderGetFrameHeader(dec: *const JxlDecoder, header: *mut JxlFrameHeader) -> c_int;

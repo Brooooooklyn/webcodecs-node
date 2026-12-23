@@ -16,5 +16,5 @@ pub mod swresample;
 pub mod swscale;
 pub mod types;
 
-pub use error::{FFmpegError, FFmpegResult, check_error};
+pub use error::{FFmpegError, check_error};
 pub use types::*;

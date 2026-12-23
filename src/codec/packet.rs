@@ -34,14 +34,6 @@ impl Packet {
       .ok_or(CodecError::AllocationFailed("AVPacket"))
   }
 
-  /// Create a Packet from a raw pointer (takes ownership)
-  ///
-  /// # Safety
-  /// The pointer must be a valid AVPacket allocated by FFmpeg
-  pub unsafe fn from_raw(ptr: *mut AVPacket) -> Option<Self> {
-    NonNull::new(ptr).map(|ptr| Self { ptr })
-  }
-
   /// Get the raw pointer (for FFmpeg API calls)
   #[inline]
   pub fn as_ptr(&self) -> *const AVPacket {
@@ -52,14 +44,6 @@ impl Packet {
   #[inline]
   pub fn as_mut_ptr(&mut self) -> *mut AVPacket {
     self.ptr.as_ptr()
-  }
-
-  /// Consume the Packet and return the raw pointer
-  /// The caller is responsible for freeing the packet
-  pub fn into_raw(self) -> *mut AVPacket {
-    let ptr = self.ptr.as_ptr();
-    std::mem::forget(self);
-    ptr
   }
 
   // ========================================================================
@@ -174,12 +158,6 @@ impl Packet {
   #[inline]
   pub fn is_key(&self) -> bool {
     (self.flags() & pkt_flag::KEY) != 0
-  }
-
-  /// Check if packet is corrupted
-  #[inline]
-  pub fn is_corrupt(&self) -> bool {
-    (self.flags() & pkt_flag::CORRUPT) != 0
   }
 
   // ========================================================================

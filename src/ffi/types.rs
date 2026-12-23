@@ -90,128 +90,6 @@ pub enum AVCodecID {
 }
 
 impl AVCodecID {
-  /// Convert WebCodecs codec string to AVCodecID
-  pub fn from_webcodecs_codec(codec: &str) -> Option<Self> {
-    let codec_lower = codec.to_lowercase();
-
-    // Video codecs
-    // H.264/AVC: avc1.PPCCLL or avc3.PPCCLL
-    if codec_lower.starts_with("avc1") || codec_lower.starts_with("avc3") {
-      return Some(Self::H264);
-    }
-    // H.265/HEVC: hev1.P.T.Lxxx or hvc1.P.T.Lxxx
-    if codec_lower.starts_with("hev1") || codec_lower.starts_with("hvc1") {
-      return Some(Self::Hevc);
-    }
-    // VP8
-    if codec_lower == "vp8" {
-      return Some(Self::Vp8);
-    }
-    // VP9: vp09.PP.LL.DD or just "vp9"
-    if codec_lower.starts_with("vp09") || codec_lower == "vp9" {
-      return Some(Self::Vp9);
-    }
-    // AV1: av01.P.LLT.DD or just "av1"
-    if codec_lower.starts_with("av01") || codec_lower == "av1" {
-      return Some(Self::Av1);
-    }
-
-    // Audio codecs
-    // AAC: mp4a.40.2 (AAC-LC), mp4a.40.5 (HE-AAC), mp4a.40.29 (HE-AACv2)
-    if codec_lower.starts_with("mp4a.40") || codec_lower == "aac" {
-      return Some(Self::Aac);
-    }
-    // Opus
-    if codec_lower == "opus" {
-      return Some(Self::Opus);
-    }
-    // MP3: mp4a.6b or "mp3"
-    if codec_lower == "mp3" || codec_lower == "mp4a.6b" {
-      return Some(Self::Mp3);
-    }
-    // FLAC
-    if codec_lower == "flac" {
-      return Some(Self::Flac);
-    }
-    // Vorbis
-    if codec_lower == "vorbis" {
-      return Some(Self::Vorbis);
-    }
-    // AC-3
-    if codec_lower == "ac-3" || codec_lower == "ac3" {
-      return Some(Self::Ac3);
-    }
-    // ALAC (Apple Lossless)
-    if codec_lower == "alac" {
-      return Some(Self::Alac);
-    }
-    // PCM formats
-    if codec_lower == "pcm-s16" || codec_lower == "pcm" {
-      return Some(Self::PcmS16le);
-    }
-    if codec_lower == "pcm-f32" {
-      return Some(Self::PcmF32le);
-    }
-    match codec_lower.as_str() {
-      "pcm-u8" => Some(Self::PcmU8),
-      "pcm-s24" => Some(Self::PcmS24le),
-      "pcm-s32" => Some(Self::PcmS32le),
-      "ulaw" => Some(Self::PcmMulaw),
-      "alaw" => Some(Self::PcmAlaw),
-      _ => None,
-    }
-  }
-
-  /// Get the default WebCodecs codec string for this codec
-  pub fn to_webcodecs_codec(&self) -> &'static str {
-    match self {
-      Self::None => "",
-      // Video
-      Self::H264 => "avc1.42001f",     // Baseline profile, level 3.1
-      Self::Hevc => "hev1.1.6.L93.B0", // Main profile
-      Self::Vp8 => "vp8",
-      Self::Vp9 => "vp09.00.10.08", // Profile 0, level 1.0, 8-bit
-      Self::Av1 => "av01.0.01M.08", // Main profile, level 2.1, 8-bit
-      // Image (not standard WebCodecs but useful for ImageDecoder)
-      Self::Mjpeg => "mjpeg",
-      Self::Png => "png",
-      Self::Gif => "gif",
-      Self::Bmp => "bmp",
-      Self::Webp => "webp",
-      Self::Jpegxl | Self::JpegxlAnim => "jpegxl",
-      // Audio
-      Self::Aac => "mp4a.40.2", // AAC-LC
-      Self::Opus => "opus",
-      Self::Mp3 => "mp3",
-      Self::Flac => "flac",
-      Self::Vorbis => "vorbis",
-      Self::Ac3 => "ac-3",
-      Self::Alac => "alac",
-      Self::Mp2 => "mp4a.69", // MPEG Layer 2
-      Self::PcmS16le | Self::PcmS16be => "pcm-s16",
-      Self::PcmU16le | Self::PcmU16be => "pcm-u16",
-      Self::PcmS8 => "pcm-s8",
-      Self::PcmU8 => "pcm-u8",
-      Self::PcmMulaw => "ulaw",
-      Self::PcmAlaw => "alaw",
-      Self::PcmF32le | Self::PcmF32be => "pcm-f32",
-      Self::PcmF64le | Self::PcmF64be => "pcm-f64",
-      Self::PcmS32le | Self::PcmS32be => "pcm-s32",
-      Self::PcmS24le | Self::PcmS24be => "pcm-s24",
-    }
-  }
-
-  /// Check if this is an audio codec
-  pub fn is_audio(&self) -> bool {
-    (*self as c_int) >= 65536
-  }
-
-  /// Check if this is a video codec
-  pub fn is_video(&self) -> bool {
-    let raw = *self as c_int;
-    raw > 0 && raw < 65536
-  }
-
   /// Get the raw FFmpeg codec ID value
   pub fn as_raw(&self) -> c_int {
     *self as c_int
@@ -450,32 +328,6 @@ impl AVSampleFormat {
     )
   }
 
-  /// Get the interleaved version of this format (if planar)
-  pub fn to_interleaved(&self) -> Self {
-    match self {
-      Self::U8p => Self::U8,
-      Self::S16p => Self::S16,
-      Self::S32p => Self::S32,
-      Self::Fltp => Self::Flt,
-      Self::Dblp => Self::Dbl,
-      Self::S64p => Self::S64,
-      other => *other,
-    }
-  }
-
-  /// Get the planar version of this format (if interleaved)
-  pub fn to_planar(&self) -> Self {
-    match self {
-      Self::U8 => Self::U8p,
-      Self::S16 => Self::S16p,
-      Self::S32 => Self::S32p,
-      Self::Flt => Self::Fltp,
-      Self::Dbl => Self::Dblp,
-      Self::S64 => Self::S64p,
-      other => *other,
-    }
-  }
-
   /// Get bytes per sample for this format
   pub fn bytes_per_sample(&self) -> usize {
     match self {
@@ -484,55 +336,6 @@ impl AVSampleFormat {
       Self::S16 | Self::S16p => 2,
       Self::S32 | Self::S32p | Self::Flt | Self::Fltp => 4,
       Self::Dbl | Self::Dblp | Self::S64 | Self::S64p => 8,
-    }
-  }
-
-  /// Convert from WebCodecs AudioSampleFormat string
-  pub fn from_webcodecs_format(format: &str) -> Option<Self> {
-    match format {
-      "u8" => Some(Self::U8),
-      "s16" => Some(Self::S16),
-      "s32" => Some(Self::S32),
-      "f32" => Some(Self::Flt),
-      "u8-planar" => Some(Self::U8p),
-      "s16-planar" => Some(Self::S16p),
-      "s32-planar" => Some(Self::S32p),
-      "f32-planar" => Some(Self::Fltp),
-      _ => None,
-    }
-  }
-
-  /// Convert to WebCodecs AudioSampleFormat string
-  pub fn to_webcodecs_format(&self) -> Option<&'static str> {
-    match self {
-      Self::U8 => Some("u8"),
-      Self::S16 => Some("s16"),
-      Self::S32 => Some("s32"),
-      Self::Flt => Some("f32"),
-      Self::U8p => Some("u8-planar"),
-      Self::S16p => Some("s16-planar"),
-      Self::S32p => Some("s32-planar"),
-      Self::Fltp => Some("f32-planar"),
-      _ => None,
-    }
-  }
-
-  /// Create from raw FFmpeg sample format value
-  pub fn from_raw(value: c_int) -> Self {
-    match value {
-      0 => Self::U8,
-      1 => Self::S16,
-      2 => Self::S32,
-      3 => Self::Flt,
-      4 => Self::Dbl,
-      5 => Self::U8p,
-      6 => Self::S16p,
-      7 => Self::S32p,
-      8 => Self::Fltp,
-      9 => Self::Dblp,
-      10 => Self::S64,
-      11 => Self::S64p,
-      _ => Self::None,
     }
   }
 }
@@ -545,7 +348,6 @@ impl AVSampleFormat {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AVHWDeviceType {
-  None = 0,
   Vdpau = 1,
   Cuda = 2,
   Vaapi = 3,
@@ -553,9 +355,6 @@ pub enum AVHWDeviceType {
   Qsv = 5,
   Videotoolbox = 6,
   D3d11va = 7,
-  Drm = 8,
-  Opencl = 9,
-  Mediacodec = 10,
   Vulkan = 11,
   Amf = 13,
 }
@@ -564,16 +363,6 @@ impl AVHWDeviceType {
   /// Get the raw FFmpeg hardware device type value
   pub fn as_raw(&self) -> c_int {
     *self as c_int
-  }
-
-  /// Get the hardware pixel format for this device type
-  pub fn pixel_format(&self) -> AVPixelFormat {
-    match self {
-      Self::Videotoolbox => AVPixelFormat::Videotoolbox,
-      Self::Cuda => AVPixelFormat::Cuda,
-      Self::Vaapi => AVPixelFormat::Vaapi,
-      _ => AVPixelFormat::None,
-    }
   }
 }
 
@@ -715,24 +504,6 @@ pub enum AVColorRange {
 }
 
 // ============================================================================
-// Picture Type
-// ============================================================================
-
-/// Picture/frame type
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AVPictureType {
-  None = 0,
-  I = 1, // Intra (key frame)
-  P = 2, // Predicted
-  B = 3, // Bi-directionally predicted
-  S = 4, // S(GMC)-VOP MPEG-4
-  Si = 5,
-  Sp = 6,
-  Bi = 7,
-}
-
-// ============================================================================
 // Opaque FFmpeg Types
 // ============================================================================
 
@@ -805,13 +576,6 @@ pub struct AVDictionary {
   _marker: PhantomData<(*mut u8, std::marker::PhantomPinned)>,
 }
 
-/// Opaque AVHWFramesContext structure (hardware frames pool)
-#[repr(C)]
-pub struct AVHWFramesContext {
-  _opaque: [u8; 0],
-  _marker: PhantomData<(*mut u8, std::marker::PhantomPinned)>,
-}
-
 // ============================================================================
 // Constants
 // ============================================================================
@@ -824,53 +588,6 @@ pub mod pkt_flag {
   use std::os::raw::c_int;
 
   pub const KEY: c_int = 0x0001;
-  pub const CORRUPT: c_int = 0x0002;
-  pub const DISCARD: c_int = 0x0004;
-  pub const TRUSTED: c_int = 0x0008;
-  pub const DISPOSABLE: c_int = 0x0010;
-}
-
-/// Legacy channel layout masks (for older FFmpeg versions)
-/// These are bitmasks used by FFmpeg < 5.1 for channel configuration
-pub mod channel_layout {
-  pub const AV_CH_FRONT_LEFT: u64 = 0x00000001;
-  pub const AV_CH_FRONT_RIGHT: u64 = 0x00000002;
-  pub const AV_CH_FRONT_CENTER: u64 = 0x00000004;
-  pub const AV_CH_LOW_FREQUENCY: u64 = 0x00000008;
-  pub const AV_CH_BACK_LEFT: u64 = 0x00000010;
-  pub const AV_CH_BACK_RIGHT: u64 = 0x00000020;
-  pub const AV_CH_BACK_CENTER: u64 = 0x00000100;
-  pub const AV_CH_SIDE_LEFT: u64 = 0x00000200;
-  pub const AV_CH_SIDE_RIGHT: u64 = 0x00000400;
-
-  // Common layouts
-  pub const AV_CH_LAYOUT_MONO: u64 = AV_CH_FRONT_CENTER;
-  pub const AV_CH_LAYOUT_STEREO: u64 = AV_CH_FRONT_LEFT | AV_CH_FRONT_RIGHT;
-  pub const AV_CH_LAYOUT_2_1: u64 = AV_CH_LAYOUT_STEREO | AV_CH_BACK_CENTER;
-  pub const AV_CH_LAYOUT_SURROUND: u64 = AV_CH_LAYOUT_STEREO | AV_CH_FRONT_CENTER;
-  pub const AV_CH_LAYOUT_4POINT0: u64 = AV_CH_LAYOUT_SURROUND | AV_CH_BACK_CENTER;
-  pub const AV_CH_LAYOUT_5POINT0: u64 = AV_CH_LAYOUT_SURROUND | AV_CH_SIDE_LEFT | AV_CH_SIDE_RIGHT;
-  pub const AV_CH_LAYOUT_5POINT1: u64 = AV_CH_LAYOUT_5POINT0 | AV_CH_LOW_FREQUENCY;
-  pub const AV_CH_LAYOUT_7POINT1: u64 = AV_CH_LAYOUT_5POINT1 | AV_CH_BACK_LEFT | AV_CH_BACK_RIGHT;
-
-  /// Get the number of channels for a given channel layout
-  pub fn count_channels(layout: u64) -> u32 {
-    layout.count_ones()
-  }
-
-  /// Get a default channel layout for the given number of channels
-  pub fn default_for_channels(channels: u32) -> u64 {
-    match channels {
-      1 => AV_CH_LAYOUT_MONO,
-      2 => AV_CH_LAYOUT_STEREO,
-      3 => AV_CH_LAYOUT_SURROUND,
-      4 => AV_CH_LAYOUT_4POINT0,
-      5 => AV_CH_LAYOUT_5POINT0,
-      6 => AV_CH_LAYOUT_5POINT1,
-      8 => AV_CH_LAYOUT_7POINT1,
-      _ => 0,
-    }
-  }
 }
 
 /// Packet side data types
@@ -878,40 +595,12 @@ pub mod channel_layout {
 pub mod pkt_side_data_type {
   use std::os::raw::c_int;
 
-  /// An AV_PKT_DATA_PALETTE side data packet contains exactly AVPALETTE_SIZE
-  /// bytes worth of palette. This side data signals that a new palette is
-  /// present.
-  pub const AV_PKT_DATA_PALETTE: c_int = 0;
-
   /// The AV_PKT_DATA_NEW_EXTRADATA is used to notify the codec or the format
   /// that the extradata buffer was changed and the receiving side should
   /// act upon it appropriately. The new extradata is embedded in the side
   /// data buffer and should be immediately used for processing the current
   /// frame or packet.
   pub const AV_PKT_DATA_NEW_EXTRADATA: c_int = 1;
-
-  /// An AV_PKT_DATA_PARAM_CHANGE side data packet is laid out as follows:
-  /// @code
-  /// u32le param_flags
-  /// if (param_flags & AV_SIDE_DATA_PARAM_CHANGE_CHANNEL_COUNT)
-  ///     s32le channel_count
-  /// if (param_flags & AV_SIDE_DATA_PARAM_CHANGE_CHANNEL_LAYOUT)
-  ///     u64le channel_layout
-  /// if (param_flags & AV_SIDE_DATA_PARAM_CHANGE_SAMPLE_RATE)
-  ///     s32le sample_rate
-  /// if (param_flags & AV_SIDE_DATA_PARAM_CHANGE_DIMENSIONS)
-  ///     s32le width
-  ///     s32le height
-  /// @endcode
-  pub const AV_PKT_DATA_PARAM_CHANGE: c_int = 2;
-
-  /// An AV_PKT_DATA_H263_MB_INFO side data packet contains a number of
-  /// structures with info about macroblocks relevant to splitting the
-  /// packet into smaller packets on macroblock edges (e.g. as for RFC 2190).
-  pub const AV_PKT_DATA_H263_MB_INFO: c_int = 3;
-
-  /// AV_PKT_DATA_QUALITY_STATS - quality statistics from encoder
-  pub const AV_PKT_DATA_QUALITY_STATS: c_int = 8;
 
   /// How many samples to drop from the start (u32le) and the end (u32le) of a decoded audio
   /// packet, and why (two bytes)
@@ -928,17 +617,6 @@ pub mod pkt_side_data_type {
   /// be written to WebM/MKV BlockAdditions element.
   /// Format: 8-byte BlockAddId (big-endian) followed by the actual alpha data.
   pub const AV_PKT_DATA_MATROSKA_BLOCKADDITIONAL: c_int = 15;
-
-  /// The optional first identifier line of a WebVTT cue
-  pub const AV_PKT_DATA_WEBVTT_IDENTIFIER: c_int = 16;
-
-  /// The optional settings (rendering instructions) that immediately
-  /// follow the timestamp specifier of a WebVTT cue.
-  pub const AV_PKT_DATA_WEBVTT_SETTINGS: c_int = 17;
-
-  /// An AV_PKT_DATA_ALPHA_MODE side data contains the alpha mode value.
-  /// This is used to signal alpha channel information in VP9 encoded videos.
-  pub const AV_PKT_DATA_ALPHA_MODE: c_int = 22;
 }
 
 #[cfg(test)]
@@ -993,8 +671,7 @@ mod tests {
       (F::Vulkan, "vulkan"),
     ];
     for (format, name) in formats {
-      let c_name = std::ffi::CString::new(name).unwrap();
-      let raw = unsafe { crate::ffi::avutil::av_get_pix_fmt(c_name.as_ptr()) };
+      let raw = crate::ffi::avutil::pix_fmt_named(name);
       assert_eq!(raw, format.as_raw(), "{name}");
       assert_eq!(AVPixelFormat::from_raw(raw), format, "{name}");
     }

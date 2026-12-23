@@ -1,6 +1,5 @@
 //! Brings pictures into the size, format and sample range an encoder takes.
 
-use crate::codec::scaler::ScaleAlgorithm;
 use crate::codec::{CodecResult, Frame, Scaler};
 use crate::ffi::{AVColorRange, AVPixelFormat};
 
@@ -59,15 +58,7 @@ impl PictureConverter {
     {
       return scaler.scale_alloc(frame);
     }
-    let mut scaler = Scaler::new(
-      from.1,
-      from.2,
-      from.0,
-      to.1,
-      to.2,
-      to.0,
-      ScaleAlgorithm::Bilinear,
-    )?;
+    let mut scaler = Scaler::new(from.1, from.2, from.0, to.1, to.2, to.0)?;
     let full = color.range == AVColorRange::Jpeg;
     scaler.set_color(color.matrix, full || is_rgb(from.0), full)?;
     let converted = scaler.scale_alloc(frame);

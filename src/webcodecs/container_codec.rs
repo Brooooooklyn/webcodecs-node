@@ -310,7 +310,6 @@ mod tests {
       pixel_format: Some(AVPixelFormat::Yuv420p),
       sample_rate: None,
       channels: None,
-      sample_format: None,
       priming: 0,
       time_base: (1, 1000),
       duration: None,

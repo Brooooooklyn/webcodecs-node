@@ -50,12 +50,6 @@ impl HwDeviceContext {
     self.ptr.as_ptr()
   }
 
-  /// Get the device type
-  #[inline]
-  pub fn device_type(&self) -> AVHWDeviceType {
-    self.device_type
-  }
-
   /// Get device type name
   pub fn device_name(&self) -> &'static str {
     let name_ptr = unsafe { av_hwdevice_get_type_name(self.device_type.as_raw()) };

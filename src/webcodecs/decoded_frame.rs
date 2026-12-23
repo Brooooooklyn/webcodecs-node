@@ -500,45 +500,14 @@ fn convert(
 #[cfg(test)]
 mod tests {
   use super::*;
-
-  fn raw_format(name: &str) -> i32 {
-    let c = std::ffi::CString::new(name).unwrap();
-    unsafe { crate::ffi::avutil::av_get_pix_fmt(c.as_ptr()) }
-  }
+  use crate::ffi::avutil::pix_fmt_named;
 
   fn desc(name: &str) -> PixDesc {
-    describe(raw_format(name)).unwrap()
+    describe(pix_fmt_named(name)).unwrap()
   }
 
-  /// A 64x48 frame of a format that `AVPixelFormat` may not list.
   fn video(name: &str) -> Frame {
-    let mut frame = Frame::new().unwrap();
-    frame.set_dimensions(64, 48);
-    unsafe {
-      crate::ffi::accessors::ffframe_set_format(frame.as_mut_ptr(), raw_format(name));
-      check_error(crate::ffi::avutil::av_frame_get_buffer(
-        frame.as_mut_ptr(),
-        32,
-      ))
-      .unwrap();
-    }
-    frame
-  }
-
-  #[test]
-  fn image_formats_have_ffmpegs_values() {
-    use AVPixelFormat as P;
-    for (name, format) in [
-      ("gray16be", P::Gray16be),
-      ("ya16be", P::Ya16be),
-      ("rgb48be", P::Rgb48be),
-      ("rgba64be", P::Rgba64be),
-    ] {
-      let c = std::ffi::CString::new(name).unwrap();
-      let raw = unsafe { crate::ffi::avutil::av_get_pix_fmt(c.as_ptr()) };
-      assert_eq!(raw, format.as_raw(), "{name}");
-      assert_eq!(AVPixelFormat::from_raw(raw), format, "{name}");
-    }
+    Frame::new_video_named(64, 48, name)
   }
 
   /// FFmpeg's Y, U, V, A planes and Chrome 155's bytes for lossy WebPs with an ALPH chunk.

@@ -21,12 +21,12 @@ pub mod resampler;
 pub mod scaler;
 
 pub use audio_buffer::AudioSampleBuffer;
-pub use context::{CodecContext, CodecType};
+pub use context::CodecContext;
 pub use frame::Frame;
 pub use hwdevice::HwDeviceContext;
-pub use hwframes::{HwFrameConfig, HwFrameContext, download_hw_frame};
+pub use hwframes::{HwFrameContext, download_hw_frame};
 pub use packet::Packet;
-pub use scaler::{ScaleAlgorithm, Scaler};
+pub use scaler::Scaler;
 
 use crate::ffi::{AVCodecID, AVPixelFormat};
 
@@ -48,10 +48,8 @@ impl<T, F: FnMut(T)> Sink<T> for F {
 }
 
 /// Decoder configuration
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct DecoderConfig {
-  /// Codec ID
-  pub codec_id: AVCodecID,
   /// Number of threads (0 for auto)
   pub thread_count: u32,
   /// Extra data (codec-specific, e.g., SPS/PPS for H.264)
@@ -65,19 +63,6 @@ pub struct DecoderConfig {
   pub height: Option<u32>,
 }
 
-impl Default for DecoderConfig {
-  fn default() -> Self {
-    Self {
-      codec_id: AVCodecID::H264,
-      thread_count: 0,
-      extradata: None,
-      low_latency: false,
-      width: None,
-      height: None,
-    }
-  }
-}
-
 /// Codec error type
 #[derive(Debug, thiserror::Error)]
 pub enum CodecError {
@@ -87,9 +72,6 @@ pub enum CodecError {
   #[error("Codec not found: {0}")]
   CodecNotFound(String),
 
-  #[error("Encoder not found for codec: {0:?}")]
-  EncoderNotFound(AVCodecID),
-
   #[error("Decoder not found for codec: {0:?}")]
   DecoderNotFound(AVCodecID),
 
@@ -98,9 +80,6 @@ pub enum CodecError {
 
   #[error("Invalid configuration: {0}")]
   InvalidConfig(String),
-
-  #[error("Codec not configured")]
-  NotConfigured,
 
   #[error("Invalid state: {0}")]
   InvalidState(String),

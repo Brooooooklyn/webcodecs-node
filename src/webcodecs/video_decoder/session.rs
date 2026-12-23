@@ -96,7 +96,6 @@ fn open_context(
     )
   };
   context.configure_decoder(&DecoderConfig {
-    codec_id: plan.codec,
     thread_count: threads,
     extradata: plan.description.clone(),
     low_latency: plan.low_delay,
@@ -874,7 +873,6 @@ mod tests {
     let mut context = CodecContext::new_decoder(AVCodecID::H264).unwrap();
     context
       .configure_decoder(&DecoderConfig {
-        codec_id: AVCodecID::H264,
         thread_count: 1,
         ..Default::default()
       })

@@ -340,8 +340,7 @@ unsafe fn load8<'a>(
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::ffi::accessors::{ffframe_set_format, ffframe_set_height, ffframe_set_width};
-  use crate::ffi::avutil::{av_frame_get_buffer, av_get_pix_fmt};
+  use crate::ffi::avutil::pix_fmt_named;
   use std::os::raw::c_int;
 
   const ENOSYS: c_int = AVERROR_ENOSYS;
@@ -458,14 +457,7 @@ mod tests {
   ];
 
   fn frame(format: &str, width: usize, height: usize, planes: &[&str]) -> Frame {
-    let name = std::ffi::CString::new(format).unwrap();
-    let mut frame = Frame::new().unwrap();
-    unsafe {
-      ffframe_set_width(frame.as_mut_ptr(), width as c_int);
-      ffframe_set_height(frame.as_mut_ptr(), height as c_int);
-      ffframe_set_format(frame.as_mut_ptr(), av_get_pix_fmt(name.as_ptr()));
-      assert_eq!(av_frame_get_buffer(frame.as_mut_ptr(), 0), 0);
-    }
+    let mut frame = Frame::new_video_named(width as u32, height as u32, format);
     for (p, hex) in planes.iter().enumerate() {
       let rows = if p > 0 && format.starts_with("yuv420") {
         height.div_ceil(2)
@@ -561,11 +553,7 @@ mod tests {
       "gray12le",
       "gray10le",
     ];
-    let formats = names.map(|name| {
-      let name = std::ffi::CString::new(name).unwrap();
-      unsafe { av_get_pix_fmt(name.as_ptr()) }
-    });
-    assert_eq!(formats, FORMATS);
+    assert_eq!(names.map(pix_fmt_named), FORMATS);
   }
 
   /// The rows take libyuv's constants from `pixel_simd::avif`, copyTo from accessors.c kRcYuv:

@@ -4,7 +4,7 @@
 
 use super::CodecError;
 use super::avio_context::{CustomIOContext, restrict_io};
-use super::io_buffer::{BufferInput, InputStream};
+use super::io_buffer::InputStream;
 use crate::ffi::accessors::{
   ffcodecpar_get_channels, ffcodecpar_get_codec_id, ffcodecpar_get_codec_type,
   ffcodecpar_get_color_primaries, ffcodecpar_get_color_range, ffcodecpar_get_color_space,
@@ -12,19 +12,19 @@ use crate::ffi::accessors::{
   ffcodecpar_get_format, ffcodecpar_get_height, ffcodecpar_get_initial_padding,
   ffcodecpar_get_level, ffcodecpar_get_profile, ffcodecpar_get_sample_rate, ffcodecpar_get_width,
   fffmt_get_duration, fffmt_get_nb_streams, fffmt_get_stream, fffmt_set_pb,
-  ffstream_get_avg_frame_rate, ffstream_get_codecpar_const, ffstream_get_disposition,
+  ffstream_get_avg_frame_rate, ffstream_get_codecpar, ffstream_get_disposition,
   ffstream_get_duration, ffstream_get_index, ffstream_get_time_base,
 };
 use crate::ffi::avformat::{
-  AVFormatContext, av_find_best_stream, av_find_input_format, av_read_frame, av_seek_frame,
-  avformat_alloc_context, avformat_close_input, avformat_find_stream_info, avformat_free_context,
-  avformat_open_input, disposition, media_type, seek_flag,
+  AVFormatContext, av_find_input_format, av_read_frame, av_seek_frame, avformat_alloc_context,
+  avformat_close_input, avformat_find_stream_info, avformat_free_context, avformat_open_input,
+  disposition, media_type, seek_flag,
 };
 use crate::ffi::avutil::av_opt_set;
 use crate::ffi::error::AVERROR_EOF;
 use crate::ffi::{
   AVCodecID, AVColorPrimaries, AVColorRange, AVColorSpace, AVColorTransferCharacteristic,
-  AVPixelFormat, AVSampleFormat, FFmpegError,
+  AVPixelFormat, FFmpegError,
 };
 use std::ffi::CStr;
 use std::os::raw::c_int;
@@ -107,23 +107,13 @@ pub enum MediaType {
 }
 
 impl MediaType {
-  /// Convert to FFmpeg media type constant
-  fn ffmpeg_type(&self) -> c_int {
-    match self {
-      MediaType::Video => media_type::VIDEO,
-      MediaType::Audio => media_type::AUDIO,
-      MediaType::Subtitle => media_type::SUBTITLE,
-      MediaType::Data => media_type::DATA,
-    }
-  }
-
   /// Convert from FFmpeg media type constant
   fn from_ffmpeg(value: c_int) -> Option<Self> {
     match value {
-      x if x == media_type::VIDEO => Some(MediaType::Video),
-      x if x == media_type::AUDIO => Some(MediaType::Audio),
-      x if x == media_type::SUBTITLE => Some(MediaType::Subtitle),
-      x if x == media_type::DATA => Some(MediaType::Data),
+      media_type::VIDEO => Some(MediaType::Video),
+      media_type::AUDIO => Some(MediaType::Audio),
+      media_type::SUBTITLE => Some(MediaType::Subtitle),
+      media_type::DATA => Some(MediaType::Data),
       _ => None,
     }
   }
@@ -148,8 +138,6 @@ pub struct StreamInfo {
   pub sample_rate: Option<u32>,
   /// Audio channels (if audio)
   pub channels: Option<u32>,
-  /// Audio sample format (if audio)
-  pub sample_format: Option<AVSampleFormat>,
   /// Samples from the encoder's delay at the start. The timestamps count them already.
   pub priming: i32,
   /// Stream time base (num, den)
@@ -204,11 +192,6 @@ pub struct DemuxerContext {
 }
 
 impl DemuxerContext {
-  /// Open a buffer for demuxing
-  pub fn open_buffer(data: Vec<u8>, container: InputContainer) -> Result<Self, CodecError> {
-    Self::open(BufferInput::new(data), container)
-  }
-
   /// Open an input for demuxing
   pub fn open(
     input: impl InputStream + 'static,
@@ -293,7 +276,7 @@ impl DemuxerContext {
         continue;
       }
 
-      let codecpar = unsafe { ffstream_get_codecpar_const(stream) };
+      let codecpar = unsafe { ffstream_get_codecpar(stream) };
       if codecpar.is_null() {
         continue;
       }
@@ -349,17 +332,15 @@ impl DemuxerContext {
       };
 
       // Audio-specific info
-      let (sample_rate, channels, sample_format) = if media_type == MediaType::Audio {
+      let (sample_rate, channels) = if media_type == MediaType::Audio {
         let sr = unsafe { ffcodecpar_get_sample_rate(codecpar) };
         let ch = unsafe { ffcodecpar_get_channels(codecpar) };
-        let fmt = unsafe { ffcodecpar_get_format(codecpar) };
         (
           Some(u32::try_from(sr).unwrap_or(0)),
           Some(u32::try_from(ch).unwrap_or(0)),
-          Some(AVSampleFormat::from_raw(fmt)),
         )
       } else {
-        (None, None, None)
+        (None, None)
       };
 
       let mut frame_rate = (0, 0);
@@ -386,7 +367,6 @@ impl DemuxerContext {
         pixel_format,
         sample_rate,
         channels,
-        sample_format,
         priming: unsafe { ffcodecpar_get_initial_padding(codecpar) },
         time_base: (time_base_num, time_base_den),
         duration,
@@ -403,26 +383,6 @@ impl DemuxerContext {
   /// Get all streams
   pub fn streams(&self) -> &[StreamInfo] {
     &self.streams
-  }
-
-  /// Find the best stream of a given type
-  pub fn find_best_stream(&self, media_type: MediaType) -> Option<&StreamInfo> {
-    let stream_index = unsafe {
-      av_find_best_stream(
-        self.ptr.as_ptr(),
-        media_type.ffmpeg_type(),
-        -1,
-        -1,
-        ptr::null_mut(),
-        0,
-      )
-    };
-
-    if stream_index < 0 {
-      return None;
-    }
-
-    self.streams.iter().find(|s| s.index == stream_index)
   }
 
   /// Read the next packet from the container
@@ -519,9 +479,6 @@ mod tests {
 
   #[test]
   fn test_media_type_conversion() {
-    assert_eq!(MediaType::Video.ffmpeg_type(), media_type::VIDEO);
-    assert_eq!(MediaType::Audio.ffmpeg_type(), media_type::AUDIO);
-
     assert_eq!(
       MediaType::from_ffmpeg(media_type::VIDEO),
       Some(MediaType::Video)
