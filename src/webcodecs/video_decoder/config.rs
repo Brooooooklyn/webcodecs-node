@@ -7,9 +7,10 @@ use crate::webcodecs::bitstream::h264::{Avcc, H264Sps};
 use crate::webcodecs::bitstream::hevc::Hvcc;
 use crate::webcodecs::bitstream::nal::has_start_code;
 use crate::webcodecs::bitstream::{CodecString, NalFraming};
-use crate::webcodecs::video_frame::VideoColorSpaceInit;
 use crate::webcodecs::{HardwareAcceleration, VideoDecoderConfig, VideoFrame, VideoPixelFormat};
 use napi::bindgen_prelude::Result;
+
+use super::color::DeclaredColor;
 
 /// Chrome's limits for a coded size (media::limits::kMaxDimension and kMaxCanvas).
 const MAX_DIMENSION: u32 = (1 << 15) - 1;
@@ -77,7 +78,6 @@ pub(super) struct Presentation {
   /// The config's rotation, already converted like Chrome 155 (unsigned long).
   rotation: u32,
   flip: bool,
-  color_space: Option<VideoColorSpaceInit>,
   display_aspect: Option<(u32, u32)>,
 }
 
@@ -96,7 +96,6 @@ impl Presentation {
       duration,
       f64::from(self.rotation),
       self.flip,
-      self.color_space.as_ref(),
     );
     if let Some((width, height)) = self.display_aspect {
       frame.apply_display_aspect(width, height)?;
@@ -118,6 +117,7 @@ pub(super) struct DecoderPlan {
   pub(super) low_delay: bool,
   /// The hardware to try before software, best first.
   pub(super) hardware: &'static [AVHWDeviceType],
+  pub(super) color: DeclaredColor,
   pub(super) presentation: Presentation,
 }
 
@@ -125,8 +125,10 @@ impl DecoderPlan {
   /// Resolves a valid config. The error is why no decoder supports it.
   pub(super) fn resolve(config: &VideoDecoderConfig) -> std::result::Result<Self, String> {
     let codec_string = config.codec.as_deref().unwrap_or_default();
-    let codec = decoder_for(codec_string)
+    let string = CodecString::parse(codec_string)
+      .filter(has_decoder)
       .ok_or_else(|| format!("Unknown or ambiguous codec name: {codec_string}"))?;
+    let codec = string.codec();
 
     let coded_size = config.coded_width.zip(config.coded_height);
     if let Some((width, height)) = coded_size
@@ -174,10 +176,13 @@ impl DecoderPlan {
         Some(HardwareAcceleration::PreferHardware) => DEVICES,
         _ => &[],
       },
+      color: DeclaredColor {
+        config: config.color_space.clone(),
+        codec_string: string.color(),
+      },
       presentation: Presentation {
         rotation: config.rotation.unwrap_or(0),
         flip: config.flip.unwrap_or(false),
-        color_space: config.color_space.clone(),
         display_aspect: config
           .display_aspect_width
           .zip(config.display_aspect_height),
@@ -204,22 +209,19 @@ fn combine_sps(nals: &[&[u8]]) -> Option<H264Sps> {
   Some(combined)
 }
 
-/// The decoder for a codec string, or `None` when the string is malformed or names something
-/// FFmpeg's decoder for it cannot do.
+/// Whether FFmpeg has a decoder for what a codec string names.
 ///
 /// The short names are ambiguous and Chrome rejects them. They stay accepted here: the profile
 /// is in the bitstream, so a decoder does not need it.
-fn decoder_for(codec: &str) -> Option<AVCodecID> {
-  let codec = CodecString::parse(codec)?;
-  let supported = match codec {
+fn has_decoder(codec: &CodecString) -> bool {
+  match codec {
     // Baseline, Main, Extended, High, High 10, High 4:2:2, High 4:4:4 Predictive
     CodecString::Avc(avc) => matches!(avc.profile, 66 | 77 | 88 | 100 | 110 | 122 | 244),
     // Main, Main 10, Main Still Picture, RExt. FFmpeg's software decoder has no SCC or high
     // throughput tools.
     CodecString::Hevc(hevc) => matches!(hevc.profile, 1..=4),
     CodecString::Short(_) | CodecString::Vp9(_) | CodecString::Av1(_) => true,
-  };
-  supported.then(|| codec.codec())
+  }
 }
 
 #[cfg(test)]
@@ -235,7 +237,8 @@ mod tests {
       ("av01.2.15M.10.0.100", AVCodecID::Av1),
       ("vp8", AVCodecID::Vp8),
     ] {
-      assert_eq!(decoder_for(codec), Some(id), "{codec}");
+      let plan = DecoderPlan::resolve(&config(codec));
+      assert_eq!(plan.unwrap().codec, id, "{codec}");
     }
     for codec in [
       "bogus",
@@ -248,7 +251,7 @@ mod tests {
       "hvc1.6.40.L93",
       "hvc1.0.6.L93",
     ] {
-      assert_eq!(decoder_for(codec), None, "{codec}");
+      assert!(DecoderPlan::resolve(&config(codec)).is_err(), "{codec}");
     }
   }
 

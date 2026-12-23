@@ -523,14 +523,14 @@ impl DecoderSession {
       } else {
         frame
       };
-      complete_color(self.plan.codec, &mut frame);
       if let Some(seq) = origin.seq {
         frame = self
           .attach_alpha(seq, frame)
           .map_err(|error| format!("Failed to add the alpha channel: {error}"))?;
       }
-      let (frame, format) = decoded_frame_format(frame, DecodedSource::Video)
+      let (mut frame, format) = decoded_frame_format(frame, DecodedSource::Video)
         .map_err(|error| format!("Failed to convert decoded frame: {error}"))?;
+      complete_color(self.plan.codec, &self.plan.color, &mut frame, format);
       let frame = self
         .plan
         .presentation

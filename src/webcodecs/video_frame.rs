@@ -656,6 +656,96 @@ impl VideoColorSpace {
   }
 }
 
+/// Between the names of WebCodecs and FFmpeg's values, which are the ITU-T H.273 codes. WebCodecs
+/// has names for some only.
+impl VideoColorPrimaries {
+  pub(crate) fn from_av(value: AVColorPrimaries) -> Option<Self> {
+    Some(match value {
+      AVColorPrimaries::Bt709 => Self::Bt709,
+      AVColorPrimaries::Bt470bg => Self::Bt470bg,
+      AVColorPrimaries::Smpte170m => Self::Smpte170m,
+      AVColorPrimaries::Bt2020 => Self::Bt2020,
+      AVColorPrimaries::Smpte432 => Self::Smpte432,
+      _ => return None,
+    })
+  }
+
+  pub(crate) fn to_av(self) -> AVColorPrimaries {
+    match self {
+      Self::Bt709 => AVColorPrimaries::Bt709,
+      Self::Bt470bg => AVColorPrimaries::Bt470bg,
+      Self::Smpte170m => AVColorPrimaries::Smpte170m,
+      Self::Bt2020 => AVColorPrimaries::Bt2020,
+      Self::Smpte432 => AVColorPrimaries::Smpte432,
+    }
+  }
+}
+
+impl VideoTransferCharacteristics {
+  pub(crate) fn from_av(value: AVColorTransferCharacteristic) -> Option<Self> {
+    Some(match value {
+      AVColorTransferCharacteristic::Bt709 => Self::Bt709,
+      AVColorTransferCharacteristic::Smpte170m => Self::Smpte170m,
+      AVColorTransferCharacteristic::Iec61966_2_1 => Self::Iec6196621,
+      AVColorTransferCharacteristic::Linear => Self::Linear,
+      AVColorTransferCharacteristic::Smpte2084 => Self::Pq,
+      AVColorTransferCharacteristic::AribStdB67 => Self::Hlg,
+      _ => return None,
+    })
+  }
+
+  pub(crate) fn to_av(self) -> AVColorTransferCharacteristic {
+    match self {
+      Self::Bt709 => AVColorTransferCharacteristic::Bt709,
+      Self::Smpte170m => AVColorTransferCharacteristic::Smpte170m,
+      Self::Iec6196621 | Self::Srgb => AVColorTransferCharacteristic::Iec61966_2_1,
+      Self::Linear => AVColorTransferCharacteristic::Linear,
+      Self::Pq => AVColorTransferCharacteristic::Smpte2084,
+      Self::Hlg => AVColorTransferCharacteristic::AribStdB67,
+    }
+  }
+}
+
+impl VideoMatrixCoefficients {
+  pub(crate) fn from_av(value: AVColorSpace) -> Option<Self> {
+    Some(match value {
+      AVColorSpace::Rgb => Self::Rgb,
+      AVColorSpace::Bt709 => Self::Bt709,
+      AVColorSpace::Bt470bg => Self::Bt470bg,
+      AVColorSpace::Smpte170m => Self::Smpte170m,
+      AVColorSpace::Bt2020Ncl => Self::Bt2020Ncl,
+      _ => return None,
+    })
+  }
+
+  pub(crate) fn to_av(self) -> AVColorSpace {
+    match self {
+      Self::Rgb => AVColorSpace::Rgb,
+      Self::Bt709 => AVColorSpace::Bt709,
+      Self::Bt470bg => AVColorSpace::Bt470bg,
+      Self::Smpte170m => AVColorSpace::Smpte170m,
+      Self::Bt2020Ncl => AVColorSpace::Bt2020Ncl,
+    }
+  }
+}
+
+/// The colorSpace.fullRange of a range, and back.
+fn full_range_from_av(range: AVColorRange) -> Option<bool> {
+  match range {
+    AVColorRange::Jpeg => Some(true),
+    AVColorRange::Mpeg => Some(false),
+    AVColorRange::Unspecified => None,
+  }
+}
+
+pub(crate) fn color_range(full: bool) -> AVColorRange {
+  if full {
+    AVColorRange::Jpeg
+  } else {
+    AVColorRange::Mpeg
+  }
+}
+
 /// AVCOL_* tags [primaries, trc, matrix, range] for the copyTo RGB path. A member the
 /// VideoFrame lacks is -1 ("use the AVFrame's own tag"): decoders set values the
 /// VideoColorSpace enums cannot hold (e.g. Display P3). A VideoFrame with no colour space at
@@ -673,86 +763,22 @@ fn rgb_copy_tags(cs: &VideoColorSpace) -> [i32; 4] {
       AVColorRange::Unspecified as i32,
     ];
   }
-  let primaries = cs.primaries.map_or(-1, |p| {
-    (match p {
-      VideoColorPrimaries::Bt709 => AVColorPrimaries::Bt709,
-      VideoColorPrimaries::Bt470bg => AVColorPrimaries::Bt470bg,
-      VideoColorPrimaries::Smpte170m => AVColorPrimaries::Smpte170m,
-      VideoColorPrimaries::Bt2020 => AVColorPrimaries::Bt2020,
-      VideoColorPrimaries::Smpte432 => AVColorPrimaries::Smpte432,
-    }) as i32
-  });
-  let transfer = cs.transfer.map_or(-1, |t| {
-    (match t {
-      VideoTransferCharacteristics::Bt709 => AVColorTransferCharacteristic::Bt709,
-      VideoTransferCharacteristics::Smpte170m => AVColorTransferCharacteristic::Smpte170m,
-      VideoTransferCharacteristics::Iec6196621 | VideoTransferCharacteristics::Srgb => {
-        AVColorTransferCharacteristic::Iec61966_2_1
-      }
-      VideoTransferCharacteristics::Linear => AVColorTransferCharacteristic::Linear,
-      VideoTransferCharacteristics::Pq => AVColorTransferCharacteristic::Smpte2084,
-      VideoTransferCharacteristics::Hlg => AVColorTransferCharacteristic::AribStdB67,
-    }) as i32
-  });
-  let matrix = cs.matrix.map_or(-1, |m| {
-    (match m {
-      VideoMatrixCoefficients::Rgb => AVColorSpace::Rgb,
-      VideoMatrixCoefficients::Bt709 => AVColorSpace::Bt709,
-      VideoMatrixCoefficients::Bt470bg => AVColorSpace::Bt470bg,
-      VideoMatrixCoefficients::Smpte170m => AVColorSpace::Smpte170m,
-      VideoMatrixCoefficients::Bt2020Ncl => AVColorSpace::Bt2020Ncl,
-    }) as i32
-  });
-  let range = cs.full_range.map_or(-1, |full| {
-    (if full {
-      AVColorRange::Jpeg
-    } else {
-      AVColorRange::Mpeg
-    }) as i32
-  });
-  [primaries, transfer, matrix, range]
+  [
+    cs.primaries.map_or(-1, |value| value.to_av() as i32),
+    cs.transfer.map_or(-1, |value| value.to_av() as i32),
+    cs.matrix.map_or(-1, |value| value.to_av() as i32),
+    cs.full_range.map_or(-1, |full| color_range(full) as i32),
+  ]
 }
 
-/// Extract color space metadata from an FFmpeg Frame
-///
-/// Converts FFmpeg color metadata (primaries, transfer, colorspace, range)
-/// to WebCodecs VideoColorSpace. Used for colorSpaceConversion: "default".
+/// The colour space an AVFrame is tagged with. A value WebCodecs has no name for is missing.
 pub fn color_space_from_frame(frame: &Frame) -> VideoColorSpace {
-  let primaries = match frame.color_primaries() {
-    AVColorPrimaries::Bt709 => Some(VideoColorPrimaries::Bt709),
-    AVColorPrimaries::Bt470bg => Some(VideoColorPrimaries::Bt470bg),
-    AVColorPrimaries::Smpte170m => Some(VideoColorPrimaries::Smpte170m),
-    AVColorPrimaries::Bt2020 => Some(VideoColorPrimaries::Bt2020),
-    AVColorPrimaries::Smpte432 => Some(VideoColorPrimaries::Smpte432),
-    _ => None, // Unspecified or unsupported
-  };
-
-  let transfer = match frame.color_trc() {
-    AVColorTransferCharacteristic::Bt709 => Some(VideoTransferCharacteristics::Bt709),
-    AVColorTransferCharacteristic::Smpte170m => Some(VideoTransferCharacteristics::Smpte170m),
-    AVColorTransferCharacteristic::Iec61966_2_1 => Some(VideoTransferCharacteristics::Iec6196621),
-    AVColorTransferCharacteristic::Linear => Some(VideoTransferCharacteristics::Linear),
-    AVColorTransferCharacteristic::Smpte2084 => Some(VideoTransferCharacteristics::Pq),
-    AVColorTransferCharacteristic::AribStdB67 => Some(VideoTransferCharacteristics::Hlg),
-    _ => None, // Unspecified or unsupported
-  };
-
-  let matrix = match frame.colorspace() {
-    AVColorSpace::Rgb => Some(VideoMatrixCoefficients::Rgb),
-    AVColorSpace::Bt709 => Some(VideoMatrixCoefficients::Bt709),
-    AVColorSpace::Bt470bg => Some(VideoMatrixCoefficients::Bt470bg),
-    AVColorSpace::Smpte170m => Some(VideoMatrixCoefficients::Smpte170m),
-    AVColorSpace::Bt2020Ncl => Some(VideoMatrixCoefficients::Bt2020Ncl),
-    _ => None, // Unspecified or unsupported
-  };
-
-  let full_range = match frame.color_range() {
-    AVColorRange::Jpeg => Some(true),  // Full range (0-255)
-    AVColorRange::Mpeg => Some(false), // Limited range (16-235)
-    _ => None,                         // Unspecified
-  };
-
-  VideoColorSpace::from_components(primaries, transfer, matrix, full_range)
+  VideoColorSpace::from_components(
+    VideoColorPrimaries::from_av(frame.color_primaries()),
+    VideoTransferCharacteristics::from_av(frame.color_trc()),
+    VideoMatrixCoefficients::from_av(frame.colorspace()),
+    full_range_from_av(frame.color_range()),
+  )
 }
 
 /// DOMRectReadOnly - W3C WebCodecs spec compliant rect class
@@ -2815,7 +2841,6 @@ impl VideoFrame {
     duration_us: Option<i64>,
     rotation: f64,
     flip: bool,
-    color_space_init: Option<&VideoColorSpaceInit>,
   ) -> Self {
     let width = frame.width();
     let height = frame.height();
@@ -2824,25 +2849,7 @@ impl VideoFrame {
     let display_width = width;
     let display_height = height;
 
-    // Use provided colorSpace from decoder config, or extract from FFmpeg frame
-    // If colorSpace is empty (all None), extract from FFmpeg to get embedded bitstream values
-    let color_space = match color_space_init {
-      Some(init)
-        if init.primaries.is_some()
-          || init.transfer.is_some()
-          || init.matrix.is_some()
-          || init.full_range.is_some() =>
-      {
-        VideoColorSpace {
-          primaries: init.primaries,
-          transfer: init.transfer,
-          matrix: init.matrix,
-          full_range: init.full_range,
-        }
-      }
-      // No colorSpace provided or empty colorSpace - extract from FFmpeg frame
-      _ => color_space_from_frame(&frame),
-    };
+    let color_space = color_space_from_frame(&frame);
 
     let inner = VideoFrameInner {
       resource: VideoFrameResource::Software {

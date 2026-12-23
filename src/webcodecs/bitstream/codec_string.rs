@@ -186,6 +186,15 @@ impl CodecString {
       Self::Av1(_) => AVCodecID::Av1,
     }
   }
+
+  /// The colours it declares: BT.709 when it says nothing about them.
+  pub fn color(&self) -> ColorFields {
+    match self {
+      Self::Vp9(vp9) => vp9.color,
+      Self::Av1(av1) => av1.color,
+      Self::Short(_) | Self::Avc(_) | Self::Hevc(_) => ColorFields::default(),
+    }
+  }
 }
 
 fn decimal(field: &str) -> Option<u8> {
