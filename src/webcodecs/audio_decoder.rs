@@ -12,7 +12,7 @@ use crate::webcodecs::codec_core::{Codec, CodecWork, unsupported};
 use crate::webcodecs::codec_object::CodecInit;
 use crate::webcodecs::codec_queue::Output;
 use crate::webcodecs::encoded_audio_chunk::EncodedAudioChunkInner;
-use crate::webcodecs::error::{throw_data_error, throw_type_error_unit, type_error};
+use crate::webcodecs::error::{throw_data_error, throw_type_error, type_error};
 use crate::webcodecs::event_target::{AddEventListenerOptions, EventListenerOptions};
 use crate::webcodecs::webidl::{FromDictionary, Instance, check_new, promise};
 use crate::webcodecs::{
@@ -192,7 +192,7 @@ impl AudioDecoder {
     // https://w3c.github.io/webcodecs/#dom-audiodecoder-configure
     let settings = match resolve_decoder(&config) {
       Ok(settings) => Ok(settings),
-      Err(ConfigError::Invalid(message)) => return throw_type_error_unit(&env, &message),
+      Err(ConfigError::Invalid(message)) => return throw_type_error(&env, &message),
       Err(ConfigError::Unsupported(message)) => Err(message),
     };
     self.codec.check_open(&env, "configure")?;

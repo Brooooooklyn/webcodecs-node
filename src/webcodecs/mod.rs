@@ -45,7 +45,6 @@ pub mod muxer_base;
 pub mod muxer_config;
 mod muxer_extradata;
 mod muxer_track;
-mod promise_reject;
 mod video_decoder;
 mod video_encoder;
 mod video_frame;

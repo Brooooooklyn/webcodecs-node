@@ -1,31 +1,16 @@
-//! DOMException error helper - WebCodecs spec compliant error handling
+//! Errors as JS sees them.
 //!
-//! Provides spec-compliant error handling following W3C DOMException conventions.
-//! See: https://developer.mozilla.org/en-US/docs/Web/API/DOMException
-//!
-//! ## Native DOMException Support
-//!
-//! This module provides helpers to throw actual JavaScript DOMException objects
-//! that pass `instanceof DOMException` checks per W3C WebCodecs spec.
-//!
-//! Use the `throw_*_error()` helpers with an `Env` reference to throw native DOMException:
-//! - `throw_invalid_state_error()` - for closed objects or wrong state
-//! - `throw_not_supported_error()` - for unsupported codecs/configs
-//! - `throw_encoding_error()` - for encoding/decoding failures
-//! - `throw_data_error()` - for invalid data format
-//! - `throw_abort_error()` - for aborted operations
-//! - `throw_constraint_error()` - for constraint violations
-//!
-//! ## Native TypeError Support
-//!
-//! For W3C WebCodecs spec compliance, certain errors must be native JavaScript TypeErrors.
-//! Use the `throw_type_error()` helper with an `Env` reference to throw actual TypeErrors,
-//! or use `js_type_error()` to create a native TypeError that can be returned as `Result<T>`.
+//! Most code returns an [`Error`] whose reason starts with the name of a JS error, for example
+//! `"InvalidStateError: VideoFrame is closed"`: [`dom_exception`], [`type_error`] and the like make
+//! it. On the JS thread [`throw_as_native_error`] throws the `DOMException` or `TypeError` it names,
+//! and [`error_as_dom_exception`] makes the value for an error callback or a promise. The `throw_*`
+//! helpers do both steps at once.
 
 use napi::bindgen_prelude::*;
 
-/// DOMException error names per WebCodecs spec
+/// The DOMException names that WebCodecs uses
 #[derive(Debug, Clone, Copy)]
+#[allow(clippy::enum_variant_names, reason = "the names of the specification")]
 pub enum DOMExceptionName {
   /// Encoding or decoding operation failed
   EncodingError,
@@ -39,14 +24,10 @@ pub enum DOMExceptionName {
   DataError,
   /// Operation was aborted
   AbortError,
-  /// Generic type error
-  TypeError,
-  /// Constraint not satisfied
-  ConstraintError,
 }
 
 impl DOMExceptionName {
-  pub fn as_str(&self) -> &'static str {
+  fn as_str(self) -> &'static str {
     match self {
       DOMExceptionName::EncodingError => "EncodingError",
       DOMExceptionName::OperationError => "OperationError",
@@ -54,66 +35,41 @@ impl DOMExceptionName {
       DOMExceptionName::InvalidStateError => "InvalidStateError",
       DOMExceptionName::DataError => "DataError",
       DOMExceptionName::AbortError => "AbortError",
-      DOMExceptionName::TypeError => "TypeError",
-      DOMExceptionName::ConstraintError => "ConstraintError",
-    }
-  }
-
-  /// The name a codec error callback reports for `message`: the
-  /// `"NameError: detail"` prefix when present, else EncodingError (the same
-  /// rule as `error_as_dom_exception`).
-  pub fn from_error_message(message: &str) -> Self {
-    let prefix = message
-      .split_once(':')
-      .map_or(message, |(prefix, _)| prefix);
-    match prefix.trim() {
-      "OperationError" => DOMExceptionName::OperationError,
-      "NotSupportedError" => DOMExceptionName::NotSupportedError,
-      "InvalidStateError" => DOMExceptionName::InvalidStateError,
-      "DataError" => DOMExceptionName::DataError,
-      "AbortError" => DOMExceptionName::AbortError,
-      "ConstraintError" => DOMExceptionName::ConstraintError,
-      _ => DOMExceptionName::EncodingError,
     }
   }
 }
 
-/// Create a spec-compliant error with DOMException-style naming
-///
-/// # Arguments
-/// * `name` - DOMException name (e.g., EncodingError, NotSupportedError)
-/// * `message` - Error message
-///
-/// # Example
-/// ```ignore
-/// return Err(dom_exception(DOMExceptionName::NotSupportedError, "Codec not supported"));
-/// ```
+/// An error that names a DOMException
 pub fn dom_exception(name: DOMExceptionName, message: &str) -> Error {
   Error::new(
     Status::GenericFailure,
-    format!("{}: {}", name.as_str(), message),
+    format!("{}: {message}", name.as_str()),
   )
 }
 
-/// Throw a native JavaScript DOMException
-///
-/// Creates and throws an actual DOMException object that passes `instanceof DOMException` checks.
-/// This is the core function used by all specialized throw_*_error helpers.
-///
-/// # Arguments
-/// * `env` - NAPI environment reference
-/// * `name` - DOMException name (e.g., InvalidStateError, NotSupportedError)
-/// * `message` - Error message
-pub fn throw_dom_exception<T>(env: &Env, name: DOMExceptionName, message: &str) -> Result<T> {
-  let global = env.get_global()?;
-  let dom_exception_constructor =
-    global.get_named_property_unchecked::<Function<FnArgs<(&str, &str)>>>("DOMException")?;
-  let error = dom_exception_constructor.new_instance((message, name.as_str()).into())?;
-  env.throw(error)?;
-  Err(Error::new(
-    Status::GenericFailure,
-    format!("{}: {}", name.as_str(), message),
-  ))
+pub fn not_supported_error(message: &str) -> Error {
+  dom_exception(DOMExceptionName::NotSupportedError, message)
+}
+
+pub fn invalid_state_error(message: &str) -> Error {
+  dom_exception(DOMExceptionName::InvalidStateError, message)
+}
+
+pub fn abort_error(message: &str) -> Error {
+  dom_exception(DOMExceptionName::AbortError, message)
+}
+
+/// An error that names a TypeError
+pub fn type_error(message: &str) -> Error {
+  Error::new(Status::GenericFailure, format!("TypeError: {message}"))
+}
+
+/// A DOMException from the global constructor, which page code can have replaced: that code runs here.
+fn native_dom_exception(env: &Env, name: &str, message: &str) -> Result<Unknown<'static>> {
+  let constructor = env
+    .get_global()?
+    .get_named_property_unchecked::<Function<FnArgs<(&str, &str)>>>("DOMException")?;
+  constructor.new_instance((message, name).into())
 }
 
 /// Create a native JavaScript DOMException as a napi Error without throwing it.
@@ -126,11 +82,11 @@ pub fn native_dom_exception_error(
   name: DOMExceptionName,
   message: &str,
 ) -> Result<Error> {
-  let global = env.get_global()?;
-  let dom_exception_constructor =
-    global.get_named_property_unchecked::<Function<FnArgs<(&str, &str)>>>("DOMException")?;
-  let error = dom_exception_constructor.new_instance((message, name.as_str()).into())?;
-  Ok(Error::from(error))
+  Ok(Error::from(native_dom_exception(
+    env,
+    name.as_str(),
+    message,
+  )?))
 }
 
 /// Create a native JavaScript RangeError as a napi Error without throwing it.
@@ -138,6 +94,35 @@ pub fn native_range_error(env: &Env, message: &str) -> Result<Error> {
   let error =
     napi::JsRangeError::from(Error::new(Status::GenericFailure, message)).into_unknown(*env);
   Ok(Error::from(error))
+}
+
+/// A native JS TypeError. `Env::throw_type_error` and `napi_throw_type_error` take the message as a
+/// C string, which fails on a NUL character: a message can quote a string of the user that has one.
+pub fn native_type_error<'env>(env: &'env Env, message: &str) -> Result<Unknown<'env>> {
+  let message = env.create_string(message)?;
+  let mut error = std::ptr::null_mut();
+  napi::check_status!(unsafe {
+    napi::sys::napi_create_type_error(env.raw(), std::ptr::null_mut(), message.raw(), &mut error)
+  })?;
+  Ok(unsafe { Unknown::from_raw_unchecked(env.raw(), error) })
+}
+
+pub fn throw_type_error(env: &Env, message: &str) -> Result<()> {
+  env.throw(native_type_error(env, message)?)
+}
+
+/// Throws a DOMException. The Err it returns stands for the pending exception.
+fn throw_dom_exception<T>(env: &Env, name: DOMExceptionName, message: &str) -> Result<T> {
+  env.throw(native_dom_exception(env, name.as_str(), message)?)?;
+  Err(dom_exception(name, message))
+}
+
+pub fn throw_invalid_state_error<T>(env: &Env, message: &str) -> Result<T> {
+  throw_dom_exception(env, DOMExceptionName::InvalidStateError, message)
+}
+
+pub fn throw_data_error<T>(env: &Env, message: &str) -> Result<T> {
+  throw_dom_exception(env, DOMExceptionName::DataError, message)
 }
 
 /// Take the pending JS exception, if there is one, so that a promise can reject with it.
@@ -171,15 +156,9 @@ pub fn throw_as_native_error(env: &Env, error: Error) -> Error {
   };
   let (name, message) = (name.trim(), message.trim_start());
   let thrown = if name == "TypeError" {
-    throw_type_error_with_length(env, message)
+    throw_type_error(env, message)
   } else if DOM_EXCEPTION_NAMES.contains(&name) {
-    env
-      .get_global()
-      .and_then(|global| {
-        global.get_named_property_unchecked::<Function<FnArgs<(&str, &str)>>>("DOMException")
-      })
-      .and_then(|constructor| constructor.new_instance((message, name).into()))
-      .and_then(|exception| env.throw(exception))
+    native_dom_exception(env, name, message).and_then(|exception| env.throw(exception))
   } else {
     return error;
   };
@@ -187,26 +166,6 @@ pub fn throw_as_native_error(env: &Env, error: Error) -> Error {
     Ok(()) => Error::new(Status::PendingException, error.reason),
     Err(_) => error,
   }
-}
-
-/// Throw a native JS TypeError. Unlike `Env::throw_type_error`, which passes the message as a C
-/// string and fails on a NUL character, this passes it with its length, so a message that quotes
-/// a user string with a NUL (an invalid enum value) still becomes a TypeError.
-fn throw_type_error_with_length(env: &Env, message: &str) -> Result<()> {
-  let mut js_message = std::ptr::null_mut();
-  napi::check_status!(unsafe {
-    napi::sys::napi_create_string_utf8(
-      env.raw(),
-      message.as_ptr().cast(),
-      message.len() as isize,
-      &mut js_message,
-    )
-  })?;
-  let mut type_error = std::ptr::null_mut();
-  napi::check_status!(unsafe {
-    napi::sys::napi_create_type_error(env.raw(), std::ptr::null_mut(), js_message, &mut type_error)
-  })?;
-  napi::check_status!(unsafe { napi::sys::napi_throw(env.raw(), type_error) })
 }
 
 /// Standard DOMException names that may prefix codec error messages.
@@ -245,29 +204,21 @@ const DOM_EXCEPTION_NAMES: &[&str] = &[
   "WrongDocumentError",
 ];
 
-/// Convert a plain napi Error into a native DOMException for codec error
-/// callbacks (WebCodecsErrorCallback receives DOMException, not Error).
-///
-/// Many report_error() call sites embed the DOMException name as a
-/// `"NameError: message"` prefix; recover it when present, otherwise
-/// default to EncodingError (the spec's generic codec-processing error).
-pub fn error_as_dom_exception(env: &Env, error: Error) -> Result<Unknown<'static>> {
-  let message = error.reason;
-  let (name, detail) = match message.split_once(':') {
-    Some((prefix, rest)) if DOM_EXCEPTION_NAMES.contains(&prefix.trim()) => {
-      (prefix.trim().to_string(), rest.trim_start().to_string())
-    }
-    // A bare exception name with no message
-    _ if DOM_EXCEPTION_NAMES.contains(&message.trim()) => {
-      (message.trim().to_string(), String::new())
-    }
-    _ => ("EncodingError".to_string(), message),
-  };
+/// The DOMException name and the message of an error for an error callback or a promise: those of its
+/// `"Name: message"` reason, or else EncodingError, the specification's error for a failed codec.
+fn name_and_message(reason: &str) -> (&str, &str) {
+  let (name, message) = reason.split_once(':').unwrap_or((reason, ""));
+  if DOM_EXCEPTION_NAMES.contains(&name.trim()) {
+    (name.trim(), message.trim_start())
+  } else {
+    ("EncodingError", reason)
+  }
+}
 
-  let global = env.get_global()?;
-  let dom_exception_constructor =
-    global.get_named_property_unchecked::<Function<FnArgs<(String, String)>>>("DOMException")?;
-  dom_exception_constructor.new_instance((detail, name).into())
+/// The DOMException for an error callback, which gets one and no Error.
+pub fn error_as_dom_exception(env: &Env, error: Error) -> Result<Unknown<'static>> {
+  let (name, message) = name_and_message(&error.reason);
+  native_dom_exception(env, name, message)
 }
 
 /// `error_as_dom_exception` for a promise rejection, where failing to build the value must not
@@ -279,47 +230,23 @@ pub fn error_as_dom_exception(env: &Env, error: Error) -> Result<Unknown<'static
 // real DOMException. Doing that here means caching the constructor for every caller of
 // `error_as_dom_exception`.
 pub fn dom_exception_for_rejection(env: &Env, error: Error) -> Result<Unknown<'_>> {
-  let reason = error.reason.clone();
-  if let Ok(exception) = error_as_dom_exception(env, error) {
+  let (name, message) = name_and_message(&error.reason);
+  if let Ok(exception) = native_dom_exception(env, name, message) {
     return Ok(exception);
   }
   if let Some(exception) = take_pending_exception(env)? {
     return Ok(exception);
   }
-  // The same name and message `error_as_dom_exception` takes from the reason.
-  let (name, message) = match reason.split_once(':') {
-    Some((prefix, rest)) if DOM_EXCEPTION_NAMES.contains(&prefix.trim()) => {
-      (prefix.trim(), rest.trim_start())
-    }
-    _ if DOM_EXCEPTION_NAMES.contains(&reason.trim()) => (reason.trim(), ""),
-    _ => ("EncodingError", reason.as_str()),
-  };
   error_with_name(env, name, message)
 }
 
 /// A plain JS Error with an own `name`. Runs no page code: the Error comes from the engine and
 /// `name` is defined, not assigned.
 fn error_with_name<'env>(env: &'env Env, name: &str, message: &str) -> Result<Unknown<'env>> {
-  let string = |text: &str| -> Result<napi::sys::napi_value> {
-    let mut value = std::ptr::null_mut();
-    napi::check_status!(unsafe {
-      napi::sys::napi_create_string_utf8(
-        env.raw(),
-        text.as_ptr().cast(),
-        text.len() as isize,
-        &mut value,
-      )
-    })?;
-    Ok(value)
-  };
+  let message = env.create_string(message)?;
   let mut error = std::ptr::null_mut();
   napi::check_status!(unsafe {
-    napi::sys::napi_create_error(
-      env.raw(),
-      std::ptr::null_mut(),
-      string(message)?,
-      &mut error,
-    )
+    napi::sys::napi_create_error(env.raw(), std::ptr::null_mut(), message.raw(), &mut error)
   })?;
   let name_property = napi::sys::napi_property_descriptor {
     utf8name: c"name".as_ptr(),
@@ -327,7 +254,7 @@ fn error_with_name<'env>(env: &'env Env, name: &str, message: &str) -> Result<Un
     method: None,
     getter: None,
     setter: None,
-    value: string(name)?,
+    value: env.create_string(name)?.raw(),
     attributes: napi::sys::PropertyAttributes::writable
       | napi::sys::PropertyAttributes::configurable,
     data: std::ptr::null_mut(),
@@ -347,206 +274,4 @@ pub fn new_event(env: &Env, event_type: &str) -> Result<Unknown<'static>> {
   let event_constructor =
     global.get_named_property_unchecked::<Function<FnArgs<(String,)>>>("Event")?;
   event_constructor.new_instance((event_type.to_string(),).into())
-}
-
-// ============================================================================
-// Native DOMException Throwing Helpers
-// ============================================================================
-// These helpers throw actual native JavaScript DOMException objects
-// that pass `instanceof DOMException` checks per W3C WebCodecs spec.
-
-/// Throw a native InvalidStateError DOMException
-///
-/// Use when operating on a closed object or when in wrong state.
-///
-/// # Example
-/// ```ignore
-/// if inner.closed {
-///     return throw_invalid_state_error(&env, "VideoFrame is closed");
-/// }
-/// ```
-pub fn throw_invalid_state_error<T>(env: &Env, message: &str) -> Result<T> {
-  throw_dom_exception(env, DOMExceptionName::InvalidStateError, message)
-}
-
-/// Throw a native NotSupportedError DOMException
-///
-/// Use when a codec, configuration, or feature is not supported.
-pub fn throw_not_supported_error<T>(env: &Env, message: &str) -> Result<T> {
-  throw_dom_exception(env, DOMExceptionName::NotSupportedError, message)
-}
-
-/// Throw a native EncodingError DOMException
-///
-/// Use when an encoding or decoding operation fails.
-pub fn throw_encoding_error<T>(env: &Env, message: &str) -> Result<T> {
-  throw_dom_exception(env, DOMExceptionName::EncodingError, message)
-}
-
-/// Throw a native DataError DOMException
-///
-/// Use when input data is malformed or invalid.
-pub fn throw_data_error<T>(env: &Env, message: &str) -> Result<T> {
-  throw_dom_exception(env, DOMExceptionName::DataError, message)
-}
-
-/// Throw a native AbortError DOMException
-///
-/// Use when an operation was aborted.
-pub fn throw_abort_error<T>(env: &Env, message: &str) -> Result<T> {
-  throw_dom_exception(env, DOMExceptionName::AbortError, message)
-}
-
-/// Throw a native ConstraintError DOMException
-///
-/// Use when a constraint (like buffer size) is not satisfied.
-pub fn throw_constraint_error<T>(env: &Env, message: &str) -> Result<T> {
-  throw_dom_exception(env, DOMExceptionName::ConstraintError, message)
-}
-
-/// Helper to create NotSupportedError for unsupported codecs/configs
-///
-/// Use when a codec, configuration, or feature is not supported.
-pub fn not_supported_error(message: &str) -> Error {
-  dom_exception(DOMExceptionName::NotSupportedError, message)
-}
-
-/// Helper to create InvalidStateError for closed objects or wrong state
-///
-/// Use when operating on a closed object or when in wrong state.
-pub fn invalid_state_error(message: &str) -> Error {
-  dom_exception(DOMExceptionName::InvalidStateError, message)
-}
-
-/// Helper to create EncodingError for encoding/decoding failures
-///
-/// Use when an encoding or decoding operation fails.
-pub fn encoding_error(message: &str) -> Error {
-  dom_exception(DOMExceptionName::EncodingError, message)
-}
-
-/// Helper to create DataError for invalid data format
-///
-/// Use when input data is malformed or invalid.
-pub fn data_error(message: &str) -> Error {
-  dom_exception(DOMExceptionName::DataError, message)
-}
-
-/// Helper to create AbortError for aborted operations
-///
-/// Use when an operation was aborted.
-pub fn abort_error(message: &str) -> Error {
-  dom_exception(DOMExceptionName::AbortError, message)
-}
-
-/// Helper to create TypeError for type-related errors
-///
-/// Use for invalid argument types or constraint violations.
-pub fn type_error(message: &str) -> Error {
-  dom_exception(DOMExceptionName::TypeError, message)
-}
-
-/// Helper to create ConstraintError for constraint violations
-///
-/// Use when a constraint (like buffer size) is not satisfied.
-pub fn constraint_error(message: &str) -> Error {
-  dom_exception(DOMExceptionName::ConstraintError, message)
-}
-
-/// Convert an Error with DOMException-style message to native DOMException and throw it
-///
-/// Parses error messages like "EncodingError: Decode failed" and throws the corresponding
-/// native DOMException. Returns PendingException status to propagate to Promise rejection.
-///
-/// Use this in async completion callbacks where worker thread errors need to be
-/// converted to native DOMException for Promise rejection.
-pub fn throw_error_as_dom_exception<T>(env: &Env, error: &Error) -> Result<T> {
-  let message = error.reason.as_str();
-
-  // Parse the error message prefix to determine DOMException type
-  if let Some(rest) = message.strip_prefix("EncodingError:") {
-    return throw_encoding_error(env, rest.trim());
-  }
-  if let Some(rest) = message.strip_prefix("InvalidStateError:") {
-    return throw_invalid_state_error(env, rest.trim());
-  }
-  if let Some(rest) = message.strip_prefix("NotSupportedError:") {
-    return throw_not_supported_error(env, rest.trim());
-  }
-  if let Some(rest) = message.strip_prefix("DataError:") {
-    return throw_data_error(env, rest.trim());
-  }
-  if let Some(rest) = message.strip_prefix("AbortError:") {
-    return throw_abort_error(env, rest.trim());
-  }
-  if let Some(rest) = message.strip_prefix("ConstraintError:") {
-    return throw_constraint_error(env, rest.trim());
-  }
-
-  // Not a DOMException-style message, propagate original error
-  Err(Error::new(error.status, &error.reason))
-}
-
-// ============================================================================
-// Native JavaScript Error Type Helpers
-// ============================================================================
-// These helpers create actual native JavaScript error types (TypeError, etc.)
-// rather than generic Error objects with error names in the message.
-// Required for W3C WebCodecs spec compliance where tests check instanceof.
-
-/// Create a native JavaScript TypeError
-///
-/// This creates an actual TypeError instance that passes `instanceof TypeError` checks.
-/// Use this for WebCodecs spec compliance where the spec requires TypeError.
-///
-/// # Example
-/// ```ignore
-/// return Err(js_type_error("codec is required"));
-/// ```
-pub fn js_type_error(message: &str) -> Error {
-  Error::new(Status::InvalidArg, message)
-}
-
-/// Throw a native JavaScript TypeError and return Ok(())
-///
-/// This directly throws a TypeError on the JavaScript side.
-/// Use when you need to throw and return early from a function.
-///
-/// # Example
-/// ```ignore
-/// if config.codec.is_empty() {
-///     return throw_type_error(&env, "codec is required");
-/// }
-/// ```
-pub fn throw_type_error<T>(env: &Env, message: &str) -> Result<T>
-where
-  T: Default,
-{
-  env.throw_type_error(message, None)?;
-  Ok(T::default())
-}
-
-/// Throw a native JavaScript TypeError (unit return)
-///
-/// Convenience wrapper for functions returning `Result<()>`.
-pub fn throw_type_error_unit(env: &Env, message: &str) -> Result<()> {
-  env.throw_type_error(message, None)?;
-  Ok(())
-}
-
-/// Throw a native JavaScript RangeError
-///
-/// Use for out-of-range values per WebCodecs spec.
-pub fn throw_range_error_unit(env: &Env, message: &str) -> Result<()> {
-  env.throw_range_error(message, None)?;
-  Ok(())
-}
-
-/// Create a TypeError that will be thrown when returned as Err
-///
-/// Note: Due to NAPI-RS limitations, this creates an Error with InvalidArg status,
-/// not a native TypeError. For perfect W3C spec compliance, use a JS wrapper.
-pub fn config_type_error(message: &str) -> Error {
-  // Using InvalidArg status for config validation errors
-  Error::new(Status::InvalidArg, message)
 }

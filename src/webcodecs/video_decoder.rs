@@ -16,7 +16,7 @@ mod worker;
 use crate::webcodecs::codec_core::Codec;
 use crate::webcodecs::codec_object::CodecInit;
 use crate::webcodecs::encoded_video_chunk::InternalSlice;
-use crate::webcodecs::error::{throw_data_error, throw_type_error_unit, type_error};
+use crate::webcodecs::error::{throw_data_error, throw_type_error, type_error};
 use crate::webcodecs::event_target::{AddEventListenerOptions, EventListenerOptions};
 use crate::webcodecs::webidl::{FromDictionary, Instance, check_new, promise};
 use crate::webcodecs::{CodecState, EncodedVideoChunk, EncodedVideoChunkType, VideoDecoderConfig};
@@ -143,7 +143,7 @@ impl VideoDecoder {
   pub fn configure(&self, env: Env, config: VideoDecoderConfig) -> Result<()> {
     // https://w3c.github.io/webcodecs/#dom-videodecoder-configure
     if let Some(message) = invalid_config(&config) {
-      return throw_type_error_unit(&env, &message);
+      return throw_type_error(&env, &message);
     }
     self.codec.check_open(&env, "configure")?;
     let plan = DecoderPlan::resolve(&config);

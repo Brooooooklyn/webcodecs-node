@@ -11,7 +11,7 @@ use crate::webcodecs::audio_config::{ConfigError, fill_encoder_defaults, resolve
 use crate::webcodecs::codec_core::{Codec, CodecWork, unsupported};
 use crate::webcodecs::codec_object::CodecInit;
 use crate::webcodecs::codec_queue::Output;
-use crate::webcodecs::error::{throw_type_error_unit, type_error};
+use crate::webcodecs::error::{throw_type_error, type_error};
 use crate::webcodecs::event_target::{AddEventListenerOptions, EventListenerOptions};
 use crate::webcodecs::webidl::{FromDictionary, Instance, check_new, promise};
 use crate::webcodecs::{
@@ -223,7 +223,7 @@ impl AudioEncoder {
     // https://w3c.github.io/webcodecs/#dom-audioencoder-configure
     let settings = match resolve_encoder(&config) {
       Ok(settings) => Ok(settings),
-      Err(ConfigError::Invalid(message)) => return throw_type_error_unit(&env, &message),
+      Err(ConfigError::Invalid(message)) => return throw_type_error(&env, &message),
       Err(ConfigError::Unsupported(message)) => Err(message),
     };
     self.codec.check_open(&env, "configure")?;
@@ -243,7 +243,7 @@ impl AudioEncoder {
   ) -> Result<()> {
     // W3C spec: throw TypeError if AudioData is closed
     if data.closed()? {
-      return throw_type_error_unit(&env, "Cannot encode a closed AudioData");
+      return throw_type_error(&env, "Cannot encode a closed AudioData");
     }
     self.codec.check_configured(&env, "encode")?;
     // Shares the samples with the AudioData; the worker only reads them

@@ -21,7 +21,7 @@ use napi_derive::napi;
 
 use crate::webcodecs::codec_core::Codec;
 use crate::webcodecs::codec_object::CodecInit;
-use crate::webcodecs::error::{throw_data_error, throw_type_error_unit, type_error};
+use crate::webcodecs::error::{throw_data_error, throw_type_error, type_error};
 use crate::webcodecs::event_target::{AddEventListenerOptions, EventListenerOptions};
 use crate::webcodecs::webidl::{FromDictionary, Instance, check_new, promise};
 use crate::webcodecs::{VideoEncoderConfig, VideoFrame, VideoPixelFormat};
@@ -134,7 +134,7 @@ impl VideoEncoder {
   pub fn configure(&self, env: Env, config: VideoEncoderConfig) -> Result<()> {
     // https://w3c.github.io/webcodecs/#dom-videoencoder-configure
     if let Some(message) = config::type_error(&config) {
-      return throw_type_error_unit(&env, message);
+      return throw_type_error(&env, message);
     }
     self.codec.check_open(&env, "configure")?;
     // The next frame may have another orientation, whenever the worker gets to this config.
@@ -152,10 +152,10 @@ impl VideoEncoder {
   ) -> Result<()> {
     // W3C spec: throw TypeError if frame is closed
     if frame.closed()? {
-      return throw_type_error_unit(&env, "Cannot encode a closed VideoFrame");
+      return throw_type_error(&env, "Cannot encode a closed VideoFrame");
     }
     let Some(rect) = frame.visible_rect()? else {
-      return throw_type_error_unit(&env, "Cannot encode a closed VideoFrame");
+      return throw_type_error(&env, "Cannot encode a closed VideoFrame");
     };
     let orientation = Orientation {
       rotation: frame.rotation()?,
