@@ -287,9 +287,16 @@ impl Frame {
     let p = unsafe { ffframe_get_color_primaries(self.as_ptr()) };
     match p {
       1 => AVColorPrimaries::Bt709,
+      4 => AVColorPrimaries::Bt470m,
       5 => AVColorPrimaries::Bt470bg,
       6 => AVColorPrimaries::Smpte170m,
+      7 => AVColorPrimaries::Smpte240m,
+      8 => AVColorPrimaries::Film,
       9 => AVColorPrimaries::Bt2020,
+      10 => AVColorPrimaries::Smpte428,
+      11 => AVColorPrimaries::Smpte431,
+      12 => AVColorPrimaries::Smpte432,
+      22 => AVColorPrimaries::JedecP22,
       _ => AVColorPrimaries::Unspecified,
     }
   }
@@ -304,9 +311,20 @@ impl Frame {
     let t = unsafe { ffframe_get_color_trc(self.as_ptr()) };
     match t {
       1 => AVColorTransferCharacteristic::Bt709,
+      4 => AVColorTransferCharacteristic::Gamma22,
+      5 => AVColorTransferCharacteristic::Gamma28,
       6 => AVColorTransferCharacteristic::Smpte170m,
+      7 => AVColorTransferCharacteristic::Smpte240m,
+      8 => AVColorTransferCharacteristic::Linear,
+      9 => AVColorTransferCharacteristic::Log,
+      10 => AVColorTransferCharacteristic::LogSqrt,
+      11 => AVColorTransferCharacteristic::Iec61966_2_4,
+      12 => AVColorTransferCharacteristic::Bt1361Ecg,
       13 => AVColorTransferCharacteristic::Iec61966_2_1,
+      14 => AVColorTransferCharacteristic::Bt2020_10,
+      15 => AVColorTransferCharacteristic::Bt2020_12,
       16 => AVColorTransferCharacteristic::Smpte2084,
+      17 => AVColorTransferCharacteristic::Smpte428,
       18 => AVColorTransferCharacteristic::AribStdB67,
       _ => AVColorTransferCharacteristic::Unspecified,
     }
@@ -323,9 +341,13 @@ impl Frame {
     match s {
       0 => AVColorSpace::Rgb,
       1 => AVColorSpace::Bt709,
+      4 => AVColorSpace::Fcc,
       5 => AVColorSpace::Bt470bg,
       6 => AVColorSpace::Smpte170m,
+      7 => AVColorSpace::Smpte240m,
+      8 => AVColorSpace::Ycgco,
       9 => AVColorSpace::Bt2020Ncl,
+      10 => AVColorSpace::Bt2020Cl,
       _ => AVColorSpace::Unspecified,
     }
   }
@@ -904,5 +926,22 @@ mod tests {
     assert!(!frame.data(0).is_null());
     assert!(!frame.data(1).is_null());
     assert!(!frame.data(2).is_null());
+  }
+
+  #[test]
+  fn every_colour_value_is_read_back() {
+    let mut frame = Frame::new().unwrap();
+    for value in [1, 4, 5, 6, 7, 8, 9, 10, 11, 12, 22] {
+      unsafe { ffframe_set_color_primaries(frame.as_mut_ptr(), value) };
+      assert_eq!(frame.color_primaries() as i32, value);
+    }
+    for value in [1, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18] {
+      unsafe { ffframe_set_color_trc(frame.as_mut_ptr(), value) };
+      assert_eq!(frame.color_trc() as i32, value);
+    }
+    for value in [0, 1, 4, 5, 6, 7, 8, 9, 10] {
+      unsafe { ffframe_set_colorspace(frame.as_mut_ptr(), value) };
+      assert_eq!(frame.colorspace() as i32, value);
+    }
   }
 }
