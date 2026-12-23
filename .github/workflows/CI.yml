@@ -29,6 +29,7 @@ jobs:
   lint:
     name: Lint
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
       - name: setup pnpm
@@ -73,8 +74,9 @@ jobs:
       - name: Setup libc++ static library and NASM
         run: sudo apt install -y libc++-dev libc++abi-dev nasm
 
+      # All targets, so that unused code in tests is found as well
       - name: Clippy
-        run: cargo clippy
+        run: cargo clippy --all-targets -- -D warnings
 
       - name: Rust unit tests
         run: |
@@ -167,6 +169,7 @@ jobs:
             build: pnpm build --target aarch64-unknown-linux-musl -x
     name: stable - ${{ matrix.settings.target }} - node@24
     runs-on: ${{ matrix.settings.host }}
+    timeout-minutes: 60
     permissions:
       id-token: write
       attestations: write
@@ -207,10 +210,6 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         with:
           tool: cargo-zigbuild
-      - name: Setup toolchain
-        run: ${{ matrix.settings.setup }}
-        if: ${{ matrix.settings.setup }}
-        shell: bash
       - name: Install build tools (macOS)
         if: ${{ contains(matrix.settings.target, 'apple') }}
         run: |
@@ -263,23 +262,14 @@ jobs:
       # Fork pull requests get no id-token: write, so attestation cannot run there.
       - name: Attest build provenance
         uses: actions/attest-build-provenance@v4
-        if: matrix.settings.target != 'wasm32-wasip1-threads' && github.event.pull_request.head.repo.fork != true
+        if: github.event.pull_request.head.repo.fork != true
         with:
           subject-path: '*.node'
       - name: Upload artifact
         uses: actions/upload-artifact@v7
-        if: matrix.settings.target != 'wasm32-wasip1-threads'
         with:
           name: bindings-${{ matrix.settings.target }}
           path: '*.node'
-          if-no-files-found: error
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v7
-        if: matrix.settings.target == 'wasm32-wasip1-threads'
-        with:
-          name: bindings-${{ matrix.settings.target }}
-          path: '*.wasm'
           if-no-files-found: error
 
   # Build armv7 separately using debian:bullseye container with GCC cross-toolchain
@@ -287,6 +277,7 @@ jobs:
   build-armv7:
     name: stable - armv7-unknown-linux-gnueabihf - node@24
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     permissions:
       id-token: write
       attestations: write
@@ -390,8 +381,15 @@ jobs:
         node:
           - '22'
           - '24'
+          - '26'
           - 'bun'
         exclude:
+          - settings:
+              target: aarch64-pc-windows-msvc
+            node: '26'
+          - settings:
+              target: x86_64-apple-darwin
+            node: '26'
           - settings:
               target: aarch64-pc-windows-msvc
             node: 'bun'
@@ -399,6 +397,7 @@ jobs:
               target: x86_64-apple-darwin
             node: 'bun'
     runs-on: ${{ matrix.settings.host }}
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
       - name: setup pnpm
@@ -428,10 +427,10 @@ jobs:
       - name: Test bindings
         if: ${{ matrix.node != 'bun' }}
         run: pnpm test
+      # ava needs v8.takeCoverage(), which Bun does not have.
       - name: Test bindings on bun
         if: ${{ matrix.node == 'bun' }}
-        continue-on-error: true
-        run: bun --bun run test
+        run: bun __test__/smoke.mjs
   test-linux-binding:
     name: Test ${{ matrix.target }} - node@${{ matrix.node }}
     needs:
@@ -449,7 +448,9 @@ jobs:
           # - armv7-unknown-linux-gnueabihf
         node:
           - '22'
+          - '26'
     runs-on: ${{ contains(matrix.target, 'aarch64') && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
       - name: setup pnpm
