@@ -6,7 +6,7 @@ use crate::ffi::{
   self, AVChannelLayout, AVSampleFormat, SwrContext,
   swresample::{
     av_channel_layout_default, av_channel_layout_from_mask, av_channel_layout_uninit,
-    swr_alloc_set_opts2, swr_convert, swr_free, swr_get_out_samples, swr_init,
+    swr_alloc_set_opts2, swr_convert, swr_free, swr_get_out_samples, swr_init, swr_inject_silence,
   },
 };
 use std::ptr::NonNull;
@@ -36,6 +36,9 @@ pub struct Resampler {
   ptr: NonNull<SwrContext>,
   source: AudioSpec,
   target: AudioSpec,
+  /// Samples taken in and given out so far
+  received: u64,
+  produced: u64,
 }
 
 impl Resampler {
@@ -73,6 +76,8 @@ impl Resampler {
       ptr,
       source,
       target,
+      received: 0,
+      produced: 0,
     };
     ffi::check_error(unsafe { swr_init(ptr.as_ptr()) })?;
     Ok(resampler)
@@ -95,9 +100,24 @@ impl Resampler {
     self.run(Some(frame))
   }
 
-  /// The samples held back. The resampler cannot convert more audio afterwards.
+  /// The samples held back, so that all of the audio has come out. The resampler
+  /// cannot convert more audio afterwards.
   pub fn drain(mut self) -> CodecResult<Frame> {
-    self.run(None)
+    let (source, target) = (
+      self.source.sample_rate as u64,
+      self.target.sample_rate as u64,
+    );
+    let missing = (self.received * target).div_ceil(source) - self.produced;
+    // More than the taps of swresample's filter, which grows with the rate ratio.
+    // Nothing comes out before audio fills it, not even at the end, so silence
+    // has to follow audio that is shorter.
+    let filter = 64 * source.div_ceil(target);
+    if source != target && self.received < filter {
+      ffi::check_error(unsafe { swr_inject_silence(self.ptr.as_ptr(), filter as i32) })?;
+    }
+    let mut rest = self.run(None)?;
+    rest.set_nb_samples(missing.min(rest.nb_samples() as u64) as u32);
+    Ok(rest)
   }
 
   fn run(&mut self, frame: Option<&Frame>) -> CodecResult<Frame> {
@@ -135,6 +155,8 @@ impl Resampler {
     };
     ffi::check_error(converted)?;
     output.set_nb_samples(converted as u32);
+    self.received += input_samples as u64;
+    self.produced += converted as u64;
     Ok(output)
   }
 }
@@ -223,6 +245,37 @@ mod tests {
     assert!(samples < 4800);
     samples += resampler.drain().unwrap().nb_samples();
     assert!((4800..=4801).contains(&samples), "{samples}");
+  }
+
+  #[test]
+  fn short_audio_comes_out_whole() {
+    for (from, to) in [(44_100, 48_000), (48_000, 8_000), (8_000, 192_000)] {
+      let source = spec(1, from, AVSampleFormat::Flt);
+      let target = spec(1, to, AVSampleFormat::Flt);
+      for received in (1..400).chain([1_000, 10_000]) {
+        let mut input = frame(source, received);
+        for bytes in input.audio_channel_data_mut(0).unwrap().chunks_exact_mut(4) {
+          bytes.copy_from_slice(&0.5f32.to_ne_bytes());
+        }
+        let mut resampler = Resampler::new(source, target, None).unwrap();
+        let converted = resampler.convert(&input).unwrap().nb_samples();
+        let rest = resampler.drain().unwrap();
+        let expected = received as f64 * to as f64 / from as f64;
+        let samples = (converted + rest.nb_samples()) as f64;
+        assert!(
+          (samples - expected).abs() < 1.0,
+          "{received} samples from {from} to {to} Hz: {samples}, not {expected}"
+        );
+        if converted == 0 {
+          let first = &rest.audio_channel_data(0).unwrap()[..4];
+          let first = f32::from_ne_bytes(first.try_into().unwrap());
+          assert!(
+            first > 0.05,
+            "{received} samples from {from} to {to} Hz: {first}"
+          );
+        }
+      }
+    }
   }
 
   #[test]
