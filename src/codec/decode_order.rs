@@ -183,6 +183,8 @@ pub enum TimeError {
 pub struct Timeline {
   rules: TimelineRules,
   last_dts: Option<i64>,
+  /// The earliest decode timestamp for the next packet
+  earliest: i64,
   /// How far decode timestamps moved back, since some hardware encoders give
   /// them later than the presentation
   shift: i64,
@@ -193,6 +195,7 @@ impl Timeline {
     Self {
       rules,
       last_dts: None,
+      earliest: rules.earliest,
       shift: 0,
     }
   }
@@ -202,13 +205,17 @@ impl Timeline {
     self.last_dts
   }
 
+  /// Leave one more decode timestamp unused between the last packet and the next.
+  pub fn leave_room(&mut self) {
+    if let Some(last) = self.last_dts {
+      self.earliest = last.saturating_add(self.rules.min_step + 1);
+    }
+  }
+
   /// Return the presentation and decode timestamp to write.
   pub fn fit(&mut self, pts: i64, dts: i64) -> Result<(i64, i64), TimeError> {
-    let earliest = self.last_dts.map_or(self.rules.earliest, |last| {
-      last.saturating_add(self.rules.min_step)
-    });
     let shifted = dts.saturating_add(self.shift);
-    let fitted = shifted.min(pts).max(earliest);
+    let fitted = shifted.min(pts).max(self.earliest);
     let shown = pts.max(fitted);
     if shown.saturating_sub(pts) > self.rules.tolerance {
       return Err(TimeError::GoesBack);
@@ -228,6 +235,7 @@ impl Timeline {
       self.shift = self.shift.saturating_sub(shifted.saturating_sub(pts));
     }
     self.last_dts = Some(fitted);
+    self.earliest = fitted.saturating_add(self.rules.min_step);
     Ok((shown, fitted))
   }
 }
@@ -397,6 +405,17 @@ mod tests {
     assert_eq!(timeline.fit(0, -40), Ok((0, -20)));
     assert_eq!(timeline.fit(40, -30), Ok((40, -19)));
     assert_eq!(Timeline::new(MP4).fit(-60, -60), Err(TimeError::GoesBack));
+  }
+
+  #[test]
+  fn timeline_leaves_room_once() {
+    let mut timeline = Timeline::new(MP4);
+    timeline.leave_room();
+    assert_eq!(timeline.fit(5, 5), Ok((5, 5)));
+    timeline.leave_room();
+    timeline.leave_room();
+    assert_eq!(timeline.fit(6, 6), Ok((7, 7)));
+    assert_eq!(timeline.fit(8, 8), Ok((8, 8)));
   }
 
   #[test]

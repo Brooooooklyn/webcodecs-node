@@ -19,7 +19,7 @@ import {
   WebMMuxer,
 } from '../index.js'
 import { chunkData, demuxAll, findBox } from './helpers/containers.js'
-import type { EncodedAudio } from './helpers/media.js'
+import { type EncodedAudio, encodeAudio, encodeVideo, HEIGHT, WIDTH } from './helpers/media.js'
 
 const SAMPLE_RATE = 48_000
 /** When the sound starts, in samples and in microseconds */
@@ -157,5 +157,38 @@ for (const [codec, delay] of [
       const start = file[edits.body] === 1 ? Number(file.readBigInt64BE(edits.body + 16)) : file.readInt32BE(edits.body + 12)
       t.is(start, delay)
     }
+  })
+}
+
+for (const live of [false, true]) {
+  test(`${live ? 'live ' : ''}WebM: the blocks of both tracks are in order`, async (t) => {
+    // Chromium's MSE refuses the file otherwise. At this rate some pictures come between the time
+    // of an Opus packet and that of its sound, 6.5 ms later.
+    const timestamps = Array.from({ length: 60 }, (_, i) => Math.round((i * 1_000_000) / 60))
+    const video = await encodeVideo({ codec: 'vp8', framerate: 60 }, { timestamps })
+    const audio = await encodeAudio({ codec: 'opus' })
+    const muxer = new WebMMuxer({ live })
+    muxer.addVideoTrack({ codec: 'vp8', width: WIDTH, height: HEIGHT, framerate: 60 })
+    muxer.addAudioTrack({ codec: 'opus', sampleRate: SAMPLE_RATE, numberOfChannels: 2 })
+    for (const { chunk, metadata } of video) muxer.addVideoChunk(chunk, metadata)
+    for (const { chunk, metadata } of audio) muxer.addAudioChunk(chunk, metadata)
+    const file = muxer.finalize()
+    muxer.close()
+
+    const blocks: number[] = []
+    const demuxer = new WebMDemuxer({
+      videoOutput: (chunk) => void blocks.push(chunk.timestamp),
+      // A block has the time without the delay
+      audioOutput: (chunk) => void blocks.push(chunk.timestamp + 6500),
+      error: (error) => t.fail(error.message),
+    })
+    await demuxer.loadBuffer(file)
+    await demuxer.demuxAsync()
+    demuxer.close()
+    t.is(blocks.length, video.length + audio.length)
+    t.deepEqual(
+      blocks,
+      blocks.toSorted((a, b) => a - b),
+    )
   })
 }

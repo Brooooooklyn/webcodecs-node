@@ -165,6 +165,8 @@ pub struct MuxerContext {
   io: CustomIOContext,
   /// How the header was written. `None` before.
   layout: Option<Layout>,
+  /// Whether no packet has come since the last flush
+  flushed: bool,
 }
 
 impl MuxerContext {
@@ -190,6 +192,7 @@ impl MuxerContext {
       ptr,
       io,
       layout: None,
+      flushed: false,
     })
   }
 
@@ -317,6 +320,23 @@ impl MuxerContext {
     Ok(())
   }
 
+  /// A fragment starts where the last one ended, going by the duration of its last packet. That
+  /// may be wrong, so ask for the packet's own time. FFmpeg forgets this each time.
+  fn keep_fragment_time(&mut self, packet: &Packet) -> Result<(), CodecError> {
+    let own_time = c"+frag_discont";
+    if std::mem::take(&mut self.flushed) {
+      // It compares the first packet with that end before it looks at the option, so let it see
+      // the option with an empty one
+      let mut empty = Packet::new()?;
+      empty.set_stream_index(packet.stream_index());
+      empty.set_pts(packet.dts() - 1);
+      empty.set_dts(packet.dts() - 1);
+      self.set_option(c"movflags", own_time)?;
+      self.write_unqueued(Some(&mut empty))?;
+    }
+    self.set_option(c"movflags", own_time)
+  }
+
   fn set_option(&mut self, name: &CStr, value: &CStr) -> Result<(), CodecError> {
     check_error(unsafe {
       av_opt_set(
@@ -340,12 +360,11 @@ impl MuxerContext {
   /// Write a packet to the muxer
   ///
   /// The packet's stream_index must match a stream added to this muxer, and
-  /// the header must be written.
+  /// the header must be written. In a fragmented MP4 file, the first one after
+  /// a flush has to come at least two units after the last one of its stream.
   pub fn write_packet(&mut self, packet: &mut Packet) -> Result<(), CodecError> {
     if let Some(Layout::FragmentedMp4 { .. }) = self.layout {
-      // A fragment starts where the last one ended, going by the duration of its last packet.
-      // That may be wrong, so ask for the packet's own time. FFmpeg forgets this each time.
-      self.set_option(c"movflags", c"+frag_discont")?;
+      self.keep_fragment_time(packet)?;
     }
     check_error(unsafe { av_interleaved_write_frame(self.ptr.as_ptr(), packet.as_mut_ptr()) })?;
     self.check_output()
@@ -376,6 +395,7 @@ impl MuxerContext {
       packet.set_dts(dts);
       self.write_unqueued(Some(&mut packet))?;
     }
+    self.flushed = true;
     self.write_unqueued(None)
   }
 

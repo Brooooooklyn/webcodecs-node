@@ -153,7 +153,50 @@ for (const { name, Muxer, Demuxer, options, codecs } of LAYOUTS) {
   })
 }
 
-for (const { name, Muxer, options } of LAYOUTS.filter(({ codecs }) => codecs[0] === 'avc1.42001E')) {
+for (const { name, Muxer, Demuxer, options } of LAYOUTS.filter(({ codecs }) => codecs[0] === 'avc1.42001E')) {
+  test(`${name}: flush() keeps the times of a source that is not quite regular`, async (t) => {
+    const videoTimes = [0, 39_000, 80_500, 119_000, 160_000, 199_998, 239_999, 280_000]
+    const audioTimes = videoTimes.map((time) => (time * 21) / 40).map(Math.round)
+    for (const known of [true, false]) {
+      const muxer = new Muxer(options)
+      muxer.addVideoTrack({ codec: 'avc1.42001E', ...size, description: await avcDescription() })
+      muxer.addAudioTrack({ codec: 'opus', ...stereo })
+      const parts: Buffer[] = []
+      for (const [i, timestamp] of videoTimes.entries()) {
+        const type = 'key'
+        muxer.addVideoChunk(
+          new EncodedVideoChunk({
+            type,
+            timestamp,
+            duration: known ? FRAME_DURATION : undefined,
+            data: chunkData(videoChunk(0)),
+          }),
+        )
+        muxer.addAudioChunk(
+          new EncodedAudioChunk({
+            type,
+            timestamp: audioTimes[i],
+            duration: known ? 21_000 : undefined,
+            data: chunkData(audioChunk(0)),
+          }),
+        )
+        muxer.flush()
+        parts.push(readAll(muxer))
+      }
+      muxer.finalize()
+      const file = await demuxAll(Demuxer, Buffer.concat([...parts, readAll(muxer)]))
+      muxer.close()
+      const off = (chunks: { timestamp: number }[], times: number[]) => chunks.map((c, i) => c.timestamp - times[i])
+      // Audio has a time scale of the sample rate in MP4, and Matroska counts milliseconds
+      const [videoLimit, audioLimit] = Muxer === Mp4Muxer ? [0, 11] : [500, 500]
+      t.deepEqual([file.video.length, file.audio.length], [videoTimes.length, audioTimes.length])
+      const largest = (offsets: number[]) => Math.max(...offsets.map(Math.abs))
+      const [videoOff, audioOff] = [off(file.video, videoTimes), off(file.audio, audioTimes)]
+      t.true(largest(videoOff) <= videoLimit, `${videoOff}`)
+      t.true(largest(audioOff) <= audioLimit, `${audioOff}`)
+    }
+  })
+
   test(`${name}: chunks that JavaScript made do not wait when the stream reorders nothing`, async (t) => {
     const muxer = new Muxer(options)
     muxer.addVideoTrack({ codec: 'avc1.42001E', ...size, framerate: 25, description: await avcDescription() })

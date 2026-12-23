@@ -331,6 +331,44 @@ for (const { name, Muxer, Demuxer, options, codec } of [
   })
 }
 
+for (const { name, Demuxer, options } of LAYOUTS.filter(({ Muxer }) => Muxer === Mp4Muxer)) {
+  test(`${name}: a video that starts before zero is not early`, async (t) => {
+    // With B-frames, and without
+    const reordered = await demuxAll(Mp4Demuxer, fixture('wpt/h264_sei.mp4'))
+    const plain = (await encodeVideo({ codec: H264 })).map(({ chunk }) => chunk)
+    const { description } = (await encodeVideo({ codec: H264 }, { timestamps: [0] }))[0].metadata!.decoderConfig!
+    for (const [chunks, given] of [
+      [reordered.video, reordered.videoConfig!.description],
+      [plain, description],
+    ] as const) {
+      const start = sorted(timestamps(chunks))[0]
+      const duration = sorted(timestamps(chunks))[1] - start
+      for (const [shift, known] of [
+        [-300, false],
+        [-300, true],
+        [-Math.round(duration / 2), true],
+        [-2 * duration, true],
+      ] as const) {
+        const muxer = new Mp4Muxer(options)
+        muxer.addVideoTrack({ codec: H264, ...size, description: given })
+        const times = timestamps(chunks).map((time) => time - start + shift)
+        for (const [i, chunk] of chunks.entries()) {
+          const init = { timestamp: times[i], duration: known ? duration : undefined }
+          muxer.addVideoChunk(new EncodedVideoChunk({ type: chunk.type, data: chunkData(chunk), ...init }))
+        }
+        const file = muxer.finalize()
+        muxer.close()
+        const { video } = await demuxAll(Demuxer, file)
+        // The picture on screen at zero starts there. Those before it are never shown. Fragments keep all times.
+        const isOnScreen = (time: number) => time < 0 && time + duration > 1000
+        const expected = times.map((time) => (isOnScreen(time) && !('fragmented' in options) ? 0 : time))
+        const off = timestamps(video).map((time, i) => Math.abs(time - expected[i]))
+        t.true(Math.max(...off) <= 1, `${shift}: ${timestamps(video).slice(0, 6)} not ${expected.slice(0, 6)}`)
+      }
+    }
+  })
+}
+
 test('Mp4Muxer: a gap that is too long for the time scale is an error', async (t) => {
   const video = await encodeVideo({ codec: AV1 }, { timestamps: [0, 3_600_000_000, 7_200_000_000] })
   const add = (framerate?: number) => {

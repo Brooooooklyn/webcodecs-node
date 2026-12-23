@@ -307,6 +307,19 @@ impl Target {
     self.format == ContainerFormat::Mp4 && !self.fragmented
   }
 
+  /// The timestamp for a picture. In a file with an edit list, FFmpeg's demuxer leaves out one
+  /// that starts before zero and shows the next one at zero already, so the whole track is early.
+  /// When a picture is on screen at zero, it starts there. Times that are less than a millisecond
+  /// apart are taken for the same.
+  fn picture_start(self, timestamp: i64, duration: i64) -> i64 {
+    let is_on_screen = timestamp > -1_000 || timestamp.saturating_add(duration) > 1_000;
+    if timestamp < 0 && is_on_screen && self.has_late_header() {
+      0
+    } else {
+      timestamp
+    }
+  }
+
   fn name(self) -> String {
     let fragmented = if self.fragmented { "fragmented " } else { "" };
     format!("{fragmented}{}", self.format.name())
@@ -326,19 +339,25 @@ struct TrackOutput {
   timeline: Timeline,
   /// Time that the container adds to all timestamps, in microseconds. They are rounded after that.
   offset: i64,
+  /// Time in units of the stream by which decode timestamps are given to FFmpeg too early. It puts
+  /// the packets of all tracks in the order of these, but does not see what the container adds to
+  /// those of another one.
+  lead: i64,
   /// Duration of a packet that does not tell it, in units of the stream. `None` when the
   /// container can do without.
   default_duration: Option<i64>,
 }
 
 impl TrackOutput {
-  /// `start`: the earliest decode timestamp that the file header leaves room for
+  /// `start`: the earliest decode timestamp that the file header leaves room for.
+  /// `usual_duration`: that of most packets, in microseconds
   fn new(
     target: Target,
     stream_index: i32,
     time_base: AVRational,
     start: i64,
     offset: i64,
+    usual_duration: i64,
   ) -> Self {
     let is_mp4 = target.format == ContainerFormat::Mp4;
     let rules = TimelineRules {
@@ -357,7 +376,8 @@ impl TrackOutput {
       time_base,
       timeline: Timeline::new(rules),
       offset,
-      default_duration: is_mp4.then(|| from_microseconds(DEFAULT_FRAME_DURATION, time_base)),
+      lead: 0,
+      default_duration: is_mp4.then(|| from_microseconds(usual_duration, time_base)),
     }
   }
 
@@ -378,7 +398,7 @@ impl TrackOutput {
       (duration, _) => units(duration),
     };
     packet.set_pts(pts);
-    packet.set_dts(dts);
+    packet.set_dts(dts - self.lead);
     packet.set_duration(duration);
     packet.set_stream_index(self.stream_index);
     Ok(())
@@ -769,6 +789,18 @@ impl AudioTrack {
       .map_or(0, |head| i64::from(head.pre_skip) * 1_000_000 / 48_000)
   }
 
+  /// How long most packets are, in microseconds.
+  fn usual_duration(&self) -> i64 {
+    // Opus counts at 48 kHz whatever the track says
+    let rate = match self.track.codec_id {
+      AVCodecID::Opus => 48_000,
+      _ => self.sample_rate,
+    };
+    audio_frame_size(self.track.codec_id).map_or(20_000, |samples| {
+      i64::from(samples) * 1_000_000 / i64::from(rate)
+    })
+  }
+
   /// The timestamp to expect of a first chunk whose sound starts at zero.
   fn expected_start(&self) -> i64 {
     // The usual delay of the encoders for a codec
@@ -1087,9 +1119,9 @@ impl MuxerInner {
         .add_matroska_blockadditional(&block_additional(alpha))
         .map_err(codec_error)?;
     }
-    packet.set_pts(timestamp);
     packet.set_dts(dts);
     packet.set_duration(duration.unwrap_or_else(|| video.duration_of_framerate()));
+    packet.set_pts(self.target.picture_start(timestamp, packet.duration()));
     if chunk.chunk_type()? == EncodedVideoChunkType::Key {
       packet.set_flags(packet.flags() | pkt_flag::KEY);
     }
@@ -1264,7 +1296,7 @@ impl MuxerInner {
     self.muxer.write_header(layout, &starts)?;
     self.header_written = true;
 
-    let output = |(stream_index, start), offset| {
+    let output = |(stream_index, start), offset, usual_duration| {
       // The container chose the time base
       let time_base = self.muxer.time_base(stream_index)?;
       Some(TrackOutput::new(
@@ -1273,13 +1305,21 @@ impl MuxerInner {
         time_base,
         start,
         offset,
+        usual_duration,
       ))
     };
     if let (Some(track), Some(stream)) = (self.video.as_mut(), video) {
-      track.track.output = output(stream, 0);
+      track.track.output = output(stream, 0, DEFAULT_FRAME_DURATION);
     }
     if let (Some(track), Some(stream)) = (self.audio.as_mut(), audio) {
-      track.track.output = output(stream, track.priming);
+      let duration = track.usual_duration();
+      track.track.output = output(stream, track.priming, duration);
+      if self.target.format != ContainerFormat::Mp4
+        && let Some(video) = self.video.as_mut().and_then(|v| v.track.output.as_mut())
+      {
+        // Matroska has no decode timestamps, and Chromium's MSE wants blocks in order
+        video.lead = from_microseconds(track.priming, video.time_base);
+      }
     }
     Ok(())
   }
@@ -1373,6 +1413,17 @@ impl MuxerInner {
         )));
       }
       self.start()?;
+    }
+    if self.target.fragmented {
+      let video = self.video.as_mut().map(|video| &mut video.track);
+      let audio = self.audio.as_mut().map(|audio| &mut audio.track);
+      for track in [video, audio].into_iter().flatten() {
+        // For the packet that starts the next fragment
+        track
+          .output
+          .iter_mut()
+          .for_each(|o| o.timeline.leave_room());
+      }
     }
     let audio = self.audio.as_ref().and_then(|a| a.track.output.as_ref());
     let last_audio = audio.and_then(|a| Some((a.stream_index, a.timeline.last()?)));
