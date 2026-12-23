@@ -4,7 +4,7 @@ use super::frame_cache::FrameCache;
 use super::frames::{Image, Session};
 use super::init::ColorSpaceConversion;
 use super::js_thread::JsThread;
-use super::promises::ABORTED_BY_CLOSE;
+use super::promises::{ABORTED_BY_CLOSE, has_calls};
 use super::stream_reader::StreamItem;
 use super::tracks::Tracks;
 use super::webp::WebpState;
@@ -29,7 +29,8 @@ pub(super) struct ImageDecoderInner {
   pub(super) this: Weak<Mutex<ImageDecoderInner>>,
   /// What V8 knows of its memory. Weak, because only the JS thread may drop it.
   pub(super) memory: Weak<Mutex<ExternalMemory>>,
-  /// None in unit tests
+  /// None in unit tests, and once the decoder is closed and has nothing left to do: each one is
+  /// one more handle for every turn of the event loop (`update_loop`).
   pub(super) js: Option<Arc<JsThread>>,
   /// Whether `js` keeps the event loop alive. Only the JS thread changes it (`update_loop`).
   pub(super) loop_alive: bool,
@@ -169,6 +170,18 @@ impl ImageDecoderInner {
       || self.calls > self.waiting
       || (self.idle_check && self.jpeg_requests > 0)
       || (self.collecting && (self.closed || self.unhandled > 0))
+  }
+
+  /// Whether a closed decoder is done for good: decode() rejects at once from now on.
+  fn finished(&self) -> bool {
+    self.closed
+      && self.ready_settled
+      && self.calls == 0
+      && !self.collecting
+      && !self.busy()
+      // Page code that runs while one of them is rejected can call decode() again, which then waits
+      // for its turn.
+      && !has_calls(self.id)
   }
 
   /// Something changed that a decode() may wait for: their work goes on, and looks
@@ -335,7 +348,10 @@ pub(super) fn update_loop(env: &Env, inner: &Arc<Mutex<ImageDecoderInner>>) {
   }
   let memory = guard.memory.upgrade();
   let bytes = guard.data.len() + guard.frames.bytes();
+  let unused = guard.finished().then(|| guard.js.take());
   drop(guard);
+  // Its jobs can hold the decoder
+  drop(unused);
   if let Some(memory) = memory {
     memory.lock().update_open(env.raw(), bytes);
   }
