@@ -184,6 +184,8 @@ pub struct TimelineRules {
   /// The greatest distance between two decode timestamps, the longest duration, and how long a
   /// picture can wait to be shown
   pub limit: i64,
+  /// Whether the file lasts until the latest end of any chunk, instead of the end of the last one
+  pub lasts_until_latest_end: bool,
 }
 
 /// Why the times of a chunk do not fit in the file
@@ -281,21 +283,21 @@ pub struct TrackTimes {
   offset: i64,
   order: DecodeOrder,
   timeline: Timeline,
-  /// Duration of a packet that does not tell it, in units of the stream. `None` when the
-  /// container can do without.
-  default_duration: Option<i64>,
+  /// The time between the last two chunks in units of the stream. One that does not tell its
+  /// duration lasts as long.
+  step: i64,
 }
 
 impl TrackTimes {
-  /// `usual_duration`: that of most chunks in microseconds, if the container has to know it
-  pub fn new(time_base: AVRational, rules: TimelineRules, usual_duration: Option<i64>) -> Self {
+  /// `usual_duration`: that of most chunks in microseconds
+  pub fn new(time_base: AVRational, rules: TimelineRules, usual_duration: i64) -> Self {
     let units = |time| from_microseconds(time, time_base);
     Self {
       time_base,
       offset: 0,
       order: DecodeOrder::default(),
       timeline: Timeline::new(rules, units(1_000).max(1), units(MAX_LEAD)),
-      default_duration: usual_duration.map(units),
+      step: units(usual_duration),
     }
   }
 
@@ -404,13 +406,15 @@ impl TrackTimes {
     let (pts, dts) = (convert(times.pts), convert(times.dts));
     let last = self.timeline.last_dts;
     let (pts, dts) = self.timeline.fit(pts, dts)?;
-    let duration = match (times.duration, &mut self.default_duration) {
-      (0, Some(default)) => {
-        // As long as the last one
-        *default = last.map_or(*default, |last| dts - last);
-        *default
-      }
-      (duration, _) => self.units(duration),
+    let earlier_step = self.step;
+    if let Some(last) = last.filter(|last| *last < dts) {
+      self.step = dts - last;
+    }
+    let duration = match times.duration {
+      // After a pause, the file would last too long by the length of the pause
+      0 if self.timeline.rules.lasts_until_latest_end => self.step.min(earlier_step),
+      0 => self.step,
+      duration => self.units(duration),
     };
     Ok(Times { pts, dts, duration })
   }
@@ -564,6 +568,7 @@ mod tests {
   const MP4: TimelineRules = TimelineRules {
     min_step: 1,
     limit: 1000,
+    lasts_until_latest_end: false,
   };
 
   fn timeline(rules: TimelineRules) -> Timeline {
@@ -638,11 +643,15 @@ mod tests {
 
   /// A track in units of `1 / 1000` s
   fn track(depth: Option<u8>) -> TrackTimes {
+    track_with(depth, MP4)
+  }
+
+  fn track_with(depth: Option<u8>, rules: TimelineRules) -> TrackTimes {
     let rules = TimelineRules {
       limit: 30_000,
-      ..MP4
+      ..rules
     };
-    let mut times = TrackTimes::new(AVRational::new(1, 1000), rules, Some(40_000));
+    let mut times = TrackTimes::new(AVRational::new(1, 1000), rules, 40_000);
     times.declare_depth(depth);
     times
   }
@@ -652,6 +661,31 @@ mod tests {
       pts: ms * 1000,
       dts: None,
       duration,
+    }
+  }
+
+  #[test]
+  fn a_chunk_without_a_duration_lasts_as_long_as_the_one_before() {
+    let matroska = TimelineRules {
+      min_step: 0,
+      lasts_until_latest_end: true,
+      ..MP4
+    };
+    for (rules, after_pause) in [(MP4, 4_920), (matroska, 40)] {
+      let durations = |starts: &[i64]| {
+        let mut times = track_with(Some(0), rules);
+        let mut durations = Vec::new();
+        for &start in starts {
+          let (next, ready) = times.push(at(start, 0)).unwrap();
+          times = next;
+          durations.extend(ready.iter().map(|packet| packet.duration));
+        }
+        durations
+      };
+      assert_eq!(durations(&[0]), [40]);
+      assert_eq!(durations(&[0, 1000, 2000])[2], 1000);
+      let paused = durations(&[0, 40, 80, 5000, 5040]);
+      assert_eq!(paused, [40, 40, 40, after_pause, 40]);
     }
   }
 
