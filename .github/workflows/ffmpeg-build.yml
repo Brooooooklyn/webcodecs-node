@@ -8,16 +8,34 @@ on:
         required: true
         default: 'n9.0.2'
       release_tag:
-        description: 'Release tag for the generated static libraries'
+        description: 'New release tag for the generated static libraries'
         required: true
-        default: 'ffmpeg-n9.0.2'
+        default: 'ffmpeg-n9.0.2-webcodecs1'
 
 env:
   FFMPEG_VERSION: ${{ github.event.inputs.ffmpeg_version || 'n9.0.2' }}
 
 jobs:
+  # Released versions of the addon refer to the archives of a release and their digests
+  check-release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Refuse the tag of an existing release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          tags=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 1000 --json tagName --jq '.[].tagName')
+          if grep -Fxq "$RELEASE_TAG" <<< "$tags"; then
+            echo "::error::The release $RELEASE_TAG exists, choose another tag"
+            exit 1
+          fi
+
   # Build for x86_64 and aarch64 targets using zig
   build-ffmpeg:
+    needs: check-release
     strategy:
       fail-fast: false
       matrix:
@@ -52,7 +70,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y \
             build-essential cmake git nasm yasm pkg-config \
-            autoconf automake libtool curl
+            autoconf automake libtool curl meson ninja-build
 
       - name: Build FFmpeg
         run: |
@@ -62,6 +80,14 @@ jobs:
             --target ${{ matrix.target }} \
             --output ./ffmpeg-${{ matrix.target }} \
             --verbose
+
+      - name: Test the encoder options of the patches
+        if: startsWith(matrix.target, 'x86_64-')
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          export CC="zig cc -target ${TARGET/-unknown/}" CXX="zig c++ -target ${TARGET/-unknown/}"
+          ./tools/build-ffmpeg/tests/run.sh "./ffmpeg-$TARGET"
 
       - name: Create tarball
         run: |
@@ -83,6 +109,7 @@ jobs:
   # Build Windows arm64 from source with libaom (libaom works fine on ARM64, unlike x64)
   # Uses native ARM64 runner for native compilation
   build-ffmpeg-windows-arm64:
+    needs: check-release
     name: Build aarch64-pc-windows-msvc
     runs-on: windows-11-arm
     permissions:
@@ -268,9 +295,14 @@ jobs:
           Write-Host "=== All installed .lib files in vcpkg ==="
           Get-ChildItem "$env:VCPKG_ROOT/installed/arm64-windows-static/lib/*.lib" | ForEach-Object { $_.Name }
 
-      - name: Clone FFmpeg
+      # The patches have LF line endings, so the files need them as well
+      - name: Clone and patch FFmpeg
+        shell: bash
         run: |
-          git clone --depth=1 -b "$env:FFMPEG_VERSION" https://github.com/FFmpeg/FFmpeg.git ffmpeg-src
+          git clone -c core.autocrlf=false --depth=1 -b "$FFMPEG_VERSION" https://github.com/FFmpeg/FFmpeg.git ffmpeg-src
+          cd ffmpeg-src
+          git apply --check ../tools/build-ffmpeg/patches/*.patch
+          git apply --verbose ../tools/build-ffmpeg/patches/*.patch
 
       - name: Build FFmpeg with MSVC toolchain
         shell: msys2 {0}
@@ -401,6 +433,7 @@ jobs:
 
           ./configure \
             --prefix="$PREFIX" \
+            --extra-version=webcodecs-node \
             --toolchain=msvc \
             --arch=aarch64 \
             --enable-w32threads \
@@ -431,6 +464,9 @@ jobs:
             --enable-libwebp \
             --enable-libjxl \
             --enable-zlib \
+            --enable-d3d11va \
+            --enable-d3d12va \
+            --enable-mediafoundation \
             --extra-cflags="-I$VCPKG_INSTALLED/include" \
             --extra-ldflags="-libpath:$VCPKG_INSTALLED/lib" \
             --extra-libs="libx264.lib x265-static.lib vpx.lib aom.lib dav1d.lib opus.lib libmp3lame-static.lib libmpghip-static.lib vorbis.lib vorbisenc.lib ogg.lib libwebp.lib libsharpyuv.lib jxl.lib jxl_threads.lib jxl_cms.lib hwy.lib brotlidec.lib brotlienc.lib brotlicommon.lib lcms2.lib zlib.lib" \
@@ -526,6 +562,7 @@ jobs:
 
   # Build Windows x64 from source with rav1e (libaom crashes on Windows MSVC)
   build-ffmpeg-windows-x64:
+    needs: check-release
     name: Build x86_64-pc-windows-msvc
     # x265's multi-lib build uses the Visual Studio 17 2022 CMake generator.
     runs-on: windows-2022
@@ -537,6 +574,8 @@ jobs:
     env:
       VCPKG_DEFAULT_TRIPLET: x64-windows-static
       RAV1E_VERSION: '0.8.1'
+      NV_CODEC_HEADERS_VERSION: n13.0.19.0
+      AMF_VERSION: v1.5.2
 
     steps:
       - uses: actions/checkout@v7
@@ -695,9 +734,25 @@ jobs:
           Write-Host "=== All installed .lib files in vcpkg ==="
           Get-ChildItem "$env:VCPKG_ROOT/installed/x64-windows-static/lib/*.lib" | ForEach-Object { $_.Name }
 
-      - name: Clone FFmpeg
+      # The patches have LF line endings, so the files need them as well
+      - name: Clone and patch FFmpeg
+        shell: bash
         run: |
-          git clone --depth=1 -b "$env:FFMPEG_VERSION" https://github.com/FFmpeg/FFmpeg.git ffmpeg-src
+          git clone -c core.autocrlf=false --depth=1 -b "$FFMPEG_VERSION" https://github.com/FFmpeg/FFmpeg.git ffmpeg-src
+          cd ffmpeg-src
+          git apply --check ../tools/build-ffmpeg/patches/*.patch
+          git apply --verbose ../tools/build-ffmpeg/patches/*.patch
+
+      # The drivers of NVIDIA and AMD provide the libraries, which FFmpeg loads at run time
+      - name: Get the headers of NVENC, NVDEC and AMF
+        shell: bash
+        run: |
+          mkdir -p hw-headers/include
+          git clone --depth=1 -b "$NV_CODEC_HEADERS_VERSION" https://github.com/FFmpeg/nv-codec-headers.git
+          cp -r nv-codec-headers/include/ffnvcodec hw-headers/include/
+          git clone --depth=1 --filter=blob:none --sparse -b "$AMF_VERSION" https://github.com/GPUOpen-LibrariesAndSDKs/AMF.git
+          git -C AMF sparse-checkout set amf/public/include
+          cp -r AMF/amf/public/include hw-headers/include/AMF
 
       - name: Build FFmpeg with MSVC toolchain
         shell: msys2 {0}
@@ -718,6 +773,7 @@ jobs:
           VCPKG_ROOT_WIN=$(cygpath -m "$VCPKG_ROOT")
           VCPKG_INSTALLED="$VCPKG_ROOT_WIN/installed/x64-windows-static"
           RAV1E_DIR=$(cygpath -m "$(pwd)/rav1e-dist")
+          HW_HEADERS=$(cygpath -m "$(pwd)/hw-headers")
           PREFIX=$(cygpath -m "$(pwd)/ffmpeg-x86_64-pc-windows-msvc")
 
           # MSYS-style paths for shell operations
@@ -806,6 +862,9 @@ jobs:
           create_pc "$PKGCONFIG_DIR_MSYS/libjxl.pc" "$VCPKG_INSTALLED" "libjxl" "JPEG XL image codec" "0.11.1" '-I${includedir}' '-ljxl -ljxl_threads -ljxl_cms -lhwy -lbrotlidec -lbrotlienc -lbrotlicommon -llcms2'
           create_pc "$PKGCONFIG_DIR_MSYS/libjxl_threads.pc" "$VCPKG_INSTALLED" "libjxl_threads" "JPEG XL threading" "0.11.1" '-I${includedir}' '-ljxl_threads'
 
+          # NVIDIA codec headers
+          create_pc "$PKGCONFIG_DIR_MSYS/ffnvcodec.pc" "$HW_HEADERS" "ffnvcodec" "NVIDIA codec headers" "${NV_CODEC_HEADERS_VERSION#n}" '-I${includedir}' ''
+
           # Set up pkg-config path (use MSYS path for pkg-config tool)
           export PKG_CONFIG_PATH="$PKGCONFIG_DIR_MSYS"
 
@@ -862,6 +921,7 @@ jobs:
           #   (vcpkg uses libx264.lib, FFmpeg expects x264.lib, etc.)
           ./configure \
             --prefix="$PREFIX" \
+            --extra-version=webcodecs-node \
             --toolchain=msvc \
             --arch=x86_64 \
             --disable-inline-asm \
@@ -893,7 +953,14 @@ jobs:
             --enable-libwebp \
             --enable-libjxl \
             --enable-zlib \
-            --extra-cflags="-I$VCPKG_INSTALLED/include -I$RAV1E_DIR/include -I$RAV1E_DIR/include/rav1e" \
+            --enable-d3d11va \
+            --enable-d3d12va \
+            --enable-mediafoundation \
+            --enable-ffnvcodec \
+            --enable-nvenc \
+            --enable-nvdec \
+            --enable-amf \
+            --extra-cflags="-I$VCPKG_INSTALLED/include -I$RAV1E_DIR/include -I$RAV1E_DIR/include/rav1e -I$HW_HEADERS/include" \
             --extra-ldflags="-libpath:$VCPKG_INSTALLED/lib -libpath:$RAV1E_DIR/lib" \
             --extra-libs="libx264.lib x265-static.lib vpx.lib rav1e.lib dav1d.lib opus.lib libmp3lame-static.lib libmpghip-static.lib vorbis.lib vorbisenc.lib ogg.lib libwebp.lib libsharpyuv.lib jxl.lib jxl_threads.lib jxl_cms.lib hwy.lib brotlidec.lib brotlienc.lib brotlicommon.lib lcms2.lib zlib.lib ws2_32.lib userenv.lib ntdll.lib bcrypt.lib" \
             --pkg-config-flags="--static"
@@ -992,6 +1059,7 @@ jobs:
 
   # Build armv7 using native GCC cross-toolchain (zig has issues with nasm/assembly)
   build-ffmpeg-armv7:
+    needs: check-release
     name: Build armv7-unknown-linux-gnueabihf
     runs-on: ubuntu-latest
     permissions:
@@ -1014,7 +1082,7 @@ jobs:
           apt-get install -y \
             gcc-arm-linux-gnueabihf g++-arm-linux-gnueabihf \
             libc6-dev-armhf-cross libatomic1-armhf-cross \
-            git build-essential cmake ninja-build \
+            git build-essential cmake meson ninja-build \
             wget curl gnupg pkg-config \
             autoconf automake libtool \
             nasm yasm
@@ -1075,6 +1143,7 @@ jobs:
   # Cross-built on the arm64 runner with `-arch x86_64` compilers: Apple clang
   # cross-compiles natively, and configure test binaries run under Rosetta.
   build-ffmpeg-macos-x64:
+    needs: check-release
     name: Build x86_64-apple-darwin
     runs-on: macos-latest
     permissions:
@@ -1138,6 +1207,7 @@ jobs:
 
   # Build macOS arm64 FFmpeg from source
   build-ffmpeg-macos-arm64:
+    needs: check-release
     name: Build aarch64-apple-darwin
     runs-on: macos-latest
     permissions:
@@ -1222,7 +1292,8 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v3
         with:
-          tag_name: ${{ github.event.inputs.release_tag || 'ffmpeg-n9.0.2' }}
+          tag_name: ${{ inputs.release_tag }}
+          overwrite_files: false
           target_commitish: ${{ github.sha }}
           name: FFmpeg ${{ env.FFMPEG_VERSION }} Static Builds
           body: |
@@ -1230,9 +1301,11 @@ jobs:
 
             ## Included Libraries
             - FFmpeg: avcodec, avutil, swscale, swresample, avformat
-            - Video: x264, x265, libvpx, libaom (Linux/macOS/arm64), rav1e (Windows x64)
+            - Video: x264, x265, libvpx, dav1d, libaom (all but Windows x64), rav1e (Windows x64)
             - Audio: opus, mp3lame, vorbis
             - Image: libwebp, libjxl
+
+            FFmpeg is built with the changes in [tools/build-ffmpeg/patches](https://github.com/${{ github.repository }}/tree/${{ github.sha }}/tools/build-ffmpeg/patches).
 
             ## Targets
 
@@ -1244,8 +1317,8 @@ jobs:
             - aarch64-unknown-linux-musl
 
             ### Windows (MSVC)
-            - x86_64-pc-windows-msvc (uses rav1e for AV1 encoding)
-            - aarch64-pc-windows-msvc (uses libaom for AV1 encoding)
+            - x86_64-pc-windows-msvc (rav1e for AV1 encoding; NVENC, NVDEC, AMF, Media Foundation, D3D11VA, D3D12VA)
+            - aarch64-pc-windows-msvc (libaom for AV1 encoding; Media Foundation, D3D11VA, D3D12VA)
 
             ### macOS
             - x86_64-apple-darwin (libaom for AV1, VideoToolbox hardware acceleration)

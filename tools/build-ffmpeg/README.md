@@ -1,0 +1,89 @@
+# build-ffmpeg
+
+Builds the static FFmpeg that the native addon links, with all codec libraries.
+
+```bash
+cargo run --release -p build-ffmpeg -- --target x86_64-unknown-linux-gnu --output ./ffmpeg-x86_64-unknown-linux-gnu
+```
+
+The addon uses the result if `FFMPEG_DIR` points to it. The tool needs git, make, CMake, autotools, NASM, Meson, Ninja and
+pkg-config, and Zig unless `--use-system-cc` is given. `--help` lists all options.
+
+The workflow [`ffmpeg-build.yml`](../../.github/workflows/ffmpeg-build.yml) runs the tool for Linux and macOS. For Windows
+it builds FFmpeg with MSVC and takes the codecs from vcpkg.
+
+## Patches
+
+[`patches`](patches) has the changes to FFmpeg. The tool and the Windows jobs apply them in the order of their names, and
+fail if one of them does not apply. They add private options to the encoder wrappers, which are all off by default:
+
+| Option            | Encoders                                                     | Effect                                                                                                                                |
+| ----------------- | ------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------- |
+| `frame_qp`        | `libx264`, `libx265`, `libvpx`, `libvpx-vp9`, `libaom-av1`   | Encodes a frame at the quantizer `AVFrame.quality / FF_QP2LAMBDA - 1`. A quality of 0 is no request.                                  |
+| `live_config`     | `libvpx`, `libvpx-vp9`, `libaom-av1`                         | Applies a new `bit_rate`, `rc_max_rate`, `rc_min_rate` or `rc_buffer_size` to the next frame, without a key frame.                    |
+| `encoder_flush`   | `libvpx`, `libvpx-vp9`, `libaom-av1`                         | `avcodec_flush_buffers()` makes a drained encoder accept frames again, without a key frame.                                           |
+| `temporal_layers` | `libx264`, `libvpx`, `libvpx-vp9`, `libaom-av1` (`realtime`) | 1 to 3 layers without delay. The packets have the entry `temporal_id` in `AV_PKT_DATA_STRINGS_METADATA`. Upper layers can be dropped. |
+
+- `libx264` applies new rates without an option, if it was opened with `rc_max_rate` and `rc_buffer_size`.
+- `libx265` has no `live_config`, because `x265_encoder_reconfig()` accepts a new bitrate, but does not follow it.
+- `libx264` and `libx265` cannot continue after a drain. They have to be opened again.
+- VP8, VP9 and AV1 have 64 quantizers. A requested q index is rounded up to the next one of these.
+
+Other changes: `libaom-av1` accepts `cpu-used` up to 11 and decodes 8-bit streams with its 8-bit code, and `librav1e`
+encodes a key frame if `AVFrame.pict_type` requests it.
+
+To detect an option at run time, look it up with `av_opt_find()` in the private class of the encoder: an archive without
+the patches does not have it.
+
+### Change a patch
+
+[`edit-patches.sh`](edit-patches.sh) turns them into commits on top of an FFmpeg tag and back. It also serves to move them
+to a newer FFmpeg.
+
+```bash
+git clone -c core.autocrlf=false --depth 1 -b n9.0.2 https://github.com/FFmpeg/FFmpeg.git ../FFmpeg
+tools/build-ffmpeg/edit-patches.sh import ../FFmpeg
+# change and amend the commits there
+tools/build-ffmpeg/edit-patches.sh export ../FFmpeg
+```
+
+Describe in the message of a commit what it does and why. It becomes the header of the patch, with the date of the commit:
+FFmpeg's licenses ask for a notice of each change and its date.
+
+The tool does not touch a checkout that has other changes than the current patches. Remove `ffmpeg-src/FFmpeg` after a
+change of the patches. `--reuse-deps` builds FFmpeg again on top of an archive that already has the codecs:
+
+```bash
+tar xzf ffmpeg-x86_64-unknown-linux-gnu.tar.gz # from the release, or built before
+cargo run --release -p build-ffmpeg -- --target x86_64-unknown-linux-gnu --output ./ffmpeg-x86_64-unknown-linux-gnu --reuse-deps
+```
+
+[`tests/run.sh`](tests/run.sh) checks the options with the real libraries. It reads the quantizers from the bitstream,
+measures the rates, and decodes streams whose upper layers are dropped. The workflow runs it for x86_64 Linux. To run it
+with Zig:
+
+```bash
+CC="zig cc -target x86_64-linux-gnu" CXX="zig c++ -target x86_64-linux-gnu" \
+  tools/build-ffmpeg/tests/run.sh ./ffmpeg-x86_64-unknown-linux-gnu
+```
+
+## Release a new FFmpeg build
+
+`build.rs` downloads the archives of one release, and only accepts the digests that it knows. The addon keeps using the old
+archives until both are changed:
+
+1. Run the workflow _Build FFmpeg Static_ on the branch with the changes, with a `release_tag` that does not exist yet, such
+   as `ffmpeg-n9.0.2-webcodecs1`. Never use the tag of an existing release: released versions of the addon refer to its
+   archives and digests.
+2. List the digests of the nine archives:
+
+   ```bash
+   gh release view ffmpeg-n9.0.2-webcodecs1 --json assets --jq '.assets[] | "\(.name) \(.digest)"'
+   ```
+
+3. In `build.rs`, set `DEFAULT_FFMPEG_RELEASE_TAG` to the new tag, and replace the nine digests in
+   `DEFAULT_FFMPEG_ARCHIVE_SHA256`.
+4. Commit this as one change. CI then builds and tests the addon with the new archives on all targets.
+
+To test a release before that, set `FFMPEG_RELEASE_TAG`, and `FFMPEG_ARCHIVE_SHA256` to the digest of the archive for the
+target.
