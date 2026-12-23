@@ -471,9 +471,9 @@ test('Conversion: encode and decode FLAC', async (t) => {
   newInput[Symbol.dispose]()
 })
 
-// SKIPPED: the fixture has 5.1 channels. AudioEncoder.isConfigSupported() accepts them for MP3, but
-// the encoder fails, so mediabunny does not mix them down.
-test.skip('Conversion: encode and decode MP3', async (t) => {
+// The fixture has 5.1 channels, which MP3 cannot hold: isConfigSupported() has to say so for
+// mediabunny to mix them down.
+test('Conversion: encode and decode MP3', async (t) => {
   t.timeout(60_000)
 
   const input = new Input({
