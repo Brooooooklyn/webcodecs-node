@@ -13,6 +13,19 @@ have: `pipx install meson`. `--help` lists all options.
 The workflow [`ffmpeg-build.yml`](../../.github/workflows/ffmpeg-build.yml) runs the tool for Linux and macOS. For Windows
 it builds FFmpeg with MSVC and takes the codecs from vcpkg.
 
+## Optimized libraries
+
+A build ends with a check that all libraries are optimized and have no debug assertions, because a build system that does
+not get told so by default builds slow ones without a word. `--check <directory>` runs it for an archive of any target, as
+the Windows jobs do. It reads the code with `llvm-objdump`, or what `OBJDUMP` says:
+
+- Without optimization, 38 % and more of the instructions of a library use the stack. With it, 2 to 21 % do.
+- A function that reports a failed assertion is only there without `NDEBUG`. libx264, libavcodec and libavformat have
+  a few assertions that are always on.
+
+`--reuse-deps` starts with the same check. It refuses the archives of the releases up to `ffmpeg-n9.0.2-brotli111`, whose
+libjxl, libogg, libvorbis and zlib are not optimized. Remove the libraries that it names from `lib`, and it builds them again.
+
 ## Patches
 
 [`patches`](patches) has the changes to FFmpeg. The tool and the Windows jobs apply them in the order of their names, and

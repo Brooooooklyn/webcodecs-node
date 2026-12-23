@@ -70,7 +70,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y \
             build-essential cmake git nasm yasm pkg-config \
-            autoconf automake libtool curl meson ninja-build
+            autoconf automake libtool curl meson ninja-build llvm
 
       - name: Build FFmpeg
         run: |
@@ -545,6 +545,16 @@ jobs:
           Get-ChildItem "$prefix/lib/"
           Write-Host "=== Headers ==="
           Get-ChildItem "$prefix/include/" -Recurse
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      # build-ffmpeg itself does this at the end of a build
+      - name: Check that the libraries are optimized
+        shell: bash
+        env:
+          OBJDUMP: C:/Program Files/LLVM/bin/llvm-objdump.exe
+        run: cargo run --release -p build-ffmpeg -- --check ./ffmpeg-aarch64-pc-windows-msvc
 
       - name: Create archive
         run: |
@@ -1043,6 +1053,16 @@ jobs:
           Write-Host "=== Headers ==="
           Get-ChildItem "$prefix/include/" -Recurse
 
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      # build-ffmpeg itself does this at the end of a build
+      - name: Check that the libraries are optimized
+        shell: bash
+        env:
+          OBJDUMP: C:/Program Files/LLVM/bin/llvm-objdump.exe
+        run: cargo run --release -p build-ffmpeg -- --check ./ffmpeg-x86_64-pc-windows-msvc
+
       - name: Create archive
         run: |
           Compress-Archive -Path "ffmpeg-x86_64-pc-windows-msvc/*" -DestinationPath "ffmpeg-x86_64-pc-windows-msvc.zip"
@@ -1087,7 +1107,7 @@ jobs:
             git build-essential cmake meson ninja-build \
             wget curl gnupg pkg-config \
             autoconf automake libtool \
-            nasm yasm
+            nasm yasm llvm
 
       - uses: actions/checkout@v7
 
