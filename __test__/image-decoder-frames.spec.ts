@@ -156,7 +156,10 @@ for (const [name, type, make] of [
 }
 
 /** A gray AVIF of 256x256 pixels, 263 bytes: one tile whose blocks all skip */
-const GRAY_AVIF = Buffer.from('AAAAHGZ0eXBhdmlmAAAAAGF2aWZtaWYxbWlhZgAAANBtZXRhAAAAAAAAACFoZGxyAAAAAAAAAABwaWN0AAAAAAAAAAAAAAAAAAAAAA5waXRtAAAAAAABAAAAHmlsb2MAAAAARAAAAQABAAAAAQAAAPQAAAATAAAAI2lpbmYAAAAAAAEAAAAVaW5mZQIAAAAAAQAAYXYwMQAAAABUaXBycAAAADZpcGNvAAAAFGlzcGUAAAAAAAABAAAAAQAAAAAOcGl4aQAAAAABCAAAAAxhdjFDgR8cAAAAABZpcG1hAAAAAAAAAAEAAQMBAoMAAAAbbWRhdAoIH//AP8A/4FQyBxMgAAAA1Gg=', 'base64')
+const GRAY_AVIF = Buffer.from(
+  'AAAAHGZ0eXBhdmlmAAAAAGF2aWZtaWYxbWlhZgAAANBtZXRhAAAAAAAAACFoZGxyAAAAAAAAAABwaWN0AAAAAAAAAAAAAAAAAAAAAA5waXRtAAAAAAABAAAAHmlsb2MAAAAARAAAAQABAAAAAQAAAPQAAAATAAAAI2lpbmYAAAAAAAEAAAAVaW5mZQIAAAAAAQAAYXYwMQAAAABUaXBycAAAADZpcGNvAAAAFGlzcGUAAAAAAAABAAAAAQAAAAAOcGl4aQAAAAABCAAAAAxhdjFDgR8cAAAAABZpcG1hAAAAAAAAAAEAAQMBAoMAAAAbbWRhdAoIH//AP8A/4FQyBxMgAAAA1Gg=',
+  'base64',
+)
 
 function avifWith(change: (data: Buffer) => void) {
   const data = Buffer.from(GRAY_AVIF)
@@ -315,7 +318,11 @@ test('ImageDecoder: every order of decode() calls gives the same frames', async 
     const aborted = Promise.allSettled(back.map((i) => other.decode({ frameIndex: i })))
     await other.tracks.ready
     other.reset()
-    t.deepEqual(await Promise.all(jumps.map((i) => digest(other, i))), jumps.map((i) => frames[i]), name)
+    t.deepEqual(
+      await Promise.all(jumps.map((i) => digest(other, i))),
+      jumps.map((i) => frames[i]),
+      name,
+    )
     for (const result of await aborted) {
       if (result.status === 'fulfilled') result.value.image.close()
       else t.is((result.reason as Error).name, 'AbortError', name)

@@ -90,7 +90,9 @@ test('VideoEncoder: addEventListener dequeue fires when queue decreases', async 
   encoder.configure(createEncoderConfig('h264', 320, 240))
 
   // Set up the listener BEFORE encoding to ensure we don't miss the event
-  const dequeuePromise = new Promise<void>((resolve) => encoder.addEventListener('dequeue', () => resolve(), { once: true }))
+  const dequeuePromise = new Promise<void>((resolve) =>
+    encoder.addEventListener('dequeue', () => resolve(), { once: true }),
+  )
 
   const frame = generateSolidColorI420Frame(320, 240, TestColors.red, 0)
   encoder.encode(frame)
@@ -201,7 +203,9 @@ test('VideoDecoder: addEventListener dequeue fires when queue decreases', async 
   })
 
   // Set up the listener BEFORE decoding to ensure we don't miss the event
-  const dequeuePromise = new Promise<void>((resolve) => decoder.addEventListener('dequeue', () => resolve(), { once: true }))
+  const dequeuePromise = new Promise<void>((resolve) =>
+    decoder.addEventListener('dequeue', () => resolve(), { once: true }),
+  )
 
   decoder.decode(chunks[0].chunk)
 
@@ -312,7 +316,9 @@ test('AudioEncoder: addEventListener dequeue fires when queue decreases', async 
   })
 
   // Set up the listener BEFORE encoding to ensure we don't miss the event
-  const dequeuePromise = new Promise<void>((resolve) => encoder.addEventListener('dequeue', () => resolve(), { once: true }))
+  const dequeuePromise = new Promise<void>((resolve) =>
+    encoder.addEventListener('dequeue', () => resolve(), { once: true }),
+  )
 
   const audioData = createTestAudioData(0)
   encoder.encode(audioData)
@@ -423,7 +429,9 @@ test('AudioDecoder: addEventListener dequeue fires when queue decreases', async 
   })
 
   // Set up the listener BEFORE decoding to ensure we don't miss the event
-  const dequeuePromise = new Promise<void>((resolve) => decoder.addEventListener('dequeue', () => resolve(), { once: true }))
+  const dequeuePromise = new Promise<void>((resolve) =>
+    decoder.addEventListener('dequeue', () => resolve(), { once: true }),
+  )
 
   decoder.decode(encodedChunks[0])
 
@@ -532,9 +540,7 @@ test('VideoEncoder: dequeue listener receives an Event with type dequeue', async
 
   encoder.configure(createEncoderConfig('h264', 320, 240))
 
-  const eventPromise = new Promise<unknown>((resolve) =>
-    encoder.addEventListener('dequeue', resolve, { once: true }),
-  )
+  const eventPromise = new Promise<unknown>((resolve) => encoder.addEventListener('dequeue', resolve, { once: true }))
 
   const frame = generateSolidColorI420Frame(320, 240, TestColors.red, 0)
   encoder.encode(frame)
@@ -698,7 +704,10 @@ test('VideoEncoder: all listeners in one dispatch share the same Event object', 
     check()
   })
 
-  t.true(seen.every((e) => e === seen[0]), 'listeners should share one Event instance')
+  t.true(
+    seen.every((e) => e === seen[0]),
+    'listeners should share one Event instance',
+  )
   t.is(seen[0].type, 'dequeue')
   encoder.close()
 })
@@ -1012,9 +1021,13 @@ test('VideoEncoder: capture flag is part of listener identity', async (t) => {
   }
   encoder.addEventListener('dequeue', listener)
   // Same callback with capture:true is a DISTINCT registration per DOM spec
-  encoder.addEventListener('dequeue', () => {
-    capture++
-  }, { capture: true })
+  encoder.addEventListener(
+    'dequeue',
+    () => {
+      capture++
+    },
+    { capture: true },
+  )
   encoder.addEventListener('dequeue', listener, { capture: true })
 
   encoder.configure(createEncoderConfig('h264', 64, 64))
@@ -1293,11 +1306,7 @@ test('VideoEncoder: queued dequeue event survives codec GC', (t) => {
     encoding: 'utf8',
   })
   t.regex(output, /FIRED:[1-9]/, 'queued dispatch must still fire its listeners')
-  t.regex(
-    output,
-    /TARGET:true/,
-    'queued dispatch must retain the codec object as event.target'
-  )
+  t.regex(output, /TARGET:true/, 'queued dispatch must retain the codec object as event.target')
   t.regex(output, /THIS:true/, 'listener this must be the codec')
 })
 

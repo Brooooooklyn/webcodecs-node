@@ -112,11 +112,7 @@ async function encodeIndexFrames(config: VideoEncoderConfig) {
   return { chunks, errors, decoderConfig: getDecoderConfig() }
 }
 
-function assertChunkTimestampsAttributable(
-  t: ExecutionContext,
-  chunks: EncodedVideoChunk[],
-  errors: Error[],
-) {
+function assertChunkTimestampsAttributable(t: ExecutionContext, chunks: EncodedVideoChunk[], errors: Error[]) {
   t.is(errors.length, 0, `No encoder errors, got: ${errors.map((e) => e.message).join(', ')}`)
   t.is(chunks.length, FRAME_COUNT, 'One chunk per input frame')
 
@@ -679,7 +675,12 @@ test('decoder keeps metadata for superframes packing an invisible frame before a
 
   for (const duration of DURATION_VARIANTS) {
     const { frames, errors } = await decodeChunkSpecs([
-      { type: 'key', timestamp: 500, ...(duration !== undefined ? { duration } : {}), data: makeSuperframe(invisible, keyframe) },
+      {
+        type: 'key',
+        timestamp: 500,
+        ...(duration !== undefined ? { duration } : {}),
+        data: makeSuperframe(invisible, keyframe),
+      },
     ])
     await assertRepeatedFrames(t, frames, errors, [{ ts: 500, duration }])
   }
@@ -692,7 +693,12 @@ test('decoder keeps metadata for superframes packing an invisible frame before a
 
   for (const duration of DURATION_VARIANTS) {
     const { frames, errors } = await decodeChunkSpecs([
-      { type: 'key', timestamp: 600, ...(duration !== undefined ? { duration } : {}), data: makeSuperframe(invisible, showExisting) },
+      {
+        type: 'key',
+        timestamp: 600,
+        ...(duration !== undefined ? { duration } : {}),
+        data: makeSuperframe(invisible, showExisting),
+      },
     ])
     await assertRepeatedFrames(t, frames, errors, [{ ts: 600, duration }])
   }
@@ -706,7 +712,12 @@ test('decoder outputs one frame for a superframe of visible constituents', async
 
   for (const duration of DURATION_VARIANTS) {
     const { frames, errors } = await decodeChunkSpecs([
-      { type: 'key', timestamp: 500, ...(duration !== undefined ? { duration } : {}), data: makeSuperframe(keyframe, keyframe) },
+      {
+        type: 'key',
+        timestamp: 500,
+        ...(duration !== undefined ? { duration } : {}),
+        data: makeSuperframe(keyframe, keyframe),
+      },
     ])
     await assertRepeatedFrames(t, frames, errors, [{ ts: 500, duration }])
   }
@@ -718,7 +729,12 @@ test('decoder outputs one frame for a visible plus show_existing superframe', as
 
   for (const duration of DURATION_VARIANTS) {
     const { frames, errors } = await decodeChunkSpecs([
-      { type: 'key', timestamp: 600, ...(duration !== undefined ? { duration } : {}), data: makeSuperframe(keyframe, showExisting) },
+      {
+        type: 'key',
+        timestamp: 600,
+        ...(duration !== undefined ? { duration } : {}),
+        data: makeSuperframe(keyframe, showExisting),
+      },
     ])
     await assertRepeatedFrames(t, frames, errors, [{ ts: 600, duration }])
   }

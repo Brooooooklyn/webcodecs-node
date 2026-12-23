@@ -9,8 +9,7 @@
   const none = []
 
   /** napi-rs throws a plain Error with this code when an accessor gets a `this` of another class. */
-  const illegalInvocation = (error) =>
-    error?.code === 'InvalidArg' ? new TypeError('Illegal invocation') : error
+  const illegalInvocation = (error) => (error?.code === 'InvalidArg' ? new TypeError('Illegal invocation') : error)
 
   for (const [name, Class] of entries(exports)) {
     // Functions have a prototype as well

@@ -110,10 +110,10 @@ const scenarios = {
   // The codec has something to do.
   'unsupported config': () => make().configure({ ...config, codec: 'bogus' }),
   'dropped codec': (data) => void working(data),
-  'ondequeue': (data) => oneByOne(make(), data, (codec, resolve) => (codec.ondequeue = resolve)),
+  ondequeue: (data) => oneByOne(make(), data, (codec, resolve) => (codec.ondequeue = resolve)),
   'dequeue listener': (data) =>
     oneByOne(make(), data, (codec, resolve) => codec.addEventListener('dequeue', resolve, { once: true })),
-  'flush': async (data) => {
+  flush: async (data) => {
     await working(data).flush()
     log.push('done')
   },
@@ -121,13 +121,13 @@ const scenarios = {
     for (let i = 0; i < 20; i++) working(data)
   },
   // Work that is given up
-  'reset': (data) => {
+  reset: (data) => {
     const codec = working(data)
     codec.ondequeue = () => log.push('dequeue')
     codec.reset()
     globalThis.codec = codec
   },
-  'close': (data) => {
+  close: (data) => {
     const codec = working(data)
     codec.ondequeue = () => log.push('dequeue')
     codec.close()
@@ -140,7 +140,7 @@ const scenarios = {
     globalThis.codec = codec
   },
   // The codec has nothing to do, whatever JS waits for.
-  'idle': async (data) => {
+  idle: async (data) => {
     const codec = working(data)
     await codec.flush()
     log.push('done')
@@ -148,7 +148,7 @@ const scenarios = {
     codec.addEventListener('dequeue', codec.ondequeue, { once: true })
     globalThis.codec = codec
   },
-  'unconfigured': () => {
+  unconfigured: () => {
     const codec = make()
     codec.ondequeue = () => log.push('dequeue')
     codec.addEventListener('dequeue', codec.ondequeue, { once: true })

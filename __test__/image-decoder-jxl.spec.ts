@@ -124,7 +124,11 @@ for (const [name, expected] of Object.entries(chrome)) {
   // the decode of a whole image run for ever.
   test(`${name}: bytes after the image change nothing`, async (t) => {
     const data = file(name)
-    for (const tail of [Buffer.from([0]), Buffer.from([0, 0, 0, 32, 0x45, 0x78, 0x69, 0x66]), Buffer.alloc(5000, 0xff)]) {
+    for (const tail of [
+      Buffer.from([0]),
+      Buffer.from([0, 0, 0, 32, 0x45, 0x78, 0x69, 0x66]),
+      Buffer.alloc(5000, 0xff),
+    ]) {
       const decoder = new ImageDecoder({ data: Buffer.concat([data, tail]), type })
       t.deepEqual(await readAll(decoder), expected, `${tail.length} bytes after it`)
       decoder.close()

@@ -160,11 +160,7 @@ test('Mp4Demuxer: an external data reference is not followed', async (t) => {
   const secret = path.join(directory, 'secret.bin')
   fs.writeFileSync(secret, Buffer.alloc(source.length, 0x5a))
   const count = Buffer.from([0, 0, 0, 0, 0, 0, 0, 1])
-  const crafted = replaceBox(
-    source,
-    'moov/trak/mdia/minf/dinf/dref',
-    box('dref', count, aliasDataReference(secret)),
-  )
+  const crafted = replaceBox(source, 'moov/trak/mdia/minf/dinf/dref', box('dref', count, aliasDataReference(secret)))
   const file = path.join(directory, 'dref.mp4')
   fs.writeFileSync(file, crafted)
 

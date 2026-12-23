@@ -152,7 +152,11 @@ test('configure() with an unsupported config closes the codec after the outputs 
 
     // An encoder can have an output more for what its delay held back.
     const outputs = log.slice(0, items)
-    t.deepEqual(outputs, Array.from({ length: items }, (_, i) => i * STEP), `${name}: outputs`)
+    t.deepEqual(
+      outputs,
+      Array.from({ length: items }, (_, i) => i * STEP),
+      `${name}: outputs`,
+    )
     t.is(log.at(-1), 'NotSupportedError, closed', name)
     t.is(log.filter((entry) => typeof entry === 'string').length, 1, `${name}: errors`)
     t.true(log.length <= items + 2, `${name}: ${log.join(' ')}`)
@@ -185,7 +189,11 @@ test('the queue size does not change while the listeners of a dequeue event run'
 
     t.deepEqual(changed, [], name)
     // Every event shows a smaller queue than the one before.
-    t.deepEqual(seen, [...new Set(seen)].toSorted((a, b) => b - a), name)
+    t.deepEqual(
+      seen,
+      [...new Set(seen)].toSorted((a, b) => b - a),
+      name,
+    )
     codec.close()
   }
 })

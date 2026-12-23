@@ -15,7 +15,12 @@ import {
   resetHardwareFallbackState,
   VideoEncoder,
 } from '../index.js'
-import { generateSolidColorI420Frame, TestColors, hasHardwareAcceleration, type EncodedVideoChunk } from './helpers/index.js'
+import {
+  generateSolidColorI420Frame,
+  TestColors,
+  hasHardwareAcceleration,
+  type EncodedVideoChunk,
+} from './helpers/index.js'
 import { createEncoderConfig } from './helpers/codec-matrix.js'
 
 // Reset hardware fallback state before each test to ensure test isolation

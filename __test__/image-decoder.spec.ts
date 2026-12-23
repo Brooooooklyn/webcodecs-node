@@ -481,7 +481,14 @@ const fullFrame = (frame: Partial<GifFrame> = {}): GifFrame => ({
   indices: [0, 1, 2, 3, 3, 2, 1, 0],
   ...frame,
 })
-const partFrame = (frame: Partial<GifFrame> = {}): GifFrame => ({ x: 1, y: 0, width: 2, height: 1, indices: [3, 3], ...frame })
+const partFrame = (frame: Partial<GifFrame> = {}): GifFrame => ({
+  x: 1,
+  y: 0,
+  width: 2,
+  height: 1,
+  indices: [3, 3],
+  ...frame,
+})
 // a clear code, then a code past the table
 const BAD_CODES = [4, 7]
 const TWO_FRAMES = gif(4, 2, PALETTE, [fullFrame({ delay: 10 }), partFrame({ delay: 10, indices: [1, 2] })])
@@ -501,7 +508,11 @@ const failedFrame = (frameIndex: number) => ({
 })
 
 test('ImageDecoder: GIF frames last their delay and start when the frames before them end, like Chrome', async (t) => {
-  const data = gif(4, 2, PALETTE, [fullFrame({ delay: 0 }), partFrame({ delay: 5 }), partFrame({ delay: 100, indices: [0, 0] })])
+  const data = gif(4, 2, PALETTE, [
+    fullFrame({ delay: 0 }),
+    partFrame({ delay: 5 }),
+    partFrame({ delay: 100, indices: [0, 0] }),
+  ])
   const decoder = new ImageDecoder({ data, type: 'image/gif' })
   for (const [frameIndex, [timestamp, duration]] of [
     [0, 0],
@@ -620,17 +631,18 @@ test('ImageDecoder: a GIF or BMP failure on an open stream rejects completed, li
     const completed = decoder.completed
     await t.throwsAsync(decoder.decode(), failedFrame(0), type)
     t.true(decoder.closed, type)
-    await t.throwsAsync(
-      completed,
-      { instanceOf: DOMException, name: 'AbortError', message: 'Aborted by close.' },
-      type,
-    )
+    await t.throwsAsync(completed, { instanceOf: DOMException, name: 'AbortError', message: 'Aborted by close.' }, type)
   }
 })
 
 test('ImageDecoder: decode() calls are handled in call order, like Chrome', async (t) => {
   // every frame fails: what a call finds depends on the frames that the calls before it failed
-  const data = gif(4, 2, PALETTE, [0, 1, 2].map(() => fullFrame({ delay: 10, codes: BAD_CODES })))
+  const data = gif(
+    4,
+    2,
+    PALETTE,
+    [0, 1, 2].map(() => fullFrame({ delay: 10, codes: BAD_CODES })),
+  )
   for (let run = 0; run < 20; run++) {
     const decoder = new ImageDecoder({ data, type: 'image/gif' })
     await decoder.tracks.ready
@@ -898,7 +910,11 @@ test('ImageDecoder: a close() after reset() leaves the decode() that reset() rej
       decoder.close()
       await Promise.resolve()
       t.is(waiting.value, ABORTED_BY_RESET, label)
-      await t.throwsAsync(pending, { instanceOf: DOMException, name: 'AbortError', message: 'Aborted by reset.' }, label)
+      await t.throwsAsync(
+        pending,
+        { instanceOf: DOMException, name: 'AbortError', message: 'Aborted by reset.' },
+        label,
+      )
     }
   }
 })
@@ -1077,7 +1093,11 @@ test.serial('ImageDecoder: a decode() made while a failed decode() makes its err
   for (const [label, data, init] of [
     ['JPEG with a bad header', jpegOfWidthZero(), { type: 'image/jpeg' }],
     // the only call: its frame's image data does not inflate
-    ['PNG with bad image data', readFileSync(join(__dirname, 'fixtures/png-webp/png-bad-body.png')), { type: 'image/png' }],
+    [
+      'PNG with bad image data',
+      readFileSync(join(__dirname, 'fixtures/png-webp/png-bad-body.png')),
+      { type: 'image/png' },
+    ],
   ] as const) {
     const decoder = new ImageDecoder({ data, ...init })
     const order: string[] = []
@@ -1155,7 +1175,17 @@ test('ImageDecoder: a stream error ends the GIF or BMP data, like Chrome', async
 })
 
 test('ImageDecoder: GIF repetitionCount comes from the last loop extension, like Chrome', async (t) => {
-  const netscape = (count: number) => [0x21, 0xff, 0x0b, ...Buffer.from('NETSCAPE2.0'), 3, 1, count & 0xff, count >> 8, 0]
+  const netscape = (count: number) => [
+    0x21,
+    0xff,
+    0x0b,
+    ...Buffer.from('NETSCAPE2.0'),
+    3,
+    1,
+    count & 0xff,
+    count >> 8,
+    0,
+  ]
   // after the header and the global palette
   const withExtensions = (data: Uint8Array, extensions: number[]) =>
     Uint8Array.from([...data.subarray(0, 25), ...extensions, ...data.subarray(25)])
@@ -1261,7 +1291,14 @@ test('ImageDecoder: an RLE BMP whose data ends early fails before its canvas is 
   // 255 rows down, or 8190 ends of row, then the end of the data. Like Chrome 155, tracks.ready
   // resolves and decode() rejects. Each one made 2 GiB of output before its data ran out.
   const rle8 = (raw: number[]) =>
-    bmp(65535, 8191, 8, [], { compression: 1, palette: [[0, 0, 0], [255, 255, 255]], raw })
+    bmp(65535, 8191, 8, [], {
+      compression: 1,
+      palette: [
+        [0, 0, 0],
+        [255, 255, 255],
+      ],
+      raw,
+    })
   const files = [
     rle8([]),
     rle8(Array.from({ length: 32 }, () => [0, 2, 0, 255]).flat()),
@@ -1269,7 +1306,10 @@ test('ImageDecoder: an RLE BMP whose data ends early fails before its canvas is 
   ]
   const { results, maxRSS } = decodeInChild(files.map((data) => [data, 'image/bmp']))
   const failed = 'ready resolves | decode() EncodingError: Failed to decode frame at index 0'
-  t.deepEqual(results, files.flatMap(() => [`buffer: ${failed}`, `stream: ${failed}`]))
+  t.deepEqual(
+    results,
+    files.flatMap(() => [`buffer: ${failed}`, `stream: ${failed}`]),
+  )
   // about 50 MiB on macOS arm64, 2 GiB before
   t.true(maxRSS < 512 * 2 ** 20, `peak RSS ${Math.round(maxRSS / 2 ** 20)} MiB`)
 })
@@ -1279,14 +1319,24 @@ test('ImageDecoder: a GIF or BMP too large for a frame fails before its canvas i
   // av_image_check_size needs (8 * w + 1024) * (h + 128) < 2^31 - 1. An RLE8 BMP that ends at
   // once is a black image, and the GIF has one 1x1 frame. tracks.ready resolves, and decode()
   // rejects like Chrome 155. Each one made 2 GiB of canvas before its frame failed.
-  const black = bmp(65535, 8191, 8, [], { compression: 1, palette: [[0, 0, 0], [255, 255, 255]], raw: [0, 1] })
+  const black = bmp(65535, 8191, 8, [], {
+    compression: 1,
+    palette: [
+      [0, 0, 0],
+      [255, 255, 255],
+    ],
+    raw: [0, 1],
+  })
   const files: [Uint8Array, string][] = [
     [black, 'image/bmp'],
     [gif(65535, 8191, PALETTE, [{ x: 0, y: 0, width: 1, height: 1, indices: [0] }]), 'image/gif'],
   ]
   const { results, maxRSS } = decodeInChild(files)
   const failed = 'ready resolves | decode() EncodingError: Failed to decode frame at index 0'
-  t.deepEqual(results, files.flatMap(() => [`buffer: ${failed}`, `stream: ${failed}`]))
+  t.deepEqual(
+    results,
+    files.flatMap(() => [`buffer: ${failed}`, `stream: ${failed}`]),
+  )
   // about 50 MiB on macOS arm64, 4 GiB before
   t.true(maxRSS < 512 * 2 ** 20, `peak RSS ${Math.round(maxRSS / 2 ** 20)} MiB`)
 })
@@ -1372,9 +1422,17 @@ test('ImageDecoder: a JPEG with a bad header fails the metadata and closes the d
   t.true(decoder.tracks.ready instanceof Promise)
   const completed = decoder.completed
   const pending = decoder.decode()
-  const metadataError = { instanceOf: DOMException, name: 'InvalidStateError', message: 'Failed to retrieve track metadata.' }
+  const metadataError = {
+    instanceOf: DOMException,
+    name: 'InvalidStateError',
+    message: 'Failed to retrieve track metadata.',
+  }
   await t.throwsAsync(decoder.tracks.ready, metadataError)
-  await t.throwsAsync(pending, { instanceOf: DOMException, name: 'EncodingError', message: 'Failed to decode frame at index 0' })
+  await t.throwsAsync(pending, {
+    instanceOf: DOMException,
+    name: 'EncodingError',
+    message: 'Failed to decode frame at index 0',
+  })
   // The data was complete before the failure.
   await t.notThrowsAsync(completed)
   t.true(decoder.closed)
@@ -1409,7 +1467,10 @@ test('ImageDecoder: a streamed JPEG with a bad header rejects completed, like Ch
     // Read now, awaited after it rejects: like Chrome, the rejection is not reported as unhandled.
     const completed = decoder.completed
     const pending = decoder.decode()
-    await t.throwsAsync(decoder.tracks.ready, { name: 'InvalidStateError', message: 'Failed to retrieve track metadata.' })
+    await t.throwsAsync(decoder.tracks.ready, {
+      name: 'InvalidStateError',
+      message: 'Failed to retrieve track metadata.',
+    })
     await t.throwsAsync(pending, { name: 'EncodingError', message: 'Failed to decode frame at index 0' })
     await t.throwsAsync(completed, { instanceOf: DOMException, name: 'AbortError', message: 'Aborted by close.' })
     t.false(decoder.complete)

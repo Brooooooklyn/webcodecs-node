@@ -118,7 +118,16 @@ test('quality mode gives better pictures than realtime at the same rate', async 
 
 test('HEVC pictures that are one coding tree unit wide do not get worse with time', async (t) => {
   // x265 needs a patch for its smallest unit of 16 samples, and the addon avoids the one of 32
-  const sizes = [[32, 128], [32, 32], ...(hasPatchedEncoders() ? [[16, 128], [16, 16]] : [])]
+  const sizes = [
+    [32, 128],
+    [32, 32],
+    ...(hasPatchedEncoders()
+      ? [
+          [16, 128],
+          [16, 16],
+        ]
+      : []),
+  ]
   for (const [width, height] of sizes) {
     // Everything moves to the top left, so the blocks on the right come from beyond the last corner.
     const [sceneWidth, sceneHeight] = [width + 120, height + 60]

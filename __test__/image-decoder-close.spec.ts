@@ -48,7 +48,8 @@ function open(type: string, { chunks = [], ends = false, onCancel }: Source) {
 const outcome = (promise: Promise<unknown>) =>
   promise.then(
     () => 'resolved',
-    (error: Error) => (error instanceof DOMException ? `${error.name}: ${error.message}` : `not a DOMException: ${error}`),
+    (error: Error) =>
+      error instanceof DOMException ? `${error.name}: ${error.message}` : `not a DOMException: ${error}`,
   )
 
 const ABORTED = 'AbortError: Aborted by failure.'

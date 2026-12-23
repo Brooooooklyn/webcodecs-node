@@ -27,7 +27,12 @@ import {
   type EncodedAudioChunkMetadata,
   type VideoFrame,
 } from '../index.js'
-import { generateSolidColorI420Frame, generateSolidColorI420AFrame, generateSilence, TestColors } from './helpers/index.js'
+import {
+  generateSolidColorI420Frame,
+  generateSolidColorI420AFrame,
+  generateSilence,
+  TestColors,
+} from './helpers/index.js'
 
 test('WebMMuxer: preserves sparse source timestamps through demux', async (t) => {
   const chunks: EncodedVideoChunk[] = []
@@ -831,11 +836,7 @@ test('Mp4Muxer: multi-layer HEVC alpha keeps hev1 and preserves alpha pixels', a
     const mp4Data = muxer.finalize()
     muxer.close()
 
-    t.is(
-      getMp4VideoSampleEntryTag(mp4Data),
-      'hev1',
-      `fragmented=${fragmented}: multi-layer hvcC must not select hvc1`,
-    )
+    t.is(getMp4VideoSampleEntryTag(mp4Data), 'hev1', `fragmented=${fragmented}: multi-layer hvcC must not select hvc1`)
 
     const demuxedChunks: EncodedVideoChunk[] = []
     const demuxer = new Mp4Demuxer({
@@ -912,7 +913,8 @@ test('Mp4Muxer: rejects malformed HEVC samples under hvc1', async (t) => {
     const muxer = new Mp4Muxer()
     muxer.addVideoTrack({ codec: 'hev1.1.6.L93.B0', width: 128, height: 128, framerate: 30, description })
     const err = t.throws(
-      () => muxer.addVideoChunk(new EncodedVideoChunk({ type: chunks[0].type, timestamp: chunks[0].timestamp, data: bad })),
+      () =>
+        muxer.addVideoChunk(new EncodedVideoChunk({ type: chunks[0].type, timestamp: chunks[0].timestamp, data: bad })),
       { instanceOf: Error },
       name,
     )
@@ -988,11 +990,7 @@ test('Mp4Muxer: hvc1 honors movenc parameter-set count limits', async (t) => {
       muxer.flush()
       const mp4Data = muxer.finalize()
       muxer.close()
-      t.is(
-        getMp4VideoSampleEntryTag(mp4Data),
-        expect,
-        `NAL type ${nalType} x ${count} should select ${expect}`,
-      )
+      t.is(getMp4VideoSampleEntryTag(mp4Data), expect, `NAL type ${nalType} x ${count} should select ${expect}`)
     }
   }
 })
@@ -1033,10 +1031,7 @@ test('Mp4Muxer: rejects mid-stream HEVC description changes under hvc1', async (
     muxer.addVideoChunk(demuxedChunks[i])
   }
   // The boundary sample carries the new description and must be rejected
-  const err = t.throws(
-    () => muxer.addVideoChunk(demuxedChunks[demuxedChunks.length - 1]),
-    { instanceOf: Error },
-  )
+  const err = t.throws(() => muxer.addVideoChunk(demuxedChunks[demuxedChunks.length - 1]), { instanceOf: Error })
   t.regex(err?.message ?? '', /description changed mid-stream/)
   muxer.close()
 })
@@ -1201,10 +1196,7 @@ test('Mp4Muxer: rejects metadata description changes under hvc1', async (t) => {
     description,
   })
   for (let i = 0; i < 3; i++) muxer.addVideoChunk(big.chunks[i], big.metadatas[i])
-  const err = t.throws(
-    () => muxer.addVideoChunk(small.chunks[0], small.metadatas[0]),
-    { instanceOf: Error },
-  )
+  const err = t.throws(() => muxer.addVideoChunk(small.chunks[0], small.metadatas[0]), { instanceOf: Error })
   t.regex(err?.message ?? '', /description changed mid-stream/)
 
   // The rejection must not corrupt muxer timing state: chunks added after
@@ -1231,10 +1223,7 @@ test('Mp4Muxer: rejects metadata description changes under hvc1', async (t) => {
     framerate: 30,
     description,
   })
-  t.throws(
-    () => streaming.addVideoChunk(small.chunks[0], small.metadatas[0]),
-    { instanceOf: Error },
-  )
+  t.throws(() => streaming.addVideoChunk(small.chunks[0], small.metadatas[0]), { instanceOf: Error })
   t.is(streaming.state, 'configuring', 'rejected first chunk must leave the muxer configuring')
   t.falsy(streaming.read(), 'no header bytes may be emitted before a chunk is accepted')
   t.notThrows(() => {
@@ -1407,7 +1396,6 @@ test('Mp4Muxer: sampleEntry override validation', async (t) => {
     )
     muxer.close()
   }
-
 })
 
 test('Mp4Muxer: keeps hev1 and preserves in-band parameter sets when hvcC is incomplete', async (t) => {

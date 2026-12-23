@@ -287,7 +287,10 @@ test('Mp4Muxer: a known frame rate makes all frames equally long', async (t) => 
     const stts = findBox(file, 'moov/trak/mdia/minf/stbl/stts')!
     t.is(Buffer.from(file).readUInt32BE(stts.body + 4), 1, `${framerate}: entries of the time table`)
     const result = await demuxAll(Mp4Demuxer, file)
-    t.true(timestamps(result.video).every((time, i) => Math.abs(time - times[i]) <= 3), `${framerate}`)
+    t.true(
+      timestamps(result.video).every((time, i) => Math.abs(time - times[i]) <= 3),
+      `${framerate}`,
+    )
   }
 })
 
@@ -403,7 +406,11 @@ test('Mp4Muxer: a gap that is too long for the time scale is an error', async (t
     // where every microsecond counts
     for (const [framerate, longest, message] of [
       [0, 0.5, /which goes up to 2147 s$/],
-      [undefined, 6, /comes too long after the last one for the time scale of the MP4 track, which goes up to 23860 s$/],
+      [
+        undefined,
+        6,
+        /comes too long after the last one for the time scale of the MP4 track, which goes up to 23860 s$/,
+      ],
       [30, 4, /which goes up to 17476 s$/],
       [24_000 / 1001, 3, /which goes up to 11184 s$/],
     ] as const) {

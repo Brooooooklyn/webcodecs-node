@@ -165,7 +165,9 @@ test('ImageDecoder: colours that it cannot name are not called sRGB', async (t) 
 
 test('VideoEncoder: a video of PNG frames has the colours of sRGB', async (t) => {
   const size = 16
-  const rows = Array.from({ length: size }, (_, y) => Array.from({ length: size * 3 }, (_, x) => (x * 5 + y * 9) & 0xff))
+  const rows = Array.from({ length: size }, (_, y) =>
+    Array.from({ length: size * 3 }, (_, x) => (x * 5 + y * 9) & 0xff),
+  )
   const image = await decode(png(size, size, 2, 8, rows), 'image/png')
   let config: VideoDecoderConfig | undefined
   const encoder = new VideoEncoder({

@@ -729,8 +729,5 @@ test.serial('Worker.terminate leaves no thread behind in the middle of the deliv
   const summary = JSON.parse(line.slice(marker.length)) as FlushShutdownSummary
   const details = JSON.stringify(summary)
   t.is(summary.rows.length, 6, details)
-  t.true(
-    summary.finalThreads <= summary.initialThreads + 2,
-    `threads accumulated during worker teardown: ${details}`,
-  )
+  t.true(summary.finalThreads <= summary.initialThreads + 2, `threads accumulated during worker teardown: ${details}`)
 })

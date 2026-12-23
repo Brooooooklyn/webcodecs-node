@@ -10,7 +10,14 @@ import { EncodedVideoChunk, VideoDecoder, WebMDemuxer, WebMMuxer } from '../inde
 import type { VideoDecoderConfig } from '../index.js'
 import { hasPatchedEncoders } from './helpers/ffmpeg-archive.js'
 import { h264Stream } from './helpers/h264-stream.js'
-import { chunkData, collectingDecoder, copyChunk, encodeVideo, planeAverages, videoCodecs } from './helpers/video-chunks.js'
+import {
+  chunkData,
+  collectingDecoder,
+  copyChunk,
+  encodeVideo,
+  planeAverages,
+  videoCodecs,
+} from './helpers/video-chunks.js'
 
 const annexb = {
   h264: { ...videoCodecs.h264, avc: { format: 'annexb' } },
@@ -19,9 +26,13 @@ const annexb = {
 
 /** NAL units with start codes of 3 or 4 bytes */
 function splitAnnexb(data: Uint8Array): Buffer[] {
-  const hex = Buffer.from(data).toString('latin1')
+  const bytes = Buffer.from(data).toString('latin1')
   // oxlint-disable-next-line no-control-regex
-  return hex.split(/\0?\0\0\x01/).slice(1).map((nal) => Buffer.from(nal, 'latin1'))
+  const startCode = /\0?\0\0\x01/
+  return bytes
+    .split(startCode)
+    .slice(1)
+    .map((nal) => Buffer.from(nal, 'latin1'))
 }
 
 const joinAnnexb = (nals: Uint8Array[]) => Buffer.concat(nals.flatMap((nal) => [Buffer.from([0, 0, 0, 1]), nal]))
@@ -151,7 +162,12 @@ for (const name of ['h264', 'hevc'] as const) {
 
 /** The bits of a NAL unit behind its two header bytes, without the stop bit */
 function payloadBits(nal: Uint8Array): string {
-  const payload = Buffer.from(Buffer.from(nal.subarray(2)).toString('hex').replaceAll(/(?<=^(?:..)*0000)03/g, ''), 'hex')
+  const payload = Buffer.from(
+    Buffer.from(nal.subarray(2))
+      .toString('hex')
+      .replaceAll(/(?<=^(?:..)*0000)03/g, ''),
+    'hex',
+  )
   const bits = Array.from(payload, (byte) => byte.toString(2).padStart(8, '0')).join('')
   return bits.slice(0, bits.lastIndexOf('1'))
 }
@@ -183,7 +199,12 @@ test('hevc: a picture that the decoder leaves out because it is damaged is an er
   // One picture refers to a PPS that does not exist: in the middle, where the next chunk shows it,
   // and at the end, where flush() does.
   const stream = await encodeVideo(annexb.hevc, 5)
-  for (const [at, optimizeForLatency] of [[2, false], [2, true], [4, false], [4, true]] as const) {
+  for (const [at, optimizeForLatency] of [
+    [2, false],
+    [2, true],
+    [4, false],
+    [4, true],
+  ] as const) {
     const nals = splitAnnexb(chunkData(stream.chunks[at]))
     nals.find((nal) => nalType.hevc(nal) < 32)![2] = 0xa8
     const broken = stream.chunks.with(at, copyChunk(stream.chunks[at], { data: joinAnnexb(nals) }))
@@ -216,7 +237,9 @@ test('hevc: a picture parameter set for screen content coding in a stream of ano
   const sets = splitAnnexb(chunkData(chunks[0])).filter((nal) => [32, 33, 34].includes(nalType.hevc(nal)))
   const { config: plain } = await encodeVideo(videoCodecs.hevc, 1)
   const record = Buffer.from(plain.description as Uint8Array)
-  const arrays = sets.map((nal) => Buffer.concat([[0x80 | nalType.hevc(nal), 0, 1, 0, nal.length].map(Number), nal].map((part) => Buffer.from(part))))
+  const arrays = sets.map((nal) =>
+    Buffer.concat([[0x80 | nalType.hevc(nal), 0, 1, 0, nal.length].map(Number), nal].map((part) => Buffer.from(part))),
+  )
   for (const description of [joinAnnexb(sets), Buffer.concat([record.subarray(0, 22), Buffer.from([3]), ...arrays])]) {
     const described = { ...config, description }
     t.false((await VideoDecoder.isConfigSupported(described)).supported)

@@ -165,9 +165,10 @@ for (const optimizeForLatency of [false, true]) {
 }
 
 test('vp9: spatial layers give one frame per chunk, the one Chrome gives', async (t) => {
-  const fixture = JSON.parse(
-    readFileSync(new URL('./fixtures/vp9-spatial-layers.json', import.meta.url), 'utf8'),
-  ) as { chunks: string[]; frames: { width: number; height: number; sha256: string }[] }
+  const fixture = JSON.parse(readFileSync(new URL('./fixtures/vp9-spatial-layers.json', import.meta.url), 'utf8')) as {
+    chunks: string[]
+    frames: { width: number; height: number; sha256: string }[]
+  }
   const { decoder, frames, errors, timestamps, close } = collectingDecoder()
   decoder.configure({ codec: 'vp09.00.10.08', hardwareAcceleration: 'prefer-software' })
   for (const [i, data] of fixture.chunks.entries()) {
@@ -290,7 +291,9 @@ test('H.264: optimizeForLatency holds nothing back until a picture skips ahead o
     [5, 77],
   ]) {
     const video = { config: { codec: 'avc1.4d001e' }, chunks: h264Stream(pocs, { refs, profile }) }
-    const { held, timestamps, errors } = await outputsPerChunk(video, true, (i) => Math.max(Math.min(i + 1, 13), i + 1 - refs))
+    const { held, timestamps, errors } = await outputsPerChunk(video, true, (i) =>
+      Math.max(Math.min(i + 1, 13), i + 1 - refs),
+    )
     t.deepEqual(errors, [])
     t.deepEqual(held.slice(0, 13), Array(13).fill(0))
     t.is(Math.max(...held), refs)
@@ -468,7 +471,10 @@ test('h264: a recovery point is a key frame, the start of a gradual refresh is n
   const { config, chunks } = await encodeVideo(videoCodecs.h264, 4)
   /** The P picture with a recovery point SEI message in front */
   const chunk = (message: number[]) =>
-    copyChunk(chunks[2], { type: 'key', data: Buffer.concat([[0, 0, 0, message.length], message, chunkData(chunks[2])].map((part) => Buffer.from(part))) })
+    copyChunk(chunks[2], {
+      type: 'key',
+      data: Buffer.concat([[0, 0, 0, message.length], message, chunkData(chunks[2])].map((part) => Buffer.from(part))),
+    })
   const { decoder, errors, timestamps, close } = collectingDecoder()
   decoder.configure(config)
   // recovery_frame_cnt 18, as x264 writes it with intra-refresh

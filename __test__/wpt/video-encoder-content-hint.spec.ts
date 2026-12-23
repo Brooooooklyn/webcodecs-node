@@ -85,8 +85,7 @@ test('VideoEncoder: config without contentHint is supported', async (t) => {
   t.true(support.supported, 'config without contentHint should be supported')
   // contentHint should be undefined or not present
   t.true(
-    support.config?.contentHint === undefined ||
-      support.config?.contentHint === null,
+    support.config?.contentHint === undefined || support.config?.contentHint === null,
     'contentHint not set when not provided',
   )
 })

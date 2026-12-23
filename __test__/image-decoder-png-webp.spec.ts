@@ -458,7 +458,13 @@ test('ImageDecoder: two PNG or WebP decode() calls made before or with the data 
     ['A; idle; head, rest, B', ['decode', 'idle', 'head', 'rest', 'decode']],
     ['A; idle; head, B, rest', ['decode', 'idle', 'head', 'decode', 'rest']],
   ]
-  for (const name of ['four-colors.png', 'apng-3f-inf.png', 'four-colors.webp', 'webp-valid.webp', 'anim_lossy_opaque.webp']) {
+  for (const name of [
+    'four-colors.png',
+    'apng-3f-inf.png',
+    'four-colors.webp',
+    'webp-valid.webp',
+    'anim_lossy_opaque.webp',
+  ]) {
     const [frame] = chrome.afterReady[name].stream
     for (const [label, steps] of cases) {
       t.deepEqual(await twoCalls(name, steps), [frame, frame], `${name} ${label}`)
@@ -537,9 +543,19 @@ test('ImageDecoder: a WebP with no RIFF header decodes from its first image chun
   const flatAlpha = (value: number) => webpChunk('ALPH', concat(Uint8Array.of(0), new Uint8Array(33 * 17).fill(value)))
   const cases: [string, Uint8Array, string, string[]][] = [
     // the VP8L chunk
-    ['four-colors.webp from byte 12', fourColorsWebp.subarray(12), 'fulfilled', ['BGRX 320x240 0 null da76d824e943b611', 'RangeError']],
+    [
+      'four-colors.webp from byte 12',
+      fourColorsWebp.subarray(12),
+      'fulfilled',
+      ['BGRX 320x240 0 null da76d824e943b611', 'RangeError'],
+    ],
     // the VP8 chunk, also with bytes after it
-    ['webp-valid.webp from byte 12', valid.subarray(12), 'fulfilled', ['BGRX 64x48 0 null 747f27e26639aadf', 'RangeError']],
+    [
+      'webp-valid.webp from byte 12',
+      valid.subarray(12),
+      'fulfilled',
+      ['BGRX 64x48 0 null 747f27e26639aadf', 'RangeError'],
+    ],
     [
       'webp-valid.webp from byte 12, and 16 bytes',
       Uint8Array.from([...valid.subarray(12), ...junk]),
@@ -547,11 +563,31 @@ test('ImageDecoder: a WebP with no RIFF header decodes from its first image chun
       ['BGRX 64x48 0 null 747f27e26639aadf', 'RangeError'],
     ],
     // the ALPH chunk, then the VP8 chunk
-    ['lossy_alpha_33x17.webp from byte 30', alpha.subarray(30), 'fulfilled', ['BGRA 33x17 0 null c107f3facba67155', 'RangeError']],
+    [
+      'lossy_alpha_33x17.webp from byte 30',
+      alpha.subarray(30),
+      'fulfilled',
+      ['BGRA 33x17 0 null c107f3facba67155', 'RangeError'],
+    ],
     // two ALPH chunks, then the VP8 chunk: the second one's alpha
-    ['ALPH, ALPH of 0x80, VP8', concat(realAlpha, flatAlpha(0x80), vp8), 'fulfilled', ['BGRA 33x17 0 null 51903e04b07b1d20']],
-    ['ALPH of 0x80, ALPH, VP8', concat(flatAlpha(0x80), realAlpha, vp8), 'fulfilled', ['BGRA 33x17 0 null c107f3facba67155']],
-    ['ALPH of 0, ALPH of 0x80, VP8', concat(flatAlpha(0), flatAlpha(0x80), vp8), 'fulfilled', ['BGRA 33x17 0 null 51903e04b07b1d20']],
+    [
+      'ALPH, ALPH of 0x80, VP8',
+      concat(realAlpha, flatAlpha(0x80), vp8),
+      'fulfilled',
+      ['BGRA 33x17 0 null 51903e04b07b1d20'],
+    ],
+    [
+      'ALPH of 0x80, ALPH, VP8',
+      concat(flatAlpha(0x80), realAlpha, vp8),
+      'fulfilled',
+      ['BGRA 33x17 0 null c107f3facba67155'],
+    ],
+    [
+      'ALPH of 0, ALPH of 0x80, VP8',
+      concat(flatAlpha(0), flatAlpha(0x80), vp8),
+      'fulfilled',
+      ['BGRA 33x17 0 null 51903e04b07b1d20'],
+    ],
     // the VP8 chunk, 100 bytes short
     [
       'webp-valid.webp from byte 12, 100 bytes short',
@@ -716,7 +752,9 @@ test('ImageDecoder: a PNG with a bad cICP, or an indexed PNG with bKGD before PL
   const plte = chunk('PLTE', [255, 0, 0, 0, 0, 255])
   const indexedData = Buffer.concat([chunk('IDAT', [...deflateSync(rows)])])
   const indexed = (...extra: Buffer[]) =>
-    new Uint8Array(Buffer.concat([signature, chunk('IHDR', [...indexedHeader]), ...extra, indexedData, chunk('IEND', [])]))
+    new Uint8Array(
+      Buffer.concat([signature, chunk('IHDR', [...indexedHeader]), ...extra, indexedData, chunk('IEND', [])]),
+    )
   const badCicp = chunk('cICP', [1, 13, 1, 2])
   const failing: [string, Uint8Array][] = [
     ['cICP with a full-range flag of 2', rgb(chunk('cICP', [1, 13, 0, 2]))],

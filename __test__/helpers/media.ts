@@ -169,7 +169,7 @@ function oggPackets(file: Uint8Array): Uint8Array[] {
   const view = new DataView(file.buffer, file.byteOffset, file.byteLength)
   const packets: Uint8Array[] = []
   let parts: Uint8Array[] = []
-  for (let page = 0; page < file.length; ) {
+  for (let page = 0; page < file.length;) {
     const segments = view.getUint8(page + 26)
     let at = page + 27 + segments
     for (const size of file.subarray(page + 27, at)) {

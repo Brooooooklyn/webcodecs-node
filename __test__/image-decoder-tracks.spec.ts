@@ -219,7 +219,11 @@ test('ImageTrackList: an animated AVIF has a still picture and an animation', as
       const decoder = new ImageDecoder({ type: 'image/avif', data: source, preferAnimation })
       await decoder.tracks.ready
       t.deepEqual([...decoder.tracks].map(describe), expected, message)
-      t.is(decoder.tracks.selectedIndex, expected.findIndex((track) => track.endsWith('selected')), message)
+      t.is(
+        decoder.tracks.selectedIndex,
+        expected.findIndex((track) => track.endsWith('selected')),
+        message,
+      )
       t.is(decoder.tracks.selectedTrack, decoder.tracks[decoder.tracks.selectedIndex], message)
       const still = expected[0].endsWith('selected') || data === oneFrame
       t.deepEqual(await timing(decoder), [0, still ? null : 33333], message)

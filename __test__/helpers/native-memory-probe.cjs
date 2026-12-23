@@ -149,7 +149,9 @@ const scenarios = {
   /** How many full collections a program causes that has 8 pictures in 4K open and closes them all */
   async batches() {
     const kinds = []
-    const observer = new PerformanceObserver((list) => kinds.push(...list.getEntries().map((entry) => entry.detail.kind)))
+    const observer = new PerformanceObserver((list) =>
+      kinds.push(...list.getEntries().map((entry) => entry.detail.kind)),
+    )
     observer.observe({ entryTypes: ['gc'] })
     const batches = 12
     for (let batch = 0; batch < batches; batch++) {

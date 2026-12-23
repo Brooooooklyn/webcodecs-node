@@ -293,10 +293,7 @@ for (const { name, options } of LAYOUTS.filter(({ Muxer }) => Muxer === MkvMuxer
 }
 
 test('A chunk that is refused leaves no trace', async (t) => {
-  const [{ chunk, metadata }, second] = await encodeVideo(
-    { codec: 'av01.0.04M.08' },
-    { timestamps: [0, 40_000] },
-  )
+  const [{ chunk, metadata }, second] = await encodeVideo({ codec: 'av01.0.04M.08' }, { timestamps: [0, 40_000] })
   for (const { name, Muxer, Demuxer, options } of LAYOUTS) {
     if (Muxer === WebMMuxer) continue
     const muxer = new Muxer(options)

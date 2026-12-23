@@ -17,7 +17,12 @@ function startEncoder(codec) {
   encoder.configure({ codec, width, height, hardwareAcceleration: 'prefer-software' })
   for (let i = 0; i < 2; i++) {
     const data = new Uint8Array(width * height * 1.5).map((_, n) => (n * (i + 3)) >> 4)
-    const frame = new VideoFrame(data, { format: 'I420', codedWidth: width, codedHeight: height, timestamp: i * 33_333 })
+    const frame = new VideoFrame(data, {
+      format: 'I420',
+      codedWidth: width,
+      codedHeight: height,
+      timestamp: i * 33_333,
+    })
     encoder.encode(frame)
     frame.close()
   }

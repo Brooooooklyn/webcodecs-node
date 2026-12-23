@@ -239,10 +239,7 @@ runTest('Mp4Demuxer: rejects overlapping callback demux sessions', async (t) => 
   // exited worker into a hung suite (observed on Windows CI). The start/finish
   // split distinguishes "worker never ran" from "delivery stalled", and a
   // short session then fails on the count instead of hanging.
-  await waitFor(
-    () => demuxer.state === 'demuxing' || outputCount > 0,
-    'callback demux session to start',
-  )
+  await waitFor(() => demuxer.state === 'demuxing' || outputCount > 0, 'callback demux session to start')
   await waitFor(() => demuxer.state !== 'demuxing', 'callback demux session to finish')
   t.is(demuxer.state, 'ready')
   t.is(outputCount, 100)
@@ -1172,7 +1169,10 @@ runTest('Mp4Demuxer: async iterator with for-await-of', async (t) => {
   }
 
   t.true(chunks.length > 0, 'Should have iterated over chunks')
-  t.true(chunks.every((c) => c.chunkType === 'video' || c.chunkType === 'audio'), 'All chunks should be video or audio')
+  t.true(
+    chunks.every((c) => c.chunkType === 'video' || c.chunkType === 'audio'),
+    'All chunks should be video or audio',
+  )
 
   demuxer.close()
 })
@@ -1302,7 +1302,10 @@ runTest('WebMDemuxer: async iterator with for-await-of', async (t) => {
   }
 
   t.true(chunks.length > 0, 'Should have iterated over chunks')
-  t.true(chunks.every((c) => c.chunkType === 'video'), 'All chunks should be video (VP9 only)')
+  t.true(
+    chunks.every((c) => c.chunkType === 'video'),
+    'All chunks should be video (VP9 only)',
+  )
 
   demuxer.close()
 })
@@ -1364,7 +1367,10 @@ runTest('MkvDemuxer: async iterator with for-await-of', async (t) => {
   }
 
   t.true(chunks.length > 0, 'Should have iterated over chunks')
-  t.true(chunks.every((c) => c.chunkType === 'video'), 'All chunks should be video (H.264 only)')
+  t.true(
+    chunks.every((c) => c.chunkType === 'video'),
+    'All chunks should be video (H.264 only)',
+  )
 
   demuxer.close()
 })

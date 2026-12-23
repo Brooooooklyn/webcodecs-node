@@ -13,14 +13,7 @@ import { fileURLToPath } from 'node:url'
 
 import test from 'ava'
 
-import {
-  MkvDemuxer,
-  MkvMuxer,
-  Mp4Demuxer,
-  Mp4Muxer,
-  WebMDemuxer,
-  WebMMuxer,
-} from '../index.js'
+import { MkvDemuxer, MkvMuxer, Mp4Demuxer, Mp4Muxer, WebMDemuxer, WebMMuxer } from '../index.js'
 import {
   type Demuxed,
   type DemuxerClass,
@@ -76,11 +69,21 @@ async function samples(): Promise<Sample[]> {
   const files = ['hevc-trimmed-head', 'wpt/h264', 'wpt/av1', 'wpt/sfx-aac']
   return [
     ...files.map((name) => ({ name, ...mp4, data: fixture(`${name}.mp4`) })),
-    { ...mp4, name: 'MP4 with two descriptions', Muxer: Mp4Muxer, data: fixture('hevc-midstream-description-change.mp4') },
+    {
+      ...mp4,
+      name: 'MP4 with two descriptions',
+      Muxer: Mp4Muxer,
+      data: fixture('hevc-midstream-description-change.mp4'),
+    },
     { name: 'fragmented MP4', ...mp4, data: remux(Mp4Muxer, { fragmented: true }, h264, aac) },
     { name: 'MKV', ...matroska, data: remux(MkvMuxer, {}, h264, aac) },
     { name: 'MKV with HEVC', ...matroska, data: remux(MkvMuxer, {}, hevc, undefined) },
-    { name: 'live WebM', Demuxer: WebMDemuxer, Muxer: WebMMuxer, data: remux(WebMMuxer, { live: true }, av1, undefined) },
+    {
+      name: 'live WebM',
+      Demuxer: WebMDemuxer,
+      Muxer: WebMMuxer,
+      data: remux(WebMMuxer, { live: true }, av1, undefined),
+    },
   ]
 }
 
@@ -96,7 +99,11 @@ function random(seed: number): (below: number) => number {
 
 /** The parts of a file that say how to read it, rather than media data. */
 function structure(data: Uint8Array): [start: number, end: number][] {
-  if (data[0] === 0x1a) return [[0, 700], [data.length - 300, data.length]]
+  if (data[0] === 0x1a)
+    return [
+      [0, 700],
+      [data.length - 300, data.length],
+    ]
   return boxes(data)
     .filter(({ type }) => type !== 'mdat' && type !== 'free')
     .map(({ start, end }) => [start, end])
@@ -202,7 +209,13 @@ test('mutated files give chunks or an error', async (t) => {
       errors.set(error.message, (errors.get(error.message) ?? 0) + 1)
     }
   }
-  if (process.env.MUTATION_ROUNDS) t.log([...errors].sort((a, b) => b[1] - a[1]).map(([m, n]) => `${n}x ${m}`).join('\n'))
+  if (process.env.MUTATION_ROUNDS)
+    t.log(
+      [...errors]
+        .sort((a, b) => b[1] - a[1])
+        .map(([m, n]) => `${n}x ${m}`)
+        .join('\n'),
+    )
   t.true(errors.size > 5)
 })
 
@@ -373,7 +386,9 @@ function inChild(script: string): { result: unknown; uncaught: string[]; peakMiB
       const peakMiB = process.resourceUsage().maxRSS / 1024
       process.stdout.write(JSON.stringify({ result, uncaught, peakMiB }))
     })()`
-  return JSON.parse(execFileSync(process.execPath, ['--expose-gc', '-e', source], { env, timeout: 240_000, encoding: 'utf8' }))
+  return JSON.parse(
+    execFileSync(process.execPath, ['--expose-gc', '-e', source], { env, timeout: 240_000, encoding: 'utf8' }),
+  )
 }
 
 test('an output callback that throws stops demuxing with an error', (t) => {

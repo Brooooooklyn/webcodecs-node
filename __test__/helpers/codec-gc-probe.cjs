@@ -4,14 +4,7 @@
  * For each scenario, makes `count` codecs whose callbacks refer to the codec and to 64 KB of their
  * own, and prints how many of the codecs and of the captured buffers survive.
  */
-const {
-  VideoEncoder,
-  VideoDecoder,
-  AudioEncoder,
-  AudioDecoder,
-  VideoFrame,
-  AudioData,
-} = require('../../index.js')
+const { VideoEncoder, VideoDecoder, AudioEncoder, AudioDecoder, VideoFrame, AudioData } = require('../../index.js')
 
 const [, , name, count = 20, onlyScenario] = process.argv
 
@@ -93,7 +86,7 @@ const classes = {
 
 /** Each resolves when its work is over. `done` resolves with the first callback. */
 const scenarios = {
-  'unconfigured': () => {},
+  unconfigured: () => {},
   'close()': async (codec, { good, queue }, chunk) => {
     codec.configure(good)
     queue(codec, chunk)
@@ -110,7 +103,7 @@ const scenarios = {
     codec.reset()
     codec.close()
   },
-  'error': async (codec, { bad }, chunk, done) => {
+  error: async (codec, { bad }, chunk, done) => {
     codec.configure(bad)
     await done
   },
@@ -191,7 +184,14 @@ async function check(scenario, chunk) {
   const { captured: capturedByKept } = await run(scenario, chunk, kept)
   const closed = kept[0].state === 'closed'
   const closedKeeps = closed ? await collect([capturedByKept]) : 0
-  return { codecs, captured, grownMB: Math.round((arrayBuffers - before) / 2 ** 20), rssMB: rss >> 20, closed, closedKeeps }
+  return {
+    codecs,
+    captured,
+    grownMB: Math.round((arrayBuffers - before) / 2 ** 20),
+    rssMB: rss >> 20,
+    closed,
+    closedKeeps,
+  }
 }
 
 async function main() {

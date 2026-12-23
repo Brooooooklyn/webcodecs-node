@@ -287,7 +287,13 @@ const IMAGE_CASES: [string, Uint8Array, string, VideoPixelFormat, number[]][] = 
     [0, 0, 0, 255, 255, 255, 255, 0, 119, 119, 119, 255, 255, 255, 255, 0],
   ],
   // RGBA is swapped to BGRA, not premultiplied: the alpha-0 pixel keeps its color
-  ['RGBA PNG (rgba)', png(2, 1, 6, 8, [[10, 20, 30, 40, 50, 60, 70, 0]]), 'image/png', 'BGRA', [30, 20, 10, 40, 70, 60, 50, 0]],
+  [
+    'RGBA PNG (rgba)',
+    png(2, 1, 6, 8, [[10, 20, 30, 40, 50, 60, 70, 0]]),
+    'image/png',
+    'BGRA',
+    [30, 20, 10, 40, 70, 60, 50, 0],
+  ],
   [
     'RGB PNG with tRNS (rgba)',
     png(3, 1, 2, 8, [[1, 2, 3, 10, 20, 30, 1, 2, 3]], [['tRNS', [0, 1, 0, 2, 0, 3]]]),
@@ -348,7 +354,10 @@ const IMAGE_CASES: [string, Uint8Array, string, VideoPixelFormat, number[]][] = 
     ]),
     'image/gif',
     'BGRX',
-    [0, 0, 255, 255, 0, 255, 0, 255, 255, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255],
+    [
+      0, 0, 255, 255, 0, 255, 0, 255, 255, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 255, 0, 255, 0,
+      255, 0, 0, 255, 255,
+    ],
   ],
   [
     '24-bit BMP (bgr24)',
@@ -414,12 +423,18 @@ const IMAGE_CASES: [string, Uint8Array, string, VideoPixelFormat, number[]][] = 
     bmp(5, 2, 4, [], { compression: 2, palette: GIF_PALETTE, raw: [5, 0x12, 0, 0, 0, 3, 0x30, 0x20, 0, 1] }),
     'image/bmp',
     'BGRX',
-    [255, 255, 255, 255, 0, 0, 255, 255, 255, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255].concat(
-      [0, 255, 0, 255, 255, 0, 0, 255, 0, 255, 0, 255, 255, 0, 0, 255, 0, 255, 0, 255],
-    ),
+    [255, 255, 255, 255, 0, 0, 255, 255, 255, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255].concat([
+      0, 255, 0, 255, 255, 0, 0, 255, 0, 255, 0, 255, 255, 0, 0, 255, 0, 255, 0, 255,
+    ]),
   ],
   // 32-bit: alpha only from a V3+ bitfield alpha mask, or a V4+ BI_RGB alpha mask
-  ['32-bit BMP with alpha bytes (bgra)', bmp(2, 1, 32, [[30, 20, 10, 128, 60, 50, 40, 0]]), 'image/bmp', 'BGRX', [30, 20, 10, 255, 60, 50, 40, 255]],
+  [
+    '32-bit BMP with alpha bytes (bgra)',
+    bmp(2, 1, 32, [[30, 20, 10, 128, 60, 50, 40, 0]]),
+    'image/bmp',
+    'BGRX',
+    [30, 20, 10, 255, 60, 50, 40, 255],
+  ],
   [
     'V3 BMP with BI_RGB and an alpha mask (bgra)',
     bmp(2, 1, 32, [[30, 20, 10, 128, 60, 50, 40, 0]], { header: 56, masks: BGRA_MASKS }),
@@ -685,7 +700,11 @@ test('ImageDecoder: a BMP bitfield mask the image crate rejects fails the metada
       name: 'InvalidStateError',
       message: 'Failed to retrieve track metadata.',
     })
-    await t.throwsAsync(pending, { instanceOf: DOMException, name: 'EncodingError', message: 'Failed to decode frame at index 0' })
+    await t.throwsAsync(pending, {
+      instanceOf: DOMException,
+      name: 'EncodingError',
+      message: 'Failed to decode frame at index 0',
+    })
     t.true(decoder.closed)
   }
 })
@@ -1154,14 +1173,28 @@ const AVIF_CASES: [string, Record<string, unknown>, VideoPixelFormat, [number, n
   ['odd8_444a.avif', {}, 'BGRA', [33, 17], 1, ['bf1ab6699fda669efb8ebdd8fd981f5c1586115e8c2c0eda09a6dcdab25eff57']],
   // a8_420 with the nclx matrix patched to BT.709 (the AV1 sequence header says BT.601): the
   // item's nclx wins
-  ['cpatch_m1_420a.avif', {}, 'BGRA', [64, 48], 1, ['25fb011f3b3e84b281eef8b8f255aeeea9ccfd4e7a68015786c0c661c5768696']],
+  [
+    'cpatch_m1_420a.avif',
+    {},
+    'BGRA',
+    [64, 48],
+    1,
+    ['25fb011f3b3e84b281eef8b8f255aeeea9ccfd4e7a68015786c0c661c5768696'],
+  ],
   // a8_420 with iloc v2 and the colour item in 'idat', as 2 extents in reverse order
   ['idat8_420a.avif', {}, 'BGRA', [64, 48], 1, ['e9ea7a5738019e824d3a4048bfebf4a1b2d5f66a497b6b444df1667b8f6fcc66']],
   // avifenc --progressive: an item in 2 extents
   ['prog8_420.avif', {}, 'I420', [64, 48], 1, ['381aafb402b14a233d14a58489c086c48ec0de61f4bcc00313a8b8c11906803f']],
   // four 64x64 tiles, and four that stick out of the picture, each with its own alpha item
   ['grid8_420.avif', {}, 'I420', [128, 128], 1, ['bb3ecf30875be831274210fd24ac23e46642d2e700cf67ef6a32ed62d16b024a']],
-  ['grid8_100x90a.avif', {}, 'BGRA', [100, 90], 1, ['bb0be6fedd7125cdd27d10c97f6a8c06b8bab6c3fb6ef444baed1f6ccf7fb2a2']],
+  [
+    'grid8_100x90a.avif',
+    {},
+    'BGRA',
+    [100, 90],
+    1,
+    ['bb0be6fedd7125cdd27d10c97f6a8c06b8bab6c3fb6ef444baed1f6ccf7fb2a2'],
+  ],
   // no alpha, but 4:0:0 or YCgCo-Re
   ['s10_400.avif', {}, 'BGRX', [64, 48], 1, ['94364978ed150d6a3974f676af44f5204964fef827681bc558658f4495591e29']],
   ['nm16_444_10.avif', {}, 'BGRX', [64, 48], 1, ['188a34848b8092799c3e054c8d828cc9c1066ae7aedbc511353e23276f5810f8']],
@@ -1379,7 +1412,10 @@ test('ImageDecoder: an AVIF whose track samples end past its data fails the meta
   const data = avifFixture('avis1_8_420.avif')
   new DataView(data.buffer).setUint32(Buffer.from(data).indexOf('stsc') + 16, 3)
   const decoder = new ImageDecoder({ data, type: 'image/avif' })
-  await t.throwsAsync(decoder.tracks.ready, { name: 'InvalidStateError', message: 'Failed to retrieve track metadata.' })
+  await t.throwsAsync(decoder.tracks.ready, {
+    name: 'InvalidStateError',
+    message: 'Failed to retrieve track metadata.',
+  })
 })
 
 test('ImageDecoder: a complete AVIF fails the metadata at its first track sample past the data, before it lists the others', (t) => {
@@ -1780,7 +1816,10 @@ test('ImageDecoder: a complete AVIF that ends before a box its brands need fails
 
 test('ImageDecoder: a streamed AVIF track whose samples never came before a stream error fails decode(), like Chrome', async (t) => {
   // anim8_420: moov ends at byte 993, sample 0 starts at byte 1001
-  const decoder = new ImageDecoder({ data: avifErrorStream(avifFixture('anim8_420.avif').slice(0, 1001)), type: 'image/avif' })
+  const decoder = new ImageDecoder({
+    data: avifErrorStream(avifFixture('anim8_420.avif').slice(0, 1001)),
+    type: 'image/avif',
+  })
   const pending = decoder.decode()
   await decoder.tracks.ready
   t.is(decoder.tracks.selectedTrack?.frameCount, 3)

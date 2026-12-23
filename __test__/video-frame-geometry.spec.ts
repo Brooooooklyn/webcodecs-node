@@ -584,7 +584,11 @@ test('VideoDecoder: colorSpace is read before the display aspect like Chrome', a
           throw new Error('colorSpace getter')
         },
       }) as VideoDecoderConfig
-    const badColorSpace = { codec: 'vp8', ...aspect, colorSpace: { primaries: 'bogus' } } as unknown as VideoDecoderConfig
+    const badColorSpace = {
+      codec: 'vp8',
+      ...aspect,
+      colorSpace: { primaries: 'bogus' },
+    } as unknown as VideoDecoderConfig
     const decoder = new VideoDecoder({ output: (frame) => frame.close(), error: (error) => t.fail(error.message) })
     t.throws(() => decoder.configure(withGetter()), { message: 'colorSpace getter' }, `configure ${name}, getter`)
     t.throws(() => decoder.configure(badColorSpace), { message: /primaries/i }, `configure ${name}, bad primaries`)

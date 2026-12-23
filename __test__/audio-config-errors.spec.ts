@@ -35,9 +35,18 @@ const LAYOUT = { sampleRate: 48000, numberOfChannels: 2 }
 
 test('AudioEncoder: a refused config names the option and its values', async (t) => {
   for (const [config, message] of [
-    [{ codec: 'mp3', sampleRate: 96000 }, /^NotSupportedError: sampleRate must be 8000, .* or 48000 for MP3, not 96000$/],
-    [{ codec: 'mp4a.40.2', sampleRate: 50000 }, /^NotSupportedError: sampleRate must be 7350, .* or 96000 for AAC, not/],
-    [{ codec: 'vorbis', sampleRate: 384000 }, /^NotSupportedError: sampleRate must be at most \d+ for Vorbis, not 384000$/],
+    [
+      { codec: 'mp3', sampleRate: 96000 },
+      /^NotSupportedError: sampleRate must be 8000, .* or 48000 for MP3, not 96000$/,
+    ],
+    [
+      { codec: 'mp4a.40.2', sampleRate: 50000 },
+      /^NotSupportedError: sampleRate must be 7350, .* or 96000 for AAC, not/,
+    ],
+    [
+      { codec: 'vorbis', sampleRate: 384000 },
+      /^NotSupportedError: sampleRate must be at most \d+ for Vorbis, not 384000$/,
+    ],
     [{ codec: 'opus', sampleRate: 1000 }, /^NotSupportedError: sampleRate must be 3000 to 768000, not 1000$/],
     [{ codec: 'mp3', numberOfChannels: 6 }, /^NotSupportedError: numberOfChannels must be 1 or 2 for MP3, not 6$/],
     [{ codec: 'opus', numberOfChannels: 9 }, /^NotSupportedError: numberOfChannels must be 1 to 8 for Opus, not 9$/],
@@ -49,11 +58,20 @@ test('AudioEncoder: a refused config names the option and its values', async (t)
       /^NotSupportedError: numberOfChannels must be 1 to 6 or 8 for aac.format 'adts', not 7$/,
     ],
     [{ codec: 'mp4a.40.2', bitrate: 1 }, /^NotSupportedError: bitrate must be at least \d+ for AAC with .*, not 1$/],
-    [{ codec: 'vorbis', bitrate: 1e6 }, /^NotSupportedError: bitrate must be at most \d+ for Vorbis with .*, not 1000000$/],
-    [{ codec: 'ac-3', numberOfChannels: 6, bitrate: 32000 }, /^NotSupportedError: bitrate must be at least 64000 for AC-3/],
+    [
+      { codec: 'vorbis', bitrate: 1e6 },
+      /^NotSupportedError: bitrate must be at most \d+ for Vorbis with .*, not 1000000$/,
+    ],
+    [
+      { codec: 'ac-3', numberOfChannels: 6, bitrate: 32000 },
+      /^NotSupportedError: bitrate must be at least 64000 for AC-3/,
+    ],
     [{ codec: 'opus', bitrate: 100 }, /^TypeError: bitrate must be at least 500 for Opus$/],
     [{ codec: 'flac', bitrateMode: 'constant' }, /^NotSupportedError: bitrateMode must be 'variable' for FLAC$/],
-    [{ codec: 'opus', opus: { frameDuration: 3000 } }, /^TypeError: opus.frameDuration must be a multiple of 2500 from 2500/],
+    [
+      { codec: 'opus', opus: { frameDuration: 3000 } },
+      /^TypeError: opus.frameDuration must be a multiple of 2500 from 2500/,
+    ],
     [
       { codec: 'opus', numberOfChannels: 6, opus: { frameDuration: 7500 } },
       /^NotSupportedError: opus.frameDuration must be one of 2500, 5000, .* for more than 2 channels, not 7500$/,
@@ -88,7 +106,10 @@ test('AudioDecoder: a refused config names the option and its values', async (t)
     [{ codec: 'vorbis' }, /^NotSupportedError: description is required for Vorbis$/],
     [{ codec: 'alac' }, /^NotSupportedError: description is required for ALAC$/],
     [{ codec: 'opus', numberOfChannels: 3 }, /^NotSupportedError: description is required for Opus with more than 2/],
-    [{ codec: 'mp4a.40.2', sampleRate: 768000 }, /^NotSupportedError: sampleRate must be at most \d+ for AAC, not 768000$/],
+    [
+      { codec: 'mp4a.40.2', sampleRate: 768000 },
+      /^NotSupportedError: sampleRate must be at most \d+ for AAC, not 768000$/,
+    ],
   ] as const) {
     t.regex(await refusal(AudioDecoder, { ...LAYOUT, ...config }), message, JSON.stringify(config))
   }

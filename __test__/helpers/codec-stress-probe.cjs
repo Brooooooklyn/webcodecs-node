@@ -233,7 +233,10 @@ async function run(seed, steps) {
             this.check(!isCurrent(), 'AbortError without reset() or close()')
           } else {
             counts.failed++
-            this.check(!isCurrent() || this.ended === 'error', `flush() rejected with ${error} before the error callback`)
+            this.check(
+              !isCurrent() || this.ended === 'error',
+              `flush() rejected with ${error} before the error callback`,
+            )
           }
         },
       )

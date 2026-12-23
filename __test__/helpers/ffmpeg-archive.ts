@@ -55,5 +55,4 @@ export const hasDav1d = (): boolean => addonHas('dav1d AV1 decoder')
 export const encodesVp9HighBitDepth = (): boolean => addonHas('enable-vp9-highbitdepth')
 
 /** Whether there is a software encoder for the profile and bit depth of a valid codec string. */
-export const encodesInSoftware = (codec: string): boolean =>
-  !/^vp09\.0[23]\./.test(codec) || encodesVp9HighBitDepth()
+export const encodesInSoftware = (codec: string): boolean => !/^vp09\.0[23]\./.test(codec) || encodesVp9HighBitDepth()

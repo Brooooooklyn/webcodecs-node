@@ -154,7 +154,8 @@ for (const [codec, delay] of [
       const edits = findBox(file, 'moov/trak/edts/elst')!
       t.is(file.readUInt32BE(edits.body + 4), 1)
       // Version 1 has 64 bits
-      const start = file[edits.body] === 1 ? Number(file.readBigInt64BE(edits.body + 16)) : file.readInt32BE(edits.body + 12)
+      const start =
+        file[edits.body] === 1 ? Number(file.readBigInt64BE(edits.body + 16)) : file.readInt32BE(edits.body + 12)
       t.is(start, delay)
     }
   })

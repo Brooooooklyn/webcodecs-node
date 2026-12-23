@@ -137,11 +137,7 @@ async function runOnce(iteration, chunks, decoderConfig, expected) {
 
   try {
     await waitWithTimeout(observed, FLUSH_TIMEOUT_MS, `flush timeout at iteration ${iteration}`)
-    await waitWithTimeout(
-      errorSeen,
-      ERROR_TIMEOUT_MS,
-      `error callback timeout at iteration ${iteration}`,
-    )
+    await waitWithTimeout(errorSeen, ERROR_TIMEOUT_MS, `error callback timeout at iteration ${iteration}`)
   } finally {
     try {
       decoder.close()
@@ -193,12 +189,7 @@ async function main() {
     if (result.finalOutputs !== expected) summary.incomplete++
     if (result.errors !== 1) summary.badErrorCounts++
     if (!result.ordered) summary.badOrdering++
-    if (
-      result.atSettle !== expected ||
-      result.finalOutputs !== expected ||
-      result.errors !== 1 ||
-      !result.ordered
-    ) {
+    if (result.atSettle !== expected || result.finalOutputs !== expected || result.errors !== 1 || !result.ordered) {
       if (summary.firstFailures.length < 5) summary.firstFailures.push(result)
     }
   }

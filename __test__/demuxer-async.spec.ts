@@ -22,7 +22,12 @@ function run(script: string, ...nodeArgs: string[]): string {
   const env = { ...process.env }
   delete env.WEBCODECS_LOG
   const source = `const lib = require('./index.js'); const fs = require('node:fs'); (async () => { ${script} })()`
-  return execFileSync(process.execPath, [...nodeArgs, '-e', source], { cwd: ROOT, env, timeout: 90_000, encoding: 'utf8' })
+  return execFileSync(process.execPath, [...nodeArgs, '-e', source], {
+    cwd: ROOT,
+    env,
+    timeout: 90_000,
+    encoding: 'utf8',
+  })
 }
 
 function inDirectory<T>(task: (directory: string) => T): T {

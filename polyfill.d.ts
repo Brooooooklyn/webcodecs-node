@@ -77,25 +77,35 @@ declare global {
   var AudioData: typeof globalThis extends { onmessage: any; AudioData: infer T } ? T : WebCodecs['AudioData']
 
   interface EncodedVideoChunk extends _EncodedVideoChunk {}
-  var EncodedVideoChunk: typeof globalThis extends { onmessage: any; EncodedVideoChunk: infer T } ? T : WebCodecs['EncodedVideoChunk']
+  var EncodedVideoChunk: typeof globalThis extends { onmessage: any; EncodedVideoChunk: infer T }
+    ? T
+    : WebCodecs['EncodedVideoChunk']
 
   interface EncodedAudioChunk extends _EncodedAudioChunk {}
-  var EncodedAudioChunk: typeof globalThis extends { onmessage: any; EncodedAudioChunk: infer T } ? T : WebCodecs['EncodedAudioChunk']
+  var EncodedAudioChunk: typeof globalThis extends { onmessage: any; EncodedAudioChunk: infer T }
+    ? T
+    : WebCodecs['EncodedAudioChunk']
 
   interface ImageDecoder extends _ImageDecoder {}
   var ImageDecoder: typeof globalThis extends { onmessage: any; ImageDecoder: infer T } ? T : WebCodecs['ImageDecoder']
 
   interface VideoColorSpace extends _VideoColorSpace {}
-  var VideoColorSpace: typeof globalThis extends { onmessage: any; VideoColorSpace: infer T } ? T : WebCodecs['VideoColorSpace']
+  var VideoColorSpace: typeof globalThis extends { onmessage: any; VideoColorSpace: infer T }
+    ? T
+    : WebCodecs['VideoColorSpace']
 
   interface ImageTrack extends _ImageTrack {}
   var ImageTrack: typeof globalThis extends { onmessage: any; ImageTrack: infer T } ? T : WebCodecs['ImageTrack']
 
   interface ImageTrackList extends _ImageTrackList {}
-  var ImageTrackList: typeof globalThis extends { onmessage: any; ImageTrackList: infer T } ? T : WebCodecs['ImageTrackList']
+  var ImageTrackList: typeof globalThis extends { onmessage: any; ImageTrackList: infer T }
+    ? T
+    : WebCodecs['ImageTrackList']
 
   interface DOMRectReadOnly extends _DOMRectReadOnly {}
-  var DOMRectReadOnly: typeof globalThis extends { onmessage: any; DOMRectReadOnly: infer T } ? T : WebCodecs['DOMRectReadOnly']
+  var DOMRectReadOnly: typeof globalThis extends { onmessage: any; DOMRectReadOnly: infer T }
+    ? T
+    : WebCodecs['DOMRectReadOnly']
 
   interface AacEncoderConfig extends _AacEncoderConfig {}
   interface AudioDataCopyToOptions extends _AudioDataCopyToOptions {}

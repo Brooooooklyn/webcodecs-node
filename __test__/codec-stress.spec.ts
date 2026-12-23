@@ -29,6 +29,9 @@ test('random calls in any order keep the rules of the codecs', async (t) => {
   for (const { seed, broken } of runs) t.deepEqual(broken, [], `seed ${seed}`)
   // That the calls got to the interesting places at all
   for (const what of Object.keys(runs[0].counts)) {
-    t.true(runs.some(({ counts }) => counts[what] > 0), what)
+    t.true(
+      runs.some(({ counts }) => counts[what] > 0),
+      what,
+    )
   }
 })

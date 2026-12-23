@@ -286,29 +286,32 @@ for (const teardown of ['close', 'reset'] as const) {
   // Serial, because ava runs a file's serial tests before the others: the spin
   // below runs no timers, and in x64 Node under Rosetta at background priority it
   // took about 11 s, longer than the waitFor() of the tests that ran with it.
-  test.serial(`${teardown}() after the worker emptied the queue still fires the dequeue event JS has not seen`, async (t) => {
-    for (const codecCase of await codecCases()) {
-      const log = phasedLog()
-      const codec = codecCase.make(log.record)
-      codec.ondequeue = () => log.record('dequeue')
-      codecCase.queue(codec)
-      // Only microtasks run in this loop, so the dequeue events the worker fires
-      // cannot be delivered before the teardown.
-      const deadline = Date.now() + 60_000
-      while (queueSize(codec) > 0 && Date.now() < deadline) await Promise.resolve()
-      t.is(queueSize(codec), 0, `${codecCase.name}: the worker emptied the queue`)
-      t.deepEqual(log.entries(), [], `${codecCase.name}: nothing delivered before ${teardown}()`)
+  test.serial(
+    `${teardown}() after the worker emptied the queue still fires the dequeue event JS has not seen`,
+    async (t) => {
+      for (const codecCase of await codecCases()) {
+        const log = phasedLog()
+        const codec = codecCase.make(log.record)
+        codec.ondequeue = () => log.record('dequeue')
+        codecCase.queue(codec)
+        // Only microtasks run in this loop, so the dequeue events the worker fires
+        // cannot be delivered before the teardown.
+        const deadline = Date.now() + 60_000
+        while (queueSize(codec) > 0 && Date.now() < deadline) await Promise.resolve()
+        t.is(queueSize(codec), 0, `${codecCase.name}: the worker emptied the queue`)
+        t.deepEqual(log.entries(), [], `${codecCase.name}: nothing delivered before ${teardown}()`)
 
-      codec[teardown]()
-      log.markTeardown()
-      await waitFor(() => log.after().length > 0, `${codecCase.name}: dequeue event after ${teardown}()`)
-      // A second event would be queued with the first one; give it time to arrive.
-      await delay(100)
+        codec[teardown]()
+        log.markTeardown()
+        await waitFor(() => log.after().length > 0, `${codecCase.name}: dequeue event after ${teardown}()`)
+        // A second event would be queued with the first one; give it time to arrive.
+        await delay(100)
 
-      t.deepEqual(log.after(), ['dequeue@after'], codecCase.name)
-      if (teardown === 'reset') codec.close()
-    }
-  })
+        t.deepEqual(log.after(), ['dequeue@after'], codecCase.name)
+        if (teardown === 'reset') codec.close()
+      }
+    },
+  )
 
   // The event being dispatched is already visible, so tearing down from its
   // handler must not replace it. The queue is empty by then, so no event follows.
@@ -637,11 +640,7 @@ test('outputs of work before a failure reach JS before the error callback, and t
     const codec = failCase.run((entry) => log.push(entry), 2)
     await codec.flush().catch((error: unknown) => log.push(`flush:${(error as DOMException).name}`))
     await delay(100)
-    t.deepEqual(
-      log,
-      ['output', 'output', `error:${failCase.error}`, `flush:${failCase.error}`],
-      failCase.name,
-    )
+    t.deepEqual(log, ['output', 'output', `error:${failCase.error}`, `flush:${failCase.error}`], failCase.name)
     t.is(codec.state, 'closed', failCase.name)
   }
 })
@@ -744,10 +743,19 @@ test.serial('a failed exception scheduler does not stop codec error callbacks', 
       process.setUncaughtExceptionCaptureCallback(null)
       Object.defineProperty(globalThis, 'queueMicrotask', descriptor)
     }
-    t.deepEqual(log.filter((entry) => entry === 'output'), ['output', 'output'], failCase.name)
+    t.deepEqual(
+      log.filter((entry) => entry === 'output'),
+      ['output', 'output'],
+      failCase.name,
+    )
     t.deepEqual(
       log.filter((entry) => entry.startsWith('uncaught:')).sort(),
-      ['uncaught:listener-threw', 'uncaught:listener-threw', 'uncaught:queue-microtask-getter', 'uncaught:queue-microtask-getter'].sort(),
+      [
+        'uncaught:listener-threw',
+        'uncaught:listener-threw',
+        'uncaught:queue-microtask-getter',
+        'uncaught:queue-microtask-getter',
+      ].sort(),
       failCase.name,
     )
     t.deepEqual(log.slice(-2), [`error:${failCase.error}`, `flush:${failCase.error}`], failCase.name)
@@ -935,7 +943,11 @@ test.serial('synchronous exception schedulers consume each listener exception on
         process.setUncaughtExceptionCaptureCallback(null)
         Object.defineProperty(globalThis, 'queueMicrotask', descriptor)
       }
-      t.deepEqual(log.filter((entry) => entry === 'output'), ['output', 'output'], label)
+      t.deepEqual(
+        log.filter((entry) => entry === 'output'),
+        ['output', 'output'],
+        label,
+      )
       const expected = ['uncaught:listener-threw', 'uncaught:listener-threw']
       t.deepEqual(log.filter((entry) => entry.startsWith('uncaught:')).sort(), expected.sort(), label)
       t.deepEqual(log.slice(-2), [`error:${failCase.error}`, `flush:${failCase.error}`], label)
@@ -1155,36 +1167,40 @@ test('microtask checkpoints let reset() cancel old work, with or without a pendi
         let resetError: unknown
         let flushResult: string | undefined
         let oldFlushResult: string | undefined
-        codec = failCase.run((entry) => {
-          if (entry !== 'output') errors.push(entry)
-        }, good, (timestamp) => {
-          if (timestamp >= RESTART_TIMESTAMP) {
-            newOutputs += 1
-          } else if (restarted) {
-            lateOldOutputs += 1
-          } else {
-            oldOutputs += 1
-            if (oldOutputs === 1000) {
-              schedule(() => {
-                try {
-                  codec!.reset()
-                  restarted = true
-                  failCase.restart(codec!)
-                  void codec!.flush().then(
-                    () => {
-                      flushResult = 'ok'
-                    },
-                    (error: unknown) => {
-                      flushResult = (error as DOMException).name
-                    },
-                  )
-                } catch (error) {
-                  resetError = error
-                }
-              })
+        codec = failCase.run(
+          (entry) => {
+            if (entry !== 'output') errors.push(entry)
+          },
+          good,
+          (timestamp) => {
+            if (timestamp >= RESTART_TIMESTAMP) {
+              newOutputs += 1
+            } else if (restarted) {
+              lateOldOutputs += 1
+            } else {
+              oldOutputs += 1
+              if (oldOutputs === 1000) {
+                schedule(() => {
+                  try {
+                    codec!.reset()
+                    restarted = true
+                    failCase.restart(codec!)
+                    void codec!.flush().then(
+                      () => {
+                        flushResult = 'ok'
+                      },
+                      (error: unknown) => {
+                        flushResult = (error as DOMException).name
+                      },
+                    )
+                  } catch (error) {
+                    resetError = error
+                  }
+                })
+              }
             }
-          }
-        })
+          },
+        )
         if (flushFirst) {
           void codec.flush().then(
             () => {
@@ -1346,7 +1362,13 @@ test('a raw fallback batch cannot trap an error continuation', (t) => {
     timeout: 120_000,
     encoding: 'utf8',
   })
-  t.deepEqual(output.trim().split('\n'), ['RAW_SCHEDULED', 'OUTPUT:1000', 'OUTPUT:2100', 'ERROR:OperationError', 'DONE'])
+  t.deepEqual(output.trim().split('\n'), [
+    'RAW_SCHEDULED',
+    'OUTPUT:1000',
+    'OUTPUT:2100',
+    'ERROR:OperationError',
+    'DONE',
+  ])
 })
 
 test('close() in an output callback that runs before the error callback drops the error', async (t) => {
@@ -1554,7 +1576,11 @@ test('reset() drops the NotSupportedError from configure()', async (t) => {
     const queued = config.queue(codec)
     await codec.flush()
     await delay(50)
-    t.deepEqual(log, Array.from({ length: queued }, () => 'output'), config.name)
+    t.deepEqual(
+      log,
+      Array.from({ length: queued }, () => 'output'),
+      config.name,
+    )
     t.is(codec.state, 'configured', config.name)
     codec.close()
   }
@@ -1646,7 +1672,11 @@ test.serial('an aborted flush still settles when page code replaced DOMException
         t.deepEqual(
           log,
           trigger === 'unsupported configure()'
-            ? [...Array.from({ length: queued }, () => 'output'), 'error:NotSupportedError:closed', 'flush:NotSupportedError']
+            ? [
+                ...Array.from({ length: queued }, () => 'output'),
+                'error:NotSupportedError:closed',
+                'flush:NotSupportedError',
+              ]
             : ['flush:rejected with that value'],
           `${trigger}: ${replacement.name}: ${config.name}`,
         )

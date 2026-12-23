@@ -174,14 +174,35 @@ test('ImageDecoder: irot and imir turn the VideoFrame of an AVIF, like Chrome', 
     [[irot(3)], [90, false]],
     [[imir(0)], [180, true]],
     [[imir(1)], [0, true]],
-    [[irot(1), imir(0)], [90, true]],
-    [[irot(1), imir(1)], [270, true]],
-    [[irot(2), imir(0)], [0, true]],
-    [[irot(2), imir(1)], [180, true]],
-    [[irot(3), imir(0)], [270, true]],
-    [[irot(3), imir(1)], [90, true]],
+    [
+      [irot(1), imir(0)],
+      [90, true],
+    ],
+    [
+      [irot(1), imir(1)],
+      [270, true],
+    ],
+    [
+      [irot(2), imir(0)],
+      [0, true],
+    ],
+    [
+      [irot(2), imir(1)],
+      [180, true],
+    ],
+    [
+      [irot(3), imir(0)],
+      [270, true],
+    ],
+    [
+      [irot(3), imir(1)],
+      [90, true],
+    ],
     // the other order gives the same
-    [[imir(0), irot(1)], [90, true]],
+    [
+      [imir(0), irot(1)],
+      [90, true],
+    ],
   ]
   for (const [properties, expected] of cases) {
     const image = await decode(avifWithProperties(avif, properties), 'image/avif')

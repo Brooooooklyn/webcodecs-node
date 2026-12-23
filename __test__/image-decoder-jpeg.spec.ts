@@ -228,7 +228,14 @@ test('ImageDecoder: a JPEG decode() made while the stream is open is BGRX, like 
     // the test's own wait could fire first on a slow runner. The waits stay: with the rest and the
     // close about 1 ms after the decode(), Chrome decodes the 4:2:0 and 4:2:2 JPEGs to YUV.
     for (const [cut, wait, parts] of [
-      [half, 0, [[30, rest], [30, close]]],
+      [
+        half,
+        0,
+        [
+          [30, rest],
+          [30, close],
+        ],
+      ],
       [data.length, 0, [[60, close]]],
       [data.length, 30, [[30, close]]],
       [half, 0, [[30, restAndClose]]],
@@ -802,55 +809,61 @@ function noiseJpeg() {
 // Like Chrome, reset() rejects the decode() in its own call (ImageDecoderExternal::reset), also
 // while the frame work runs: the result of that work is dropped. Checked after one microtask, with
 // no timer.
-canvasTest('ImageDecoder: reset() rejects a JPEG decode() at once while its frame work runs, like Chrome', async (t) => {
-  const data = await noiseJpeg()
-  const decoder = new ImageDecoder({ data, type: 'image/jpeg' })
-  await decoder.tracks.ready
-  const stale = decoder.decode()
-  let seen = 'pending'
-  stale.then(
-    () => (seen = 'frame'),
-    (error: DOMException) => (seen = `${error.name}: ${error.message}`),
-  )
-  await sleep(0)
-  decoder.reset()
-  await Promise.resolve()
-  t.is(seen, 'AbortError: Aborted by reset.')
-  const { image } = await decoder.decode()
-  t.deepEqual([image.codedWidth, image.codedHeight], [4000, 3000])
-  image.close()
-  t.is(seen, 'AbortError: Aborted by reset.')
-  decoder.close()
-})
+canvasTest(
+  'ImageDecoder: reset() rejects a JPEG decode() at once while its frame work runs, like Chrome',
+  async (t) => {
+    const data = await noiseJpeg()
+    const decoder = new ImageDecoder({ data, type: 'image/jpeg' })
+    await decoder.tracks.ready
+    const stale = decoder.decode()
+    let seen = 'pending'
+    stale.then(
+      () => (seen = 'frame'),
+      (error: DOMException) => (seen = `${error.name}: ${error.message}`),
+    )
+    await sleep(0)
+    decoder.reset()
+    await Promise.resolve()
+    t.is(seen, 'AbortError: Aborted by reset.')
+    const { image } = await decoder.decode()
+    t.deepEqual([image.codedWidth, image.codedHeight], [4000, 3000])
+    image.close()
+    t.is(seen, 'AbortError: Aborted by reset.')
+    decoder.close()
+  },
+)
 
 // A reset() while a decode()'s frame work runs: like Chrome, the reset() drops what the work finds.
 // The work fails here, but the decode() rejects with AbortError and the decoder stays open. Chrome's
 // decoder stays failed, so the next decode() fails and closes it. A reset() before the work starts
 // gives the same results.
-canvasTest('ImageDecoder: a JPEG frame that fails after reset() closes the decoder at the next decode(), like Chrome', async (t) => {
-  const jpeg = await noiseJpeg()
-  const sos = jpeg.findIndex((byte, i) => byte === 0xff && jpeg[i + 1] === 0xda)
-  // the data ends inside the scan
-  const data = jpeg.subarray(0, sos + Math.floor((jpeg.length - sos) * 0.9))
-  for (let attempt = 1; ; attempt++) {
-    const decoder = new ImageDecoder({ data, type: 'image/jpeg' })
-    await decoder.tracks.ready
-    const stale = decoder.decode()
-    stale.catch(() => {})
-    await sleep(0)
-    // On a busy machine the work can fail and close the decoder before reset(): try again
-    if (decoder.closed && attempt < 5) {
-      await t.throwsAsync(stale, FAILED)
-      continue
+canvasTest(
+  'ImageDecoder: a JPEG frame that fails after reset() closes the decoder at the next decode(), like Chrome',
+  async (t) => {
+    const jpeg = await noiseJpeg()
+    const sos = jpeg.findIndex((byte, i) => byte === 0xff && jpeg[i + 1] === 0xda)
+    // the data ends inside the scan
+    const data = jpeg.subarray(0, sos + Math.floor((jpeg.length - sos) * 0.9))
+    for (let attempt = 1; ; attempt++) {
+      const decoder = new ImageDecoder({ data, type: 'image/jpeg' })
+      await decoder.tracks.ready
+      const stale = decoder.decode()
+      stale.catch(() => {})
+      await sleep(0)
+      // On a busy machine the work can fail and close the decoder before reset(): try again
+      if (decoder.closed && attempt < 5) {
+        await t.throwsAsync(stale, FAILED)
+        continue
+      }
+      decoder.reset()
+      await t.throwsAsync(stale, ABORTED)
+      t.false(decoder.closed)
+      await t.throwsAsync(decoder.decode(), FAILED)
+      t.true(decoder.closed)
+      break
     }
-    decoder.reset()
-    await t.throwsAsync(stale, ABORTED)
-    t.false(decoder.closed)
-    await t.throwsAsync(decoder.decode(), FAILED)
-    t.true(decoder.closed)
-    break
-  }
-})
+  },
+)
 
 // 12-bit, arithmetic coding, 100 scans (Blink's limit), data that ends before the image, no EOI
 const FRAME_ERRORS = ['12-bit.jpg', 'arithmetic.jpg', 'scans-100.jpg', 'truncated.jpg', 'no-eoi.jpg']
