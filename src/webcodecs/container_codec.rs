@@ -51,6 +51,8 @@ pub fn codec_string(stream: &StreamInfo) -> String {
     AVCodecID::PcmS24le => "pcm-s24".to_string(),
     AVCodecID::PcmS32le => "pcm-s32".to_string(),
     AVCodecID::PcmF32le => "pcm-f32".to_string(),
+    AVCodecID::PcmMulaw => "ulaw".to_string(),
+    AVCodecID::PcmAlaw => "alaw".to_string(),
     // No WebCodecs name: only tells the caller what the track is
     codec_id => format!("{codec_id:?}").to_lowercase(),
   }

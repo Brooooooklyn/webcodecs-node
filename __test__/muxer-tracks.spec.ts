@@ -7,7 +7,17 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 import test from 'ava'
-import { ALL_FORMATS, BufferSource, EncodedPacketSink, Input } from 'mediabunny'
+import {
+  ALL_FORMATS,
+  BufferSource,
+  BufferTarget,
+  EncodedAudioPacketSource,
+  EncodedPacket,
+  EncodedPacketSink,
+  Input,
+  MovOutputFormat,
+  Output,
+} from 'mediabunny'
 
 import {
   AudioDecoder,
@@ -21,7 +31,7 @@ import {
   WebMDemuxer,
   WebMMuxer,
 } from '../index.js'
-import { boxes, chunkData, demuxAll, findBox } from './helpers/containers.js'
+import { boxes, chunkData, demuxAll, element, findBox, matroska, uintElement } from './helpers/containers.js'
 import { hasPatchedEncoders } from './helpers/ffmpeg-archive.js'
 import { decodeAudio, decodeVideo, encodeAudio, encodeVideo, HEIGHT, WIDTH } from './helpers/media.js'
 
@@ -650,6 +660,8 @@ for (const [codec, bytes] of [
   ['pcm-s24', 3],
   ['pcm-s32', 4],
   ['pcm-f32', 4],
+  ['ulaw', 1],
+  ['alaw', 1],
 ] as const) {
   test(`MkvMuxer: ${codec} keeps its sample format`, async (t) => {
     const data = Uint8Array.from({ length: 480 * 2 * bytes }, (_, i) => i)
@@ -667,6 +679,46 @@ for (const [codec, bytes] of [
     }
   })
 }
+
+test('G.711 of other programs has a codec name that AudioDecoder takes', async (t) => {
+  const data = Uint8Array.from({ length: 960 }, (_, i) => i)
+  for (const [codec, waveFormat] of [
+    ['ulaw', 7],
+    ['alaw', 6],
+  ] as const) {
+    const target = new BufferTarget()
+    const output = new Output({ format: new MovOutputFormat(), target })
+    const source = new EncodedAudioPacketSource(codec)
+    output.addAudioTrack(source)
+    await output.start()
+    await source.add(new EncodedPacket(data, 'key', 0, 0.01), { decoderConfig: { codec, ...stereo } })
+    await output.finalize()
+
+    // WAVEFORMATEX with 8 bits per sample
+    const codecPrivate = Buffer.alloc(18)
+    ;[waveFormat, 2].forEach((value, i) => codecPrivate.writeUInt16LE(value, i * 2))
+    ;[48_000, 96_000].forEach((value, i) => codecPrivate.writeUInt32LE(value, 4 + i * 4))
+    ;[2, 8].forEach((value, i) => codecPrivate.writeUInt16LE(value, 12 + i * 2))
+    const rate = Buffer.alloc(4)
+    rate.writeFloatBE(48_000)
+    const extra = [element(0xe1, element(0xb5, rate), uintElement(0x9f, 2))]
+    const mkv = matroska(
+      [{ number: 1, type: 'audio', codec: 'A_MS/ACM', private: codecPrivate, extra }],
+      [{ time: 0, blocks: [{ track: 1, data }] }],
+    )
+
+    for (const [Demuxer, file] of [
+      [Mp4Demuxer, new Uint8Array(target.buffer!)],
+      [MkvDemuxer, mkv],
+    ] as const) {
+      const { audioConfig, audio, tracks } = await demuxAll(Demuxer, file)
+      t.like(audioConfig, { codec, ...stereo }, Demuxer.name)
+      t.is(tracks[0].codec, codec)
+      t.true((await AudioDecoder.isConfigSupported(audioConfig!)).supported)
+      t.is(await decodeAudio(audioConfig!, audio), 480, `${Demuxer.name} ${codec}`)
+    }
+  }
+})
 
 test('mp4a.6B and mp4a.69 are MP3', async (t) => {
   const audio = await encodeAudio({ codec: 'mp3' })

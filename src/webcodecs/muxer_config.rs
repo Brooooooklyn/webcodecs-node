@@ -235,6 +235,8 @@ pub fn audio_codec_id(format: ContainerFormat, codec: &str) -> Result<AVCodecID>
     "pcm-s24" => Some(AVCodecID::PcmS24le),
     "pcm-s32" => Some(AVCodecID::PcmS32le),
     "pcm-f32" => Some(AVCodecID::PcmF32le),
+    "ulaw" => Some(AVCodecID::PcmMulaw),
+    "alaw" => Some(AVCodecID::PcmAlaw),
     _ => None,
   };
   match (format, codec_id) {
@@ -257,7 +259,7 @@ pub fn audio_codec_id(format: ContainerFormat, codec: &str) -> Result<AVCodecID>
       "Unsupported WebM audio codec: {codec}. WebM supports Opus and Vorbis."
     ))),
     (ContainerFormat::Mkv, None) => Err(failed(format!(
-      "Unsupported MKV audio codec: {codec}. MKV supports AAC, Opus, MP3, FLAC, Vorbis, ALAC, AC-3, and PCM."
+      "Unsupported MKV audio codec: {codec}. MKV supports AAC, Opus, MP3, FLAC, Vorbis, ALAC, AC-3, and PCM with ulaw and alaw."
     ))),
   }
 }
@@ -348,6 +350,8 @@ mod tests {
       ("pcm-s24", AVCodecID::PcmS24le, [false, false, true]),
       ("pcm-s32", AVCodecID::PcmS32le, [false, false, true]),
       ("pcm-f32", AVCodecID::PcmF32le, [false, false, true]),
+      ("ulaw", AVCodecID::PcmMulaw, [false, false, true]),
+      ("alaw", AVCodecID::PcmAlaw, [false, false, true]),
     ];
     for (codec, codec_id, supported) in cases {
       for (format, supported) in [Mp4, WebM, Mkv].into_iter().zip(supported) {

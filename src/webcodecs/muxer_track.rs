@@ -967,7 +967,7 @@ fn audio_frame_size(codec_id: AVCodecID) -> Option<u32> {
 fn sample_format(codec_id: AVCodecID) -> AVSampleFormat {
   match codec_id {
     AVCodecID::PcmU8 => AVSampleFormat::U8,
-    AVCodecID::PcmS16le => AVSampleFormat::S16,
+    AVCodecID::PcmS16le | AVCodecID::PcmMulaw | AVCodecID::PcmAlaw => AVSampleFormat::S16,
     AVCodecID::PcmS24le | AVCodecID::PcmS32le => AVSampleFormat::S32,
     AVCodecID::PcmF32le => AVSampleFormat::Flt,
     _ => AVSampleFormat::Fltp,
