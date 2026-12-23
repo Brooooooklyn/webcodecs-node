@@ -6,7 +6,7 @@
 import test from 'ava'
 import type { ExecutionContext } from 'ava'
 
-import { EncodedVideoChunk, VideoDecoder } from '../index.js'
+import { EncodedVideoChunk, VideoDecoder, WebMDemuxer, WebMMuxer } from '../index.js'
 import type { VideoDecoderConfig } from '../index.js'
 import { h264Stream } from './helpers/h264-stream.js'
 import { chunkData, collectingDecoder, copyChunk, encodeVideo, videoCodecs } from './helpers/video-chunks.js'
@@ -205,4 +205,32 @@ test('h264: intra slices alone make no key frame, as in Chrome', async (t) => {
   await decoder.flush()
   t.deepEqual(timestamps(), [0, 2000])
   close()
+})
+
+// ============================================================================
+// Alpha
+// ============================================================================
+
+test('vp9: alpha of pictures that are never shown does not pile up', async (t) => {
+  const size = { ...videoCodecs.vp9, width: 64, height: 48 }
+  const [picture, alpha] = await Promise.all([0, 9].map((n) => encodeVideo(size, 1, n)))
+  const alphaSideData = chunkData(alpha.chunks[0])
+  const muxer = new WebMMuxer()
+  muxer.addVideoTrack({ codec: 'vp09.00.10.08', width: 64, height: 48, alpha: true })
+  for (let n = 0; n < 70; n++) {
+    muxer.addVideoChunk(copyChunk(picture.chunks[0], { timestamp: n * 1000 }), { alphaSideData })
+  }
+  const file = Buffer.from(muxer.finalize())
+  muxer.close()
+  // show_frame = 0, which the muxer does not take
+  const shown = chunkData(picture.chunks[0])
+  for (let at = file.indexOf(shown); at >= 0; at = file.indexOf(shown, at)) file[at] &= ~2
+
+  const stream: EncodedVideoChunk[] = []
+  const demuxer = new WebMDemuxer({ videoOutput: (chunk) => stream.push(chunk), error: (e) => t.fail(e.message) })
+  await demuxer.loadBuffer(file)
+  await demuxer.demuxAsync()
+  demuxer.close()
+  t.is(stream.length, 70)
+  await assertFails(t, { codec: 'vp09.00.10.08' }, stream, { name: 'EncodingError', message: /alpha/ })
 })

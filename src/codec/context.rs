@@ -271,6 +271,15 @@ impl CodecContext {
     Ok(())
   }
 
+  /// A decoder fails for a picture that has more pixels.
+  pub fn set_max_pixels(&mut self, pixels: u64) -> CodecResult<()> {
+    let pixels = pixels.min(i64::MAX as u64) as i64;
+    let ret =
+      unsafe { av_opt_set_int(self.ptr.as_ptr().cast(), c"max_pixels".as_ptr(), pixels, 0) };
+    ffi::check_error(ret)?;
+    Ok(())
+  }
+
   /// Set hardware device context for hardware-accelerated encoding/decoding
   pub fn set_hw_device(&mut self, hw_device: HwDeviceContext) {
     unsafe {

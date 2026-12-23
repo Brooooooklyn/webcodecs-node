@@ -5,7 +5,7 @@
 //! how many frames it may hold back, matching frames to chunks, alpha, and replacing a hardware
 //! decoder that turns out not to work with the next one and in the end with software.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, RwLock};
 
 use crate::codec::{
@@ -233,11 +233,16 @@ fn alpha_data(chunk: &EncodedVideoChunkInner) -> Option<&[u8]> {
   (u64::from_be_bytes(*id) == ALPHA_BLOCK_ID && !data.is_empty()).then_some(data)
 }
 
-/// Decodes the alpha stream of a VP8/VP9 video. Its frames wait here for the picture they belong
-/// to, which frame threads give back later.
+/// Decodes the alpha stream of a VP8/VP9 video.
+///
+/// Its data waits here until the picture it belongs to comes out, which can be some chunks later or,
+/// for a picture that is not shown, never. So there is one alpha picture at a time, and none that is
+/// larger than the pictures.
 struct AlphaDecoder {
   context: CodecContext,
-  frames: BTreeMap<u64, Frame>,
+  waiting: VecDeque<(u64, Packet)>,
+  /// Of the largest picture so far.
+  max_pixels: u64,
 }
 
 impl AlphaDecoder {
@@ -249,28 +254,42 @@ impl AlphaDecoder {
     };
     Ok(Self {
       context: open_context(&plan, None, None)?,
-      frames: BTreeMap::new(),
+      waiting: VecDeque::new(),
+      max_pixels: 0,
     })
   }
 
-  fn decode(&mut self, seq: u64, data: &[u8]) -> CodecResult<()> {
+  fn push(&mut self, seq: u64, data: &[u8]) -> CodecResult<()> {
+    if self.waiting.len() >= MAX_PENDING {
+      return Err(CodecError::InvalidState(format!(
+        "{MAX_PENDING} chunks with alpha gave no picture"
+      )));
+    }
     let mut packet = Packet::new()?;
     packet.copy_data_from(data)?;
-    if let Some(frame) = self.context.decode(Some(&packet))?.pop() {
-      self.frames.insert(seq, frame);
-    }
+    self.waiting.push_back((seq, packet));
     Ok(())
   }
 
-  /// The alpha of the picture made from chunk `seq`. Pictures come out in decoding order, so
-  /// older alpha has no use any more.
-  fn frame(&mut self, seq: u64) -> Option<&Frame> {
-    self.frames = self.frames.split_off(&seq);
-    self.frames.get(&seq)
+  /// The alpha of `picture`, which chunk `seq` made. Pictures come out in decoding order.
+  fn decode(&mut self, seq: u64, picture: &Frame) -> CodecResult<Option<Frame>> {
+    // FFmpeg rounds the width up to its largest STRIDE_ALIGN before it compares.
+    let width = u64::from(picture.width()).next_multiple_of(64);
+    let pixels = width * u64::from(picture.height());
+    if pixels > self.max_pixels {
+      self.max_pixels = pixels;
+      self.context.set_max_pixels(pixels)?;
+    }
+    let mut alpha = None;
+    while let Some((oldest, packet)) = self.waiting.pop_front_if(|(oldest, _)| *oldest <= seq) {
+      let frame = self.context.decode(Some(&packet))?.pop();
+      alpha = frame.filter(|_| oldest == seq);
+    }
+    Ok(alpha)
   }
 
   fn clear(&mut self) {
-    self.frames.clear();
+    self.waiting.clear();
     self.context.flush();
   }
 }
@@ -477,7 +496,7 @@ impl DecoderSession {
       && let Some(alpha) = alpha_data(chunk)
     {
       self
-        .decode_alpha(seq, alpha)
+        .push_alpha(seq, alpha)
         .map_err(|error| format!("Failed to decode the alpha channel: {error}"))?;
     }
 
@@ -542,14 +561,12 @@ impl DecoderSession {
     }
   }
 
-  fn decode_alpha(&mut self, seq: u64, data: &[u8]) -> CodecResult<()> {
-    if self.alpha.is_none() {
-      self.alpha = Some(AlphaDecoder::open(&self.plan)?);
-    }
-    match self.alpha.as_mut() {
-      Some(alpha) => alpha.decode(seq, data),
-      None => Ok(()),
-    }
+  fn push_alpha(&mut self, seq: u64, data: &[u8]) -> CodecResult<()> {
+    let alpha = match &mut self.alpha {
+      Some(alpha) => alpha,
+      None => self.alpha.insert(AlphaDecoder::open(&self.plan)?),
+    };
+    alpha.push(seq, data)
   }
 
   fn drain_context(&mut self, out: &mut dyn Sink<VideoFrame>) -> DecodeResult {
@@ -630,11 +647,14 @@ impl DecoderSession {
   }
 
   fn attach_alpha(&mut self, seq: u64, frame: Frame) -> CodecResult<Frame> {
-    let Some(alpha) = self.alpha.as_mut().and_then(|alpha| alpha.frame(seq)) else {
+    let Some(decoder) = &mut self.alpha else {
+      return Ok(frame);
+    };
+    let Some(alpha) = decoder.decode(seq, &frame)? else {
       return Ok(frame);
     };
     let mut frame = separate_chroma(frame)?;
-    match frame.attach_alpha(alpha) {
+    match frame.attach_alpha(&alpha) {
       Err(CodecError::UnsupportedPixelFormat(format)) => {
         if !self.alpha_dropped {
           self.alpha_dropped = true;
@@ -965,19 +985,29 @@ mod tests {
     assert_eq!(plan(false).hardware, []);
   }
 
-  /// Hardware gives NV12, which has no variant with alpha.
-  #[test]
-  fn a_picture_from_hardware_keeps_its_alpha() {
-    let plan = DecoderPlan::resolve(&VideoDecoderConfig {
+  /// Grey VP9 key frames of 64x48 and 128x128
+  const VP9_SMALL: &[u8] = &[
+    0x82, 0x49, 0x83, 0x42, 0x40, 0x03, 0xf0, 0x02, 0xf6, 0x06, 0x38, 0x24, 0x1c, 0x18, 0x3a, 0x00,
+    0x00, 0x20, 0x40, 0x00, 0x70, 0x62, 0x55, 0xc0, 0x00,
+  ];
+  const VP9_LARGE: &[u8] = &[
+    0x82, 0x49, 0x83, 0x42, 0x40, 0x07, 0xf0, 0x07, 0xf6, 0x16, 0x38, 0x24, 0x1c, 0x18, 0xe0, 0x00,
+    0x00, 0x20, 0x40, 0x00, 0x70, 0x69, 0x0d, 0x65, 0x81, 0x93, 0x7b, 0xc8, 0x00,
+  ];
+
+  fn vp9_plan() -> DecoderPlan {
+    DecoderPlan::resolve(&VideoDecoderConfig {
       codec: Some("vp09.00.10.08".into()),
       ..Default::default()
     })
-    .unwrap();
-    let mut session = DecoderSession::open(plan).unwrap();
-    let mut alpha = AlphaDecoder::open(&session.plan).unwrap();
-    let luma = Frame::new_video(64, 48, AVPixelFormat::Yuv420p).unwrap();
-    alpha.frames.insert(1, luma);
-    session.alpha = Some(alpha);
+    .unwrap()
+  }
+
+  /// Hardware gives NV12, which has no variant with alpha.
+  #[test]
+  fn a_picture_from_hardware_keeps_its_alpha() {
+    let mut session = DecoderSession::open(vp9_plan()).unwrap();
+    session.push_alpha(1, VP9_SMALL).unwrap();
     session.pending.0.insert(
       1,
       ChunkMeta {
@@ -994,6 +1024,35 @@ mod tests {
     session.finish_frames(vec![picture], &mut frames).unwrap();
     assert_eq!(frames[0].format().unwrap(), Some(VideoPixelFormat::I420A));
     assert_eq!(timestamps(&frames), [70]);
+  }
+
+  #[test]
+  fn alpha_is_decoded_when_its_picture_comes_out() {
+    let mut alpha = AlphaDecoder::open(&vp9_plan()).unwrap();
+    let picture = |width, height| Frame::new_video(width, height, AVPixelFormat::Yuv420p).unwrap();
+    alpha.push(0, VP9_SMALL).unwrap();
+    assert!(alpha.decode(0, &picture(33, 48)).unwrap().is_some());
+    // Picture 1 is not shown, and 3 has no alpha.
+    for seq in [1, 2, 4] {
+      alpha.push(seq, VP9_SMALL).unwrap();
+    }
+    let decoded = alpha.decode(2, &picture(64, 48)).unwrap().unwrap();
+    assert_eq!((decoded.width(), decoded.height()), (64, 48));
+    assert!(alpha.decode(3, &picture(64, 48)).unwrap().is_none());
+    assert_eq!(alpha.waiting.len(), 1);
+
+    // Larger than any picture so far
+    alpha.push(5, VP9_LARGE).unwrap();
+    assert!(alpha.decode(5, &picture(64, 48)).is_err());
+    alpha.push(6, VP9_LARGE).unwrap();
+    assert!(alpha.decode(6, &picture(128, 128)).unwrap().is_some());
+
+    // No picture ever comes out
+    for seq in 0..MAX_PENDING as u64 {
+      alpha.push(7 + seq, VP9_SMALL).unwrap();
+    }
+    assert!(alpha.push(99, VP9_SMALL).is_err());
+    assert_eq!(alpha.waiting.len(), MAX_PENDING);
   }
 
   #[test]
