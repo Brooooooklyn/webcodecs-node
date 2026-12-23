@@ -68,7 +68,7 @@ muxer.addVideoTrack({ ...size, codec: videoConfig.codec, description: video[0][1
 muxer.addAudioTrack({ ...audioConfig, description: audio[0][1].decoderConfig.description })
 for (const [chunk] of video) muxer.addVideoChunk(chunk)
 for (const [chunk] of audio) muxer.addAudioChunk(chunk)
-await muxer.flush()
+muxer.flush()
 const file = muxer.finalize()
 muxer.close()
 
