@@ -39,6 +39,7 @@ encoder wrappers of FFmpeg, which change nothing by default:
 | `encoder_flush`   | `libvpx`, `libvpx-vp9`, `libaom-av1`                         | `avcodec_flush_buffers()` makes a drained encoder accept frames again, without a key frame.                                           |
 | `temporal_layers` | `libx264`, `libvpx`, `libvpx-vp9`, `libaom-av1` (`realtime`) | 1 to 3 layers without delay. The packets have the entry `temporal_id` in `AV_PKT_DATA_STRINGS_METADATA`. Upper layers can be dropped. |
 | `signal`          | `libopus`                                                    | What the input is: `auto` (default), `voice` or `music`. Opus chooses its mode with it.                                               |
+| `prediction`      | `libopus`                                                    | 0 encodes the next frames without prediction from earlier ones, so that a decoder can start there. Can change between frames.         |
 
 - `libx264` applies new rates without an option, but only if it was opened with an `rc_max_rate` that is not above the
   `bit_rate`, and an `rc_buffer_size`. Otherwise it silently keeps the first `bit_rate`. It never applies a new `framerate`.
@@ -53,8 +54,11 @@ Other changes to FFmpeg:
 
 - `libaom-av1` accepts `cpu-used` up to 11 and decodes 8-bit streams with its 8-bit code, and `librav1e` encodes a key frame
   if `AVFrame.pict_type` requests it.
-- The MP4 demuxer keeps the timestamps of fragments that have negative composition offsets, and does not let a small broken
-  file allocate gigabytes for its index.
+- Broken input ends with an error, where a decoder waited for ever or a small file cost gigabytes or minutes: HEVC pictures
+  that refer to themselves, truncated JPEG XL files or ones with a huge Exif box, and MP4 files with broken track IDs, edit
+  lists or indexes.
+- The MP4 demuxer keeps the timestamps of fragments that have negative composition offsets. The MP4 muxer returns an error
+  for timestamps that it cannot write instead of ending the process.
 
 Changes to x265:
 
@@ -90,9 +94,9 @@ tar xzf ffmpeg-x86_64-unknown-linux-gnu.tar.gz # from the release, or built befo
 cargo run --release -p build-ffmpeg -- --target x86_64-unknown-linux-gnu --output ./ffmpeg-x86_64-unknown-linux-gnu --reuse-deps
 ```
 
-[`tests/run.sh`](tests/run.sh) checks the options with the real libraries. It reads the quantizers from the bitstream,
-measures the rates, and decodes streams whose upper layers are dropped. The workflow runs it for x86_64 Linux. To run it
-with Zig:
+[`tests/run.sh`](tests/run.sh) checks the changes with the real libraries. `wrapper_options.c` reads the quantizers from the
+bitstream, measures the rates, and decodes streams whose upper layers are dropped. `robustness.c` has the broken files and
+the odd timestamps. The workflow runs both for x86_64 Linux. To run them with Zig:
 
 ```bash
 CC="zig cc -target x86_64-linux-gnu" CXX="zig c++ -target x86_64-linux-gnu" \

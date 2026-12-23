@@ -81,7 +81,7 @@ jobs:
             --output ./ffmpeg-${{ matrix.target }} \
             --verbose
 
-      - name: Test the encoder options of the patches
+      - name: Test the patches
         if: startsWith(matrix.target, 'x86_64-')
         env:
           TARGET: ${{ matrix.target }}
