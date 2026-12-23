@@ -37,6 +37,9 @@ struct Reported {
   env: usize,
   bytes: i64,
   can_close: bool,
+  /// [`adjust`] of the copy of this package that counted the bytes. A second one in the process has
+  /// counters of its own, and may be the last to drop a frame that it got from the first.
+  adjust: fn(sys::napi_env, i64, bool),
 }
 
 impl ExternalMemory {
@@ -52,16 +55,19 @@ impl ExternalMemory {
 
   /// The object that `report_open()` told of keeps so many bytes now. JS thread
   pub(crate) fn update_open(&mut self, env: sys::napi_env, bytes: usize) {
-    let before = self.0.take().map_or(0, |reported| reported.bytes);
+    let before = self.0.take();
     let bytes = i64::try_from(bytes).unwrap_or(i64::MAX);
-    if bytes != before {
-      adjust(env, bytes - before, true);
-    }
-    let _ = self.0.set(Reported {
+    let reported = Reported {
       env: env as usize,
       bytes,
       can_close: true,
-    });
+      adjust: before.as_ref().map_or(adjust, |before| before.adjust),
+    };
+    let change = bytes - before.map_or(0, |before| before.bytes);
+    if change != 0 {
+      (reported.adjust)(env, change, true);
+    }
+    let _ = self.0.set(reported);
   }
 
   /// Only the first call for an object and its clones counts.
@@ -71,6 +77,7 @@ impl ExternalMemory {
       env: env as usize,
       bytes,
       can_close,
+      adjust,
     };
     if self.0.set(reported).is_ok() {
       adjust(env, bytes, can_close);
@@ -81,7 +88,7 @@ impl ExternalMemory {
 impl Drop for ExternalMemory {
   fn drop(&mut self) {
     if let Some(reported) = self.0.take() {
-      adjust(reported.env as _, -reported.bytes, reported.can_close);
+      (reported.adjust)(reported.env as _, -reported.bytes, reported.can_close);
     }
   }
 }
@@ -248,6 +255,24 @@ mod tests {
     }
     drop(memory);
     assert_eq!(OPEN_BYTES.get(), 0);
+  }
+
+  #[test]
+  fn the_copy_of_the_package_that_counted_the_bytes_gives_them_back() {
+    thread_local! {
+      static OTHERS: Cell<i64> = const { Cell::new(1000) };
+    }
+    let mut memory = ExternalMemory(OnceLock::from(Reported {
+      env: 0,
+      bytes: 1000,
+      can_close: true,
+      adjust: |_, bytes, _| OTHERS.set(OTHERS.get() + bytes),
+    }));
+    let open = OPEN_BYTES.get();
+    memory.update_open(NO_ENV, 3000);
+    assert_eq!(OTHERS.get(), 3000);
+    drop(memory);
+    assert_eq!((OTHERS.get(), OPEN_BYTES.get()), (0, open));
   }
 
   #[test]
