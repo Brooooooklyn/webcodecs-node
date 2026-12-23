@@ -82,7 +82,11 @@ fn bgr8(y16: __m128i, u: __m128i, v: __m128i, k: &K) -> [__m128i; 3] {
   let uv = _mm_add_epi16(_mm_mullo_epi16(u, k.ug), _mm_mullo_epi16(v, k.vg));
   let g = _mm_subs_epu16(_mm_add_epi16(y1, k.bg), uv);
   let r = _mm_subs_epu16(_mm_add_epi16(y1, _mm_mullo_epi16(v, k.vr)), k.br);
-  [b, g, r].map(|c| _mm_srli_epi16::<6>(c))
+  [
+    _mm_srli_epi16::<6>(b),
+    _mm_srli_epi16::<6>(g),
+    _mm_srli_epi16::<6>(r),
+  ]
 }
 
 /// 16 pixels, luma expanded to 16 bits (pixels 0..8, then 8..16) and 16 bytes of U, V and A, to
@@ -93,7 +97,9 @@ fn bgra16(y16: [__m128i; 2], u: __m128i, v: __m128i, a: __m128i, k: &K, dst: &mu
   let z = _mm_setzero_si128();
   let lo = bgr8(y16[0], _mm_unpacklo_epi8(u, z), _mm_unpacklo_epi8(v, z), k);
   let hi = bgr8(y16[1], _mm_unpackhi_epi8(u, z), _mm_unpackhi_epi8(v, z), k);
-  let [b, g, r] = [0, 1, 2].map(|c| _mm_packus_epi16(lo[c], hi[c]));
+  let b = _mm_packus_epi16(lo[0], hi[0]);
+  let g = _mm_packus_epi16(lo[1], hi[1]);
+  let r = _mm_packus_epi16(lo[2], hi[2]);
   let (bg, ra) = (_mm_unpacklo_epi8(b, g), _mm_unpacklo_epi8(r, a));
   store(dst, _mm_unpacklo_epi16(bg, ra));
   store(&mut dst[16..], _mm_unpackhi_epi16(bg, ra));
@@ -120,6 +126,25 @@ pub(super) fn yuv8_sse2(
     let y16 = [_mm_unpacklo_epi8(yv, yv), _mm_unpackhi_epi8(yv, yv)];
     let a = a.map_or(_mm_set1_epi8(-1), |a| load(&a[i..]));
     bgra16(y16, load(&u[i..]), load(&v[i..]), a, &k, d);
+  }
+  16 * blocks.len()
+}
+
+#[target_feature(enable = "sse2")]
+pub(super) fn expanded_sse2(
+  y16: &[u16],
+  u: &[u8],
+  v: &[u8],
+  a: &[u8],
+  k: &Constants,
+  dst: &mut [u8],
+) -> usize {
+  let k = K::new(k);
+  let (blocks, _) = dst.as_chunks_mut::<64>();
+  for (n, d) in blocks.iter_mut().enumerate() {
+    let i = 16 * n;
+    let y16 = [load16(&y16[i..]), load16(&y16[i + 8..])];
+    bgra16(y16, load(&u[i..]), load(&v[i..]), load(&a[i..]), &k, d);
   }
   16 * blocks.len()
 }
@@ -456,7 +481,11 @@ fn bgra16_avx2(y16: __m256i, u: __m256i, v: __m256i, a: __m256i, k: &K2, dst: &m
   let uv = _mm256_add_epi16(_mm256_mullo_epi16(u, k.ug), _mm256_mullo_epi16(v, k.vg));
   let g = _mm256_subs_epu16(_mm256_add_epi16(y1, k.bg), uv);
   let r = _mm256_subs_epu16(_mm256_add_epi16(y1, _mm256_mullo_epi16(v, k.vr)), k.br);
-  let [b, g, r] = [b, g, r].map(|c| _mm256_srli_epi16::<6>(c));
+  let (b, g, r) = (
+    _mm256_srli_epi16::<6>(b),
+    _mm256_srli_epi16::<6>(g),
+    _mm256_srli_epi16::<6>(r),
+  );
   // in each 128-bit half (pixels 0..8, then 8..16): bytes B and G, R and A, then B R and G A
   // interleaved, then BGRA of pixels 0..4 and 4..8
   let (bg, ra) = (_mm256_packus_epi16(b, g), _mm256_packus_epi16(r, a));
@@ -485,6 +514,27 @@ pub(super) fn yuv8_avx2(
     let y16 = _mm256_or_si256(yv, _mm256_slli_epi16::<8>(yv));
     let a = a.map_or(_mm256_set1_epi16(255), bytes);
     bgra16_avx2(y16, bytes(u), bytes(v), a, &k, d);
+  }
+  16 * blocks.len()
+}
+
+#[target_feature(enable = "avx2")]
+pub(super) fn expanded_avx2(
+  y16: &[u16],
+  u: &[u8],
+  v: &[u8],
+  a: &[u8],
+  k: &Constants,
+  dst: &mut [u8],
+) -> usize {
+  let k = K2::new(k);
+  let (blocks, _) = dst.as_chunks_mut::<64>();
+  for (n, d) in blocks.iter_mut().enumerate() {
+    let i = 16 * n;
+    let u = _mm256_cvtepu8_epi16(load(&u[i..]));
+    let v = _mm256_cvtepu8_epi16(load(&v[i..]));
+    let a = _mm256_cvtepu8_epi16(load(&a[i..]));
+    bgra16_avx2(load32w(&y16[i..]), u, v, a, &k, d);
   }
   16 * blocks.len()
 }

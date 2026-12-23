@@ -120,6 +120,26 @@ pub(super) fn yuv8(
 }
 
 #[target_feature(enable = "neon")]
+pub(super) fn expanded(
+  y16: &[u16],
+  u: &[u8],
+  v: &[u8],
+  a: &[u8],
+  k: &Constants,
+  dst: &mut [u8],
+) -> usize {
+  let k = K::new(k);
+  let (blocks, _) = dst.as_chunks_mut::<64>();
+  for (n, d) in blocks.iter_mut().enumerate() {
+    let i = 16 * n;
+    let y16 = [load16(&y16[i..]), load16(&y16[i + 8..])];
+    let bgr = bgr16(y16, load(&u[i..]), load(&v[i..]), &k);
+    store_bgra(d, bgr, load(&a[i..]));
+  }
+  16 * blocks.len()
+}
+
+#[target_feature(enable = "neon")]
 pub(super) fn gray8(y: &[u8], a: Option<&[u8]>, k: &Constants, dst: &mut [u8]) -> usize {
   let k = K::new(k);
   let c = vdupq_n_u8(128);

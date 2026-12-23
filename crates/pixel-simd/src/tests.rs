@@ -1259,6 +1259,39 @@ fn avif_matrix_rows_fenced_match_scalar() {
   }
 }
 
+/// The rows of copyTo(): with 8-bit luma those of `yuv8_to_bgra`, to either order of bytes, and
+/// with any expanded luma like the scalar code
+#[test]
+fn expanded_rows_match_scalar_and_8_bit_rows() {
+  let (scalar, simd) = levels();
+  let sets = constant_sets();
+  let mut rng = Rng(31);
+  for w in row_widths() {
+    let k = sets[rng.below(6)];
+    let [y, u, v, a] = [0; 4].map(|_| rng.bytes(w));
+    let y16: Vec<u16> = y.iter().map(|&y| y as u16 * 0x0101).collect();
+    let (mut want, mut got) = (vec![0; 4 * w], vec![0; 4 * w]);
+    avif::yuv8_to_bgra_with(scalar, &y, &u, &v, Some(&a), &k, &mut want);
+    avif::expanded_to_bgra(&y16, &u, &v, &a, &k, &mut got);
+    assert_bytes(&got, &want, format_args!("{w} px"));
+    avif::expanded_to_rgba(&y16, &u, &v, &a, &k, &mut got);
+    edit_bgra(&mut got, true, Alpha::Keep);
+    assert_bytes(&got, &want, format_args!("{w} px to RGBA"));
+
+    let y16 = words(&mut rng, w, 16);
+    avif::expanded_to_bgra_with(scalar, &y16, &u, &v, &a, &k, &mut want);
+    for &isa in &simd {
+      let bufs: [&[u8]; 5] = [&word_bytes(&y16), &u, &v, &a, &vec![7; 4 * w]];
+      let got = fenced_at(&bufs, 2, &mut rng, |b| {
+        let [y16, u, v, a, d] = b else { unreachable!() };
+        let (y16, u, v) = (y16.words(), u.bytes(), v.bytes());
+        avif::expanded_to_bgra_with(isa, y16, u, v, a.bytes(), &k, d.bytes());
+      });
+      assert_bytes(&got[4], &want, format_args!("{isa:?} {w} px"));
+    }
+  }
+}
+
 /// The upsampling: every pair of 8-bit samples next to 64 others; rows of every width, fenced,
 /// with one chroma row or two, at every depth with samples above it; and 16-bit rows of the
 /// largest sums
