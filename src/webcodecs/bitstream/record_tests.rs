@@ -129,7 +129,11 @@ fn records_match_the_ones_of_ffmpeg() {
   ] {
     let label = format!("{codec:?} {profile} {bit_depth} {chroma:?}");
     let (key_frame, extradata) = encode(settings(codec, profile, bit_depth, chroma));
-    let extradata = extradata.expect("a global header");
+    let extradata = match codec {
+      // rav1e has it only in the key frame.
+      Av1 => extradata.unwrap_or_else(|| key_frame.clone()),
+      _ => extradata.expect("a global header"),
+    };
     let id = codec_id(codec);
     let record = description(id, Some(&extradata), &key_frame).expect(&label);
     let mut expected = ffmpeg_record(codec, &extradata);
@@ -174,7 +178,8 @@ fn parameter_sets_inside_a_key_frame() {
     }
   }
   let (key_frame, extradata) = encode(settings(VideoCodec::Av1, 0, 8, Chroma::Yuv420));
-  assert_eq!(av1c(None, &key_frame), av1c(extradata.as_deref(), &[]));
+  let extradata = extradata.as_deref().unwrap_or(&key_frame);
+  assert_eq!(av1c(None, &key_frame), av1c(Some(extradata), &[]));
 }
 
 #[test]
@@ -222,8 +227,8 @@ fn broken_parameter_sets_give_no_record() {
   let hevc = extradata.unwrap();
   let (_, extradata) = encode(settings(VideoCodec::H264, 100, 8, Chroma::Yuv420));
   let h264 = extradata.unwrap();
-  let (_, extradata) = encode(settings(VideoCodec::Av1, 0, 8, Chroma::Yuv420));
-  let av1 = extradata.unwrap();
+  let (key_frame, extradata) = encode(settings(VideoCodec::Av1, 0, 8, Chroma::Yuv420));
+  let av1 = extradata.unwrap_or(key_frame);
   for length in 0..hevc.len().max(h264.len()).max(av1.len()) {
     // Some prefixes are whole sets. What matters is that none panics.
     let _ = avcc(Some(&h264[..length.min(h264.len())]), &[]);
