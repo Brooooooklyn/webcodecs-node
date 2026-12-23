@@ -522,11 +522,14 @@ test('AudioEncoder: one AAC input with a partial frame keeps exact output timing
     await encoder.flush()
 
     t.deepEqual(errors, [])
-    t.deepEqual(chunks.map((chunk) => [chunk.timestamp, chunk.duration]), [
-      [0, 21333],
-      [21333, 21333],
-      [42666, 20],
-    ])
+    t.deepEqual(
+      chunks.map((chunk) => [chunk.timestamp, chunk.duration]),
+      [
+        [0, 21333],
+        [21333, 21333],
+        [42666, 20],
+      ],
+    )
   } finally {
     if (encoder.state !== 'closed') encoder.close()
   }
@@ -626,7 +629,7 @@ test('AudioEncoder: MP3 packets drained after queued timestamps have microsecond
   encoder.close()
 })
 
-test('AudioEncoder: FLAC empty flush does not synthesize drain duration', async (t) => {
+test('AudioEncoder: FLAC flush without input has no output', async (t) => {
   const { encoder, chunks, decoderConfigs, errors } = createFlacTestEncoder()
 
   try {
@@ -638,18 +641,14 @@ test('AudioEncoder: FLAC empty flush does not synthesize drain duration', async 
     await encoder.flush()
 
     t.deepEqual(errors, [])
-    t.is(chunks.length, 1)
-    t.is(decoderConfigs.length, chunks.length)
-    t.true(decoderConfigs.every(isExpectedFlacDecoderConfig))
-    t.is(chunks[0].byteLength, 0)
-    t.is(chunks[0].timestamp, 0)
-    t.is(chunks[0].duration, null)
+    t.is(chunks.length, 0)
+    t.is(decoderConfigs.length, 0)
   } finally {
     if (encoder.state !== 'closed') encoder.close()
   }
 })
 
-test('AudioEncoder: FLAC partial-frame flush does not synthesize drain duration', async (t) => {
+test('AudioEncoder: FLAC partial-frame flush has no empty final chunk', async (t) => {
   const { encoder, chunks, decoderConfigs, errors } = createFlacTestEncoder()
 
   try {
@@ -664,21 +663,18 @@ test('AudioEncoder: FLAC partial-frame flush does not synthesize drain duration'
     await encoder.flush()
 
     t.deepEqual(errors, [])
-    t.is(chunks.length, 2)
-    t.is(decoderConfigs.length, chunks.length)
+    t.is(chunks.length, 1)
+    t.is(decoderConfigs.length, 1)
     t.true(decoderConfigs.every(isExpectedFlacDecoderConfig))
     t.true(chunks[0].byteLength > 0)
     t.is(chunks[0].timestamp, 0)
     t.is(chunks[0].duration, 23242)
-    t.is(chunks[1].byteLength, 0)
-    t.is(chunks[1].timestamp, 23242)
-    t.is(chunks[1].duration, null)
   } finally {
     if (encoder.state !== 'closed') encoder.close()
   }
 })
 
-test('AudioEncoder: FLAC full-frame flush does not synthesize drain duration', async (t) => {
+test('AudioEncoder: FLAC full-frame flush has no empty final chunk', async (t) => {
   const { encoder, chunks, decoderConfigs, errors } = createFlacTestEncoder()
 
   try {
@@ -693,15 +689,12 @@ test('AudioEncoder: FLAC full-frame flush does not synthesize drain duration', a
     await encoder.flush()
 
     t.deepEqual(errors, [])
-    t.is(chunks.length, 2)
-    t.is(decoderConfigs.length, chunks.length)
+    t.is(chunks.length, 1)
+    t.is(decoderConfigs.length, 1)
     t.true(decoderConfigs.every(isExpectedFlacDecoderConfig))
     t.true(chunks[0].byteLength > 0)
     t.is(chunks[0].timestamp, 0)
     t.is(chunks[0].duration, 104489)
-    t.is(chunks[1].byteLength, 0)
-    t.is(chunks[1].timestamp, 104489)
-    t.is(chunks[1].duration, null)
   } finally {
     if (encoder.state !== 'closed') encoder.close()
   }

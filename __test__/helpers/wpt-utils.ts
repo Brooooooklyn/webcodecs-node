@@ -247,14 +247,7 @@ export function makeAudioData(
   channels: number,
   sampleRate: number,
   frames: number,
-  AudioDataClass: new (init: {
-    timestamp: number
-    data: Float32Array
-    numberOfChannels: number
-    numberOfFrames: number
-    sampleRate: number
-    format: string
-  }) => AudioData,
+  AudioDataClass: typeof AudioData,
 ): AudioData {
   const data = new Float32Array(frames * channels)
 

@@ -11,9 +11,8 @@ use crate::ffi::{
     ffctx_set_channels, ffctx_set_flags, ffctx_set_framerate, ffctx_set_gop_size,
     ffctx_set_has_b_frames, ffctx_set_height, ffctx_set_hw_device_ctx, ffctx_set_hw_frames_ctx,
     ffctx_set_level, ffctx_set_max_b_frames, ffctx_set_pix_fmt, ffctx_set_profile, ffctx_set_qmax,
-    ffctx_set_qmin, ffctx_set_rc_buffer_size, ffctx_set_rc_max_rate, ffctx_set_sample_fmt,
-    ffctx_set_sample_rate, ffctx_set_thread_count, ffctx_set_thread_type, ffctx_set_time_base,
-    ffctx_set_width,
+    ffctx_set_qmin, ffctx_set_rc_buffer_size, ffctx_set_rc_max_rate, ffctx_set_sample_rate,
+    ffctx_set_thread_count, ffctx_set_thread_type, ffctx_set_time_base, ffctx_set_width,
   },
   avcodec::{
     avcodec_alloc_context3, avcodec_find_decoder, avcodec_find_encoder,
@@ -27,8 +26,8 @@ use std::ffi::CString;
 use std::ptr::NonNull;
 
 use super::{
-  AudioDecoderConfig, AudioEncoderConfig, BitrateMode, CodecError, CodecResult, DecoderConfig,
-  EncoderConfig, Frame, HwDeviceContext, HwFrameContext, Packet,
+  AudioDecoderConfig, BitrateMode, CodecError, CodecResult, DecoderConfig, EncoderConfig, Frame,
+  HwDeviceContext, HwFrameContext, Packet,
 };
 
 /// Result of encoder creation with metadata about hardware acceleration
@@ -102,6 +101,62 @@ impl CodecContext {
       return Err(CodecError::CodecNotFound(name.to_string()));
     }
     Self::from_codec(codec, CodecType::Encoder)
+  }
+
+  /// Configure the audio decoder with the given settings
+  pub fn configure_audio_decoder(&mut self, config: &AudioDecoderConfig) -> CodecResult<()> {
+    if self.codec_type != CodecType::Decoder {
+      return Err(CodecError::InvalidState("Not a decoder context".into()));
+    }
+
+    unsafe {
+      let ctx = self.ptr.as_ptr();
+
+      // Set sample rate and channels if known
+      if config.sample_rate > 0 {
+        ffctx_set_sample_rate(ctx, config.sample_rate as i32);
+      }
+      if config.channels > 0 {
+        ffctx_set_channels(ctx, config.channels as i32);
+      }
+
+      // Threading
+      if config.thread_count > 0 {
+        ffctx_set_thread_count(ctx, config.thread_count as i32);
+      } else {
+        ffctx_set_thread_count(ctx, 0);
+      }
+
+      // Set extradata if provided (e.g., STREAMINFO for FLAC, OpusHead for
+      // Opus, AudioSpecificConfig for AAC, header packets for Vorbis).
+      // Vorbis and >2-channel Opus cannot initialize without it — the
+      // WebCodecs `description` field was parsed but silently dropped here.
+      if let Some(ref extradata) = config.extradata
+        && !extradata.is_empty()
+      {
+        let ret =
+          ffi::accessors::ffctx_set_extradata(ctx, extradata.as_ptr(), extradata.len() as i32);
+        if ret < 0 {
+          return Err(CodecError::HardwareError(format!(
+            "Failed to set extradata: {}",
+            ffi::FFmpegError::from_code(ret)
+          )));
+        }
+      }
+    }
+
+    Ok(())
+  }
+
+  /// Create a new decoder context by codec name (e.g., "libopus")
+  pub fn new_decoder_by_name(name: &str) -> CodecResult<Self> {
+    let c_name =
+      CString::new(name).map_err(|_| CodecError::InvalidConfig("Invalid codec name".into()))?;
+    let codec = unsafe { ffi::avcodec::avcodec_find_decoder_by_name(c_name.as_ptr()) };
+    if codec.is_null() {
+      return Err(CodecError::CodecNotFound(name.to_string()));
+    }
+    Self::from_codec(codec, CodecType::Decoder)
   }
 
   /// Create encoder with hardware acceleration preference
@@ -747,82 +802,6 @@ impl CodecContext {
     }
   }
 
-  /// Configure the audio encoder with the given settings
-  pub fn configure_audio_encoder(&mut self, config: &AudioEncoderConfig) -> CodecResult<()> {
-    if self.codec_type != CodecType::Encoder {
-      return Err(CodecError::InvalidState("Not an encoder context".into()));
-    }
-
-    unsafe {
-      let ctx = self.ptr.as_ptr();
-
-      // Audio parameters
-      ffctx_set_sample_rate(ctx, config.sample_rate as i32);
-      ffctx_set_sample_fmt(ctx, config.sample_format.as_raw());
-      ffctx_set_channels(ctx, config.channels as i32);
-
-      // Bitrate
-      if config.bitrate > 0 {
-        ffctx_set_bit_rate(ctx, config.bitrate as i64);
-      }
-
-      // Threading
-      if config.thread_count > 0 {
-        ffctx_set_thread_count(ctx, config.thread_count as i32);
-      }
-
-      // Time base: 1/sample_rate for audio
-      ffctx_set_time_base(ctx, 1, config.sample_rate as i32);
-    }
-
-    Ok(())
-  }
-
-  /// Configure the audio decoder with the given settings
-  pub fn configure_audio_decoder(&mut self, config: &AudioDecoderConfig) -> CodecResult<()> {
-    if self.codec_type != CodecType::Decoder {
-      return Err(CodecError::InvalidState("Not a decoder context".into()));
-    }
-
-    unsafe {
-      let ctx = self.ptr.as_ptr();
-
-      // Set sample rate and channels if known
-      if config.sample_rate > 0 {
-        ffctx_set_sample_rate(ctx, config.sample_rate as i32);
-      }
-      if config.channels > 0 {
-        ffctx_set_channels(ctx, config.channels as i32);
-      }
-
-      // Threading
-      if config.thread_count > 0 {
-        ffctx_set_thread_count(ctx, config.thread_count as i32);
-      } else {
-        ffctx_set_thread_count(ctx, 0);
-      }
-
-      // Set extradata if provided (e.g., STREAMINFO for FLAC, OpusHead for
-      // Opus, AudioSpecificConfig for AAC, header packets for Vorbis).
-      // Vorbis and >2-channel Opus cannot initialize without it — the
-      // WebCodecs `description` field was parsed but silently dropped here.
-      if let Some(ref extradata) = config.extradata
-        && !extradata.is_empty()
-      {
-        let ret =
-          ffi::accessors::ffctx_set_extradata(ctx, extradata.as_ptr(), extradata.len() as i32);
-        if ret < 0 {
-          return Err(CodecError::HardwareError(format!(
-            "Failed to set extradata: {}",
-            ffi::FFmpegError::from_code(ret)
-          )));
-        }
-      }
-    }
-
-    Ok(())
-  }
-
   /// Configure the decoder with the given settings
   pub fn configure_decoder(&mut self, config: &DecoderConfig) -> CodecResult<()> {
     if self.codec_type != CodecType::Decoder {
@@ -1335,23 +1314,5 @@ fn hw_encoder_needs_device_context(hw_type: AVHWDeviceType) -> bool {
     AVHWDeviceType::D3d11va => true,
     // Other types - be conservative and try to set device
     _ => true,
-  }
-}
-
-/// Get software encoder name for an audio codec
-pub fn get_audio_encoder_name(codec_id: AVCodecID) -> Option<&'static str> {
-  match codec_id {
-    AVCodecID::Aac => Some("aac"), // Native FFmpeg AAC or libfdk_aac if available
-    AVCodecID::Opus => Some("libopus"),
-    AVCodecID::Mp3 => Some("libmp3lame"),
-    AVCodecID::Flac => Some("flac"),
-    AVCodecID::Vorbis => Some("libvorbis"),
-    AVCodecID::PcmS16le => None, // PCM doesn't need encoder
-    AVCodecID::PcmS16be => None,
-    AVCodecID::PcmF32le => None,
-    AVCodecID::PcmF32be => None,
-    AVCodecID::Ac3 => Some("ac3"),
-    AVCodecID::Alac => Some("alac"),
-    _ => None,
   }
 }

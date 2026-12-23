@@ -469,6 +469,32 @@ interface FailAfterOutputCase {
   error: string
 }
 
+function audioEncoder(record: Record, onOutput?: (timestamp: number) => void): AudioEncoder {
+  return new AudioEncoder({
+    output: (chunk) => {
+      onOutput?.(chunk.timestamp)
+      record('output')
+    },
+    error: (e) => record('error:' + e.name),
+  })
+}
+
+function encodeAudio(encoder: AudioEncoder, count: number): void {
+  for (let i = 0; i < count; i++) {
+    const data = audioData(i)
+    encoder.encode(data)
+    data.close()
+  }
+}
+
+function restartOpus(codec: TeardownCodec): void {
+  const encoder = codec as AudioEncoder
+  encoder.configure({ codec: 'opus', sampleRate: 48_000, numberOfChannels: 2 })
+  const data = audioData(0, RESTART_TIMESTAMP)
+  encoder.encode(data)
+  data.close()
+}
+
 async function failAfterOutputCases(maxGood = 3, videoSize = 320): Promise<FailAfterOutputCase[]> {
   const video = await encodeVp8Chunks(maxGood, videoSize, (videoSize * 3) / 4)
   const audio = await encodeOpusChunks(maxGood)
@@ -535,34 +561,40 @@ async function failAfterOutputCases(maxGood = 3, videoSize = 320): Promise<FailA
       },
     },
     {
-      // Chrome resamples Opus input to 48 kHz; this encoder (libopus) cannot open at
-      // 44.1 kHz, so the queued reconfigure fails on the worker.
-      name: 'AudioEncoder: reconfigure the encoder cannot open',
+      name: 'AudioEncoder: input that cannot be mixed down',
       error: 'EncodingError',
       run: (record, good, onOutput) => {
-        const encoder = new AudioEncoder({
-          output: (chunk) => {
-            onOutput?.(chunk.timestamp)
-            record('output')
-          },
-          error: (e) => record('error:' + e.name),
+        const encoder = audioEncoder(record, onOutput)
+        encoder.configure({ codec: 'opus', sampleRate: 48_000, numberOfChannels: 2 })
+        encodeAudio(encoder, good)
+        // No channel layout is known for 32 channels, so there is no way to stereo
+        const data = new AudioData({
+          format: 'f32-planar',
+          sampleRate: 48_000,
+          numberOfFrames: 960,
+          numberOfChannels: 32,
+          timestamp: good * 20_000,
+          data: new Float32Array(960 * 32),
         })
-        encoder.configure({ codec: 'opus', sampleRate: 48_000, numberOfChannels: 2 })
-        for (let i = 0; i < good; i++) {
-          const data = audioData(i)
-          encoder.encode(data)
-          data.close()
-        }
-        encoder.configure({ codec: 'opus', sampleRate: 44_100, numberOfChannels: 2 })
-        return encoder
-      },
-      restart: (codec) => {
-        const encoder = codec as AudioEncoder
-        encoder.configure({ codec: 'opus', sampleRate: 48_000, numberOfChannels: 2 })
-        const data = audioData(0, RESTART_TIMESTAMP)
         encoder.encode(data)
         data.close()
+        return encoder
       },
+      restart: restartOpus,
+    },
+    {
+      // MP3 has no 96 kHz. Only the encoder knows, so the queued reconfigure fails
+      // on the worker.
+      name: 'AudioEncoder: reconfigure the encoder cannot open',
+      error: 'NotSupportedError',
+      run: (record, good, onOutput) => {
+        const encoder = audioEncoder(record, onOutput)
+        encoder.configure({ codec: 'pcm-s16', sampleRate: 48_000, numberOfChannels: 2 })
+        encodeAudio(encoder, good)
+        encoder.configure({ codec: 'mp3', sampleRate: 96_000, numberOfChannels: 2 })
+        return encoder
+      },
+      restart: restartOpus,
     },
     {
       name: 'AudioDecoder: corrupt chunk',

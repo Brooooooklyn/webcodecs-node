@@ -714,9 +714,8 @@ test('dequeue: an error that drops every queued item fires one dequeue event', (
       });
       out.AudioEncoder = await teardown(m.AudioEncoder, (encoder) => {
         encoder.configure({ codec: 'opus', sampleRate: 48000, numberOfChannels: 2 });
-        encoder.configure({ codec: 'opus', sampleRate: 44100, numberOfChannels: 2 });
-        // Chrome fails on 48 kHz data for the 44.1 kHz configuration; this repo
-        // cannot open Opus at 44.1 kHz. Both close with an EncodingError.
+        // MP3 has no 96 kHz; the encoder finds out when the queued configure() runs.
+        encoder.configure({ codec: 'mp3', sampleRate: 96000, numberOfChannels: 2 });
         for (let i = 0; i < N; i++) {
           const data = new m.AudioData({ format: 'f32-planar', sampleRate: 48000, numberOfFrames: 960, numberOfChannels: 2, timestamp: i * 20000, data: new Float32Array(1920) });
           encoder.encode(data);
@@ -731,7 +730,7 @@ test('dequeue: an error that drops every queued item fires one dequeue event', (
     t.is(entry.state, 'closed', `${codec}: the error closed the codec`)
     t.deepEqual(
       entry.errors.map((error) => error.split(':')[0]),
-      ['EncodingError'],
+      [codec === 'AudioEncoder' ? 'NotSupportedError' : 'EncodingError'],
       `${codec}: one error`,
     )
     t.deepEqual(entry.dequeues, ['dequeue:0'], `${codec}: one dequeue event for all dropped items`)
@@ -832,7 +831,7 @@ test('dequeue: error callback microtasks precede one dequeue with the original p
       },
       AudioEncoder(codec) {
         codec.configure({ codec: 'opus', sampleRate: 48000, numberOfChannels: 2 });
-        codec.configure({ codec: 'opus', sampleRate: 44100, numberOfChannels: 2 });
+        codec.configure({ codec: 'mp3', sampleRate: 96000, numberOfChannels: 2 });
         for (let i = 0; i < N; i++) { const data = audioData(i); codec.encode(data); data.close(); }
       },
       VideoEncoder(codec) {
@@ -905,7 +904,7 @@ test('dequeue: the error callback runs before the dequeue event for the work it 
       },
       AudioEncoder(codec) {
         codec.configure({ codec: 'opus', sampleRate: 48000, numberOfChannels: 2 });
-        codec.configure({ codec: 'opus', sampleRate: 44100, numberOfChannels: 2 });
+        codec.configure({ codec: 'mp3', sampleRate: 96000, numberOfChannels: 2 });
         for (let i = 0; i < N; i++) { const data = audioData(i); codec.encode(data); data.close(); }
       },
       VideoEncoder(codec) {

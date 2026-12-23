@@ -3,6 +3,7 @@
 //! This module provides RAII wrappers around FFmpeg's C structures,
 //! ensuring proper resource cleanup and memory safety.
 
+pub mod audio;
 pub mod audio_buffer;
 pub mod avio_context;
 pub mod context;
@@ -24,10 +25,9 @@ pub use frame::Frame;
 pub use hwdevice::HwDeviceContext;
 pub use hwframes::{HwFrameConfig, HwFrameContext, download_hw_frame};
 pub use packet::Packet;
-pub use resampler::Resampler;
 pub use scaler::{ScaleAlgorithm, Scaler};
 
-use crate::ffi::{AVCodecID, AVPixelFormat, AVSampleFormat};
+use crate::ffi::{AVCodecID, AVPixelFormat};
 
 /// Bitrate mode for video encoding
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -141,60 +141,6 @@ impl Default for DecoderConfig {
   }
 }
 
-/// Audio encoder configuration
-#[derive(Debug, Clone)]
-pub struct AudioEncoderConfig {
-  /// Sample rate in Hz
-  pub sample_rate: u32,
-  /// Number of channels
-  pub channels: u32,
-  /// Sample format
-  pub sample_format: AVSampleFormat,
-  /// Target bitrate in bits per second (0 for default)
-  pub bitrate: u64,
-  /// Number of threads (0 for auto)
-  pub thread_count: u32,
-}
-
-impl Default for AudioEncoderConfig {
-  fn default() -> Self {
-    Self {
-      sample_rate: 48000,
-      channels: 2,
-      sample_format: AVSampleFormat::Fltp,
-      bitrate: 128_000, // 128 kbps
-      thread_count: 0,
-    }
-  }
-}
-
-/// Audio decoder configuration
-#[derive(Debug, Clone)]
-pub struct AudioDecoderConfig {
-  /// Codec ID
-  pub codec_id: AVCodecID,
-  /// Sample rate (may be 0 if unknown)
-  pub sample_rate: u32,
-  /// Number of channels (may be 0 if unknown)
-  pub channels: u32,
-  /// Number of threads (0 for auto)
-  pub thread_count: u32,
-  /// Extra data (codec-specific)
-  pub extradata: Option<Vec<u8>>,
-}
-
-impl Default for AudioDecoderConfig {
-  fn default() -> Self {
-    Self {
-      codec_id: AVCodecID::Aac,
-      sample_rate: 0,
-      channels: 0,
-      thread_count: 0,
-      extradata: None,
-    }
-  }
-}
-
 /// Codec error type
 #[derive(Debug, thiserror::Error)]
 pub enum CodecError {
@@ -230,3 +176,30 @@ pub enum CodecError {
 }
 
 pub type CodecResult<T> = Result<T, CodecError>;
+
+/// Audio decoder configuration
+#[derive(Debug, Clone)]
+pub struct AudioDecoderConfig {
+  /// Codec ID
+  pub codec_id: AVCodecID,
+  /// Sample rate (may be 0 if unknown)
+  pub sample_rate: u32,
+  /// Number of channels (may be 0 if unknown)
+  pub channels: u32,
+  /// Number of threads (0 for auto)
+  pub thread_count: u32,
+  /// Extra data (codec-specific)
+  pub extradata: Option<Vec<u8>>,
+}
+
+impl Default for AudioDecoderConfig {
+  fn default() -> Self {
+    Self {
+      codec_id: AVCodecID::Aac,
+      sample_rate: 0,
+      channels: 0,
+      thread_count: 0,
+      extradata: None,
+    }
+  }
+}

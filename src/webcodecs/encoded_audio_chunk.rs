@@ -4,6 +4,7 @@
 //! See: https://developer.mozilla.org/en-US/docs/Web/API/EncodedAudioChunk
 
 use crate::codec::Packet;
+use crate::codec::audio::{EncodedAudio, EncodedData};
 use crate::webcodecs::buffer_source::{self, BufferSourceMember};
 use crate::webcodecs::encoded_video_chunk::InternalSlice;
 use crate::webcodecs::error::{enforce_range_long_long, enforce_range_unsigned_long_long_optional};
@@ -158,49 +159,17 @@ impl EncodedAudioChunk {
     })
   }
 
-  /// Create from internal Packet with optional ADTS header for AAC
-  /// adts_params: Option<(sample_rate_index, channel_config)> - if Some, prepends ADTS header
-  pub fn from_packet_with_adts(
-    packet: Packet,
-    duration_us: Option<i64>,
-    explicit_timestamp: Option<i64>,
-    adts_params: Option<(u8, u8)>,
-  ) -> Self {
-    // Audio packets are typically all key frames (for most codecs)
-    // Some codecs like AAC-LD might have dependencies, but most don't
-    let chunk_type = if packet.is_key() {
-      EncodedAudioChunkType::Key
-    } else {
-      EncodedAudioChunkType::Delta
-    };
-
-    let packet_pts = packet.pts();
-    let packet_duration = packet.duration();
-
-    let data = if let Some((sample_rate_index, channel_config)) = adts_params {
-      Either::A(prepend_adts_header(
-        packet.as_slice(),
-        sample_rate_index,
-        channel_config,
-      ))
-    } else {
-      Either::B(packet)
-    };
-
+  /// Wrap what an encoder made. Every audio packet decodes on its own.
+  pub(crate) fn from_encoded(encoded: EncodedAudio) -> Self {
     let inner = EncodedAudioChunkInner {
-      data,
-      chunk_type,
-      // Use explicit timestamp if provided, otherwise fall back to packet PTS
-      timestamp_us: explicit_timestamp.unwrap_or(packet_pts),
-      duration_us: duration_us.or({
-        if packet_duration > 0 {
-          Some(packet_duration)
-        } else {
-          None
-        }
-      }),
+      data: match encoded.data {
+        EncodedData::Bytes(bytes) => Either::A(bytes),
+        EncodedData::Packet(packet) => Either::B(packet),
+      },
+      chunk_type: EncodedAudioChunkType::Key,
+      timestamp_us: encoded.timestamp,
+      duration_us: Some(encoded.duration),
     };
-
     Self {
       inner: Arc::new(RwLock::new(Some(inner))),
     }
@@ -332,54 +301,6 @@ impl EncodedAudioChunk {
 }
 
 // ============================================================================
-// ADTS Header Generation for AAC
-// ============================================================================
-
-/// Create an ADTS header for an AAC frame
-/// ADTS header is 7 bytes for no CRC (protection_absent = 1)
-fn create_adts_header(frame_len: usize, sample_rate_index: u8, channel_config: u8) -> [u8; 7] {
-  let frame_length = frame_len + 7; // Include header in length
-
-  // profile = AAC-LC (2), but stored as profile-1 = 1 in ADTS
-  let profile = 1u8;
-
-  let mut header = [0u8; 7];
-
-  // Byte 0: syncword high byte (0xFF)
-  header[0] = 0xFF;
-
-  // Byte 1: syncword low 4 bits (0xF) + ID(0) + layer(00) + protection_absent(1) = 0xF1
-  header[1] = 0xF1;
-
-  // Byte 2: profile(2 bits) + sampling_frequency_index(4 bits) + private_bit(1) + channel_config high bit(1)
-  header[2] =
-    ((profile & 0x03) << 6) | ((sample_rate_index & 0x0F) << 2) | ((channel_config & 0x04) >> 2);
-
-  // Byte 3: channel_config low 2 bits + original_copy(0) + home(0) + copyright_id_bit(0) + copyright_id_start(0) + frame_length high 2 bits
-  header[3] = ((channel_config & 0x03) << 6) | ((frame_length >> 11) & 0x03) as u8;
-
-  // Byte 4: frame_length middle 8 bits
-  header[4] = ((frame_length >> 3) & 0xFF) as u8;
-
-  // Byte 5: frame_length low 3 bits + buffer_fullness high 5 bits (0x7FF for VBR)
-  header[5] = (((frame_length & 0x07) << 5) | 0x1F) as u8;
-
-  // Byte 6: buffer_fullness low 6 bits + number_of_raw_data_blocks(0)
-  header[6] = 0xFC;
-
-  header
-}
-
-/// Prepend ADTS header to raw AAC frame data
-fn prepend_adts_header(frame_data: &[u8], sample_rate_index: u8, channel_config: u8) -> Vec<u8> {
-  let header = create_adts_header(frame_data.len(), sample_rate_index, channel_config);
-  let mut result = Vec::with_capacity(7 + frame_data.len());
-  result.extend_from_slice(&header);
-  result.extend_from_slice(frame_data);
-  result
-}
-
-// ============================================================================
 // Codec-Specific Audio Encoder Configurations (W3C WebCodecs Codec Registry)
 // ============================================================================
 
@@ -508,6 +429,9 @@ pub struct AudioEncoderConfig {
   pub aac: Option<AacEncoderConfig>,
   /// FLAC codec-specific configuration
   pub flac: Option<FlacEncoderConfig>,
+  /// Why a member could not be converted, such as an unknown enum value (W3C:
+  /// configure() throws a TypeError, isConfigSupported() rejects with one)
+  pub conversion_error: Option<String>,
 }
 
 impl FromNapiValue for AudioEncoderConfig {
@@ -522,10 +446,12 @@ impl FromNapiValue for AudioEncoderConfig {
     let sample_rate: Option<f64> = obj.get("sampleRate")?;
     let number_of_channels: Option<u32> = obj.get("numberOfChannels")?;
     let bitrate: Option<f64> = obj.get("bitrate")?;
-    let bitrate_mode: Option<BitrateMode> = obj.get("bitrateMode")?;
-    let opus: Option<OpusEncoderConfig> = obj.get("opus")?;
-    let aac: Option<AacEncoderConfig> = obj.get("aac")?;
-    let flac: Option<FlacEncoderConfig> = obj.get("flac")?;
+
+    let mut conversion_error = None;
+    let bitrate_mode: Option<BitrateMode> = member(&obj, "bitrateMode", &mut conversion_error)?;
+    let opus: Option<OpusEncoderConfig> = member(&obj, "opus", &mut conversion_error)?;
+    let aac: Option<AacEncoderConfig> = member(&obj, "aac", &mut conversion_error)?;
+    let flac: Option<FlacEncoderConfig> = member(&obj, "flac", &mut conversion_error)?;
 
     Ok(AudioEncoderConfig {
       codec,
@@ -536,8 +462,25 @@ impl FromNapiValue for AudioEncoderConfig {
       opus,
       aac,
       flac,
+      conversion_error,
     })
   }
+}
+
+/// Read a member, leaving a value of the wrong type for the caller to report.
+/// Only an exception a getter threw is an error here.
+fn member<T: FromNapiValue + ValidateNapiValue>(
+  object: &Object,
+  name: &str,
+  conversion_error: &mut Option<String>,
+) -> Result<Option<T>> {
+  object.get(name).or_else(|error| {
+    if error.status == Status::PendingException {
+      return Err(error);
+    }
+    conversion_error.get_or_insert_with(|| format!("Invalid {name}: {}", error.reason));
+    Ok(None)
+  })
 }
 
 /// Audio decoder configuration (WebCodecs spec)

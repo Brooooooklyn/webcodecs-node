@@ -216,6 +216,8 @@ export interface AudioEncoderConfig {
   opus?: OpusEncoderConfig
   /** AAC-specific configuration */
   aac?: AacEncoderConfig
+  /** FLAC-specific configuration */
+  flac?: FlacEncoderConfig
 }
 
 /**
@@ -223,6 +225,10 @@ export interface AudioEncoderConfig {
  * @see https://w3c.github.io/webcodecs/opus_codec_registration.html
  */
 export interface OpusEncoderConfig {
+  /** Opus bitstream format */
+  format?: 'opus' | 'ogg'
+  /** Hint about the content */
+  signal?: 'auto' | 'music' | 'voice'
   /** Opus application type */
   application?: 'voip' | 'audio' | 'lowdelay'
   /** Frame duration in microseconds */
@@ -244,6 +250,17 @@ export interface OpusEncoderConfig {
 export interface AacEncoderConfig {
   /** AAC format */
   format?: 'aac' | 'adts'
+}
+
+/**
+ * FLAC encoder configuration
+ * @see https://w3c.github.io/webcodecs/flac_codec_registration.html
+ */
+export interface FlacEncoderConfig {
+  /** Samples per block; 0 lets the encoder choose */
+  blockSize?: number
+  /** Compression level (0-8) */
+  compressLevel?: number
 }
 
 // ============================================================================
