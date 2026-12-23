@@ -461,17 +461,23 @@ export interface AudioDataInit {
  * @see https://w3c.github.io/webcodecs/#dictdef-imagedecodeinit
  */
 export interface ImageDecoderInit {
-  /** Image data */
+  /** The encoded image. A buffer is copied. */
   data: AllowSharedBufferSource | ReadableStream<Uint8Array>
   /** MIME type */
   type: string
-  /** Color space conversion */
+  /**
+   * `default`: the frames have the colour space that the image names, or sRGB. `none`: they have only the
+   * matrix and the range of their YUV samples. No pixels are converted either way.
+   */
   colorSpaceConversion?: 'none' | 'default'
-  /** Desired width */
+  /**
+   * With `desiredHeight`: a JPEG decodes at 1/8 to 8/8 of its size, the largest that has no more pixels than
+   * desired, or 1/8. Other images keep their size, as in Chrome.
+   */
   desiredWidth?: number
-  /** Desired height */
+  /** See `desiredWidth` */
   desiredHeight?: number
-  /** Prefer animation */
+  /** Whether the animation of an AVIF or its still picture is selected at first. Other images have one track. */
   preferAnimation?: boolean
   /** ArrayBuffers to detach: the decoder copies its data, and these buffers become unusable */
   transfer?: ArrayBuffer[]

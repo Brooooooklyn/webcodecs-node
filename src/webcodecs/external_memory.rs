@@ -50,6 +50,20 @@ impl ExternalMemory {
     self.add(env, bytes, true);
   }
 
+  /// The object that `report_open()` told of keeps so many bytes now. JS thread
+  pub(crate) fn update_open(&mut self, env: sys::napi_env, bytes: usize) {
+    let before = self.0.take().map_or(0, |reported| reported.bytes);
+    let bytes = i64::try_from(bytes).unwrap_or(i64::MAX);
+    if bytes != before {
+      adjust(env, bytes - before, true);
+    }
+    let _ = self.0.set(Reported {
+      env: env as usize,
+      bytes,
+      can_close: true,
+    });
+  }
+
   /// Only the first call for an object and its clones counts.
   fn add(&self, env: sys::napi_env, bytes: usize, can_close: bool) {
     let bytes = i64::try_from(bytes).unwrap_or(i64::MAX);
@@ -147,7 +161,14 @@ mod tests {
 
   fn frame() -> VideoFrame {
     let frame = Frame::new_video(8192, 4096, AVPixelFormat::Rgba).unwrap();
-    VideoFrame::from_shared(Arc::new(frame), VideoPixelFormat::RGBA, 0, None, false)
+    VideoFrame::from_shared(
+      Arc::new(frame),
+      VideoPixelFormat::RGBA,
+      0,
+      None,
+      Default::default(),
+      Default::default(),
+    )
   }
 
   #[test]
@@ -215,6 +236,17 @@ mod tests {
     drop(data);
     assert_eq!(OPEN_BYTES.get(), bytes);
     clone.close();
+    assert_eq!(OPEN_BYTES.get(), 0);
+  }
+
+  #[test]
+  fn an_object_can_keep_more_and_less() {
+    let mut memory = ExternalMemory::default();
+    for bytes in [1000, 0, 5000, 5000, 20] {
+      memory.update_open(NO_ENV, bytes);
+      assert_eq!(OPEN_BYTES.get(), bytes as i64);
+    }
+    drop(memory);
     assert_eq!(OPEN_BYTES.get(), 0);
   }
 

@@ -6,7 +6,15 @@
 const { PerformanceObserver, constants } = require('node:perf_hooks')
 const { Worker, isMainThread } = require('node:worker_threads')
 
-const { AudioData, EncodedAudioChunk, EncodedVideoChunk, MkvDemuxer, MkvMuxer, VideoFrame } = require('../../index.js')
+const {
+  AudioData,
+  EncodedAudioChunk,
+  EncodedVideoChunk,
+  ImageDecoder,
+  MkvDemuxer,
+  MkvMuxer,
+  VideoFrame,
+} = require('../../index.js')
 
 const MB = 2 ** 20
 /** Node.js runs the finalizers of native objects in a task of their own. */
@@ -52,6 +60,20 @@ function matroska() {
   return file
 }
 
+/** A black BMP file with 24 bits per pixel */
+function bitmap(width, height) {
+  const file = Buffer.alloc(54 + width * height * 3)
+  file.write('BM')
+  file.writeUInt32LE(file.length, 2)
+  file.writeUInt32LE(54, 10)
+  file.writeUInt32LE(40, 14)
+  file.writeInt32LE(width, 18)
+  file.writeInt32LE(height, 22)
+  file.writeUInt16LE(1, 26)
+  file.writeUInt16LE(24, 28)
+  return file
+}
+
 const scenarios = {
   /** The most MB that were in use when `total` MB were made and dropped. */
   async dropped(name, total) {
@@ -80,6 +102,23 @@ const scenarios = {
       peak = Math.max(peak, (used += 20))
       await demuxer.loadBuffer(file)
       await demuxer.demuxAsync(1)
+      await turn()
+    }
+    return { peak }
+  },
+
+  /** The same for image decoders, each with a file of 6 MB whose frame takes 8 MB. */
+  async images(total) {
+    const file = bitmap(2048, 1024)
+    let used = 0
+    let peak = 0
+    const registry = new FinalizationRegistry(() => (used -= 14))
+    for (let i = 0; i < total; i += 14) {
+      const decoder = new ImageDecoder({ type: 'image/bmp', data: file })
+      registry.register(decoder)
+      peak = Math.max(peak, (used += 14))
+      const { image } = await decoder.decode()
+      image.close()
       await turn()
     }
     return { peak }

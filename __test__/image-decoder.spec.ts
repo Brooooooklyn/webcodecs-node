@@ -100,12 +100,8 @@ test('ImageDecoder detects animated GIF format', async (t) => {
   t.is(decoder.type, 'image/gif')
   t.true(decoder.complete)
 
-  // animated is set synchronously in constructor
-  const tracksBefore = decoder.tracks
-  t.true(tracksBefore.selectedTrack!.animated)
-  // Note: frameCount may be 0 or populated depending on whether
-  // background pre-parsing has completed. Use tracks.ready to
-  // reliably get the frame count (see test below).
+  await decoder.tracks.ready
+  t.true(decoder.tracks.selectedTrack!.animated)
 
   decoder.close()
 })
@@ -787,6 +783,12 @@ test('ImageDecoder: reset() rejects a waiting GIF decode() with AbortError, and 
 // or close() runs before that await resumes. A close() rejects with "Aborted by failure.", Chrome's message
 // for a close() (its two labels look swapped).
 const fourColors = (ext: string) => new Uint8Array(readFileSync(join(__dirname, `fixtures/wpt/four-colors.${ext}`)))
+/** four-colors.jpg with width 0 in its frame header, which libjpeg refuses */
+const jpegOfWidthZero = () => {
+  const data = fourColors('jpg')
+  const sof = data.findIndex((byte, i) => byte === 0xff && data[i + 1] === 0xc2)
+  return data.fill(0, sof + 7, sof + 9)
+}
 // With the first 8 bytes of the file: the header is not whole yet in any format
 const EVERY_FORMAT: [Uint8Array, string, number][] = [
   [fourColors('png'), 'image/png', 8],
@@ -1073,7 +1075,7 @@ test('ImageDecoder: a decode() and a close() or reset() made while reset() or cl
 // global stays replaced until the first call settles, and is put back in `finally`.
 test.serial('ImageDecoder: a decode() made while a failed decode() makes its error settles after it', async (t) => {
   for (const [label, data, init] of [
-    ['JPEG with a desired size below 1/64', fourColors('jpg'), { type: 'image/jpeg', desiredWidth: 39, desiredHeight: 30 }],
+    ['JPEG with a bad header', jpegOfWidthZero(), { type: 'image/jpeg' }],
     // the only call: its frame's image data does not inflate
     ['PNG with bad image data', readFileSync(join(__dirname, 'fixtures/png-webp/png-bad-body.png')), { type: 'image/png' }],
   ] as const) {
@@ -1364,10 +1366,8 @@ test('ImageDecoder ignores desiredWidth or desiredHeight alone, like Chrome', as
   }
 })
 
-test('ImageDecoder: a JPEG desired size below 1/64 of its area fails the metadata and closes the decoder, like Chrome', async (t) => {
-  // 320x240: 39x30 needs a scale below 1/8
-  const data = readFileSync(join(__dirname, 'fixtures/wpt/four-colors.jpg'))
-  const decoder = new ImageDecoder({ data, type: 'image/jpeg', desiredWidth: 39, desiredHeight: 30 })
+test('ImageDecoder: a JPEG with a bad header fails the metadata and closes the decoder, like Chrome', async (t) => {
+  const decoder = new ImageDecoder({ data: jpegOfWidthZero(), type: 'image/jpeg' })
   // Read and never awaited: like Chrome, its rejection is not reported as unhandled.
   t.true(decoder.tracks.ready instanceof Promise)
   const completed = decoder.completed
@@ -1382,8 +1382,8 @@ test('ImageDecoder: a JPEG desired size below 1/64 of its area fails the metadat
   await t.throwsAsync(decoder.tracks.ready, metadataError)
 })
 
-test('ImageDecoder: a streamed JPEG with a desired size below 1/64 of its area rejects completed, like Chrome', async (t) => {
-  const data = new Uint8Array(readFileSync(join(__dirname, 'fixtures/wpt/four-colors.jpg')))
+test('ImageDecoder: a streamed JPEG with a bad header rejects completed, like Chrome', async (t) => {
+  const data = jpegOfWidthZero()
   // With a COM segment bigger than the scan, cut before SOS, the metadata fails only once the last chunk is in.
   const com = [0xff, 0xfe, 1202 >> 8, 1202 & 0xff, ...new Uint8Array(1200)]
   const withCom = new Uint8Array([...data.subarray(0, 2), ...com, ...data.subarray(2)])
@@ -1405,7 +1405,7 @@ test('ImageDecoder: a streamed JPEG with a desired size below 1/64 of its area r
       // The failed decoder cancels the stream.
       cancel: () => clearTimeout(rest),
     })
-    const decoder = new ImageDecoder({ data: stream, type: 'image/jpeg', desiredWidth: 39, desiredHeight: 30 })
+    const decoder = new ImageDecoder({ data: stream, type: 'image/jpeg' })
     // Read now, awaited after it rejects: like Chrome, the rejection is not reported as unhandled.
     const completed = decoder.completed
     const pending = decoder.decode()
@@ -1417,7 +1417,7 @@ test('ImageDecoder: a streamed JPEG with a desired size below 1/64 of its area r
   }
   // `completed` never read: its rejection is not reported as unhandled either.
   const stream = new ReadableStream<Uint8Array>({ start: (controller) => controller.enqueue(data) })
-  const decoder = new ImageDecoder({ data: stream, type: 'image/jpeg', desiredWidth: 39, desiredHeight: 30 })
+  const decoder = new ImageDecoder({ data: stream, type: 'image/jpeg' })
   await t.throwsAsync(decoder.tracks.ready, { name: 'InvalidStateError' })
   await new Promise((resolve) => setTimeout(resolve, 50))
 })
@@ -1426,9 +1426,6 @@ test('ImageDecoder: a close() in the decode() task or a microtask wins over a fa
   // The worker thread can find the failed metadata before the JS task reaches close(). The close()
   // still wins: like Chrome 155, decode() and ready reject with AbortError "Aborted by failure.",
   // Chrome's message for a close(). completed resolves, as the data is a buffer.
-  const badJpeg = new Uint8Array(readFileSync(join(__dirname, 'fixtures/wpt/four-colors.jpg')))
-  const sof = badJpeg.findIndex((byte, i) => byte === 0xff && badJpeg[i + 1] === 0xc2)
-  badJpeg.fill(0, sof + 7, sof + 9)
   const cases: [string, ImageDecoderInit][] = [
     // 32-bit BI_BITFIELDS, red mask 0x00f0f000 (not contiguous): fails before any FFmpeg work
     [
@@ -1476,18 +1473,7 @@ test('ImageDecoder: a close() in the decode() task or a microtask wins over a fa
         })(),
       },
     ],
-    // M = 0: fails once the header is read, before any decode
-    [
-      'JPEG desired 39x30',
-      {
-        type: 'image/jpeg',
-        data: readFileSync(join(__dirname, 'fixtures/wpt/four-colors.jpg')),
-        desiredWidth: 39,
-        desiredHeight: 30,
-      },
-    ],
-    // SOF width 0: libjpeg-turbo fails the header
-    ['JPEG with a bad header', { type: 'image/jpeg', data: badJpeg }],
+    ['JPEG with a bad header', { type: 'image/jpeg', data: jpegOfWidthZero() }],
   ]
   const busy = (ms: number) => {
     const end = performance.now() + ms
@@ -1540,15 +1526,11 @@ test('ImageDecoder: a close() in the decode() task or a microtask wins over a fa
   }
 })
 
-test('ImageDecoder: a close() in the decode() task or a microtask leaves the GIF track as built, every time', async (t) => {
-  // The worker thread can fill the track (frameCount, repetitionCount) before the JS task reaches
-  // close(). As for a failed metadata, a close() before the decoder signals tracks.ready inside
-  // wins: the track stays as the decoder built it. With buffer data, that signal comes in a later
-  // task, so a close() in the task that made the decoder or in a microtask wins every time, as
-  // here. A close() in a later task can come after the signal, and then keeps what the worker
-  // found. Before, the track kept what the worker found whenever the worker finished first: almost
-  // always after sync work (as after 5 ms here), now and then in the same task or a microtask, also
-  // on main. Chrome 155 has no track then.
+test('ImageDecoder: a close() in the decode() task or a microtask leaves no GIF track, every time', async (t) => {
+  // The worker thread can find the track before the JS task reaches close(). Like in Chrome, a
+  // close() before the JS thread hears of it wins: the list stays empty, and ready rejects. For a
+  // buffer that comes in a later task, so a close() in the task that made the decoder, or in a
+  // microtask, wins every time.
   const files: [string, Uint8Array][] = [
     ['two frames', TWO_FRAMES],
     ['one frame', ONE_FRAME],
@@ -1574,22 +1556,9 @@ test('ImageDecoder: a close() in the decode() task or a microtask leaves the GIF
       () => 'resolves',
       (e: Error) => `${e.name}: ${e.message}`,
     )
-  const track = (decoder: ImageDecoder) => {
-    const { frameCount, repetitionCount, animated } = decoder.tracks.selectedTrack!
-    return `frameCount ${frameCount}, repetitionCount ${repetitionCount}, animated ${animated}`
-  }
-  // the track of a new GIF decoder
-  const built = 'frameCount 0, repetitionCount Infinity, animated true'
   const seen: Record<string, Record<string, number>> = {}
   const expected: Record<string, Record<string, number>> = {}
   for (const [name, data] of files) {
-    // without a close(), the track has the metadata, and a close() after tracks.ready keeps it
-    const open = new ImageDecoder({ data, type: 'image/gif' })
-    await open.tracks.ready
-    const metadata = track(open)
-    t.not(metadata, built, name)
-    open.close()
-    t.is(track(open), metadata, `${name}, close() after tracks.ready`)
     for (const [when, schedule] of closeIn) {
       const counts: Record<string, number> = {}
       for (let i = 0; i < 50; i++) {
@@ -1597,57 +1566,36 @@ test('ImageDecoder: a close() in the decode() task or a microtask leaves the GIF
         const decoded = outcome(decoder.decode().then(({ image }) => image.close()))
         schedule(() => decoder.close())
         const ready = await outcome(decoder.tracks.ready)
-        const key = `decode() ${await decoded} | ready ${ready} | ${track(decoder)}`
+        const key = `decode() ${await decoded} | ready ${ready} | ${decoder.tracks.length} tracks`
         counts[key] = (counts[key] ?? 0) + 1
       }
       seen[`${name}, close() in ${when}`] = counts
       expected[`${name}, close() in ${when}`] = {
-        [`decode() AbortError: Aborted by failure. | ready AbortError: Aborted by failure. | ${built}`]: 50,
+        'decode() AbortError: Aborted by failure. | ready AbortError: Aborted by failure. | 0 tracks': 50,
       }
     }
   }
   t.deepEqual(seen, expected)
 })
 
-test('ImageDecoder preferAnimation false returns single frame for animated GIF', async (t) => {
+// Chrome's option chooses between the tracks of a file. A GIF has one, whatever is preferred.
+test('ImageDecoder: preferAnimation changes nothing for a GIF', async (t) => {
   const data = readFileSync(join(__dirname, 'fixtures/animated.gif'))
-  const decoder = new ImageDecoder({
-    data,
-    type: 'image/gif',
-    preferAnimation: false,
-  })
-
-  // Decode first (and only) frame
-  const result = await decoder.decode()
-  t.true(result.complete)
-  t.truthy(result.image)
-  result.image.close()
-
-  // With preferAnimation: false, should only have 1 frame
-  const track = decoder.tracks.selectedTrack!
-  t.is(track.frameCount, 1)
-  t.false(track.animated)
-
-  decoder.close()
-})
-
-test('ImageDecoder preferAnimation true decodes all frames', async (t) => {
-  const data = readFileSync(join(__dirname, 'fixtures/animated.gif'))
-  const decoder = new ImageDecoder({
-    data,
-    type: 'image/gif',
-    preferAnimation: true,
-  })
-
-  // Wait for pre-parsing to complete
-  await decoder.tracks.ready
-
-  // With preferAnimation: true (or default), should decode all frames
-  const track = decoder.tracks.selectedTrack!
-  t.true(track.animated)
-  t.true(track.frameCount >= 1)
-
-  decoder.close()
+  const read = async (preferAnimation?: boolean) => {
+    const decoder = new ImageDecoder({ data, type: 'image/gif', preferAnimation })
+    await decoder.tracks.ready
+    const { animated, frameCount, repetitionCount } = decoder.tracks.selectedTrack!
+    const { image } = await decoder.decode({ frameIndex: frameCount - 1 })
+    const { timestamp } = image
+    image.close()
+    decoder.close()
+    return { animated, frameCount, repetitionCount, timestamp }
+  }
+  const expected = await read()
+  t.true(expected.animated)
+  t.true(expected.frameCount > 1)
+  t.deepEqual(await read(false), expected)
+  t.deepEqual(await read(true), expected)
 })
 
 test('ImageDecoder colorSpaceConversion default extracts color space metadata', async (t) => {

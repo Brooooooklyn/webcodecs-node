@@ -5,11 +5,12 @@ use super::frame_cache::DecodedFrame;
 use super::hooks::after_jpeg_decode;
 use super::read::FrameCall;
 use super::state::ImageDecoderInner;
-use crate::codec::Frame;
+use super::tracks::ImageTrackData;
 use crate::codec::jpeg::{JpegDecode, decode_jpeg, jpeg_info};
 use crate::ffi::AVPixelFormat;
 use crate::webcodecs::VideoPixelFormat;
 use crate::webcodecs::error::invalid_state_error;
+use crate::webcodecs::orientation::Orientation;
 use napi::bindgen_prelude::*;
 use parking_lot::Mutex;
 use std::sync::Arc;
@@ -29,7 +30,7 @@ impl Drop for JpegFill<'_> {
     if guard.jpeg_fill == Some(self.epoch) {
       guard.jpeg_fill = None;
     }
-    guard.decode_notify.notify_waiters();
+    guard.wake();
   }
 }
 
@@ -49,10 +50,9 @@ pub(super) fn read_jpeg(inner: &Arc<Mutex<ImageDecoderInner>>, call: FrameCall) 
     let desired = guard.desired_width.zip(guard.desired_height);
     (guard.data.clone(), desired, state)
   };
-  let Some((frame, format)) = jpeg_frame(inner, &data, desired, state, call)? else {
+  let Some(frame) = jpeg_frame(inner, &data, desired, state, call)? else {
     return Ok(());
   };
-  let frame = DecodedFrame::new(frame, format, None);
   let mut guard = inner.lock();
   if guard.closed {
     return Err(invalid_state_error("ImageDecoder is closed"));
@@ -75,8 +75,8 @@ pub(super) struct JpegState {
 
 /// Chrome's frame for a JPEG: Blink's JPEGImageDecoder on the libjpeg-turbo Chrome ships (see
 /// `codec::jpeg`), at M/8 of its size for desiredWidth/desiredHeight (`jpeg_scale_numerator`).
-/// - The header is the metadata. Chrome rejects it when it is bad, when the data ends before it
-///   does, or when M is 0.
+/// - The header is the metadata. Chrome rejects it when it is bad, or when the data ends before it
+///   does.
 /// - Like Chrome, the frame is decoded only for a decode() (see `FrameCall`), or, once Chrome
 ///   decodes to RGB, as the data arrives. A decode of part of the data that gets to output rows
 ///   makes Chrome decode to RGB from then on (`rgb_decode`): the frame is YUV planes only when
@@ -88,7 +88,7 @@ pub(super) fn jpeg_frame(
   desired: Option<(u32, u32)>,
   state: JpegState,
   call: FrameCall,
-) -> Result<Option<(Frame, VideoPixelFormat)>> {
+) -> Result<Option<DecodedFrame>> {
   let all_data = state.all_data;
   let allow_yuv = all_data && !state.rgb_decode;
   let info = match jpeg_info(data, 8, allow_yuv) {
@@ -100,13 +100,11 @@ pub(super) fn jpeg_frame(
     Ok(None) => return Err(reject_metadata(inner, true)),
     Err(_) => return Err(reject_metadata(inner, false)),
   };
+  let track = ImageTrackData::new(1, None);
+  inner.lock().tracks.lock().update(vec![track], 0);
   let scale = desired.map_or(8, |desired| {
     jpeg_scale_numerator(info.width, info.height, desired)
   });
-  // Chrome rejects the metadata and closes the decoder.
-  if scale == 0 {
-    return Err(reject_metadata(inner, false));
-  }
   let decode = match call {
     FrameCall::Probe => state.rgb_decode,
     // Not after a reset(): Chrome checks the abort flag before it decodes
@@ -124,20 +122,21 @@ pub(super) fn jpeg_frame(
     && !all_data
     && matches!(
       result,
-      Ok(JpegDecode::Frame(_) | JpegDecode::Incomplete { rows_started: true })
+      Ok(JpegDecode::Frame { .. } | JpegDecode::Incomplete { rows_started: true })
     )
   {
     inner.lock().rgb_decode = true;
   }
   match result {
-    Ok(JpegDecode::Frame(mut frame)) => {
+    Ok(JpegDecode::Frame { mut frame, exif }) => {
       frame.set_pts(0);
       let format = match frame.format() {
         // alpha 255
         AVPixelFormat::Bgra => VideoPixelFormat::BGRX,
         yuv => VideoPixelFormat::from_av_format(yuv).unwrap_or(VideoPixelFormat::I420),
       };
-      Ok(Some((frame, format)))
+      let frame = DecodedFrame::new(frame, format, None);
+      Ok(Some(frame.oriented(Orientation::from_exif(&exif))))
     }
     // Part of the data. Chrome resolves `completed` before it tries the frame with all the data.
     Ok(JpegDecode::Incomplete { .. })
@@ -167,25 +166,20 @@ pub(super) fn jpeg_frame(
   }
 }
 
-/// Chrome's scale numerator M: libjpeg decodes a JPEG at M/8 of its size so that its 4-byte
-/// pixels fit the budget that desiredWidth/desiredHeight give
-/// (JPEGImageDecoder::DesiredScaleNumerator, CalculateMaxDecodedBytes). 8 is full size; 0 means
-/// that even 1/8 is over the budget, and Chrome then fails. Chrome computes in 32 bits: a side
-/// of 2^31 or more is a negative int (no budget), and the byte counts wrap.
+/// Chrome's scale numerator M: libjpeg decodes a JPEG at M/8 of its size so that its pixels fit
+/// the area of desiredWidth x desiredHeight, but never below 1/8, the least that libjpeg can do
+/// (JPEGImageDecoder::DesiredScaleNumerator). 8 is full size. Chrome fails for an area of more
+/// than INT_MAX bytes, and takes a side of 2^31 or more for a negative int and no desired size;
+/// here both are areas like any other.
 pub(super) fn jpeg_scale_numerator(width: u32, height: u32, desired: (u32, u32)) -> u32 {
-  let (desired_width, desired_height) = (desired.0 as i32, desired.1 as i32);
-  // An empty SkISize sets no budget.
-  if desired_width <= 0 || desired_height <= 0 {
+  let area = |(width, height)| u64::from(width) * u64::from(height);
+  let (desired, original) = (area(desired), area((width, height)));
+  // An empty desired size is none
+  if desired == 0 || original <= desired {
     return 8;
   }
-  let max_bytes = (desired_width as u32)
-    .wrapping_mul(desired_height as u32)
-    .wrapping_mul(4);
-  let original_bytes = width.wrapping_mul(height).wrapping_mul(4);
-  if original_bytes <= max_bytes {
-    return 8;
-  }
-  ((f64::from(max_bytes) / f64::from(original_bytes)).sqrt() * 8.0).floor() as u32
+  let scale = (desired as f64 / original as f64).sqrt() * 8.0;
+  (scale as u32).clamp(1, 8)
 }
 
 #[cfg(test)]
@@ -207,7 +201,7 @@ mod tests {
 
   #[test]
   fn computes_chromes_jpeg_scale_numerator() {
-    // (JPEG size, desired size, M): Chrome 155 decodes at ceil(size * M / 8), and fails for 0
+    // (JPEG size, desired size, M): Chrome 159 decodes at ceil(size * M / 8)
     for ((width, height), desired, m) in [
       ((64, 48), (32, 24), 4),
       ((64, 48), (63, 47), 7),
@@ -215,27 +209,23 @@ mod tests {
       ((64, 48), (31, 23), 3),
       ((64, 48), (64, 48), 8),
       ((64, 48), (128, 96), 8),
-      ((64, 48), (7, 6), 0),
       ((64, 48), (0, 24), 8),
       ((37, 9), (36, 8), 7),
       ((4000, 3000), (800, 600), 1),
       ((4000, 3000), (999, 749), 1),
       ((4000, 3000), (1000, 750), 2),
       ((4000, 3000), (3999, 2999), 7),
-      ((4000, 3000), (499, 374), 0),
-      ((4000, 3000), (16000, 1), 0),
-      // the budget (4 bytes per desired pixel) wraps at 2^32
-      ((4000, 3000), (32768, 32768), 0),
-      ((4000, 3000), (32768, 32769), 0),
-      ((4000, 3000), (46341, 46341), 0),
-      ((4000, 3000), (65535, 65535), 8),
-      ((64, 48), (65536, 16384), 0),
-      ((64, 48), (65536, 16385), 8),
-      ((320, 240), (65536, 16385), 7),
-      ((320, 240), (46341, 46341), 1),
-      // a side of 2^31 or more is a negative int: no budget
-      ((4000, 3000), (1 << 31, 24), 8),
-      ((4000, 3000), (1 << 31, 1 << 31), 8),
+      // the least is 1/8
+      ((64, 48), (7, 6), 1),
+      ((4000, 3000), (499, 374), 1),
+      ((4000, 3000), (16000, 1), 1),
+      ((4000, 3000), (256, 256), 1),
+      ((65500, 65500), (1, 1), 1),
+      // full size where Chrome fails, or takes a side for a negative int
+      ((4000, 3000), (32768, 32768), 8),
+      ((320, 240), (65536, 16384), 8),
+      ((320, 240), (46341, 46341), 8),
+      ((320, 240), (u32::MAX, u32::MAX), 8),
       ((320, 240), (u32::MAX, 1), 8),
     ] {
       assert_eq!(

@@ -190,3 +190,9 @@ export interface WebMDemuxer {
 export interface MkvDemuxer {
   [Symbol.asyncIterator](): AsyncGenerator<DemuxerChunk, void, void>
 }
+
+/** The tracks of an image are in its list by their index, and can be iterated. */
+export interface ImageTrackList {
+  readonly [index: number]: ImageTrack
+  [Symbol.iterator](): IterableIterator<ImageTrack>
+}

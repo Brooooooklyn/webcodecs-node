@@ -40,12 +40,23 @@ pub(super) enum FrameCall {
   Arrival(u64),
 }
 
-/// What a read found
-pub(super) type Read = (ImageTrackData, Box<dyn ImageFrames>);
+/// Why there is nothing to decode when an image has no complete header
+pub(super) const INCOMPLETE: &str = "Incomplete image data";
+
+/// A track that a read found. Without frames: Chrome does not decode it.
+pub(super) type ReadTrack = (ImageTrackData, Option<Box<dyn ImageFrames>>);
+
+/// What a read found: the tracks, and the one that is selected at first
+pub(super) type Read = (Vec<ReadTrack>, usize);
+
+/// The only track of an image
+pub(super) fn one_track(track: ImageTrackData, frames: impl ImageFrames + 'static) -> Read {
+  (vec![(track, Some(Box::new(frames)))], 0)
+}
 
 /// Why a read found no image
 pub(super) enum Unread {
-  /// Its header has not all arrived. When that was all the data, what decode() rejects with.
+  /// Its header has not all arrived
   Incomplete,
   /// Chrome fails the metadata (`at_end`: see `reject_metadata`)
   Rejected { at_end: bool },
@@ -57,8 +68,6 @@ pub(super) enum Unread {
   /// The data of the read before is gone, until a read finds it again: the track stays, and every
   /// decode() waits
   Lost,
-  /// Chrome has no such image, or none that this reads. decode() rejects with it.
-  Error(Error),
 }
 
 /// Whether the stream's collector reads this format after every chunk: like Chrome, which reads
@@ -107,9 +116,8 @@ pub(super) fn read_data(
     Some(AVCodecID::Webp) => read_webp(&data, &mut webp, data_complete),
     Some(AVCodecID::Jpegxl) => read_jxl(&data, data_complete),
     Some(AVCodecID::Av1) => read_avif(&data, prefer_animation, data_complete, stream_ended),
-    // An unknown MIME type is accepted by the constructor and rejects decode(), as in the
-    // specification
-    _ => Err(Unread::Error(unsupported(inner))),
+    // Nothing decodes it (`ImageDecoderInner::unsupported`)
+    _ => return Ok(()),
   };
   let mut guard = inner.lock();
   if guard.closed {
@@ -117,11 +125,11 @@ pub(super) fn read_data(
   }
   guard.crc = crc;
   guard.webp = webp;
-  let (mut track, frames) = match read {
+  let (tracks, selected) = match read {
     Ok(read) => read,
     Err(Unread::Unchanged) => return Ok(()),
     Err(Unread::Lost) => {
-      guard.image = None;
+      guard.images.clear();
       return Ok(());
     }
     Err(Unread::DecoderFailed) => {
@@ -135,34 +143,20 @@ pub(super) fn read_data(
       drop(guard);
       return Err(reject_metadata(inner, at_end));
     }
-    Err(Unread::Incomplete) => {
-      let error = Error::from_reason("Incomplete image data");
-      guard.unread = Some(error.reason.clone());
-      return Err(error);
-    }
-    Err(Unread::Error(error)) => {
-      guard.unread = Some(error.reason.clone());
-      return Err(error);
-    }
+    Err(Unread::Incomplete) => return Err(Error::from_reason(INCOMPLETE)),
   };
-  // Chrome's PNG and WebP decoders do not know the option
-  if prefer_animation == Some(false) && !reads_every_chunk(codec_id) {
-    track = ImageTrackData::new(track.frame_count.min(1) as usize, None);
-  }
-  if let Some(stored) = guard.tracks.inner.lock().tracks.get_mut(0) {
-    *stored = track.clone();
-  }
-  guard.image = Some(Arc::new(Image {
-    data_len: data.len(),
-    frame_count: track.frame_count as usize,
-    frames,
-  }));
+  let (tracks, images) = tracks
+    .into_iter()
+    .map(|(track, frames)| {
+      let image = Image {
+        data_len: data.len(),
+        frame_count: track.frame_count as usize,
+        frames,
+      };
+      (track, Arc::new(image))
+    })
+    .unzip();
+  guard.images = images;
+  guard.tracks.lock().update(tracks, selected);
   Ok(())
-}
-
-fn unsupported(inner: &Arc<Mutex<ImageDecoderInner>>) -> Error {
-  Error::from_reason(format!(
-    "Unsupported image type: {}",
-    inner.lock().mime_type
-  ))
 }

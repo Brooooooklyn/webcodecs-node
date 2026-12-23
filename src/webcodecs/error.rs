@@ -25,6 +25,8 @@ pub enum DOMExceptionName {
   DataError,
   /// Operation was aborted
   AbortError,
+  /// The data could not be read
+  NotReadableError,
 }
 
 impl DOMExceptionName {
@@ -36,6 +38,7 @@ impl DOMExceptionName {
       DOMExceptionName::InvalidStateError => "InvalidStateError",
       DOMExceptionName::DataError => "DataError",
       DOMExceptionName::AbortError => "AbortError",
+      DOMExceptionName::NotReadableError => "NotReadableError",
     }
   }
 }

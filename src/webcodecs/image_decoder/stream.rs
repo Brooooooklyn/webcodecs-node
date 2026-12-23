@@ -5,27 +5,24 @@ use super::failure::{
   close_if_metadata_failed, closed_on_failure, closed_on_frame_failure, frame_failed,
   take_frame_failure,
 };
-use super::jpeg_stream::{JpegChunkReader, JpegItem, JpegRefs, release_jpeg_refs};
 use super::jpeg_tries::{JpegRetries, jpeg_try_wanted};
-use super::promises::clear_pending_exception;
 use super::read::{FrameCall, read_data, reads_every_chunk};
 use super::state::ImageDecoderInner;
-use super::state::wait_until;
-use super::tracks::signal_tracks_ready;
+use super::state::{item_handled, signal_tracks_ready, wait_until};
+use super::stream_reader::{StreamItem, StreamReader};
 use crate::ffi::AVCodecID;
-use crate::webcodecs::buffer_source::Uint8ArrayCopy;
 use futures::future::{Either, select};
-use futures::stream::StreamExt;
 use napi::bindgen_prelude::*;
+use napi::tokio::task::spawn_blocking;
 use parking_lot::Mutex;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Weak};
 
 /// Read a stream until its end, an error or the close of the decoder. Ends with whether the decoder
 /// failed before the data was complete: Chrome then closes it and stops reading, and `completed`
 /// rejects (see `StreamEnd`).
 pub(super) async fn collect(
-  reader: ChunkReader,
+  reader: StreamReader,
   inner: Arc<Mutex<ImageDecoderInner>>,
   codec_id: Option<AVCodecID>,
 ) -> Result<StreamEnd> {
@@ -39,23 +36,27 @@ pub(super) async fn collect(
 }
 
 async fn read_all(
-  mut reader: ChunkReader,
+  mut reader: StreamReader,
   inner: Arc<Mutex<ImageDecoderInner>>,
   codec_id: Option<AVCodecID>,
 ) -> Result<StreamEnd> {
   let data_complete = inner.lock().complete.clone();
   let mut next_probe_size = 1usize;
-  let jpeg = matches!(reader, ChunkReader::Jpeg(_));
+  let jpeg = codec_id == Some(AVCodecID::Mjpeg);
   let mut retries = JpegRetries::default();
   let every_chunk = reads_every_chunk(codec_id);
+  let mut first = true;
 
   loop {
+    if !std::mem::take(&mut first) {
+      item_handled(&inner);
+    }
     // Like Chrome's close, a decoder that a failure closed (a decode() of a frame that fails it)
     // stops reading at once, and `completed` rejects while the data is not complete. For a JPEG,
     // that comes in the order of the stream's results (`StreamItem::Failed`).
     let item = if !jpeg {
       match select(
-        std::pin::pin!(reader.next()),
+        std::pin::pin!(reader.items.recv()),
         std::pin::pin!(wait_until(
           &inner,
           ImageDecoderInner::closed_on_frame_failure
@@ -69,13 +70,11 @@ async fn read_all(
         }
       }
     } else {
-      reader.next().await
-    };
-    let Some(item) = item else {
-      break;
+      reader.items.recv().await
     };
     let (chunk, arrival) = match item {
-      Ok(StreamItem::Chunk(chunk, arrival)) => {
+      None | Some(StreamItem::End) => break,
+      Some(StreamItem::Chunk(chunk, arrival)) => {
         if jpeg {
           retries.chunk(&chunk);
         }
@@ -85,7 +84,7 @@ async fn read_all(
       }
       // A JPEG decode() that waits tries the data so far, here, in the order of the
       // stream's results, as Chrome's decoder thread does (`FrameCall::Arrival`).
-      Ok(StreamItem::Decode(epoch)) => {
+      Some(StreamItem::Decode(epoch)) => {
         // Like Chrome's decoder thread, a decoder that failed fails the try at once
         // (ImageDecoderCore::Decode): the decode() that posted it applies the failure, and
         // its answer comes before what the stream sends later (the end, say).
@@ -116,13 +115,13 @@ async fn read_all(
       }
       // A decode() closed the decoder on a frame failure (`apply_frame_failure`): like
       // Chrome's close, the stream is no longer read, and `completed` rejects.
-      Ok(StreamItem::Failed) => {
+      Some(StreamItem::Failed) => {
         if closed_on_failure(&inner) {
           return Ok(StreamEnd::Aborted(!data_complete.load(Ordering::Acquire)));
         }
         continue;
       }
-      Err(error) => {
+      Some(StreamItem::Error(error)) => {
         // The decoder closed on a failure before the error (a rejected metadata, or a
         // frame failure that a decode() applied): like Chrome, that close rejects
         // `completed`, and the stream is no longer read.
@@ -257,82 +256,6 @@ pub(super) fn end_with_frame_failure(inner: &Arc<Mutex<ImageDecoderInner>>) -> b
   drop(guard);
   signal_tracks_ready(inner);
   false
-}
-
-/// What the collector reads of a stream
-pub(super) enum StreamItem {
-  /// A chunk, and, when a JPEG decode() that waits tries it at once (`FrameCall::Arrival`), the
-  /// `cache_epoch` then (see `jpeg_try_wanted`)
-  Chunk(Uint8ArrayCopy, Option<u64>),
-  /// A JPEG decode() that waits tries the data so far (made when `cache_epoch` was this)
-  Decode(u64),
-  /// A JPEG decode() closed the decoder on a frame failure (`apply_frame_failure`)
-  Failed,
-}
-
-/// What the JS thread needs of a decoder's stream once it reads no more
-#[derive(Clone)]
-pub(super) enum StreamHandle {
-  Any(ReaderCancelHandle),
-  Jpeg(Weak<Mutex<JpegRefs>>),
-}
-
-/// On the JS thread
-impl StreamHandle {
-  /// Like Chrome, a decoder that closes cancels its stream. Runs the source's cancel(), and does
-  /// nothing once the stream ended.
-  pub(super) fn cancel(&self, env: &Env) {
-    match self {
-      Self::Any(reader) => {
-        let _ = reader.cancel_on_js_thread(env, None);
-      }
-      Self::Jpeg(refs) => {
-        let cancel = refs.upgrade().and_then(|refs| refs.lock().cancel.take());
-        let cancelled = cancel.map(|cancel| {
-          let promise = cancel.borrow_back(env)?.call(())?;
-          // Nobody waits for a cancel() that fails.
-          promise.catch(|_: CallbackContext<Unknown>| Ok(()))?;
-          Ok::<_, Error>(())
-        });
-        if let Some(Err(_)) = cancelled {
-          clear_pending_exception(env);
-        }
-      }
-    }
-  }
-
-  /// The collector is done.
-  pub(super) fn release(&self) {
-    if let Self::Jpeg(refs) = self
-      && let Some(refs) = refs.upgrade()
-    {
-      release_jpeg_refs(&refs);
-    }
-  }
-}
-
-/// The chunks of a stream (JPEG: with the decode tries, see `JpegItem`)
-pub(super) enum ChunkReader {
-  Any(Reader<Uint8ArrayCopy>),
-  Jpeg(JpegChunkReader),
-}
-
-impl ChunkReader {
-  pub(super) async fn next(&mut self) -> Option<Result<StreamItem>> {
-    match self {
-      Self::Any(reader) => reader
-        .next()
-        .await
-        .map(|item| item.map(|chunk| StreamItem::Chunk(chunk, None))),
-      Self::Jpeg(reader) => match reader.items.recv().await? {
-        JpegItem::Chunk(chunk, arrival) => Some(Ok(StreamItem::Chunk(chunk, arrival))),
-        JpegItem::Decode(epoch) => Some(Ok(StreamItem::Decode(epoch))),
-        JpegItem::Failed => Some(Ok(StreamItem::Failed)),
-        JpegItem::End => None,
-        JpegItem::Error(error) => Some(Err(error)),
-      },
-    }
-  }
 }
 
 #[cfg(test)]

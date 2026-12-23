@@ -3,15 +3,15 @@
 use super::ffmpeg::decode_still;
 use super::frame_cache::DecodedFrame;
 use super::frames::{Base, Drawn, ImageFrames, Outcome, Work, decode_drawn, timestamps};
-use super::pixels::{bgra_format, canvas, rows, tag_rgb};
-use super::read::{Read, Unread};
+use super::pixels::{bgra_format, canvas, rows, tag_rgb, tag_srgb};
+use super::read::{Read, Unread, one_track};
 use super::tracks::ImageTrackData;
 use crate::codec::Frame;
-use crate::ffi::AVCodecID;
+use crate::ffi::{AVCodecID, AVColorSpace};
 use crate::webcodecs::animation::FrameLink;
 use crate::webcodecs::decoded_frame::{DecodedSource, decoded_frame_format};
 use crate::webcodecs::image_hints::PixelHint;
-use crate::webcodecs::webp::{self, ALPHA_FLAG, ANIMATION_FLAG, Demux, DemuxState};
+use crate::webcodecs::webp::{self, ALPHA_FLAG, ANIMATION_FLAG, Demux, DemuxState, ICCP_FLAG};
 
 /// What Blink's WEBPImageDecoder keeps between two reads of the data (UpdateDemuxer)
 #[derive(Debug, Default)]
@@ -109,7 +109,7 @@ pub(super) fn read_webp(
       header,
       truncated,
     };
-    return Ok((track, Box::new(still)));
+    return Ok(one_track(track, still));
   }
   let frames = WebpAnimation {
     links: webp::links(&demux, header.flags),
@@ -117,7 +117,7 @@ pub(super) fn read_webp(
     demux,
     truncated,
   };
-  Ok((track, Box::new(frames)))
+  Ok(one_track(track, frames))
 }
 
 /// None where Chrome fails the metadata
@@ -188,6 +188,13 @@ impl ImageFrames for WebpStill {
       return Outcome::DecoderFailed;
     };
     frame.set_pts(0);
+    if yuv {
+      // BT.470BG's is the same, and Chrome gives it this name
+      frame.set_colorspace(AVColorSpace::Smpte170m);
+    }
+    if self.header.flags & ICCP_FLAG == 0 {
+      tag_srgb(&mut frame);
+    }
     work.only_frame(DecodedFrame::new(frame, format, None))
   }
 }
@@ -238,6 +245,9 @@ impl WebpAnimation {
     let mut frame = self.compose(i, base, &picture)?;
     frame.set_pts(self.timestamps[i]);
     tag_rgb(&mut frame);
+    if self.demux.flags & ICCP_FLAG == 0 {
+      tag_srgb(&mut frame);
+    }
     let duration = i64::from(info.duration) * 1000;
     let format = bgra_format(self.links[i].has_alpha);
     Some(DecodedFrame::new(frame, format, Some(duration)))

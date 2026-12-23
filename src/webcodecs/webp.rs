@@ -38,7 +38,7 @@ const MAX_IMAGE_AREA: u64 = 1 << 32;
 
 pub(crate) const ALPHA_FLAG: u32 = 0x10;
 pub(crate) const ANIMATION_FLAG: u32 = 0x02;
-const ICCP_FLAG: u32 = 0x20;
+pub(crate) const ICCP_FLAG: u32 = 0x20;
 const EXIF_FLAG: u32 = 0x08;
 const XMP_FLAG: u32 = 0x04;
 const ALL_VALID_FLAGS: u32 = ALPHA_FLAG | ANIMATION_FLAG | ICCP_FLAG | EXIF_FLAG | XMP_FLAG;

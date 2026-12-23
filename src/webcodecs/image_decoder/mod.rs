@@ -21,8 +21,8 @@ mod gif;
 mod hooks;
 mod init;
 mod jpeg;
-mod jpeg_stream;
 mod jpeg_tries;
+mod js_thread;
 mod jxl;
 mod pixels;
 mod png;
@@ -30,6 +30,7 @@ mod promises;
 mod read;
 mod state;
 mod stream;
+mod stream_reader;
 #[cfg(test)]
 mod testing;
 mod tracks;

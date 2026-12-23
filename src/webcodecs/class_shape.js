@@ -41,4 +41,10 @@
     }
     defineProperty(prototype, Symbol.toStringTag, { value: name, configurable: true })
   }
+  // As for every interface with an indexed getter
+  defineProperty(exports.ImageTrackList.prototype, Symbol.iterator, {
+    value: Array.prototype.values,
+    writable: true,
+    configurable: true,
+  })
 }

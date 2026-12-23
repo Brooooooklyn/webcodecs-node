@@ -191,6 +191,12 @@ export interface MkvDemuxer {
   [Symbol.asyncIterator](): AsyncGenerator<DemuxerChunk, void, void>
 }
 
+/** The tracks of an image are in its list by their index, and can be iterated. */
+export interface ImageTrackList {
+  readonly [index: number]: ImageTrack
+  [Symbol.iterator](): IterableIterator<ImageTrack>
+}
+
 export type TypedArray =
   | Int8Array
   | Uint8Array
@@ -543,44 +549,36 @@ export declare class EncodedVideoChunk {
 }
 
 /**
- * ImageDecoder - WebCodecs-compliant image decoder
+ * Decodes JPEG, PNG, WebP, GIF, BMP, AVIF and JPEG XL images, also animated ones, to VideoFrames.
  *
- * Decodes image data (JPEG, PNG, WebP, GIF, BMP) into VideoFrame objects.
- *
- * Example:
  * ```javascript
- * const decoder = new ImageDecoder({
- *   data: imageBytes,
- *   type: 'image/png'
- * });
- *
- * const result = await decoder.decode();
- * const frame = result.image;
+ * const decoder = new ImageDecoder({ data: imageBytes, type: 'image/png' })
+ * const { image } = await decoder.decode()
  * ```
  */
 export declare class ImageDecoder {
   /**
-   * Create a new ImageDecoder
-   * Supports a BufferSource (copied here) or a ReadableStream as data source per W3C spec.
-   * ReadableStream input is buffered without a fixed size limit.
+   * `data` is a BufferSource, which is copied, or a ReadableStream of Uint8Arrays, which is read
+   * at once and kept without a limit. A stream that gives no more data does not keep the process
+   * alive.
    */
   constructor(init: ImageDecoderInit)
-  /** Whether the data is fully buffered */
+  /** Whether all the data is here. False until the end of a stream. */
   get complete(): boolean
   /**
-   * Promise that resolves when data is fully loaded (per WebCodecs spec)
-   * Returns a new promise chained from the stored promise (allows multiple accesses)
+   * Resolves when all the data is here. Rejects with an AbortError when the decoder closes before,
+   * and with a NotReadableError when the stream fails.
    */
   get completed(): Promise<undefined>
-  /** Get the MIME type */
+  /** The MIME type, in lower case */
   get type(): string
-  /** Get the track list */
+  /** The tracks of the image: always the same object */
   get tracks(): ImageTrackList
-  /** Decode the image (or a specific frame) */
-  decode(this: this, options?: ImageDecodeOptions | undefined | null): Promise<ImageDecodeResult>
+  /** Decode a frame of the selected track, the first one if not told otherwise */
+  decode(options?: ImageDecodeOptions | undefined | null): Promise<ImageDecodeResult>
   /**
-   * Reset the decoder
-   * Drops the decoded frames: the next decode() decodes from the stored data
+   * Reject the decode() calls that are pending with an AbortError, and drop the decoded frames.
+   * The data and the tracks stay.
    */
   reset(): void
   /**
@@ -588,40 +586,40 @@ export declare class ImageDecoder {
    * ended is cancelled.
    */
   close(): void
-  /** Whether this ImageDecoder has been closed (W3C WebCodecs spec) */
+  /** Whether the decoder is closed. An extension: neither the specification nor Chrome has it. */
   get closed(): boolean
-  /** Check if a MIME type is supported */
+  /** Whether images of a MIME type can be decoded */
   static isTypeSupported(mimeType: string): Promise<boolean>
 }
 
-/** Image track information (W3C spec - class with writable selected property) */
+/** A track of an image: a still picture, or an animation */
 export declare class ImageTrack {
   /** Whether this track is animated */
   get animated(): boolean
-  /** Number of frames in this track */
+  /** Number of frames in this track. Grows while the data of an animation arrives. */
   get frameCount(): number
   /** Number of times the animation repeats (Infinity for infinite) */
   get repetitionCount(): number
-  /** Whether this track is currently selected (W3C spec - writable) */
+  /** Whether decode() decodes this track */
   get selected(): boolean
-  /**
-   * Set whether this track is selected (W3C spec - writable)
-   * Setting to true deselects all other tracks
-   */
-  set selected(value: boolean)
+  /** Select this track, or none. Pending decode() calls then reject with an AbortError. */
+  set selected(selected: boolean)
 }
 
-/** Image track list (W3C spec) */
+/** The tracks of an image. Empty until `ready` resolves, and once the decoder is closed. */
 export declare class ImageTrackList {
-  /** Get the number of tracks */
+  /** Number of tracks */
   get length(): number
-  /** Get the currently selected track (if any) */
+  /** The track that decode() decodes, if any */
   get selectedTrack(): ImageTrack | null
-  /** Get the selected track index (W3C spec: returns -1 if no track selected) */
+  /** The index of the selected track, or -1 */
   get selectedIndex(): number
-  /** Promise that resolves when track metadata is available (W3C spec) */
+  /** Resolves when the tracks are known */
   get ready(): Promise<void>
-  /** Get track at specified index (W3C spec) */
+  /**
+   * The same as `tracks[index]`, but null for an index without a track. An extension: neither the
+   * specification nor Chrome has it.
+   */
   item(index: number): ImageTrack | null
 }
 
@@ -1568,7 +1566,7 @@ export type BitrateMode = 'variable' | 'constant'
 /** Encoder state per WebCodecs spec */
 export type CodecState = 'unconfigured' | 'configured' | 'closed'
 
-/** ColorSpaceConversion for ImageDecoder (W3C WebCodecs spec) */
+/** `ImageDecoderInit.colorSpaceConversion` */
 export type ColorSpaceConversion = 'default' | 'none'
 
 /**
@@ -1755,9 +1753,9 @@ export type HevcSampleEntryJs = 'hvc1' | 'hev1'
 
 /** Image decode options */
 export interface ImageDecodeOptions {
-  /** Frame index to decode (for animated images) */
+  /** Which frame of an animation, 0 if not given */
   frameIndex?: number
-  /** Whether to only decode complete frames */
+  /** Has no effect: every frame is complete, also with `false` */
   completeFramesOnly?: boolean
 }
 

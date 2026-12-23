@@ -234,7 +234,8 @@ pub(crate) fn avif_frame(
   });
   // Chrome's tags: MIAF's defaults for what is unspecified, and sRGB's transfer for BT.709's
   color.set_colorspace(match AVColorSpace::from_code(matrix) {
-    AVColorSpace::Unspecified => AVColorSpace::Smpte170m,
+    // BT.470BG's is the same
+    AVColorSpace::Unspecified | AVColorSpace::Bt470bg => AVColorSpace::Smpte170m,
     matrix => matrix,
   });
   color.set_color_primaries(match AVColorPrimaries::from_code(primaries) {

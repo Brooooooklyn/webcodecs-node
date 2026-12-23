@@ -1,7 +1,7 @@
 //! How failures reject the decode() calls and close the decoder
 
-use super::jpeg_stream::JpegItem;
 use super::state::ImageDecoderInner;
+use super::stream_reader::StreamItem;
 use crate::webcodecs::error::{abort_error, invalid_state_error};
 use napi::bindgen_prelude::*;
 use parking_lot::Mutex;
@@ -64,7 +64,7 @@ pub(super) fn decode_failure(
     if guard.frame_failed.is_some() {
       return frame_failure(frame_index);
     }
-    if guard.cache_epoch != epoch || !guard.tracks.failed.load(Ordering::Acquire) {
+    if guard.cache_epoch != epoch || !guard.metadata_failed {
       return error;
     }
     guard.close();
@@ -132,7 +132,7 @@ pub(super) fn apply_frame_failure(
     }
     guard.close();
     // The collector stops reading, like Chrome's close (`StreamItem::Failed`)
-    guard.send_jpeg_item(JpegItem::Failed);
+    guard.send_item(StreamItem::Failed);
   }
   closed_error(&guard, frame_index)
 }
@@ -171,9 +171,9 @@ pub(super) fn closed_on_frame_failure(inner: &Arc<Mutex<ImageDecoderInner>>) -> 
 /// `at_end`: the data ends before the header does. Chrome finds that only once all the data is
 /// in, so the data is complete and `completed` resolves.
 pub(super) fn reject_metadata(inner: &Arc<Mutex<ImageDecoderInner>>, at_end: bool) -> Error {
-  let guard = inner.lock();
+  let mut guard = inner.lock();
   if !guard.closed {
-    guard.tracks.failed.store(true, Ordering::Release);
+    guard.metadata_failed = true;
     if at_end {
       guard.complete.store(true, Ordering::Release);
     }
@@ -186,7 +186,7 @@ pub(super) fn reject_metadata(inner: &Arc<Mutex<ImageDecoderInner>>, at_end: boo
 /// whatever reset() came since. Returns whether it was rejected.
 pub(super) fn close_if_metadata_failed(inner: &Arc<Mutex<ImageDecoderInner>>) -> bool {
   let mut guard = inner.lock();
-  let failed = guard.tracks.failed.load(Ordering::Acquire);
+  let failed = guard.metadata_failed;
   if failed && !guard.closed {
     guard.close();
   }

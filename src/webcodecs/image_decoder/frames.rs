@@ -9,13 +9,14 @@ use napi::bindgen_prelude::Error;
 use parking_lot::{Mutex, MutexGuard};
 use std::sync::Arc;
 
-/// What a read of the data found. Nothing of it is decoded, and a reset() keeps it, as Chrome's
-/// reset() keeps the decoder.
+/// What a read of the data found of a track. Nothing of it is decoded, and a reset() keeps it, as
+/// Chrome's reset() keeps the decoder.
 pub(super) struct Image {
   /// How many bytes it was read from
   pub(super) data_len: usize,
   pub(super) frame_count: usize,
-  pub(super) frames: Box<dyn ImageFrames>,
+  /// None: Chrome does not decode the track
+  pub(super) frames: Option<Box<dyn ImageFrames>>,
 }
 
 /// The frames of one format
@@ -398,8 +399,8 @@ mod tests {
   fn frame_of(inner: &Decoder, i: usize) -> (Vec<u8>, i64, Option<i64>) {
     let kept = inner.lock().frames.get(i);
     let frame = kept.unwrap_or_else(|| {
-      let image = inner.lock().image.clone().unwrap();
-      match image.frames.decode(&work(inner), i) {
+      let image = inner.lock().selected_image().unwrap();
+      match image.frames.as_ref().unwrap().decode(&work(inner), i) {
         Outcome::Frame(frame) => frame,
         _ => panic!("no frame {i}"),
       }

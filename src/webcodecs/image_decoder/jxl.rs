@@ -3,7 +3,7 @@
 use super::ffmpeg::create_image_decoder;
 use super::frame_cache::DecodedFrame;
 use super::frames::{FrameReader, ImageFrames, Outcome, Work, decode_in_order, timestamps};
-use super::read::{Read, Unread};
+use super::read::{Read, Unread, one_track};
 use super::tracks::ImageTrackData;
 use crate::codec::{CodecContext, CodecResult, Frame, Packet};
 use crate::ffi::AVCodecID;
@@ -26,10 +26,8 @@ pub(super) fn read_jxl(data: &[u8], data_complete: bool) -> Result<Read, Unread>
   };
   let track = ImageTrackData::new(image.durations.len(), image.repetition);
   let timestamps = timestamps(image.durations.iter().copied());
-  Ok((
-    track,
-    Box::new(JxlFrames(Arc::new(JxlSequence { image, timestamps }))),
-  ))
+  let sequence = JxlSequence { image, timestamps };
+  Ok(one_track(track, JxlFrames(Arc::new(sequence))))
 }
 
 struct JxlSequence {

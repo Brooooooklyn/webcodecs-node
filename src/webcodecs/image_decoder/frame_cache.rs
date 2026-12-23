@@ -2,6 +2,7 @@
 
 use crate::codec::Frame;
 use crate::webcodecs::VideoPixelFormat;
+use crate::webcodecs::orientation::Orientation;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -13,12 +14,13 @@ const BUDGET: usize = 64 << 20;
 const LEAST_BYTES: usize = 4096;
 
 /// A decoded frame, shared with the VideoFrames made from it, with the WebCodecs format that
-/// describes it and its duration
+/// describes it, its duration and how it is to be displayed
 #[derive(Clone)]
 pub(super) struct DecodedFrame {
   pub(super) frame: Arc<Frame>,
   pub(super) format: VideoPixelFormat,
   pub(super) duration: Option<i64>,
+  pub(super) orientation: Orientation,
 }
 
 impl DecodedFrame {
@@ -27,6 +29,14 @@ impl DecodedFrame {
       frame: Arc::new(frame),
       format,
       duration,
+      orientation: Orientation::default(),
+    }
+  }
+
+  pub(super) fn oriented(self, orientation: Orientation) -> Self {
+    Self {
+      orientation,
+      ..self
     }
   }
 }
@@ -90,6 +100,11 @@ impl FrameCache {
       };
       self.remove(index);
     }
+  }
+
+  /// How many bytes the frames take
+  pub(super) fn bytes(&self) -> usize {
+    self.bytes
   }
 
   fn remove(&mut self, index: usize) {

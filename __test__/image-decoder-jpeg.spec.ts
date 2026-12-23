@@ -618,6 +618,8 @@ test('ImageDecoder: a worker ends cleanly with JPEG streams open in more than on
       const second = open(loads[1]);
       load();
       globalThis.keep = [first, second];
+      // the streams do not keep the worker alive
+      setInterval(() => {}, 60_000);
       setTimeout(() => parentPort.postMessage(new Set(loads.map((m) => m.ImageDecoder)).size), 20);
     \`;
     (async () => {

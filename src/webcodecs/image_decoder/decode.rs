@@ -1,17 +1,22 @@
 //! The work of a decode() call: its turn, and its frame
 
 use super::failure::{
-  closed_error, decode_failure, fail_webp_decoder, frame_failure, frame_index_error, unexpected_end,
+  abort_if_reset, closed_error, decode_failure, fail_webp_decoder, frame_failure,
+  frame_index_error, unexpected_end,
 };
 use super::frame_cache::DecodedFrame;
 use super::frames::{Outcome, Work};
 use super::init::{ColorSpaceConversion, ImageDecodeResult};
 use super::jpeg::{JpegFill, read_jpeg};
-use super::read::FrameCall;
-use super::state::ImageDecoderInner;
+use super::pixels::tagged_by_samples;
+use super::read::{FrameCall, INCOMPLETE};
+use super::state::{ImageDecoderInner, wait_for_change};
 use crate::ffi::AVCodecID;
 use crate::webcodecs::VideoFrame;
+use crate::webcodecs::error::invalid_state_error;
+use crate::webcodecs::video_frame::{VideoColorSpace, color_space_from_frame};
 use napi::bindgen_prelude::*;
+use napi::tokio::task::spawn_blocking;
 use parking_lot::Mutex;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -47,16 +52,15 @@ pub(super) fn decode_frame(
       drop(guard);
       return decode_jpeg(inner, frame_index, epoch, complete);
     }
-    let Some(image) = guard.image.clone() else {
+    let Some(image) = guard.selected_image() else {
       if !complete {
         return Ok(None);
       }
-      let reason = guard.unread.clone().unwrap_or_default();
       drop(guard);
-      let error = Error::from_reason(reason);
+      let error = Error::from_reason(INCOMPLETE);
       return Err(decode_failure(inner, epoch, frame_index, error));
     };
-    if frame_index >= image.frame_count {
+    if frame_index >= image.frame_count && image.frames.is_some() {
       return if complete {
         Err(frame_index_error(frame_index, image.frame_count))
       } else {
@@ -69,10 +73,17 @@ pub(super) fn decode_frame(
     let work = Work::new(inner, &guard, &image, complete);
     (image, work, complete)
   };
-  let outcome = image.frames.decode(&work, frame_index);
+  let outcome = match &image.frames {
+    Some(frames) => frames.decode(&work, frame_index),
+    None => Outcome::FrameFailed,
+  };
   let mut guard = inner.lock();
   if guard.closed {
     return Err(closed_error(&guard, frame_index));
+  }
+  if epoch < guard.track_epoch {
+    // JS selected another track meanwhile, which has no part in what came of this one
+    return Ok(None);
   }
   match outcome {
     Outcome::Frame(frame) => Ok(Some(decode_result(&guard, frame))),
@@ -153,15 +164,29 @@ fn decode_jpeg(
 /// The result shares the frame with the cache: no pixels are copied.
 fn decode_result(guard: &ImageDecoderInner, frame: DecodedFrame) -> ImageDecodeResult {
   let timestamp = frame.frame.pts();
-  // Per Chromium behavior: "default" extracts color space, "none" ignores it.
-  let extract_color_space = guard.color_space_conversion == ColorSpaceConversion::Default;
+  // Like in Chrome, 'none' leaves out what the file says about its colours
+  let (pixels, color_space) = match guard.color_space_conversion {
+    ColorSpaceConversion::None if frame.format.is_rgb() => {
+      (frame.frame, VideoColorSpace::default())
+    }
+    ColorSpaceConversion::None => {
+      let pixels = tagged_by_samples(frame.frame);
+      let color_space = color_space_from_frame(&pixels);
+      (pixels, color_space)
+    }
+    ColorSpaceConversion::Default => {
+      let color_space = color_space_from_frame(&frame.frame);
+      (frame.frame, color_space)
+    }
+  };
   ImageDecodeResult {
     image: VideoFrame::from_shared(
-      frame.frame,
+      pixels,
       frame.format,
       timestamp,
       frame.duration,
-      extract_color_space,
+      color_space,
+      frame.orientation,
     ),
     complete: true,
   }
@@ -179,108 +204,195 @@ impl Drop for DecodeTurn {
   fn drop(&mut self) {
     let mut guard = self.0.lock();
     guard.decode_turn += 1;
-    guard.decode_notify.notify_waiters();
+    guard.wake();
   }
 }
 
-/// Wait for the turn of the decode() call with this ticket (see `DecodeTurn`)
-pub(super) async fn wait_for_turn(
-  inner: &Arc<Mutex<ImageDecoderInner>>,
-  ticket: u64,
-) -> Result<()> {
-  let notify = inner.lock().decode_notify.clone();
-  loop {
-    // Registered before the check, so a turn given in between still wakes it
-    let mut notified = std::pin::pin!(notify.notified());
-    notified.as_mut().enable();
-    let turn = inner.lock().decode_turn;
-    if turn == ticket {
-      return Ok(());
+/// The work of a decode() call
+pub(super) struct DecodeWork {
+  pub(super) inner: Arc<Mutex<ImageDecoderInner>>,
+  pub(super) frame_index: usize,
+  /// Its turn (see `DecodeTurn`)
+  pub(super) ticket: u64,
+  /// `cache_epoch` when it was made
+  pub(super) epoch: u64,
+  /// Made on a decoder that a failure closed while calls made before it were pending: like Chrome,
+  /// it rejects with InvalidStateError, after those calls, which reject on their turns.
+  pub(super) closed: bool,
+}
+
+impl DecodeWork {
+  /// Waits for the tracks, for its turn and, while more of a stream can come, for its frame. A
+  /// reset() or a close() has rejected the call at once: then its work only takes its turn.
+  pub(super) async fn run(self) -> Result<ImageDecodeResult> {
+    loop {
+      // Read first: what changes from here on ends the wait below
+      let (seen, turn) = {
+        let guard = self.inner.lock();
+        let turn = guard.decode_turn == self.ticket;
+        let tracks = guard.ready || guard.cache_epoch != self.epoch;
+        (guard.changes, turn && tracks)
+      };
+      // Only on its turn: every result, an error too, gives the turn to the next call
+      if turn && let Some(result) = self.decode().await? {
+        return Ok(result);
+      }
+      wait_for_change(&self.inner, seen).await;
     }
-    notified.await;
+  }
+
+  async fn decode(&self) -> Result<Option<ImageDecodeResult>> {
+    if self.closed {
+      return Err(invalid_state_error("ImageDecoder is closed"));
+    }
+    abort_if_reset(&self.inner, self.epoch)?;
+    let (inner, frame_index, epoch) = (self.inner.clone(), self.frame_index, self.epoch);
+    let result = spawn_blocking(move || decode_frame(&inner, frame_index, epoch))
+      .await
+      .map_err(|error| Error::from_reason(format!("Decode task failed: {error}")))?;
+    // A reset() that came while it ran: what it found is dropped.
+    abort_if_reset(&self.inner, self.epoch)?;
+    result
   }
 }
 
 #[cfg(test)]
 mod tests {
-  use super::super::state::{ImageDecoderInner, reset_or_closed};
-  use super::super::testing::{JPEG_420, close, jpeg_decoder, reset};
-  use super::super::tracks::signal_tracks_ready;
-  use super::DecodeTurn;
-  use napi::tokio::sync::Notify;
+  use super::super::frames::{Image, ImageFrames, Outcome, Work};
+  use super::super::state::{ImageDecoderInner, signal_tracks_ready, wait_for_change};
+  use super::super::testing::{JPEG_420, close, decoder, jpeg_decoder, reason, reset};
+  use super::super::tracks::ImageTrackData;
+  use super::{DecodeTurn, DecodeWork, decode_frame};
+  use crate::ffi::AVCodecID;
+  use napi::tokio::runtime::Builder;
   use parking_lot::Mutex;
+  use std::future::Future;
+  use std::pin::Pin;
   use std::sync::Arc;
-  use std::sync::atomic::Ordering;
+  use std::task::{Context, Poll, Waker};
 
-  /// `jpeg_decoder` before its tracks are ready, with a waiter enabled on `tracks.ready_notify`
-  /// (what `tracks.ready` waits on) and one on `decode_notify` (what decode() calls wait on)
-  fn waiters_before_the_tracks() -> (Arc<Mutex<ImageDecoderInner>>, Arc<Notify>, Arc<Notify>) {
+  fn poll<T>(work: &mut Pin<&mut impl Future<Output = T>>) -> Poll<T> {
+    work.as_mut().poll(&mut Context::from_waker(Waker::noop()))
+  }
+
+  /// `jpeg_decoder` before its tracks are ready
+  fn before_the_tracks() -> Arc<Mutex<ImageDecoderInner>> {
     let inner = jpeg_decoder(JPEG_420);
-    let (ready_notify, decode_notify) = {
-      let guard = inner.lock();
-      guard.tracks.ready.store(false, Ordering::Release);
-      (
-        guard.tracks.ready_notify.clone(),
-        guard.decode_notify.clone(),
-      )
-    };
-    (inner, ready_notify, decode_notify)
+    inner.lock().ready = false;
+    inner
+  }
+
+  fn work(inner: &Arc<Mutex<ImageDecoderInner>>, epoch: u64) -> DecodeWork {
+    DecodeWork {
+      inner: inner.clone(),
+      frame_index: 0,
+      ticket: 0,
+      epoch,
+      closed: false,
+    }
   }
 
   #[test]
-  fn a_turn_given_before_the_tracks_are_ready_does_not_wake_tracks_ready() {
-    let (inner, ready_notify, decode_notify) = waiters_before_the_tracks();
-    let mut ready = std::pin::pin!(ready_notify.notified());
-    ready.as_mut().enable();
-    let mut decode = std::pin::pin!(decode_notify.notified());
-    decode.as_mut().enable();
+  fn neither_a_turn_nor_a_reset_makes_the_tracks_ready() {
+    let inner = before_the_tracks();
+    let mut call = std::pin::pin!(wait_for_change(&inner, 0));
+    assert!(poll(&mut call).is_pending());
+    assert_eq!(inner.lock().waiting, 1);
     // A decode() call gives its turn (a call that a reset() rejected while the tracks are not
-    // ready, say)
+    // ready, say). The calls after it look again.
     drop(DecodeTurn(inner.clone()));
-    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
     assert_eq!(inner.lock().decode_turn, 1);
-    assert!(decode.as_mut().poll(&mut cx).is_ready());
-    // tracks.ready still waits, like Chrome's
-    assert!(ready.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(inner.lock().waiting, 0);
+    assert!(poll(&mut call).is_ready());
+
+    let mut call = std::pin::pin!(wait_for_change(&inner, 1));
+    assert!(poll(&mut call).is_pending());
+    // The work of the calls that the reset() rejected goes on to its turn
+    reset(&inner);
+    assert!(poll(&mut call).is_ready());
+    assert!(!inner.lock().ready);
+    assert!(inner.lock().settle_ready().is_none());
   }
 
   #[test]
-  fn a_reset_before_the_tracks_are_ready_wakes_the_decode_calls_not_tracks_ready() {
-    let (inner, ready_notify, decode_notify) = waiters_before_the_tracks();
-    let mut ready = std::pin::pin!(ready_notify.notified());
-    ready.as_mut().enable();
-    let mut decode = std::pin::pin!(decode_notify.notified());
-    decode.as_mut().enable();
-    reset(&inner);
-    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-    // The work of the calls that the reset() rejected goes on to its turn
-    assert!(decode.as_mut().poll(&mut cx).is_ready());
-    assert!(ready.as_mut().poll(&mut cx).is_pending());
-    assert!(!inner.lock().tracks.ready.load(Ordering::Acquire));
+  fn a_call_that_missed_a_change_does_not_wait() {
+    let inner = before_the_tracks();
+    let seen = inner.lock().changes;
+    signal_tracks_ready(&inner);
+    let mut call = std::pin::pin!(wait_for_change(&inner, seen));
+    assert!(poll(&mut call).is_ready());
+    assert_eq!(inner.lock().waiting, 0);
   }
 
   #[test]
   fn the_wait_for_the_tracks_ends_at_a_reset_or_a_close() {
     for close_it in [false, true] {
-      let (inner, _, _) = waiters_before_the_tracks();
-      let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-      let mut wait = std::pin::pin!(reset_or_closed(&inner, 0));
-      assert!(wait.as_mut().poll(&mut cx).is_pending());
-      // A turn given, or data that came, does not end it
-      drop(DecodeTurn(inner.clone()));
-      signal_tracks_ready(&inner);
-      assert!(wait.as_mut().poll(&mut cx).is_pending());
+      let inner = before_the_tracks();
+      let mut call = std::pin::pin!(work(&inner, 0).run());
+      assert!(poll(&mut call).is_pending());
+      // Data that came does not end it, nor does a wake
+      inner.lock().wake();
+      assert!(poll(&mut call).is_pending());
       if close_it {
         close(&inner);
       } else {
         reset(&inner);
       }
-      assert!(wait.as_mut().poll(&mut cx).is_ready(), "close: {close_it}");
+      let runtime = Builder::new_current_thread().build().unwrap();
+      let result = reason(runtime.block_on(call));
+      let expected = if close_it {
+        "InvalidStateError: ImageDecoder is closed"
+      } else {
+        "AbortError: Aborted by reset."
+      };
+      assert_eq!(result, expected);
       // A call made after the reset() waits on
       if !close_it {
-        let mut later = std::pin::pin!(reset_or_closed(&inner, 1));
-        assert!(later.as_mut().poll(&mut cx).is_pending());
+        let mut later = std::pin::pin!(work(&inner, 1).run());
+        assert!(poll(&mut later).is_pending());
       }
+    }
+  }
+
+  #[test]
+  fn a_track_change_during_a_decode_drops_what_came_of_it() {
+    struct SelectsAndFails(Arc<Mutex<ImageDecoderInner>>);
+    impl ImageFrames for SelectsAndFails {
+      fn decode(&self, _: &Work, _: usize) -> Outcome {
+        self.0.lock().change_track();
+        Outcome::FrameFailed
+      }
+    }
+    let inner = decoder(b"", AVCodecID::Av1, "image/avif");
+    let image = Image {
+      data_len: 0,
+      frame_count: 1,
+      frames: Some(Box::new(SelectsAndFails(inner.clone()))),
+    };
+    {
+      let mut guard = inner.lock();
+      guard.images = vec![Arc::new(image)];
+      let track = ImageTrackData::new(1, None);
+      guard.tracks.lock().update(vec![track], 0);
+    }
+    assert!(matches!(decode_frame(&inner, 0, 0), Ok(None)));
+    // The decoder of the new track did not fail
+    assert!(inner.lock().frame_failed.is_none());
+    inner.lock().images.clear();
+  }
+
+  #[test]
+  fn a_track_change_forgets_a_failure() {
+    let inner = decoder(b"", AVCodecID::Av1, "image/avif");
+    {
+      let mut guard = inner.lock();
+      guard.frames_failed = true;
+      guard.failed_frames.insert(0);
+      guard.frame_failed = Some(0);
+      guard.change_track();
+      assert_eq!(guard.cache_epoch, 1);
+      assert!(!guard.frames_failed && guard.failed_frames.is_empty());
+      assert!(guard.frame_failed.is_none());
     }
   }
 }

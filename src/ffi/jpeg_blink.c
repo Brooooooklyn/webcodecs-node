@@ -89,6 +89,8 @@ typedef struct {
   int yuv;       // decode to YUV planes (raw data out)
   int rows;      // output_rows() ran: Blink's frame is partial, no longer empty
   AVFrame *dst;  // NULL: read the header only
+  uint8_t *exif; // with dst: where the Exif data goes
+  size_t *exif_size;
 } Decoder;
 
 static void error_exit(j_common_ptr cinfo) {
@@ -324,15 +326,28 @@ static int decode(Decoder *d) {
   return 0;
 }
 
+// Copies the first Exif segment of the header, without its signature: "Exif", a NUL, and a byte
+// that Blink does not look at. Other APP1 segments hold XMP.
+static void copy_exif(Decoder *d) {
+  for (jpeg_saved_marker_ptr m = d->info.marker_list; m; m = m->next) {
+    if (m->marker != JPEG_APP0 + 1 || m->data_length <= 6 || memcmp(m->data, "Exif", 5)) continue;
+    *d->exif_size = m->data_length - 6;
+    memcpy(d->exif, m->data + 6, *d->exif_size);
+    return;
+  }
+}
+
 // The setjmp for every libjpeg call: a libjpeg error returns here.
 static int run(Decoder *d) {
   if (setjmp(d->err.jump)) return AVERROR_INVALIDDATA;
   int ret = read_header(d);
-  return ret < 0 || !d->dst ? ret : decode(d);
+  if (ret < 0 || !d->dst) return ret;
+  copy_exif(d);
+  return decode(d);
 }
 
 static int run_decoder(const uint8_t *data, size_t size, int scale_num, int allow_yuv, AVFrame *dst,
-                       int *out, int *rows) {
+                       int *out, int *rows, uint8_t *exif, size_t *exif_size) {
   Decoder d;
   if (!data || scale_num < 1 || scale_num > 8) return AVERROR(EINVAL);
   memset(&d, 0, sizeof(d));
@@ -350,6 +365,8 @@ static int run_decoder(const uint8_t *data, size_t size, int scale_num, int allo
   d.scale_num = scale_num;
   d.allow_yuv = allow_yuv;
   d.dst = dst;
+  d.exif = exif;
+  d.exif_size = exif_size;
   int ret = run(&d);
   if (ret >= 0 && out) {
     out[0] = (int)d.info.image_width;
@@ -370,17 +387,19 @@ static int run_decoder(const uint8_t *data, size_t size, int scale_num, int allo
 // allow_decode_to_yuv_ needs all the data). AVERROR(EAGAIN): the data ends before the header does.
 int blink_jpeg_info(const uint8_t *data, size_t size, int scale_num, int allow_yuv, int *out) {
   if (!out) return AVERROR(EINVAL);
-  return run_decoder(data, size, scale_num, allow_yuv, NULL, out, NULL);
+  return run_decoder(data, size, scale_num, allow_yuv, NULL, out, NULL, NULL, NULL);
 }
 
 // Decode at scale_num/8 into dst, allocated with the format and output size blink_jpeg_info
 // gives for the same scale_num and allow_yuv. AVERROR(EAGAIN): the data ends before the image
 // does; *rows is then 1 when Blink got to output rows (its frame is partial, not empty), which
 // is when Chrome's ImageDecoder stays with RGB (image_decoder_core.cc have_completed_rgb_decode_).
-// On failure dst holds partial rows.
+// On failure dst holds partial rows. exif has room for BLINK_JPEG_EXIF_MAX bytes and takes the data
+// of the first Exif segment.
 int blink_jpeg_decode(const uint8_t *data, size_t size, int scale_num, int allow_yuv, AVFrame *dst,
-                      int *rows) {
-  if (!dst || !rows) return AVERROR(EINVAL);
+                      int *rows, uint8_t *exif, size_t *exif_size) {
+  if (!dst || !rows || !exif || !exif_size) return AVERROR(EINVAL);
   *rows = 0;
-  return run_decoder(data, size, scale_num, allow_yuv, dst, NULL, rows);
+  *exif_size = 0;
+  return run_decoder(data, size, scale_num, allow_yuv, dst, NULL, rows, exif, exif_size);
 }

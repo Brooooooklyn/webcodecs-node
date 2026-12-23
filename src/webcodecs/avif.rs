@@ -6,6 +6,7 @@
 //! gets to no other reader: FFmpeg's mov demuxer takes gigabytes, or never ends, for some files of a
 //! few hundred bytes that Chrome rejects.
 
+use crate::webcodecs::orientation::Orientation;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
@@ -41,6 +42,15 @@ pub(crate) enum AvifError {
   PastSizeHint,
 }
 
+/// What Chrome lists as the tracks of an AVIF file
+pub(crate) struct AvifFile {
+  /// The primary item, and, when the file has any tracks, the animation. None: Chrome does not
+  /// decode it. That fails the file only for the selected one.
+  pub images: Vec<Option<AvifImage>>,
+  /// The one that is decoded first
+  pub selected: usize,
+}
+
 /// What Chrome decodes from an AVIF file
 pub(crate) struct AvifImage {
   /// The colour image. Its sample count is the frame count.
@@ -52,6 +62,8 @@ pub(crate) struct AvifImage {
   /// The colour item's 'colr' nclx, which Chrome uses over the AV1 sequence header.
   /// A track has none: Chrome ignores the colr of its sample entry.
   pub nclx: Option<Nclx>,
+  /// From the 'irot' and 'imir' of the colour item, or of the track's sample entry
+  pub orientation: Orientation,
   /// Ticks per second of the sample durations ('mdhd'), 0 for an item
   pub timescale: u32,
   /// How often a track plays after the first time (see `Track::repetition`), 0 for an item
@@ -232,7 +244,7 @@ impl AvifSamples {
 }
 
 /// Read an AVIF file, or as much of it as has arrived. `prefer_animation` is the
-/// ImageDecoderInit option: true decodes the track, false the primary item, and
+/// ImageDecoderInit option: true selects the track, false the primary item, and
 /// unset follows the major brand ('avis' track, 'avif' item, else a track if any).
 /// `size_hint` is CrabbyAvif's size hint (see `STREAM_SIZE_HINT`): the track samples are
 /// checked against it while they are built.
@@ -240,7 +252,7 @@ pub(crate) fn parse(
   data: &[u8],
   prefer_animation: Option<bool>,
   size_hint: u64,
-) -> Result<AvifImage, AvifError> {
+) -> Result<AvifFile, AvifError> {
   let mut file = Reader {
     data,
     pos: 0,
@@ -316,12 +328,26 @@ pub(crate) fn parse(
     b"avif" => false,
     _ => tracks.is_some(),
   });
-  // Chrome rejects an image without tracks when `prefer_animation` is true. This gives the item.
-  match (&tracks, &meta) {
-    (Some(tracks), _) if from_tracks => track_image(tracks, size_hint),
-    (_, Some(meta)) => item_image(meta, data),
-    _ => Err(AvifError::Rejected),
-  }
+  let item = match &meta {
+    Some(meta) => item_image(meta, data),
+    None => Err(AvifError::Rejected),
+  };
+  let animation = tracks.map(|tracks| track_image(&tracks, size_hint));
+  Ok(match animation {
+    // Chrome rejects an image without tracks when `prefer_animation` is true. This gives the item.
+    None => AvifFile {
+      images: vec![Some(item?)],
+      selected: 0,
+    },
+    Some(animation) if from_tracks => AvifFile {
+      images: vec![item.ok(), Some(animation?)],
+      selected: 1,
+    },
+    Some(animation) => AvifFile {
+      images: vec![Some(item?), animation.ok()],
+      selected: 0,
+    },
+  })
 }
 
 fn too_large(width: u32, height: u32) -> bool {
@@ -372,11 +398,48 @@ enum Property<'a> {
   Nclx(Nclx),
   /// 'a1lx': a progressive image
   A1lx,
-  /// Known to CrabbyAvif and not used here (ICC 'colr', 'clap', 'irot', the choice of a layer or an
-  /// operating point, ...)
+  /// 'irot': quarter turns
+  Rotation(u8),
+  /// 'imir': the axis
+  Mirror(u8),
+  /// 'clap', which Chrome does not apply
+  CleanAperture(&'a [u8]),
+  /// The choice of a layer or an operating point, not used here
+  Selector,
+  /// Known to CrabbyAvif and not used here (ICC 'colr', ...)
   Ignored,
   /// Unknown to CrabbyAvif: an item with such an essential property is skipped
   Unknown,
+}
+
+/// What turns, mirrors and crops an image: the first property of each kind
+#[derive(Default, PartialEq, Eq)]
+struct Transforms<'a> {
+  rotation: Option<u8>,
+  mirror: Option<u8>,
+  aperture: Option<&'a [u8]>,
+}
+
+impl<'a> Transforms<'a> {
+  fn of<'p>(properties: impl Iterator<Item = &'p Property<'a>>) -> Self
+  where
+    'a: 'p,
+  {
+    let mut first = Self::default();
+    for property in properties {
+      match *property {
+        Property::Rotation(angle) => first.rotation = first.rotation.or(Some(angle)),
+        Property::Mirror(axis) => first.mirror = first.mirror.or(Some(axis)),
+        Property::CleanAperture(clap) => first.aperture = first.aperture.or(Some(clap)),
+        _ => {}
+      }
+    }
+    first
+  }
+
+  fn orientation(&self) -> Orientation {
+    Orientation::from_avif(self.rotation, self.mirror)
+  }
 }
 
 fn parse_property<'a>(kind: [u8; 4], mut r: Reader<'a>, track: bool) -> Option<Property<'a>> {
@@ -439,9 +502,19 @@ fn parse_property<'a>(kind: [u8; 4], mut r: Reader<'a>, track: bool) -> Option<P
       _ => Property::Ignored,
     },
     b"a1lx" => Property::A1lx,
-    b"a1op" | b"lsel" | b"alpi" | b"pasp" | b"clap" | b"irot" | b"imir" | b"clli" => {
-      Property::Ignored
+    // reserved bits
+    b"irot" => Property::Rotation(r.u8().filter(|angle| *angle < 4)?),
+    b"imir" => Property::Mirror(r.u8().filter(|axis| *axis < 2)?),
+    b"clap" => Property::CleanAperture(r.bytes(32)?),
+    b"a1op" => r
+      .u8()
+      .filter(|point| *point < 32)
+      .map(|_| Property::Selector)?,
+    b"lsel" => {
+      let layer = r.u16().filter(|layer| *layer < 4 || *layer == 0xFFFF);
+      layer.map(|_| Property::Selector)?
     }
+    b"alpi" | b"pasp" | b"clli" => Property::Ignored,
     _ => Property::Unknown,
   })
 }
@@ -644,7 +717,18 @@ fn parse_iprp<'a>(mut r: Reader<'a>, meta: &mut Meta<'a>) -> Option<()> {
       let entries = ipma.bytes(usize::from(count) * size)?;
       for entry in entries.chunks_exact(size) {
         let (index, essential) = association(entry);
-        if index > meta.properties.len() || (index == 0 && essential) {
+        let allowed = match index.checked_sub(1) {
+          None => !essential,
+          Some(index) => match meta.properties.get(index)? {
+            Property::Rotation(_)
+            | Property::Mirror(_)
+            | Property::CleanAperture(_)
+            | Property::Selector => essential,
+            Property::A1lx => !essential,
+            _ => true,
+          },
+        };
+        if !allowed {
           return None;
         }
       }
@@ -789,6 +873,10 @@ impl<'a> Meta<'a> {
       }
     }
     items
+  }
+
+  fn transforms(&self, item: u32) -> Transforms<'a> {
+    Transforms::of(self.properties(item).map(|(property, _)| property))
   }
 
   fn extents(&self, item: u32) -> Option<Extents> {
@@ -938,6 +1026,14 @@ fn item_image(meta: &Meta, data: &[u8]) -> Result<AvifImage, AvifError> {
   let color = meta.samples(primary, data)?;
   let alphas = meta.alpha_items();
   let alpha = alphas.get(&primary).copied();
+  let transforms = meta.transforms(primary);
+  // An alpha item that is transformed is transformed like the colour item
+  if alpha
+    .map(|alpha| meta.transforms(alpha))
+    .is_some_and(|alpha| alpha != Transforms::default() && alpha != transforms)
+  {
+    return Err(AvifError::Rejected);
+  }
   let alpha_samples = match alpha {
     Some(alpha) => Some(meta.samples(alpha, data)?),
     // or each tile of a grid has an alpha item: all of them, or none
@@ -963,6 +1059,7 @@ fn item_image(meta: &Meta, data: &[u8]) -> Result<AvifImage, AvifError> {
     alpha: alpha_samples,
     premultiplied: alpha.is_some_and(|alpha| meta.references.contains(&(*b"prem", primary, alpha))),
     nclx,
+    orientation: transforms.orientation(),
     timescale: 0,
     repetition: 0.0,
   })
@@ -996,8 +1093,18 @@ struct SampleTable<'a> {
   sample_sizes: Option<(u32, &'a [u8])>,
   /// 'stts' entries: sample count, sample delta
   time_to_sample: Option<&'a [u8]>,
-  /// The first 'av1C' and 'auxi' of the first 'av01' sample entry
-  av01: Option<Vec<Property<'a>>>,
+  /// The first 'av01' sample entry
+  av01: Option<SampleEntry<'a>>,
+}
+
+/// What a track reads of its properties. Not a list of up to MAX_ENTRIES boxes for each of up to
+/// MAX_ENTRIES tracks.
+#[derive(Clone, Copy)]
+struct SampleEntry<'a> {
+  /// The first 'av1C' and 'auxi'
+  config: &'a [u8],
+  aux: Option<&'a [u8]>,
+  orientation: Orientation,
 }
 
 fn parse_moov(mut r: Reader) -> Option<Vec<Track>> {
@@ -1164,16 +1271,20 @@ fn parse_stbl(mut r: Reader) -> Option<SampleTable> {
             // SampleEntry and VisualSampleEntry fields
             entry.skip(78)?;
             let properties = parse_properties(entry, true)?;
-            // A track reads only its first 'av1C' and 'auxi' (`Track::samples`, `is_alpha`). Keep
-            // those two, not a list of up to MAX_ENTRIES boxes for each of up to MAX_ENTRIES
-            // tracks.
-            let config = properties
-              .iter()
-              .find(|p| matches!(p, Property::Av1C { .. }))?;
-            let aux = properties.iter().find(|p| matches!(p, Property::Aux(_)));
-            table
-              .av01
-              .get_or_insert_with(|| [config].into_iter().chain(aux).copied().collect());
+            let config = properties.iter().find_map(|property| match property {
+              Property::Av1C { config, .. } => Some(*config),
+              _ => None,
+            })?;
+            let aux = properties.iter().find_map(|property| match property {
+              Property::Aux(aux) => Some(*aux),
+              _ => None,
+            });
+            let orientation = Transforms::of(properties.iter()).orientation();
+            table.av01.get_or_insert(SampleEntry {
+              config,
+              aux,
+              orientation,
+            });
           }
         }
       }
@@ -1219,38 +1330,27 @@ impl<'a> Track<'a> {
     matches!(&self.handler, b"pict" | b"vide" | b"auxv")
   }
 
-  /// The properties of a video track with AV1 samples
-  fn av01(&self) -> Option<&[Property<'a>]> {
+  /// The sample entry of a video track with AV1 samples
+  fn av01(&self) -> Option<SampleEntry<'a>> {
     let table = self.table.as_ref()?;
     let chunks = table
       .chunk_offsets
       .is_some_and(|(offsets, _)| !offsets.is_empty());
     (self.is_video() && self.id != 0 && chunks)
-      .then_some(table.av01.as_deref())
+      .then_some(table.av01)
       .flatten()
   }
 
   /// Whether the auxi type is alpha. A track without one is assumed to be alpha.
   fn is_alpha(&self) -> bool {
-    let aux = self.av01().into_iter().flatten().find_map(|p| match p {
-      Property::Aux(aux) => Some(*aux),
-      _ => None,
-    });
+    let aux = self.av01().and_then(|entry| entry.aux);
     aux.is_none_or(|aux| ALPHA_URNS.contains(&aux))
   }
 
   /// The samples, or why there are none: this reader does not handle them, or one ends past
   /// `size_hint` (the first one, like CrabbyAvif)
   fn samples(&self, size_hint: u64) -> Result<AvifSamples, AvifError> {
-    let config = self
-      .av01()
-      .and_then(|properties| {
-        properties.iter().find_map(|p| match p {
-          Property::Av1C { config, .. } => Some(*config),
-          _ => None,
-        })
-      })
-      .ok_or(AvifError::Rejected)?;
+    let config = self.av01().ok_or(AvifError::Rejected)?.config;
     let table = self.table.as_ref().ok_or(AvifError::Rejected)?;
     let (offsets, width) = table.chunk_offsets.ok_or(AvifError::Rejected)?;
     let (size, sizes) = table.sample_sizes.unwrap_or_default();
@@ -1351,6 +1451,10 @@ fn track_image(tracks: &[Track], size_hint: u64) -> Result<AvifImage, AvifError>
     color: color_samples,
     premultiplied: alpha.is_some_and(|alpha| color.prem_by == Some(alpha.id)),
     nclx: None,
+    orientation: color
+      .av01()
+      .map(|entry| entry.orientation)
+      .unwrap_or_default(),
     timescale: color.timescale,
     repetition: color.repetition,
   })
@@ -1477,8 +1581,9 @@ fn push<T>(list: &mut Vec<T>, value: T) -> Option<()> {
 mod tests {
   use super::{
     ALPHA_URNS, AvifError, AvifImage, AvifSamples, Extents, Grid, Nclx, Reader, STREAM_SIZE_HINT,
-    Samples, association, be32, parse, parse_meta, parse_moov,
+    Samples, association, be32, parse_meta, parse_moov,
   };
+  use crate::webcodecs::orientation::Orientation;
   use std::ops::Range;
 
   /// AVIF files from the Chrome 155 comparison (avifenc 1.4.2, MP4Box), and two of them
@@ -1489,6 +1594,16 @@ mod tests {
       env!("CARGO_MANIFEST_DIR")
     );
     std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"))
+  }
+
+  /// The image that is decoded first
+  fn parse(
+    data: &[u8],
+    prefer_animation: Option<bool>,
+    size_hint: u64,
+  ) -> Result<AvifImage, AvifError> {
+    let mut file = super::parse(data, prefer_animation, size_hint)?;
+    Ok(file.images.swap_remove(file.selected).unwrap())
   }
 
   fn outcome(data: &[u8], prefer_animation: Option<bool>) -> &'static str {
@@ -2250,9 +2365,9 @@ mod tests {
   }
 
   #[test]
-  fn keeps_two_boxes_of_a_track_sample_entry() {
-    // An 'av01' sample entry with 3000 unknown boxes, an alpha 'auxi', two 'av1C' and a depth
-    // 'auxi'. A track reads the first 'av1C' and 'auxi', and keeps only those.
+  fn reads_the_first_boxes_of_a_track_sample_entry() {
+    // An 'av01' sample entry with 3000 unknown boxes, an alpha 'auxi', two 'av1C', a depth 'auxi',
+    // 'irot' and 'imir'. A track reads the first box of each kind.
     let unknown = boxed(b"xxxx", &[]).repeat(1000);
     let auxi = |urn: &[u8]| boxed(b"auxi", &[&[0; 4], urn, &[0]].concat());
     let entry = [
@@ -2263,6 +2378,9 @@ mod tests {
       &boxed(b"av1C", &[0x81, 0, 0x0c, 0]),
       &boxed(b"av1C", &[0x81, 0, 0x1c, 0]),
       &auxi(b"urn:depth"),
+      &boxed(b"imir", &[1]),
+      &boxed(b"irot", &[3]),
+      &boxed(b"irot", &[0]),
       &unknown,
     ]
     .concat();
@@ -2296,7 +2414,14 @@ mod tests {
     })
     .expect("tracks");
     let track = &tracks[0];
-    assert_eq!(track.av01().map(<[_]>::len), Some(2));
+    let orientation = track.av01().map(|entry| entry.orientation);
+    assert_eq!(
+      orientation,
+      Some(Orientation {
+        rotation: 90,
+        flip: true
+      })
+    );
     assert!(track.is_alpha());
     let Ok(samples) = track.samples(STREAM_SIZE_HINT) else {
       panic!("samples");

@@ -8,7 +8,7 @@
 use super::{CodecError, Frame};
 use crate::ffi::AVPixelFormat;
 use crate::ffi::error::check_error_except_eagain;
-use crate::ffi::jpeg_blink::{blink_jpeg_decode, blink_jpeg_info};
+use crate::ffi::jpeg_blink::{BLINK_JPEG_EXIF_MAX, blink_jpeg_decode, blink_jpeg_info};
 use std::os::raw::c_int;
 
 /// What a decode at a given scale gives.
@@ -58,8 +58,8 @@ pub fn jpeg_info(
 
 /// What a decode of the data so far gives.
 pub enum JpegDecode {
-  /// The whole image
-  Frame(Frame),
+  /// The whole image, and its Exif data: the TIFF data of the first Exif segment, empty without one
+  Frame { frame: Frame, exif: Vec<u8> },
   /// The data ends before the image does. `rows_started`: Blink got to output rows, so its frame
   /// is partial, no longer empty (JPEGImageDecoder::OutputScanlines). From then on Chrome's
   /// ImageDecoder keeps decoding the image to RGB.
@@ -77,6 +77,8 @@ pub fn decode_jpeg(data: &[u8], scale_num: u32, allow_yuv: bool) -> Result<JpegD
   // av_frame_get_buffer: an image too large to allocate is an error, not an abort.
   let mut frame = Frame::new_video(info.output_width, info.output_height, info.format)?;
   let mut rows_started: c_int = 0;
+  let mut exif = Vec::with_capacity(BLINK_JPEG_EXIF_MAX);
+  let mut exif_size = 0;
   let decoded = check_error_except_eagain(unsafe {
     blink_jpeg_decode(
       data.as_ptr(),
@@ -85,10 +87,14 @@ pub fn decode_jpeg(data: &[u8], scale_num: u32, allow_yuv: bool) -> Result<JpegD
       allow_yuv.into(),
       frame.as_mut_ptr(),
       &mut rows_started,
+      exif.as_mut_ptr(),
+      &mut exif_size,
     )
   })?;
+  // SAFETY: the decoder wrote that many bytes, never more than BLINK_JPEG_EXIF_MAX
+  unsafe { exif.set_len(exif_size) };
   Ok(match decoded {
-    Some(_) => JpegDecode::Frame(frame),
+    Some(_) => JpegDecode::Frame { frame, exif },
     None => JpegDecode::Incomplete {
       rows_started: rows_started != 0,
     },
@@ -341,7 +347,7 @@ mod tests {
       (info.output_width, info.output_height, info.format),
       (width, height, format)
     );
-    let Ok(JpegDecode::Frame(frame)) = decode_jpeg(data, scale, allow_yuv) else {
+    let Ok(JpegDecode::Frame { frame, .. }) = decode_jpeg(data, scale, allow_yuv) else {
       panic!("{width}x{height} {format:?} at {scale}/8 did not decode");
     };
     assert_eq!(
@@ -414,7 +420,7 @@ mod tests {
       }
       assert!(matches!(
         decode_jpeg(data, 8, false),
-        Ok(JpegDecode::Frame(_))
+        Ok(JpegDecode::Frame { .. })
       ));
     }
   }

@@ -682,7 +682,7 @@ test('ImageDecoder: an early decode of a bare VP8L bitstream waits for EOF or a 
       source.close()
     }
     t.is(await result(call), bareVp8lFrame, label)
-    t.is(await completed, streamError ? 'Error: stream broke' : 'fulfilled', label)
+    t.is(await completed, streamError ? 'NotReadableError: stream broke' : 'fulfilled', label)
     t.true(decoder.complete, label)
     decoder.close()
   }

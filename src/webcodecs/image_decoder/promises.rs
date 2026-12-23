@@ -22,8 +22,8 @@ pub(super) fn native_image_decode_error(env: &Env, error: Error) -> Result<Error
   if let Some(message) = error.reason.strip_prefix("AbortError:") {
     return native_dom_exception_error(env, DOMExceptionName::AbortError, message.trim());
   }
-  if error.reason.starts_with("Unsupported image type:") {
-    return native_dom_exception_error(env, DOMExceptionName::NotSupportedError, &error.reason);
+  if let Some(message) = error.reason.strip_prefix("NotSupportedError:") {
+    return native_dom_exception_error(env, DOMExceptionName::NotSupportedError, message.trim());
   }
 
   native_dom_exception_error(env, DOMExceptionName::EncodingError, &error.reason)
@@ -36,30 +36,47 @@ thread_local! {
   static DECODE_CALLS: RefCell<HashMap<u64, Vec<DecodeCall>>> = RefCell::new(HashMap::new());
 }
 
+/// A promise that a decoder has once
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Promised {
+  /// `completed`
+  Completed,
+  /// `tracks.ready`
+  Ready,
+}
+
 thread_local! {
-  /// The `completed` promise of each decoder with a stream, until it settles, by decoder
-  /// (`ImageDecoder::id`). For its napi_deferred the same rule holds as for a `DecodeCall`.
-  static COMPLETED: RefCell<HashMap<u64, napi::sys::napi_deferred>> = RefCell::new(HashMap::new());
+  /// Those that are not settled yet, by decoder (`ImageDecoder::id`). For the napi_deferred the same
+  /// rule holds as for a `DecodeCall`.
+  static PROMISES: RefCell<HashMap<(u64, Promised), napi::sys::napi_deferred>> =
+    RefCell::new(HashMap::new());
 }
 
-pub(super) fn push_completed(id: u64, deferred: napi::sys::napi_deferred) {
-  let _ = COMPLETED.try_with(|completed| completed.borrow_mut().insert(id, deferred));
-}
-
-pub(super) fn take_completed(id: u64) -> Option<napi::sys::napi_deferred> {
-  COMPLETED
-    .try_with(|completed| completed.borrow_mut().remove(&id))
-    .ok()
-    .flatten()
-}
-
-/// On the JS thread: settle a decoder's `completed`, unless it is settled
-pub(super) fn settle_completed(
+/// On the JS thread: a promise of a decoder. Like Chrome, a rejection of it is never reported as
+/// unhandled.
+pub(super) fn create_promise(
   env: &Env,
   id: u64,
+  promised: Promised,
+) -> Result<napi::sys::napi_value> {
+  let (deferred, promise) = create_call_promise(env)?;
+  let _ = PROMISES.try_with(|all| all.borrow_mut().insert((id, promised), deferred));
+  PromiseRaw::<()>::new(env.raw(), promise).catch(|_: CallbackContext<Unknown>| Ok(()))?;
+  Ok(promise)
+}
+
+/// On the JS thread: settle a promise of a decoder, unless it is settled
+pub(super) fn settle_promise(
+  env: &Env,
+  id: u64,
+  promised: Promised,
   result: std::result::Result<(), napi::sys::napi_value>,
 ) {
-  if let Some(deferred) = take_completed(id) {
+  let deferred = PROMISES
+    .try_with(|all| all.borrow_mut().remove(&(id, promised)))
+    .ok()
+    .flatten();
+  if let Some(deferred) = deferred {
     // SAFETY: on the JS thread, with its env
     let value = result.and_then(|()| {
       unsafe { ToNapiValue::to_napi_value(env.raw(), ()) }.map_err(|error| error_value(env, error))
@@ -76,10 +93,9 @@ pub(super) fn settle_completed(
 /// Safety rule for `deferred`: decode() makes it with `create_call_promise`, on the JS thread,
 /// and keeps it only in that thread's `DECODE_CALLS`. Whoever takes it out of the map settles it
 /// at once with `settle_call`, on the same thread and with the decoder's env: decode()'s work
-/// callback or its catch reaction (`take_call`), reset() or close() (`take_calls`). So it is
-/// settled once, and never used after. The decode work and its callback capture only the
-/// decoder's id and the ticket: the callback may be dropped on another thread (when the work
-/// panics, or at env teardown) and owns nothing of JS. A raw pointer is neither Send nor Sync,
+/// callback (`take_call`), reset() or close() (`take_calls`). So it is settled once, and never used
+/// after. The decode work and its callback capture only the decoder's id and the ticket: the
+/// callback may be dropped on another thread (at env teardown) and owns nothing of JS. A raw pointer is neither Send nor Sync,
 /// so the compiler keeps a DecodeCall on its thread. A call left in the map at env teardown is
 /// never settled; dropping it makes no napi call.
 pub(super) struct DecodeCall {
@@ -229,11 +245,16 @@ pub(super) fn decode_rejection(env: &Env, error: Error) -> napi::sys::napi_value
   }
 }
 
-/// An AbortError. Page code can run here (a replaced global DOMException).
-pub(super) fn abort_value(env: &Env, message: &str) -> napi::sys::napi_value {
-  dom_exception_for_rejection(env, abort_error(message))
+/// The DOMException that `error` names. Page code can run here (a replaced global DOMException).
+pub(super) fn rejection_value(env: &Env, error: Error) -> napi::sys::napi_value {
+  let plain = Error::from_reason(error.reason.clone());
+  dom_exception_for_rejection(env, error)
     .map(|error| error.raw())
-    .unwrap_or_else(|_| error_value(env, abort_error(message)))
+    .unwrap_or_else(|_| error_value(env, plain))
+}
+
+pub(super) fn abort_value(env: &Env, message: &str) -> napi::sys::napi_value {
+  rejection_value(env, abort_error(message))
 }
 
 /// On the JS thread, in reset() or close(): reject the decoder's decode() calls made before it

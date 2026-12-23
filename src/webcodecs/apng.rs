@@ -20,6 +20,7 @@
 
 use super::animation::{Dispose, FrameLink, Rect, Rows, SkiaFrames};
 use crate::webcodecs::image_hints::{ImageHeader, PixelHint};
+use crate::webcodecs::orientation::Orientation;
 use std::collections::HashMap;
 
 const SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
@@ -78,6 +79,10 @@ pub(crate) struct PngLayout {
   pub(crate) height: u32,
   /// What the header says about alpha and pixels (see `image_hints`)
   pub(crate) header: ImageHeader,
+  /// Whether no chunk says that the colours are not sRGB
+  pub(crate) srgb: bool,
+  /// From the first eXIf chunk before the image data
+  pub(crate) orientation: Orientation,
   pub(crate) repetition: Repetition,
   pub(crate) frames: Vec<PngFrame>,
   /// IHDR's data
@@ -193,6 +198,7 @@ pub(crate) fn parse_with(data: &[u8], memo: &mut CrcMemo) -> PngParse {
   // Whether a cICP and a bKGD chunk were stored (the png crate checks only the first one)
   let mut cicp = false;
   let mut bkgd = false;
+  let mut orientation: Option<Orientation> = None;
   // Set once read_info ends: the header is ready
   let mut layout: Option<PngLayout> = None;
   let mut current = Current { frame: None };
@@ -283,9 +289,11 @@ pub(crate) fn parse_with(data: &[u8], memo: &mut CrcMemo) -> PngParse {
             kept.retain(|&(at, _)| !matches!(&data[at + 4..at + 8], b"gAMA" | b"cHRM" | b"sRGB"));
           }
           let made = make_layout(info, trns, actl, fctl, &kept);
-          let Some(made) = made else {
+          let Some(mut made) = made else {
             return PngParse::Bad;
           };
+          made.0.orientation = orientation.unwrap_or_default();
+          made.0.srgb = !iccp && kept.iter().all(|&(at, _)| says_srgb(&data[at + 4..]));
           raw_count = made.1;
           layout = Some(made.0);
           // Frame 0 is the IDAT image, unless acTL came without an fcTL before IDAT
@@ -406,6 +414,7 @@ pub(crate) fn parse_with(data: &[u8], memo: &mut CrcMemo) -> PngParse {
               bkgd = payload.len() == expected;
             }
             b"iCCP" if layout.is_none() => iccp = true,
+            b"eXIf" if orientation.is_none() => orientation = Some(Orientation::from_exif(payload)),
             _ => {}
           }
         }
@@ -505,6 +514,16 @@ fn chunk_length_rule(kind: &[u8; 4], length: u32) -> Rule {
     Rule::Error
   } else {
     Rule::Skip
+  }
+}
+
+/// Whether a chunk, which starts with its type, leaves the colours at sRGB
+fn says_srgb(chunk: &[u8]) -> bool {
+  match chunk.first_chunk() {
+    Some(b"cHRM" | b"cICP") => false,
+    // 1 / 2.2
+    Some(b"gAMA") => chunk[4..].starts_with(&45455u32.to_be_bytes()),
+    _ => true,
   }
 }
 
@@ -662,6 +681,8 @@ fn make_layout(
     width: info.width,
     height: info.height,
     header,
+    srgb: false,
+    orientation: Orientation::default(),
     repetition,
     frames: Vec::new(),
     ihdr: info.data,
