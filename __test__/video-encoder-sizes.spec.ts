@@ -12,7 +12,7 @@ import type { VideoEncoderConfig } from '../index.js'
 
 const FRAMES = 30
 
-// The child's stdout carries the test result, so it must not inherit WEBCODECS_LOG
+// CI sets WEBCODECS_LOG. The child runs without it: execFile() ends a child whose log is above 1 MiB.
 const env: NodeJS.ProcessEnv = {
   ...process.env,
   // Where this library does not exist, the loader only prints a warning.

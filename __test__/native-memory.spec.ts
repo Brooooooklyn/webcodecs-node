@@ -12,7 +12,7 @@ const execFileAsync = promisify(execFile)
 
 /** Runs a scenario of the probe, which never calls gc(). */
 async function probe<T>(scenario: string, ...args: string[]): Promise<T> {
-  // The child's stdout carries the test result, so it must not inherit WEBCODECS_LOG
+  // CI sets WEBCODECS_LOG. The child runs without it: execFile() ends a child whose log is above 1 MiB.
   const { WEBCODECS_LOG: _, ...env } = process.env
   const child = ['__test__/helpers/native-memory-probe.cjs', scenario, ...args]
   const { stdout } = await execFileAsync(process.execPath, child, { env, timeout: 120_000 })

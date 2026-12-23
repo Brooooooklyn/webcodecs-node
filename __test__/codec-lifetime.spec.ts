@@ -9,7 +9,7 @@ import { spawnSync } from 'node:child_process'
 
 import test, { type ExecutionContext } from 'ava'
 
-// The child's stdout carries the test result, so it must not inherit WEBCODECS_LOG
+// CI sets WEBCODECS_LOG. The child runs without it: execFile() ends a child whose log is above 1 MiB.
 const env = { ...process.env }
 delete env.WEBCODECS_LOG
 

@@ -63,7 +63,7 @@ __test__/                 # ava specs; helpers/, fixtures/, integration/, wpt/ (
 ```bash
 pnpm build             # Release build. Downloads the pinned FFmpeg archive unless FFMPEG_DIR is set
 pnpm build:debug
-pnpm test              # ava, about 3700 tests in 5 minutes on 4 cores
+pnpm test              # ava, about 3900 tests in 5 minutes on 4 cores
 cargo test --lib       # Rust unit tests
 pnpm typecheck
 pnpm lint              # oxlint
@@ -164,7 +164,7 @@ The modules `ffi`, `codec` and `webcodecs` are private, so rustc finds unused co
 
 ## Logging
 
-`WEBCODECS_LOG=<target>=<level>,...` or a level, with the targets `ffmpeg` and `webcodecs`, set up in `src/lib.rs`. FFmpeg's messages go through `ffmpeg_log_callback()`.
+`WEBCODECS_LOG=<target>=<level>,...` or a level, with the targets `ffmpeg` and `webcodecs`, to stderr, set up in `src/lib.rs`. FFmpeg's messages go through `ffmpeg_log_callback()`.
 
 ## Known limitations
 

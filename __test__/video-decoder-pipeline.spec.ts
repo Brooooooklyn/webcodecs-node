@@ -3,7 +3,7 @@
  * and none is held back longer than the stream needs.
  */
 
-import { execFileSync } from 'node:child_process'
+import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 
@@ -309,6 +309,7 @@ test('H.264: frames that optimizeForLatency loses are in the log', (t) => {
     data: Buffer.from(chunkData(chunk)).toString('base64'),
   }))
   const script = `
+    const { writeSync } = require('node:fs')
     const { EncodedVideoChunk, VideoDecoder } = require('./index.js')
     ;(async () => {
       for (const optimizeForLatency of [false, true]) {
@@ -318,17 +319,17 @@ test('H.264: frames that optimizeForLatency loses are in the log', (t) => {
         for (const { data, ...init } of ${JSON.stringify(chunks)})
           decoder.decode(new EncodedVideoChunk({ ...init, data: Buffer.from(data, 'base64') }))
         await decoder.flush()
-        console.log('frames ' + frames)
+        // In order with the log
+        writeSync(2, 'frames ' + frames + '\\n')
       }
     })()
   `
-  const output = execFileSync(process.execPath, ['-e', script], {
+  const { stderr } = spawnSync(process.execPath, ['-e', script], {
     encoding: 'utf8',
     timeout: 60_000,
     env: { ...process.env, WEBCODECS_LOG: 'webcodecs=warn', NO_COLOR: '1' },
-    stdio: ['ignore', 'pipe', 'inherit'],
   })
-  const [relaxed, low] = output.split('frames 11\n')
+  const [relaxed, low] = stderr.split('frames 11\n')
   t.is(relaxed, '')
   t.regex(low, /no frame for some chunks.* chunks=2\nframes 9\n$/)
 })

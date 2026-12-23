@@ -1272,8 +1272,7 @@ const fmt = (e) => e.name + ': ' + e.message;
       results.push(source + ': ready ' + ready + ' | decode() ' + decoded);
     }
   }
-  // on a line of its own: with WEBCODECS_LOG set, FFmpeg's log lines go to stdout too
-  fs.writeSync(1, '\\nRESULT ' + JSON.stringify({ results, maxRSS: process.resourceUsage().maxRSS * 1024 }) + '\\n');
+  fs.writeSync(1, JSON.stringify({ results, maxRSS: process.resourceUsage().maxRSS * 1024 }));
   process.exit(0);
 })();`
   const args = files.map(([data, type]) => `${type},${Buffer.from(data).toString('base64')}`)
@@ -1282,8 +1281,7 @@ const fmt = (e) => e.name + ': ' + e.message;
     timeout: 60_000,
     encoding: 'utf8',
   })
-  const line = stdout.split('\n').find((l) => l.startsWith('RESULT '))!
-  return JSON.parse(line.slice('RESULT '.length)) as { results: string[]; maxRSS: number }
+  return JSON.parse(stdout) as { results: string[]; maxRSS: number }
 }
 
 test('ImageDecoder: an RLE BMP whose data ends early fails before its canvas is allocated', (t) => {

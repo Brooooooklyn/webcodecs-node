@@ -366,7 +366,7 @@ test('close() ends reading, and says so', async (t) => {
 function inChild(script: string): { result: unknown; uncaught: string[]; peakMiB: number } {
   // Under Rosetta, macOS keeps freed blocks of 32 KiB to 8 MiB resident if its medium zone is on.
   const env: NodeJS.ProcessEnv = { ...process.env, MallocMediumZone: '0' }
-  // Its output goes to stdout too
+  // CI sets WEBCODECS_LOG. The child runs without it: execFile() ends a child whose log is above 1 MiB.
   delete env.WEBCODECS_LOG
   const source = `
     const { readFileSync } = require('node:fs')

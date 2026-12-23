@@ -16,8 +16,7 @@ import { execFileSync } from 'node:child_process'
 
 import test from 'ava'
 
-// The child's stdout carries the test result, so it must not inherit WEBCODECS_LOG
-// (CI sets it, and the log output goes to stdout).
+// CI sets WEBCODECS_LOG. The child runs without it: execFile() ends a child whose log is above 1 MiB.
 function childEnv(): NodeJS.ProcessEnv {
   const env = { ...process.env }
   delete env.WEBCODECS_LOG

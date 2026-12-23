@@ -6,7 +6,7 @@
  * Skipped on aarch64-windows where @napi-rs/canvas is not available.
  */
 
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 
 import test from 'ava'
 
@@ -530,8 +530,7 @@ test('VideoFrame: opaque float encode rejects asynchronously and closes without 
 // RGBA16Float module exports: native lifetimes and argument checks
 // ============================================================================
 
-// The child's stdout carries the test result, so it must not inherit WEBCODECS_LOG
-// (CI sets it, and the log output goes to stdout).
+// CI sets WEBCODECS_LOG. The child runs without it: execFile() ends a child whose log is above 1 MiB.
 function childEnv(): NodeJS.ProcessEnv {
   const env = { ...process.env }
   delete env.WEBCODECS_LOG
@@ -614,7 +613,7 @@ test('VideoEncoder: opaque float error releases the hardware encoder slot while 
     const encoder = new VideoEncoder({
       output: () => {},
       error: (error) => {
-        fs.writeSync(1, 'MARKER:' + error.name + '\\n');
+        fs.writeSync(2, 'MARKER:' + error.name + '\\n');
         process.exit(0);
       },
     });
@@ -625,13 +624,18 @@ test('VideoEncoder: opaque float error releases the hardware encoder slot while 
       encoder.configure({ codec: 'avc1.42001f', width: 640, height: 480, hardwareAcceleration: 'prefer-hardware' });
       encoder.encode(frame);
     } catch (error) {
-      fs.writeSync(1, 'THREW:' + error.name + '\\n');
+      fs.writeSync(2, 'THREW:' + error.name + '\\n');
       process.exit(0);
     }
     frame.close();
   `
-  const output = runChild(script, { ...process.env, WEBCODECS_LOG: 'webcodecs=debug' })
-  const [beforeError, marker = ''] = output.split('MARKER:')
+  const { stderr } = spawnSync(process.execPath, ['-e', script], {
+    env: { ...process.env, WEBCODECS_LOG: 'webcodecs=debug' },
+    timeout: 30_000,
+    encoding: 'utf8',
+  })
+  t.regex(stderr, /MARKER:|THREW:/)
+  const [beforeError, marker = ''] = stderr.split('MARKER:')
   const slots = [...beforeError.matchAll(/hardware encoder slot \((\d+)\/\d+\)/g)].map((match) => Number(match[1]))
   if (!marker.startsWith('OperationError') || !beforeError.includes('Acquired hardware encoder slot')) {
     t.log('No hardware encoder slot was taken on this machine; nothing to check')

@@ -115,9 +115,11 @@ fn init() {
     ffi::avutil::av_log_set_callback(Some(ffmpeg_log_callback));
   }
 
+  // `WEBCODECS_LOG= node app.js` turns the log off, but an empty filter is `error`.
+  let value = std::env::var_os("WEBCODECS_LOG").filter(|value| !value.is_empty());
   // `Targets` works without the `regex` feature.
   // <https://github.com/tokio-rs/tracing/issues/1436#issuecomment-918528013>
-  let targets = std::env::var_os("WEBCODECS_LOG").map_or_else(Targets::new, |value| {
+  let targets = value.map_or_else(Targets::new, |value| {
     let value = value.to_string_lossy();
     // A panic here would end the process, and JS could not catch it.
     value.parse().unwrap_or_else(|error| {
@@ -130,9 +132,11 @@ fn init() {
       Targets::new()
     })
   });
+  // stdout belongs to the application, which may write media to it.
+  let log = tracing_subscriber::fmt::layer().with_writer(std::io::stderr);
   let _ = tracing_subscriber::registry()
     .with(targets)
-    .with(tracing_subscriber::fmt::layer())
+    .with(log)
     .try_init();
 }
 

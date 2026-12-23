@@ -379,19 +379,17 @@ test('ImageDecoder: a JPEG stream that trickles in is not decoded again for each
     });
     const decoder = new ImageDecoder({ data: stream, type: 'image/jpeg' });
     decoder.decode().then(
-      ({ image }) => fs.writeSync(1, 'MARKER:' + image.format + '\\n'),
-      (error) => fs.writeSync(1, 'MARKER:' + error.name + '\\n'),
+      ({ image }) => fs.writeSync(1, image.format),
+      (error) => fs.writeSync(1, error.name),
     ).then(() => process.exit(0));
   `
-  const output = execFileSync(process.execPath, ['-e', script], {
-    cwd: process.cwd(),
+  const { stdout, stderr } = spawnSync(process.execPath, ['-e', script], {
     env: { ...process.env, WEBCODECS_LOG: 'ffmpeg=warn' },
     timeout: 30_000,
     encoding: 'utf8',
   })
-  const format = /MARKER:(\w+)/.exec(output)?.[1]
-  const reads = output.split('extraneous bytes before marker').length - 1
-  t.is(format, 'BGRX')
+  const reads = stderr.split('extraneous bytes before marker').length - 1
+  t.is(stdout, 'BGRX')
   // 229 chunks, 186 of them in the scan: 934 reads with a try for each one
   t.true(reads > 0 && reads < 60, `${reads} header reads`)
 })

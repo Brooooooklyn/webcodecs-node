@@ -110,7 +110,7 @@ test('close() and reset() wake a decoder that waits for the output callback', as
 const execFileAsync = promisify(execFile)
 
 async function runNode(script: string): Promise<string> {
-  // The child's stdout carries the test result, so it must not inherit WEBCODECS_LOG
+  // CI sets WEBCODECS_LOG. The child runs without it: execFile() ends a child whose log is above 1 MiB.
   const env = { ...process.env }
   delete env.WEBCODECS_LOG
   const { stdout } = await execFileAsync(process.execPath, ['-e', script], { env, timeout: 120_000 })

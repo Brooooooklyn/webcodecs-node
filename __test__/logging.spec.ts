@@ -6,8 +6,7 @@ import { spawnSync } from 'node:child_process'
 
 import test from 'ava'
 
-function load(log: string) {
-  const script = "require('./index.js').getHardwareAccelerators(); console.log('loaded')"
+function load(log: string, script = "require('./index.js').getHardwareAccelerators(); console.log('loaded')") {
   const { status, signal, stdout, stderr } = spawnSync(process.execPath, ['-e', script], {
     env: { ...process.env, WEBCODECS_LOG: log },
     encoding: 'utf8',
@@ -33,3 +32,16 @@ for (const log of ['', 'off', 'WARN', 'webcodecs=warn,ffmpeg=error', 'other_targ
     t.deepEqual(load(log), { ...loaded, stderr: '' })
   })
 }
+
+test('the log goes to stderr, and there is none with an empty WEBCODECS_LOG', (t) => {
+  const script = `
+    const { VideoEncoder } = require('./index.js')
+    const encoder = new VideoEncoder({ output: () => {}, error: (error) => console.log(error.name) })
+    encoder.configure({ codec: 'bogus', width: 64, height: 64 })
+  `
+  const refused = { status: 0, signal: null, stdout: 'NotSupportedError\n' }
+  const { stderr, ...result } = load('error,webcodecs=info', script)
+  t.deepEqual(result, refused)
+  t.regex(stderr, /WARN.* webcodecs: .*NotSupportedError/)
+  t.deepEqual(load('', script), { ...refused, stderr: '' })
+})

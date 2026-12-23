@@ -3,7 +3,7 @@
  * config is refused.
  */
 
-import { execFileSync } from 'node:child_process'
+import { spawnSync } from 'node:child_process'
 import test, { type ExecutionContext } from 'ava'
 
 import { AudioEncoder, AudioDecoder, type AudioDecoderConfig, type AudioEncoderConfig } from '../index.js'
@@ -113,18 +113,18 @@ test('Opus: signal is passed on, or reported as ignored', (t) => {
         const data = Float32Array.from({ length: 16000 }, (_, i) => Math.sin(i / 7) * Math.sin(i / 900) * 0.5)
         encoder.encode(new AudioData({ format: 'f32', sampleRate: 16000, numberOfFrames: 16000, numberOfChannels: 1, timestamp: 0, data }))
         await encoder.flush()
-        console.log('result ' + hash.digest('hex'))
+        console.log(hash.digest('hex'))
       }
     })()
   `
-  const output = execFileSync(process.execPath, ['-e', script], {
+  const { status, stdout, stderr } = spawnSync(process.execPath, ['-e', script], {
     encoding: 'utf8',
     timeout: 60_000,
     env: { ...process.env, WEBCODECS_LOG: 'webcodecs=warn' },
-    stdio: ['ignore', 'pipe', 'inherit'],
   })
-  const [auto, voice] = [...output.matchAll(/result (\w+)/g)].map((match) => match[1])
-  const warned = /signal/i.test(output.replaceAll(/result \w+/g, ''))
+  t.is(status, 0, stderr)
+  const [auto, voice] = stdout.trim().split('\n')
+  const warned = /signal/i.test(stderr)
   t.is(auto !== voice, hasPatchedEncoders(), 'an effect')
   t.is(warned, !hasPatchedEncoders(), 'a warning')
 })

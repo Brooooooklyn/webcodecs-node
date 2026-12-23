@@ -119,8 +119,7 @@ const { ImageDecoder } = require('./index.js');
   for (let i = 1; i < frameCount; i++) rows.push(await rowOf(i));
   const again = {};
   for (const i of [0, 5, 3]) again[i] = await rowOf(i);
-  // on a line of its own: with WEBCODECS_LOG set, FFmpeg's log lines go to stdout too
-  console.log('\\nRESULT ' + JSON.stringify({ ready, first, all: grown(), rows, again }));
+  console.log(JSON.stringify({ ready, first, all: grown(), rows, again }));
 })();`
 
 for (const [name, type, make] of [
@@ -137,8 +136,7 @@ for (const [name, type, make] of [
       PROBE,
       `${type},${Buffer.from(data).toString('base64')}`,
     ])
-    const line = stdout.split('\n').find((l) => l.startsWith('RESULT '))!
-    const { ready, first, all, rows, again } = JSON.parse(line.slice('RESULT '.length)) as {
+    const { ready, first, all, rows, again } = JSON.parse(stdout) as {
       ready: number
       first: number
       all: number
@@ -189,7 +187,7 @@ const { ImageDecoder } = require('./index.js');
     seen.push([ready, decoded, Math.round((process.resourceUsage().maxRSS - start) / 1024)]);
     decoder.close();
   }
-  console.log('\\nRESULT ' + JSON.stringify(seen));
+  console.log(JSON.stringify(seen));
 })();`
 
 test('ImageDecoder: a small file that declares a huge image, or too many, fails before it takes the memory, like Chrome', async (t) => {
@@ -231,8 +229,7 @@ test('ImageDecoder: a small file that declares a huge image, or too many, fails 
   ]
   const files = cases.map(([, type, data]) => `${type},${Buffer.from(data).toString('base64')}`)
   const { stdout } = await promisify(execFile)(process.execPath, ['-e', HUGE, ...files], { timeout: 100_000 })
-  const line = stdout.split('\n').find((l) => l.startsWith('RESULT '))!
-  const seen = JSON.parse(line.slice('RESULT '.length)) as [string, string, number][]
+  const seen = JSON.parse(stdout) as [string, string, number][]
   t.is(seen.length, cases.length)
   for (const [i, [ready, decoded, grown]] of seen.entries()) {
     const [name, , data, expected] = cases[i]
