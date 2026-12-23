@@ -8,7 +8,7 @@
 import test from 'ava'
 import type { ExecutionContext } from 'ava'
 
-import { resetHardwareFallbackState, VideoEncoder } from '../index.js'
+import { EncodedVideoChunk, resetHardwareFallbackState, VideoEncoder, VideoFrame } from '../index.js'
 import type {
   VideoColorSpaceInit,
   VideoEncoderConfig,
@@ -260,6 +260,9 @@ for (const name of ['H.264', 'HEVC', 'VP9', 'AV1'] as const) {
   })
 }
 
+/** libvpx has 64 quantizers for the 256 q indexes. Chrome rounds up to the next one. */
+const libvpxQIndex = (q: number) => (q <= 244 ? Math.ceil(q / 4) * 4 : q <= 249 ? 249 : 255)
+
 test('VP9: the quantizer of each frame is the q index in the bitstream', async (t) => {
   const quantizers = [80, 255, 1, 133, 180, 20, 246]
   const handle = await encodeMovingFrames(
@@ -269,11 +272,7 @@ test('VP9: the quantizer of each frame is the q index in the bitstream', async (
   )
   assertNoErrors(t, handle)
   const found = handle.outputs.map((output) => parseVp9(output.data).baseQIndex)
-  // libvpx itself has 64 steps, mostly 4 apart. The patched wrapper goes around them.
-  const tolerance = hasPatchedEncoders() ? 0 : 6
-  for (const [i, wanted] of quantizers.entries()) {
-    t.true(Math.abs(found[i] - wanted) <= tolerance, `q index ${found[i]} instead of ${wanted}`)
-  }
+  t.deepEqual(found, quantizers.map(libvpxQIndex))
 })
 
 test('a per-frame quantizer has no effect outside bitrateMode quantizer', async (t) => {
@@ -645,6 +644,169 @@ for (const name of CODEC_NAMES) {
     }
   })
 }
+
+test('a duration of 0 and a missing duration stay different', async (t) => {
+  const times = [
+    { timestamp: 0 },
+    { timestamp: 10_000, duration: 0 },
+    { timestamp: 20_000, duration: 111 },
+    { timestamp: 20_000, duration: 222 },
+  ]
+  for (const name of CODEC_NAMES) {
+    const handle = openEncoder(configOf(name, { latencyMode: 'realtime' }))
+    for (const [i, init] of times.entries()) handle.encode(movingFrame('I420', WIDTH, HEIGHT, i, init))
+    await handle.encoder.flush()
+    assertNoErrors(t, handle)
+    t.deepEqual(
+      handle.outputs.map(({ chunk }) => [chunk.timestamp, chunk.duration]),
+      [
+        [0, null],
+        [10_000, 0],
+        [20_000, 111],
+        [20_000, 222],
+      ],
+      name,
+    )
+    handle.encoder.close()
+  }
+})
+
+// ---------------------------------------------------------------------------------------------
+// Pictures
+// ---------------------------------------------------------------------------------------------
+
+test('only the visible part of a frame is encoded', async (t) => {
+  // The rest of the picture is far brighter than the visible part.
+  const samples = new Uint8Array(64 * 64 * 1.5).fill(235)
+  for (let y = 16; y < 48; y++) samples.fill(60, y * 64 + 16, y * 64 + 48)
+  samples.fill(128, 64 * 64)
+  for (const name of CODEC_NAMES) {
+    const handle = openEncoder(configOf(name, { width: 32, height: 32, latencyMode: 'realtime' }))
+    handle.encode(
+      new VideoFrame(samples, {
+        format: 'I420',
+        codedWidth: 64,
+        codedHeight: 64,
+        visibleRect: { x: 16, y: 16, width: 32, height: 32 },
+        timestamp: 0,
+      }),
+    )
+    await handle.encoder.flush()
+    assertNoErrors(t, handle)
+    const [picture] = await decodeOutputs(handle.outputs)
+    const luma = picture.data.subarray(0, 32 * 32)
+    t.true(Math.max(...luma) < 80, `${name}: ${Math.max(...luma)}`)
+    handle.encoder.close()
+  }
+})
+
+test('samples above their bit depth count as the largest value', async (t) => {
+  for (const { codec, input } of STREAM_CASES.filter(({ expected }) => expected.bitDepth > 8)) {
+    const samples = new Uint16Array(planarSamples(input, WIDTH, HEIGHT, 0).buffer)
+    let random = 1
+    for (const i of samples.keys()) {
+      random = (Math.imul(random, 1_103_515_245) + 12_345) >>> 0
+      samples[i] = random >>> 16
+    }
+    const data = new Uint8Array(samples.buffer)
+    for (const latencyMode of ['realtime', 'quality'] as const) {
+      const handle = openEncoder(configOf('H.264', { codec, latencyMode }))
+      const init = { format: input, codedWidth: WIDTH, codedHeight: HEIGHT }
+      for (let i = 0; i < 3; i++) handle.encode(new VideoFrame(data, { ...init, timestamp: i * 33_333 }))
+      await handle.encoder.flush()
+      assertNoErrors(t, handle)
+      t.is(handle.outputs.length, 3, `${codec} ${latencyMode}`)
+      handle.encoder.close()
+    }
+  }
+})
+
+test('alpha is kept next to VP8 and VP9 pictures, and padding is not alpha', async (t) => {
+  for (const name of ['VP8', 'VP9'] as const) {
+    for (const [format, alpha] of [
+      ['RGBA', 100],
+      ['BGRA', 100],
+      ['RGBX', 255],
+      ['BGRX', 255],
+    ] as const) {
+      const handle = openEncoder(configOf(name, { width: 64, height: 64, alpha: 'keep' }))
+      handle.encode(
+        new VideoFrame(new Uint8Array(64 * 64 * 4).fill(100), {
+          format,
+          codedWidth: 64,
+          codedHeight: 64,
+          timestamp: 0,
+        }),
+      )
+      await handle.encoder.flush()
+      assertNoErrors(t, handle)
+      const [{ chunk, metadata }] = handle.outputs
+      // A Matroska BlockAdditional: 8 bytes of id, then the alpha plane as a stream of its own.
+      const data = metadata!.alphaSideData!.slice(8)
+      const plane = new EncodedVideoChunk({ type: 'key', timestamp: 0, data })
+      const [picture] = await decodeOutputs([{ chunk: plane, data, type: 'key', timestamp: 0, metadata }])
+      t.true(Math.abs(picture.data[0] - alpha) <= 2, `${name} ${format}: ${picture.data[0]}`)
+      t.is(chunk.type, 'key')
+      handle.encoder.close()
+    }
+  }
+})
+
+test('alpha that the codec cannot keep is refused', async (t) => {
+  const keep = (codec: string, overrides: Partial<VideoEncoderConfig> = {}) =>
+    supportOf(t, configOf('VP9', { codec, alpha: 'keep', ...overrides }))
+  t.true(await keep('vp8'))
+  t.true(await keep('vp09.00.21.08'))
+  t.true(await keep('hvc1.1.6.L93.B0'))
+  t.true(await keep('hvc1.2.4.L93.B0'))
+  t.false(await keep('vp09.02.21.10'))
+  t.false(await keep('hvc1.4.10.L93.9E.08'))
+  t.false(await keep('avc1.64001E'))
+  t.false(await keep('av01.0.01M.08'))
+  t.false(await keep('hvc1.1.6.L93.B0', { hardwareAcceleration: 'prefer-hardware' }))
+  t.true(await supportOf(t, configOf('AV1', { alpha: 'discard' })))
+})
+
+// ---------------------------------------------------------------------------------------------
+// Refused configurations
+// ---------------------------------------------------------------------------------------------
+
+test('frame rates and bit rates beyond reason are refused, all others work', async (t) => {
+  for (const framerate of [0, -1, 1e10, Number.NaN, Number.POSITIVE_INFINITY]) {
+    t.false(await supportOf(t, configOf('VP8', { framerate })), `${framerate}`)
+  }
+  for (const name of CODEC_NAMES) {
+    // HEVC levels limit the frame rate, so this one goes without a level.
+    const codec = name === 'HEVC' ? 'hevc' : CODECS[name]
+    for (const framerate of [0.0001, 0.5, 1e6]) t.true(await supportOf(t, configOf(name, { codec, framerate })), name)
+    for (const bitrateMode of ['constant', 'variable'] as const) {
+      for (const bitrate of [1, 4_000_000_000]) t.true(await supportOf(t, configOf(name, { bitrate, bitrateMode })), name)
+    }
+  }
+})
+
+test('an unsupported reconfiguration fails after the frames before it', async (t) => {
+  for (const latencyMode of ['realtime', 'quality'] as const) {
+    const handle = openEncoder(configOf('H.264', { latencyMode }))
+    for (let i = 0; i < 5; i++) handle.encode(movingFrame('I420', WIDTH, HEIGHT, i))
+    handle.encoder.configure(configOf('H.264', { codec: 'vp8', width: 1_000_000 }))
+    t.is(handle.encoder.state, 'configured')
+    handle.encode(movingFrame('I420', WIDTH, HEIGHT, 5))
+    t.true(handle.encoder.encodeQueueSize > 0)
+    const error = await t.throwsAsync(handle.encoder.flush())
+    t.is(error?.name, 'NotSupportedError')
+    t.deepEqual(
+      handle.errors.map(({ name }) => name),
+      ['NotSupportedError'],
+    )
+    t.is(handle.encoder.state, 'closed')
+    t.is(handle.encoder.encodeQueueSize, 0)
+    t.deepEqual(
+      handle.outputs.map(({ timestamp }) => timestamp / 33_333).toSorted((a, b) => a - b),
+      [0, 1, 2, 3, 4],
+    )
+  }
+})
 
 // ---------------------------------------------------------------------------------------------
 // Hardware preference

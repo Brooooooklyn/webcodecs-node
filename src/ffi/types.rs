@@ -278,6 +278,9 @@ pub enum AVPixelFormat {
   Rgba = 26,
   Abgr = 27,
   Bgra = 28,
+  // The same with a padding byte instead of alpha
+  Rgb0 = 119,
+  Bgr0 = 121,
   // Image decoder formats with no WebCodecs equivalent (PNG 16-bit)
   Gray16be = 29,
   Ya16be = 109,
@@ -429,6 +432,8 @@ impl AVPixelFormat {
       26 => Self::Rgba,
       27 => Self::Abgr,
       28 => Self::Bgra,
+      119 => Self::Rgb0,
+      121 => Self::Bgr0,
       29 => Self::Gray16be,
       109 => Self::Ya16be,
       34 => Self::Rgb48be,

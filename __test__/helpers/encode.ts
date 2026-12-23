@@ -163,8 +163,8 @@ export interface DecodedPicture {
   colorSpace: VideoColorSpaceInit
 }
 
-/** Decode chunks; the decoder config is the last one that came with them. */
-export async function decodeOutputs(outputs: Output[], source: Output[] = outputs): Promise<DecodedPicture[]> {
+/** Decode chunks; the decoder config is the last one that came with them in `source`. */
+export async function decodeFrames(outputs: Output[], source: Output[] = outputs): Promise<VideoFrame[]> {
   const frames: VideoFrame[] = []
   const errors: Error[] = []
   const decoder = new VideoDecoder({ output: (frame) => frames.push(frame), error: (error) => errors.push(error) })
@@ -182,8 +182,13 @@ export async function decodeOutputs(outputs: Output[], source: Output[] = output
   await decoder.flush()
   decoder.close()
   if (errors.length > 0) throw errors[0]
+  return frames
+}
+
+/** The samples of the frames, which are closed. */
+export async function decodeOutputs(outputs: Output[], source: Output[] = outputs): Promise<DecodedPicture[]> {
   const pictures: DecodedPicture[] = []
-  for (const frame of frames) {
+  for (const frame of await decodeFrames(outputs, source)) {
     const data = new Uint8Array(frame.allocationSize())
     await frame.copyTo(data)
     pictures.push({

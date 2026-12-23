@@ -13,6 +13,7 @@ use parking_lot::RwLock;
 
 use crate::codec::encoder::{EncodedPacket, EncoderSession, FrameParams};
 use crate::codec::{CodecResult, Frame};
+use crate::ffi::AVPixelFormat;
 use crate::webcodecs::VideoColorSpaceInit;
 use crate::webcodecs::codec_epoch::CancelToken;
 
@@ -36,6 +37,8 @@ pub(super) struct EncodeRequest {
   /// The samples, shared with the VideoFrame. Consuming the frame belongs to the queue, so a
   /// frame without readable samples fails there.
   pub frame: Result<Arc<RwLock<Frame>>>,
+  /// RGBX or BGRX: the fourth byte of a pixel is not alpha
+  pub is_padded_rgb: bool,
   /// Left, top, width and height of the picture inside the frame
   pub visible_rect: [u32; 4],
   pub timestamp: i64,
@@ -249,8 +252,15 @@ impl Encoder {
         format!("OperationError: Failed to access frame: {error}")
       }
     })?;
-    let frame = visible_part(&frame, request.visible_rect)
+    let mut frame = visible_part(&frame, request.visible_rect)
       .map_err(|error| format!("OperationError: Failed to access frame: {error}"))?;
+    if request.is_padded_rgb {
+      match frame.format() {
+        AVPixelFormat::Rgba => frame.set_format(AVPixelFormat::Rgb0),
+        AVPixelFormat::Bgra => frame.set_format(AVPixelFormat::Bgr0),
+        _ => {}
+      }
+    }
 
     if request.orientation != self.output.orientation {
       // It is a property of the stream, which has to start over.

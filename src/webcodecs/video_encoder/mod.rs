@@ -34,7 +34,7 @@ use crate::webcodecs::event_target::CodecEventState;
 use crate::webcodecs::flush_tracker::{FlushAbort, FlushTracker};
 use crate::webcodecs::output_delivery::{DeliveryCompletion, OutputDelivery};
 use crate::webcodecs::promise_reject::{reject_with_dom_exception_async, reject_with_type_error};
-use crate::webcodecs::{EncodedVideoChunk, VideoEncoderConfig, VideoFrame};
+use crate::webcodecs::{EncodedVideoChunk, VideoEncoderConfig, VideoFrame, VideoPixelFormat};
 
 use output::Orientation;
 use state::VideoEncoderInner;
@@ -391,6 +391,10 @@ impl VideoEncoder {
 
     let request = EncodeRequest {
       frame: frame.frame_arc(),
+      is_padded_rgb: matches!(
+        frame.format()?,
+        Some(VideoPixelFormat::RGBX | VideoPixelFormat::BGRX)
+      ),
       visible_rect: [rect.x(), rect.y(), rect.width(), rect.height()].map(|value| value as u32),
       timestamp: frame.timestamp()?,
       duration: frame.duration()?,

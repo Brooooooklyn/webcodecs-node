@@ -8,11 +8,23 @@ use super::settings::{Chroma, ColorTags, VideoEncoderSettings};
 
 pub fn is_rgb(format: AVPixelFormat) -> bool {
   use AVPixelFormat::{
-    Abgr, Argb, Bgr24, Bgra, Gbrp, Gbrp10le, Gbrp12le, Rgb24, Rgb48be, Rgba, Rgba64be,
+    Abgr, Argb, Bgr0, Bgr24, Bgra, Gbrp, Gbrp10le, Gbrp12le, Rgb0, Rgb24, Rgb48be, Rgba, Rgba64be,
   };
   matches!(
     format,
-    Rgba | Bgra | Argb | Abgr | Rgb24 | Bgr24 | Rgb48be | Rgba64be | Gbrp | Gbrp10le | Gbrp12le
+    Rgba
+      | Bgra
+      | Rgb0
+      | Bgr0
+      | Argb
+      | Abgr
+      | Rgb24
+      | Bgr24
+      | Rgb48be
+      | Rgba64be
+      | Gbrp
+      | Gbrp10le
+      | Gbrp12le
   )
 }
 
