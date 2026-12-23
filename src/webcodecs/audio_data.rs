@@ -753,97 +753,48 @@ impl AudioData {
       ));
     }
 
-    let write_samples = |dest_slice: &mut [u8]| {
+    let write_samples = |dest: &mut [u8]| {
       let src_format = inner.format;
-      if src_format.base() == dest_format.base() {
-        // Same base sample type (planarity may still differ) — verbatim byte
-        // copy; source indexing uses the source format's byte size
-        let bytes_per_sample = dest_format.bytes_per_sample();
-        if dest_format.is_planar() {
-          if src_format.is_planar() {
-            // Source is planar too
-            if let Some(src) = frame_guard.audio_channel_data(plane_index) {
-              let src_offset = frame_offset * bytes_per_sample;
-              dest_slice[..copy_size].copy_from_slice(&src[src_offset..src_offset + copy_size]);
-            }
-          } else {
-            // Source is interleaved, need to extract one channel
-            if let Some(src) = frame_guard.audio_channel_data(0) {
-              for i in 0..num_frames {
-                let src_offset = ((frame_offset + i) * channels + plane_index) * bytes_per_sample;
-                let dst_offset = i * bytes_per_sample;
-                dest_slice[dst_offset..dst_offset + bytes_per_sample]
-                  .copy_from_slice(&src[src_offset..src_offset + bytes_per_sample]);
-              }
-            }
-          }
+      let plane = |channel: usize| {
+        frame_guard
+          .audio_channel_data(if src_format.is_planar() { channel } else { 0 })
+          .ok_or_else(|| Error::new(Status::GenericFailure, "missing audio channel data"))
+      };
+      // Distance between two samples of a channel, and the first one's index
+      let position = |format: AudioSampleFormat, channel| {
+        if format.is_planar() {
+          (1, 0)
         } else {
-          // Interleaved output
-          if src_format.is_planar() {
-            // Source is planar, need to interleave
-            for i in 0..num_frames {
-              for ch in 0..channels {
-                if let Some(src) = frame_guard.audio_channel_data(ch) {
-                  let src_offset = (frame_offset + i) * bytes_per_sample;
-                  let dst_offset = (i * channels + ch) * bytes_per_sample;
-                  dest_slice[dst_offset..dst_offset + bytes_per_sample]
-                    .copy_from_slice(&src[src_offset..src_offset + bytes_per_sample]);
-                }
-              }
-            }
-          } else {
-            // Both interleaved
-            if let Some(src) = frame_guard.audio_channel_data(0) {
-              let src_offset = frame_offset * channels * bytes_per_sample;
-              dest_slice[..copy_size].copy_from_slice(&src[src_offset..src_offset + copy_size]);
-            }
-          }
+          (channels, channel)
         }
+      };
+      let sample_size = dest_format.bytes_per_sample();
+      if src_format == dest_format {
+        let (step, _) = position(src_format, 0);
+        let start = frame_offset * step * sample_size;
+        dest[..copy_size].copy_from_slice(&plane(plane_index)?[start..start + copy_size]);
+        return Ok(());
+      }
+      let copied = if dest_format.is_planar() {
+        plane_index..plane_index + 1
       } else {
-        // Base sample types differ — per-sample conversion through the
-        // normalized [-1, 1] domain per the spec's magnitude table
-        if dest_format.is_planar() {
-          let src = frame_guard
-            .audio_channel_data(if src_format.is_planar() {
-              plane_index
-            } else {
-              0
-            })
-            .ok_or_else(|| Error::new(Status::GenericFailure, "missing audio channel data"))?;
-          for i in 0..num_frames {
-            let src_index = if src_format.is_planar() {
-              frame_offset + i
-            } else {
-              (frame_offset + i) * channels + plane_index
-            };
-            write_sample(
-              dest_slice,
-              i,
-              dest_format,
-              src_format,
-              read_sample(src, src_index, src_format),
-            );
-          }
-        } else {
-          // Interleaved destination — all channels are written
-          for ch in 0..channels {
-            let src = frame_guard
-              .audio_channel_data(if src_format.is_planar() { ch } else { 0 })
-              .ok_or_else(|| Error::new(Status::GenericFailure, "missing audio channel data"))?;
-            for i in 0..num_frames {
-              let src_index = if src_format.is_planar() {
-                frame_offset + i
-              } else {
-                (frame_offset + i) * channels + ch
-              };
-              write_sample(
-                dest_slice,
-                i * channels + ch,
-                dest_format,
-                src_format,
-                read_sample(src, src_index, src_format),
-              );
-            }
+        0..channels
+      };
+      for channel in copied {
+        let src = plane(channel)?;
+        let (src_step, src_start) = position(src_format, channel);
+        let (dest_step, dest_start) = position(dest_format, channel);
+        for i in 0..num_frames {
+          let from = (frame_offset + i) * src_step + src_start;
+          let to = i * dest_step + dest_start;
+          if src_format.base() == dest_format.base() {
+            // Bit by bit, so that no value of a float changes
+            dest[to * sample_size..][..sample_size]
+              .copy_from_slice(&src[from * sample_size..][..sample_size]);
+          } else {
+            // Through the normalized [-1, 1] domain per the spec's magnitude table
+            let value = read_sample(src, from, src_format);
+            write_sample(dest, to, dest_format, src_format, value);
           }
         }
       }
