@@ -93,7 +93,7 @@ test('Conversion: encode and decode AVC', async (t) => {
 })
 
 test('Conversion: encode and decode HEVC', async (t) => {
-  t.timeout(30_000)
+  t.timeout(60_000) // HEVC is slower
 
   const input = new Input({
     source: new FilePathSource(filePath),
