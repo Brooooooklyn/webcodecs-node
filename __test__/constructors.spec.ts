@@ -3,6 +3,10 @@
  * constructor of a native class like any function.
  */
 
+import { execFile } from 'node:child_process'
+import { join } from 'node:path'
+import { promisify } from 'node:util'
+
 import test from 'ava'
 
 import * as webcodecs from '../index.js'
@@ -77,3 +81,30 @@ for (const name of illegal) {
     t.throws(() => (exported[name] as Callable)(), { instanceOf: TypeError, message: 'Illegal constructor' })
   })
 }
+
+test('objects of a second copy of the package are as good', async (t) => {
+  // Loading the file again makes new classes, as a second file does.
+  const script = `
+    const first = require('./index.js')
+    const file = Object.keys(require.cache).find((name) => name.endsWith('.node'))
+    const second = { exports: {} }
+    process.dlopen(second, file)
+    const init = { format: 'RGBA', codedWidth: 4, codedHeight: 4, timestamp: 5 }
+    const seen = []
+    for (const [mine, other] of [[first, second.exports], [second.exports, first]]) {
+      const frame = new other.VideoFrame(new Uint8Array(64), init)
+      seen.push(frame instanceof mine.VideoFrame)
+      seen.push(new mine.VideoFrame(frame).timestamp, new mine.VideoFrame(frame, { timestamp: 6 }).timestamp)
+    }
+    // An exception of page code is not swallowed, and no other source asks it.
+    const hasInstance = (value) => { if (value.odd) throw new RangeError('mine'); return true }
+    Object.defineProperty(first.VideoFrame, Symbol.hasInstance, { value: hasInstance })
+    seen.push(new first.VideoFrame(new Uint8Array(64), init).timestamp)
+    try { new first.VideoFrame({ odd: true }, init) } catch (error) { seen.push(error.message) }
+    console.log(JSON.stringify(seen))
+  `
+  const { WEBCODECS_LOG: _, ...env } = process.env
+  const options = { cwd: join(import.meta.dirname, '..'), env, timeout: 60_000 }
+  const { stdout } = await promisify(execFile)(process.execPath, ['-e', script], options)
+  t.deepEqual(JSON.parse(stdout), [false, 5, 6, false, 5, 6, 5, 'mine'])
+})
