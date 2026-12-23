@@ -6,6 +6,7 @@
 
 pub mod av1;
 mod bits;
+pub mod change;
 pub mod codec_string;
 pub mod h264;
 pub mod hevc;
@@ -49,37 +50,6 @@ pub fn display_event_count(codec: AVCodecID, data: &[u8]) -> u32 {
   match codec {
     AVCodecID::Vp9 => vpx::vp9_display_count(data),
     _ => 1,
-  }
-}
-
-/// The chunk with `sets` in front of its picture, behind an access unit delimiter. `None` when it
-/// has them already, or when it cannot be read or written in its framing.
-pub fn with_parameter_sets(
-  codec: AVCodecID,
-  chunk: &[u8],
-  framing: NalFraming,
-  sets: impl IntoIterator<Item = impl AsRef<[u8]>>,
-) -> Option<Vec<u8>> {
-  let nals = nal::nals(chunk, framing);
-  let is_delimiter = |nal: &&[u8]| match codec {
-    AVCodecID::H264 => h264::nal_type(nal) == h264::NAL_AUD,
-    _ => hevc::nal_type(nal) == hevc::NAL_AUD,
-  };
-  let delimiters = usize::from(is_delimiter(nals.first()?));
-  let sets: Vec<_> = sets.into_iter().collect();
-  let missing = sets
-    .iter()
-    .map(AsRef::as_ref)
-    .filter(|set| !nals.contains(set));
-  let mut result = nals[..delimiters].to_vec();
-  result.extend(missing);
-  if result.len() == delimiters {
-    return None;
-  }
-  result.extend(&nals[delimiters..]);
-  match framing {
-    NalFraming::AnnexB => Some(nal::to_annexb(&result)),
-    NalFraming::LengthPrefixed(size) => nal::to_length_prefixed(&result, size),
   }
 }
 
@@ -129,33 +99,6 @@ mod tests {
         NalFraming::LengthPrefixed(2)
       ),
       None
-    );
-  }
-
-  #[test]
-  fn parameter_sets_go_in_front_of_the_picture() {
-    let prefixed = NalFraming::LengthPrefixed(2);
-    let sets: [&[u8]; 2] = [&[0x67, 1], &[0x68, 2]];
-    let add = |chunk: &[u8]| with_parameter_sets(AVCodecID::H264, chunk, prefixed, sets);
-    let with_delimiter = [0, 2, 9, 0xf0, 0, 1, 0x65];
-    assert_eq!(
-      add(&with_delimiter).unwrap(),
-      [0, 2, 9, 0xf0, 0, 2, 0x67, 1, 0, 2, 0x68, 2, 0, 1, 0x65]
-    );
-    let has_one = [0, 2, 0x67, 1, 0, 1, 0x65];
-    let complete = add(&has_one).unwrap();
-    assert_eq!(complete, [0, 2, 0x68, 2, 0, 2, 0x67, 1, 0, 1, 0x65]);
-    assert_eq!(add(&complete), None);
-    assert_eq!(add(&[0, 9, 0x65]), None);
-    let annexb = with_parameter_sets(
-      AVCodecID::Hevc,
-      &[0, 0, 1, 0x26, 1],
-      NalFraming::AnnexB,
-      sets,
-    );
-    assert_eq!(
-      annexb.unwrap(),
-      nal::to_annexb(&[sets[0], sets[1], &[0x26, 1]])
     );
   }
 

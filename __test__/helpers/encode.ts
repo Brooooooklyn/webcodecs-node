@@ -12,7 +12,7 @@ import type {
 } from '../../index.js'
 import { waitFor } from './wpt-utils.js'
 
-const FRAME_US = 33_333
+export const FRAME_US = 33_333
 
 interface YuvLayout {
   bitDepth: number

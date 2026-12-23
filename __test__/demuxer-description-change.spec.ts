@@ -1,0 +1,168 @@
+/**
+ * MP4 tracks with several sample descriptions. The decoder config of a demuxer has only the first,
+ * so the chunks have to bring what the others say.
+ */
+
+import test from 'ava'
+
+import {
+  EncodedVideoChunk,
+  Mp4Demuxer,
+  Mp4Muxer,
+  VideoDecoder,
+  type VideoDecoderConfig,
+  type VideoEncoderConfig,
+} from '../index.js'
+import { chunkData, demuxAll } from './helpers/containers.js'
+import { encodeMovingFrames, FRAME_US, planarSamples, samplePsnr } from './helpers/encode.js'
+
+const FRAME = 40_000
+const FRAMES = 5
+/** A first part, one of another size, and the first size again. */
+const PARTS = [
+  { width: 160, height: 96 },
+  { width: 96, height: 64 },
+  { width: 160, height: 96 },
+]
+
+interface Part {
+  config: VideoDecoderConfig
+  chunks: { type: 'key' | 'delta'; timestamp: number; data: Uint8Array }[]
+}
+
+async function encodeParts(config: Omit<VideoEncoderConfig, 'width' | 'height'>): Promise<Part[]> {
+  const parts: Part[] = []
+  for (const [index, size] of PARTS.entries()) {
+    const encoderConfig: VideoEncoderConfig = { bitrate: 2_000_000, ...config, ...size }
+    const { outputs } = await encodeMovingFrames(encoderConfig, FRAMES, (i) => ({ keyFrame: i % 3 === 0 }))
+    const chunks = outputs.map(({ type, data, timestamp }) => {
+      const frame = index * FRAMES + Math.round(timestamp / FRAME_US)
+      return { type, data, timestamp: frame * FRAME }
+    })
+    parts.push({ config: outputs[0].metadata!.decoderConfig as VideoDecoderConfig, chunks })
+  }
+  return parts
+}
+
+function mux(parts: Part[]): Uint8Array {
+  const muxer = new Mp4Muxer()
+  const [{ config }] = parts
+  // 'hvc1' would promise that all chunks go with the first description
+  const sampleEntry = config.codec.startsWith('hvc1') ? ('hev1' as const) : undefined
+  muxer.addVideoTrack({ codec: config.codec, ...PARTS[0], framerate: 25, sampleEntry })
+  for (const { config, chunks } of parts) {
+    for (const [i, chunk] of chunks.entries()) {
+      muxer.addVideoChunk(new EncodedVideoChunk(chunk), i === 0 ? { decoderConfig: config } : undefined)
+    }
+  }
+  const file = muxer.finalize()
+  muxer.close()
+  return file
+}
+
+interface Picture {
+  timestamp: number
+  width: number
+  height: number
+  data: Uint8Array
+}
+
+async function decode(config: VideoDecoderConfig, chunks: EncodedVideoChunk[]): Promise<Picture[]> {
+  const pictures: Promise<Picture>[] = []
+  let failure: Error | undefined
+  const decoder = new VideoDecoder({
+    output: (frame) => {
+      const { timestamp, codedWidth: width, codedHeight: height } = frame
+      const data = new Uint8Array(frame.allocationSize())
+      pictures.push(frame.copyTo(data).then(() => ({ timestamp, width, height, data })))
+      frame.close()
+    },
+    error: (error) => (failure = error),
+  })
+  decoder.configure({ hardwareAcceleration: 'prefer-software', ...config })
+  for (const chunk of chunks) decoder.decode(chunk)
+  await decoder.flush().catch((error) => (failure ??= error))
+  if (decoder.state !== 'closed') decoder.close()
+  if (failure) throw failure
+  return Promise.all(pictures)
+}
+
+/** What another decoder than ours sees of a chunk. */
+const copyOf = (chunk: EncodedVideoChunk) =>
+  new EncodedVideoChunk({ type: chunk.type, timestamp: chunk.timestamp, data: chunkData(chunk) })
+
+/** Change a stream to lengths of 2 bytes. */
+function withShortLengths({ config, chunks }: Part, lengthSizeAt: number): Part {
+  const description = new Uint8Array(config.description as Uint8Array)
+  description[lengthSizeAt] = (description[lengthSizeAt] & ~3) | 1
+  const shorten = (data: Uint8Array) => {
+    const nals: Uint8Array[] = []
+    for (let at = 0; at < data.length;) {
+      const end = at + 4 + Buffer.from(data).readUInt32BE(at)
+      nals.push(data.subarray(at + 2, end))
+      at = end
+    }
+    return new Uint8Array(Buffer.concat(nals))
+  }
+  return {
+    config: { ...config, description },
+    chunks: chunks.map((chunk) => ({ ...chunk, data: shorten(chunk.data) })),
+  }
+}
+
+const CODECS = {
+  'H.264': { codec: 'avc1.64001E', avc: { format: 'avc' as const }, lengthSizeAt: 4 },
+  HEVC: { codec: 'hvc1.1.6.L93.B0', hevc: { format: 'hevc' as const }, lengthSizeAt: 21 },
+  AV1: { codec: 'av01.0.04M.08', lengthSizeAt: undefined },
+}
+
+for (const [name, { lengthSizeAt, ...encoderConfig }] of Object.entries(CODECS)) {
+  for (const short of lengthSizeAt === undefined ? [undefined] : [undefined, 0, 1]) {
+    const title = short === undefined ? '' : `, lengths of 2 bytes in part ${short + 1}`
+    test(`${name}: every part of a track with several descriptions decodes${title}`, async (t) => {
+      const parts = await encodeParts(encoderConfig)
+      if (short !== undefined) parts[short] = withShortLengths(parts[short], lengthSizeAt!)
+      const demuxer = new Mp4Demuxer({ error: (error) => t.fail(error.message) })
+      await demuxer.loadBuffer(mux(parts))
+      const config = demuxer.videoDecoderConfig!
+
+      const check = (pictures: Picture[], first: number, label: string) => {
+        t.deepEqual(
+          pictures.map(({ timestamp }) => timestamp),
+          Array.from({ length: PARTS.length * FRAMES - first }, (_, i) => (first + i) * FRAME),
+          label,
+        )
+        for (const [i, { width, height, data }] of pictures.entries()) {
+          const index = first + i
+          const size = PARTS[Math.floor(index / FRAMES)]
+          t.deepEqual({ width, height }, size, `${label}: size of frame ${index}`)
+          const psnr = samplePsnr(data, planarSamples('I420', width, height, index % FRAMES), 8)
+          t.true(psnr > 28, `${label}: PSNR of frame ${index} is ${psnr}`)
+        }
+      }
+      const read = async () => {
+        const chunks: EncodedVideoChunk[] = []
+        for await (const { videoChunk } of demuxer) if (videoChunk) chunks.push(videoChunk)
+        return chunks
+      }
+
+      const chunks = await read()
+      check(await decode(config, chunks), 0, 'the file')
+      check(await decode(config, chunks.map(copyOf)), 0, 'copies of the chunks')
+      // A new decoder has to start with the second part, then with the first
+      for (const first of [FRAMES + 3, 3, 0]) {
+        demuxer.seek(first * FRAME)
+        check(await decode(config, (await read()).map(copyOf)), first, `from frame ${first}`)
+      }
+      demuxer.close()
+
+      const muxer = new Mp4Muxer()
+      const sampleEntry = name === 'HEVC' ? ('hev1' as const) : undefined
+      muxer.addVideoTrack({ ...PARTS[0], ...config, framerate: 25, sampleEntry })
+      for (const chunk of chunks) muxer.addVideoChunk(chunk)
+      const again = await demuxAll(Mp4Demuxer, muxer.finalize())
+      muxer.close()
+      check(await decode(again.videoConfig!, again.video.map(copyOf)), 0, 'the file, remuxed')
+    })
+  }
+}

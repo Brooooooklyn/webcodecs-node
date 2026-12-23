@@ -7,6 +7,7 @@
 use crate::codec::demuxer::{DemuxerContext, InputContainer, MediaType, StreamInfo};
 use crate::codec::{CodecError, Packet};
 use crate::ffi::AV_NOPTS_VALUE;
+use crate::webcodecs::bitstream::change::{for_first_description, with_length_size_of};
 use crate::webcodecs::buffer_source;
 use crate::webcodecs::container_codec::{codec_string, description};
 use crate::webcodecs::encoded_audio_chunk::{
@@ -21,6 +22,7 @@ use napi::threadsafe_function::{
 };
 use napi_derive::napi;
 use std::any::Any;
+use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -298,6 +300,9 @@ pub struct DemuxerInner {
   /// explicit session guard, two callers can therefore enqueue adjacent
   /// packets in the opposite order.
   callback_demux_active: bool,
+  /// The descriptions that packets brought, by stream. A stream without one has
+  /// had only the description of its decoder config.
+  new_descriptions: HashMap<i32, Vec<u8>>,
   /// Set while a load runs, after a source is loaded, and after close().
   load_claim: LoadClaim,
 }
@@ -314,6 +319,7 @@ impl DemuxerInner {
       selected_audio_track: None,
       callbacks: Some(init),
       callback_demux_active: false,
+      new_descriptions: HashMap::new(),
       load_claim: LoadClaim::default(),
     }
   }
@@ -532,7 +538,7 @@ impl DemuxerInner {
     self.state = DemuxerState::Demuxing;
 
     loop {
-      let Some((packet, stream_index)) = demuxer
+      let Some((mut packet, stream_index)) = demuxer
         .read_packet()
         .map_err(|e| Error::new(Status::GenericFailure, format!("Demuxer error: {e}")))?
       else {
@@ -544,7 +550,15 @@ impl DemuxerInner {
       let Some(stream) = demuxer.get_stream(stream_index) else {
         continue;
       };
+      if let Some(description) = packet.new_extradata() {
+        self
+          .new_descriptions
+          .insert(stream_index, description.to_vec());
+      }
       if Some(stream_index) == self.selected_video_track {
+        if let Some(description) = self.new_descriptions.get(&stream_index) {
+          fit_decoder_config(&mut packet, stream, description)?;
+        }
         return Ok(Some(DemuxerChunk::Video(video_chunk(
           packet,
           stream.time_base,
@@ -561,6 +575,7 @@ impl DemuxerInner {
     self.demuxer = None;
     self.callbacks = None;
     self.tracks.clear();
+    self.new_descriptions.clear();
     self.selected_video_track = None;
     self.selected_audio_track = None;
     self.callback_demux_active = false;
@@ -953,6 +968,31 @@ fn track_info(stream: &StreamInfo) -> DemuxerTrackInfo {
     sample_rate: stream.sample_rate,
     number_of_channels: stream.channels,
   }
+}
+
+/// Make a packet of a stream whose description changed fit the decoder config,
+/// which has the first one. Every key chunk brings the parameter sets, since a
+/// decoder may start at any of them, and also those with the first description,
+/// since a seek goes back to them.
+fn fit_decoder_config(packet: &mut Packet, stream: &StreamInfo, current: &[u8]) -> Result<()> {
+  let failed = |reason| Error::new(Status::GenericFailure, reason);
+  let codec_error = |error: CodecError| failed(error.to_string());
+  let codec = stream.codec_id;
+  let Some(first) = description(stream) else {
+    return Ok(());
+  };
+  let data = for_first_description(codec, &first, current, packet.as_slice(), packet.is_key())
+    .map_err(failed)?;
+  if let Some(data) = data {
+    *packet = packet.with_data(&data).map_err(codec_error)?;
+  }
+  // For a muxer
+  if packet.new_extradata().is_some() {
+    packet
+      .set_new_extradata(&with_length_size_of(codec, &first, current))
+      .map_err(codec_error)?;
+  }
+  Ok(())
 }
 
 fn video_chunk(packet: Packet, time_base: (i32, i32)) -> EncodedVideoChunk {
