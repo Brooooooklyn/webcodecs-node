@@ -607,7 +607,8 @@ export declare class ImageTrackList {
 /**
  * MKV Demuxer for reading encoded video and audio from Matroska container
  *
- * MKV supports almost any video and audio codec.
+ * MKV supports almost any video and audio codec. WebM files are Matroska
+ * files, so this reads them too.
  *
  * This type implements JavaScript's async iterable protocol.
  * It can be used with `for await...of` loops.
@@ -615,26 +616,59 @@ export declare class ImageTrackList {
  * @see https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Iteration_protocols#the_async_iterator_and_async_iterable_protocols
  */
 export declare class MkvDemuxer {
+  /** Create a demuxer. It reads nothing before `load()` or `loadBuffer()`. */
   constructor(init: MkvDemuxerInit)
+  /**
+   * Load a file
+   *
+   * `path` is always the name of a local file. It is never read as a URL.
+   */
   load(path: string): Promise<void>
   /**
-   * Load an MKV from a buffer
+   * Load a file that is already in memory
    *
    * The bytes are copied when this is called, so the caller may reuse,
    * detach or resize the buffer afterwards.
    */
   loadBuffer(data: Uint8Array): Promise<void>
+  /** Get all tracks */
   get tracks(): Array<DemuxerTrackInfo>
+  /** Get container duration in microseconds */
   get duration(): number | null
+  /** Get video decoder configuration for the selected video track */
   get videoDecoderConfig(): DemuxerVideoDecoderConfig | null
+  /** Get audio decoder configuration for the selected audio track */
   get audioDecoderConfig(): DemuxerAudioDecoderConfig | null
+  /** Select a video track by index */
   selectVideoTrack(trackIndex: number): void
+  /** Select an audio track by index */
   selectAudioTrack(trackIndex: number): void
+  /**
+   * Start demuxing packets
+   *
+   * If count is specified, reads up to that many packets.
+   * Otherwise, reads all packets until end of stream.
+   */
   demux(count?: number | undefined | null): void
-  /** Demux packets asynchronously (awaitable version of demux) */
+  /**
+   * Demux packets asynchronously (awaitable version of demux)
+   *
+   * If count is specified, reads up to that many packets.
+   * Otherwise, reads all packets until end of stream.
+   * Returns a Promise that resolves when demuxing is complete.
+   *
+   * This method is useful when you want to wait for demuxing to finish
+   * before proceeding with other operations.
+   *
+   * Note: For streaming use cases, prefer the async iterator pattern:
+   * `for await (const chunk of demuxer) { ... }`
+   */
   demuxAsync(count?: number | undefined | null): Promise<void>
+  /** Seek to a timestamp in microseconds */
   seek(timestampUs: number): void
+  /** Close the demuxer and release resources */
   close(): void
+  /** Get the current state of the demuxer */
   get state(): string
 }
 
@@ -734,12 +768,16 @@ export declare class MkvMuxer {
  * @see https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Iteration_protocols#the_async_iterator_and_async_iterable_protocols
  */
 export declare class Mp4Demuxer {
-  /** Create a new MP4 demuxer */
+  /** Create a demuxer. It reads nothing before `load()` or `loadBuffer()`. */
   constructor(init: Mp4DemuxerInit)
-  /** Load an MP4 file from a path */
+  /**
+   * Load a file
+   *
+   * `path` is always the name of a local file. It is never read as a URL.
+   */
   load(path: string): Promise<void>
   /**
-   * Load an MP4 from a buffer
+   * Load a file that is already in memory
    *
    * The bytes are copied when this is called, so the caller may reuse,
    * detach or resize the buffer afterwards.
@@ -1189,26 +1227,59 @@ export declare class VideoFrame {
  * @see https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Iteration_protocols#the_async_iterator_and_async_iterable_protocols
  */
 export declare class WebMDemuxer {
+  /** Create a demuxer. It reads nothing before `load()` or `loadBuffer()`. */
   constructor(init: WebMDemuxerInit)
+  /**
+   * Load a file
+   *
+   * `path` is always the name of a local file. It is never read as a URL.
+   */
   load(path: string): Promise<void>
   /**
-   * Load a WebM from a buffer
+   * Load a file that is already in memory
    *
    * The bytes are copied when this is called, so the caller may reuse,
    * detach or resize the buffer afterwards.
    */
   loadBuffer(data: Uint8Array): Promise<void>
+  /** Get all tracks */
   get tracks(): Array<DemuxerTrackInfo>
+  /** Get container duration in microseconds */
   get duration(): number | null
+  /** Get video decoder configuration for the selected video track */
   get videoDecoderConfig(): DemuxerVideoDecoderConfig | null
+  /** Get audio decoder configuration for the selected audio track */
   get audioDecoderConfig(): DemuxerAudioDecoderConfig | null
+  /** Select a video track by index */
   selectVideoTrack(trackIndex: number): void
+  /** Select an audio track by index */
   selectAudioTrack(trackIndex: number): void
+  /**
+   * Start demuxing packets
+   *
+   * If count is specified, reads up to that many packets.
+   * Otherwise, reads all packets until end of stream.
+   */
   demux(count?: number | undefined | null): void
-  /** Demux packets asynchronously (awaitable version of demux) */
+  /**
+   * Demux packets asynchronously (awaitable version of demux)
+   *
+   * If count is specified, reads up to that many packets.
+   * Otherwise, reads all packets until end of stream.
+   * Returns a Promise that resolves when demuxing is complete.
+   *
+   * This method is useful when you want to wait for demuxing to finish
+   * before proceeding with other operations.
+   *
+   * Note: For streaming use cases, prefer the async iterator pattern:
+   * `for await (const chunk of demuxer) { ... }`
+   */
   demuxAsync(count?: number | undefined | null): Promise<void>
+  /** Seek to a timestamp in microseconds */
   seek(timestampUs: number): void
+  /** Close the demuxer and release resources */
   close(): void
+  /** Get the current state of the demuxer */
   get state(): string
 }
 
@@ -1454,6 +1525,8 @@ export interface DemuxerVideoDecoderConfig {
   codedHeight: number
   /** Codec-specific description data (avcC/hvcC) */
   description?: Uint8Array
+  /** Colour space, when the container or the bitstream says it */
+  colorSpace?: VideoColorSpaceInit
 }
 
 /** DOMRectInit for specifying regions */

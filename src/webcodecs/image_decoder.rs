@@ -5,7 +5,7 @@
 //! decoded with FFmpeg; the other formats with FFmpeg.
 //! See: <https://developer.mozilla.org/en-US/docs/Web/API/ImageDecoder>
 
-use crate::codec::demuxer::{DemuxerContext, MediaType};
+use crate::codec::demuxer::{DemuxerContext, InputContainer, MediaType};
 use crate::codec::jpeg::{JpegDecode, decode_jpeg, jpeg_info};
 use crate::codec::{CodecContext, CodecError, DecoderConfig, Frame, Packet};
 use crate::ffi::avutil::{av_frame_copy_props, av_image_check_size, av_opt_set_int, av_rescale_q};
@@ -4908,13 +4908,19 @@ fn create_image_decoder(codec_id: AVCodecID, extradata: Option<Vec<u8>>) -> Resu
   Ok(context)
 }
 
-/// Decode image data using FFmpeg. Image formats are containers too: animated
-/// GIF/WebP files must be demuxed into per-frame packets before decoding.
+/// Decode image data using FFmpeg. Image formats are containers too: an AVIF
+/// or animated JPEG XL must be demuxed into per-frame packets before decoding.
 fn decode_image_data(
   codec_id: AVCodecID,
   data: &[u8],
 ) -> Result<(CodecContext, Vec<crate::codec::Frame>)> {
-  if let Ok(mut demuxer) = DemuxerContext::open_buffer(data.to_vec())
+  let container = match codec_id {
+    AVCodecID::Av1 => Some(InputContainer::IsoBmff),
+    AVCodecID::Jpegxl | AVCodecID::JpegxlAnim => Some(InputContainer::JpegXl),
+    _ => None,
+  };
+  if let Some(container) = container
+    && let Ok(mut demuxer) = DemuxerContext::open_buffer(data.to_vec(), container)
     && let Some(stream) = demuxer.find_best_stream(MediaType::Video).cloned()
   {
     let codec_matches = stream.codec_id == codec_id

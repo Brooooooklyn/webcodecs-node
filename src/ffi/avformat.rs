@@ -90,6 +90,19 @@ pub type WritePacketFn =
 /// New position, or negative AVERROR on error
 pub type SeekFn = unsafe extern "C" fn(opaque: *mut c_void, offset: i64, whence: c_int) -> i64;
 
+/// `AVFormatContext.io_open`: opens every further resource that a muxer or
+/// demuxer asks for
+pub type IoOpenFn = unsafe extern "C" fn(
+  ctx: *mut AVFormatContext,
+  pb: *mut *mut AVIOContext,
+  url: *const c_char,
+  flags: c_int,
+  options: *mut *mut AVDictionary,
+) -> c_int;
+
+/// `AVFormatContext.io_close2`: closes what `io_open` opened
+pub type IoCloseFn = unsafe extern "C" fn(ctx: *mut AVFormatContext, pb: *mut AVIOContext) -> c_int;
+
 unsafe extern "C" {
   // ========================================================================
   // Output Context (Muxing)
@@ -399,6 +412,9 @@ unsafe extern "C" {
     mime_type: *const c_char,
   ) -> *const AVOutputFormat;
 
+  /// Find an input format by short name (NULL if not compiled in)
+  pub fn av_find_input_format(short_name: *const c_char) -> *const AVInputFormat;
+
   /// Probe the input buffer to determine the input format
   pub fn av_probe_input_buffer2(
     pb: *mut AVIOContext,
@@ -494,6 +510,14 @@ pub mod media_type {
   pub const DATA: c_int = 2;
   pub const SUBTITLE: c_int = 3;
   pub const ATTACHMENT: c_int = 4;
+}
+
+/// Stream disposition flags
+pub mod disposition {
+  use std::os::raw::c_int;
+
+  /// The stream is a picture (cover art), not a video track
+  pub const ATTACHED_PIC: c_int = 1 << 10;
 }
 
 /// Format context flags

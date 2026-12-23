@@ -1,267 +1,195 @@
-//! I/O buffer implementations for muxing and demuxing
+//! Byte sources and sinks behind FFmpeg's custom I/O (see `avio_context`).
 //!
-//! Provides memory and streaming buffers for FFmpeg's custom I/O system.
+//! FFmpeg never opens anything itself: input comes from an owned buffer or an
+//! already open file, output goes to a memory buffer or a streaming queue.
 
 use std::collections::VecDeque;
+use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::sync::{Arc, Condvar, Mutex};
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-// ============================================================================
-// Buffer Source Trait (owned bytes for demuxing)
-// ============================================================================
+/// Lock a buffer. A panic elsewhere cannot leave plain bytes half updated, so
+/// a poisoned lock stays usable, and the FFmpeg callbacks never unwind.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+  mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
-/// Object-safe trait for read-only buffer access.
+/// The position that `pos` names in a stream of `len` bytes.
 ///
-/// Lets the demuxer read owned buffer types (`Vec<u8>`, `Box<[u8]>`) without
-/// another copy. Implementations must own their bytes: a pointer into a JS
-/// ArrayBuffer does not stay valid, because JS can detach or resize it while
-/// the demuxer still reads it on a worker thread.
-pub trait BufferSource: Send + Sync {
-  /// Get pointer and length of the buffer data.
-  ///
-  /// # Safety
-  /// The returned pointer must remain valid for the lifetime of the BufferSource.
-  fn buffer_data(&self) -> (*const u8, usize);
+/// Containers carry 64-bit offsets that an attacker chooses, so every step is
+/// checked. A position past the end is valid: a read there returns EOF.
+fn seek_position(pos: SeekFrom, current: u64, len: u64) -> io::Result<u64> {
+  match pos {
+    SeekFrom::Start(offset) => Some(offset),
+    SeekFrom::Current(offset) => current.checked_add_signed(offset),
+    SeekFrom::End(offset) => len.checked_add_signed(offset),
+  }
+  .filter(|&position| i64::try_from(position).is_ok())
+  .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "seek out of range"))
 }
 
-impl BufferSource for Vec<u8> {
-  fn buffer_data(&self) -> (*const u8, usize) {
-    (self.as_ptr(), self.len())
-  }
-}
-
-impl BufferSource for Box<[u8]> {
-  fn buffer_data(&self) -> (*const u8, usize) {
-    (self.as_ptr(), self.len())
-  }
+/// Copy the bytes of `data` from `position` on into `buf`.
+fn read_at(data: &[u8], position: u64, buf: &mut [u8]) -> usize {
+  let start = usize::try_from(position).map_or(data.len(), |start| start.min(data.len()));
+  let count = buf.len().min(data.len() - start);
+  buf[..count].copy_from_slice(&data[start..start + count]);
+  count
 }
 
 // ============================================================================
-// Read-Only Buffer (for demuxing)
+// Input
 // ============================================================================
 
-/// Read-only buffer for demuxing operations.
+/// A byte stream that a demuxer reads.
+pub trait InputStream: Read + Seek + Send {
+  /// The total number of bytes.
+  fn size(&mut self) -> io::Result<u64>;
+
+  /// Whether `seek` and `size` work. A pipe has neither.
+  fn is_seekable(&self) -> bool {
+    true
+  }
+}
+
+/// A buffer that a demuxer reads.
 ///
-/// This buffer wraps any `BufferSource` implementation (owned bytes).
-pub struct ReadOnlyBuffer {
-  source: Box<dyn BufferSource>,
-  position: usize,
+/// It must own its bytes: a pointer into a JS ArrayBuffer does not stay valid,
+/// because JS can detach or resize it while the demuxer still reads it on a
+/// worker thread.
+pub struct BufferInput {
+  data: Vec<u8>,
+  position: u64,
 }
 
-impl ReadOnlyBuffer {
-  /// Create a new read-only buffer from any BufferSource.
-  pub fn new(source: impl BufferSource + 'static) -> Self {
-    Self {
-      source: Box::new(source),
-      position: 0,
-    }
-  }
-
-  /// Get the buffer data as a slice.
-  #[inline]
-  pub fn as_slice(&self) -> &[u8] {
-    let (ptr, len) = self.source.buffer_data();
-    if ptr.is_null() || len == 0 {
-      &[]
-    } else {
-      // SAFETY: BufferSource guarantees the pointer is valid for its lifetime
-      unsafe { std::slice::from_raw_parts(ptr, len) }
-    }
-  }
-
-  /// Get the total length of the buffer.
-  #[inline]
-  pub fn len(&self) -> usize {
-    self.source.buffer_data().1
-  }
-
-  /// Check if the buffer is empty.
-  #[inline]
-  pub fn is_empty(&self) -> bool {
-    self.len() == 0
-  }
-
-  /// Get the current read position.
-  #[inline]
-  pub fn position(&self) -> usize {
-    self.position
-  }
-
-  /// Get remaining bytes from current position.
-  #[inline]
-  pub fn remaining(&self) -> usize {
-    self.len().saturating_sub(self.position)
+impl BufferInput {
+  pub fn new(data: Vec<u8>) -> Self {
+    Self { data, position: 0 }
   }
 }
 
-impl Read for ReadOnlyBuffer {
+impl Read for BufferInput {
   fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-    let data = self.as_slice();
-    if self.position >= data.len() {
-      return Ok(0); // EOF
-    }
-
-    let available = data.len() - self.position;
-    let to_read = available.min(buf.len());
-
-    buf[..to_read].copy_from_slice(&data[self.position..self.position + to_read]);
-    self.position += to_read;
-
-    Ok(to_read)
+    let count = read_at(&self.data, self.position, buf);
+    self.position += count as u64;
+    Ok(count)
   }
 }
 
-impl Seek for ReadOnlyBuffer {
+impl Seek for BufferInput {
   fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
-    let len = self.len();
-    let new_pos = match pos {
-      SeekFrom::Start(offset) => offset as i64,
-      SeekFrom::End(offset) => len as i64 + offset,
-      SeekFrom::Current(offset) => self.position as i64 + offset,
-    };
+    self.position = seek_position(pos, self.position, self.data.len() as u64)?;
+    Ok(self.position)
+  }
+}
 
-    if new_pos < 0 {
+impl InputStream for BufferInput {
+  fn size(&mut self) -> io::Result<u64> {
+    Ok(self.data.len() as u64)
+  }
+}
+
+/// A file that a demuxer reads.
+///
+/// The operating system opens it by name, so a path that looks like an FFmpeg
+/// URL ("concat:", "subfile:", "http:") is only an odd file name.
+pub struct FileInput {
+  file: File,
+  seekable: bool,
+}
+
+impl FileInput {
+  pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
+    let mut file = File::open(path)?;
+    if file.metadata()?.is_dir() {
       return Err(io::Error::new(
-        io::ErrorKind::InvalidInput,
-        "Attempted to seek before start of buffer",
+        io::ErrorKind::IsADirectory,
+        "Is a directory",
       ));
     }
-
-    // Allow seeking past end - will return EOF on next read
-    self.position = new_pos as usize;
-    Ok(self.position as u64)
+    let seekable = file.stream_position().is_ok();
+    Ok(Self { file, seekable })
   }
 }
 
-// Implement Debug manually since Box<dyn BufferSource> doesn't implement Debug
-impl std::fmt::Debug for ReadOnlyBuffer {
-  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    f.debug_struct("ReadOnlyBuffer")
-      .field("len", &self.len())
-      .field("position", &self.position)
-      .finish()
+impl Read for FileInput {
+  fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+    self.file.read(buf)
   }
 }
 
-/// Growable memory buffer for buffer-based muxing/demuxing
+impl Seek for FileInput {
+  fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+    self.file.seek(pos)
+  }
+}
+
+impl InputStream for FileInput {
+  fn size(&mut self) -> io::Result<u64> {
+    let len = self.file.metadata()?.len();
+    if len > 0 {
+      return Ok(len);
+    }
+    // A block device reports no length but can seek to its end.
+    let position = self.file.stream_position()?;
+    let end = self.file.seek(SeekFrom::End(0))?;
+    self.file.seek(SeekFrom::Start(position))?;
+    Ok(end)
+  }
+
+  fn is_seekable(&self) -> bool {
+    self.seekable
+  }
+}
+
+// ============================================================================
+// Memory output
+// ============================================================================
+
+/// The bytes a muxer has written, and a position in them.
 ///
-/// This buffer supports:
-/// - Writing encoded data during muxing
-/// - Reading data during demuxing
-/// - Seeking for container format requirements (e.g., MP4 moov atom)
-#[derive(Debug)]
+/// Clones share the bytes but not the position: a muxer that moves its own
+/// data (MP4 `faststart`) reads through a second one while it writes.
+#[derive(Clone, Default)]
 pub struct MemoryBuffer {
-  data: Vec<u8>,
-  position: usize,
-  /// Maximum allowed size (0 = unlimited)
-  max_size: usize,
+  data: Arc<Mutex<Vec<u8>>>,
+  position: u64,
 }
 
 impl MemoryBuffer {
-  /// Create a new empty memory buffer
   pub fn new() -> Self {
+    Self::default()
+  }
+
+  /// A second stream over the same bytes, at their start.
+  pub fn reader(&self) -> Self {
     Self {
-      data: Vec::new(),
+      data: Arc::clone(&self.data),
       position: 0,
-      max_size: 0,
     }
   }
 
-  /// Create a memory buffer with pre-allocated capacity
-  pub fn with_capacity(capacity: usize) -> Self {
-    Self {
-      data: Vec::with_capacity(capacity),
-      position: 0,
-      max_size: 0,
-    }
-  }
-
-  /// Create a memory buffer from existing data (for demuxing)
-  pub fn from_data(data: Vec<u8>) -> Self {
-    Self {
-      data,
-      position: 0,
-      max_size: 0,
-    }
-  }
-
-  /// Set maximum allowed size (0 = unlimited)
-  pub fn set_max_size(&mut self, max_size: usize) {
-    self.max_size = max_size;
-  }
-
-  /// Get current position
-  pub fn position(&self) -> usize {
-    self.position
-  }
-
-  /// Get total size of buffer
-  pub fn len(&self) -> usize {
-    self.data.len()
-  }
-
-  /// Check if buffer is empty
-  pub fn is_empty(&self) -> bool {
-    self.data.is_empty()
-  }
-
-  /// Get reference to underlying data
-  pub fn data(&self) -> &[u8] {
-    &self.data
-  }
-
-  /// Take ownership of the buffer data
-  pub fn take_data(&mut self) -> Vec<u8> {
+  /// Take the bytes and leave the buffer empty.
+  pub fn take_bytes(&mut self) -> Vec<u8> {
     self.position = 0;
-    std::mem::take(&mut self.data)
-  }
-
-  /// Clear the buffer
-  pub fn clear(&mut self) {
-    self.data.clear();
-    self.position = 0;
-  }
-
-  /// Get remaining bytes from current position
-  pub fn remaining(&self) -> usize {
-    self.data.len().saturating_sub(self.position)
-  }
-}
-
-impl Default for MemoryBuffer {
-  fn default() -> Self {
-    Self::new()
+    std::mem::take(&mut lock(&self.data))
   }
 }
 
 impl Write for MemoryBuffer {
   fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-    if buf.is_empty() {
-      return Ok(0);
+    let mut data = lock(&self.data);
+    let too_large = || io::Error::from(io::ErrorKind::OutOfMemory);
+    let start = usize::try_from(self.position).map_err(|_| too_large())?;
+    let end = start.checked_add(buf.len()).ok_or_else(too_large)?;
+    if end > data.len() {
+      // An allocation failure must become an error, not abort the process.
+      let additional = end - data.len();
+      data.try_reserve(additional).map_err(|_| too_large())?;
+      data.resize(end, 0);
     }
-
-    let required_len = self.position.saturating_add(buf.len());
-
-    // Check max size limit
-    if self.max_size > 0 && required_len > self.max_size {
-      return Err(io::Error::new(
-        io::ErrorKind::WriteZero,
-        format!(
-          "Buffer would exceed maximum size ({} > {})",
-          required_len, self.max_size
-        ),
-      ));
-    }
-
-    // Extend buffer if necessary
-    if required_len > self.data.len() {
-      self.data.resize(required_len, 0);
-    }
-
-    // Write data at current position
-    self.data[self.position..self.position + buf.len()].copy_from_slice(buf);
-    self.position += buf.len();
-
+    data[start..end].copy_from_slice(buf);
+    self.position = end as u64;
     Ok(buf.len())
   }
 
@@ -272,223 +200,93 @@ impl Write for MemoryBuffer {
 
 impl Read for MemoryBuffer {
   fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-    if self.position >= self.data.len() {
-      return Ok(0); // EOF
-    }
-
-    let available = self.data.len() - self.position;
-    let to_read = available.min(buf.len());
-
-    buf[..to_read].copy_from_slice(&self.data[self.position..self.position + to_read]);
-    self.position += to_read;
-
-    Ok(to_read)
+    let count = read_at(&lock(&self.data), self.position, buf);
+    self.position += count as u64;
+    Ok(count)
   }
 }
 
 impl Seek for MemoryBuffer {
   fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
-    let new_pos = match pos {
-      SeekFrom::Start(offset) => offset as i64,
-      SeekFrom::End(offset) => self.data.len() as i64 + offset,
-      SeekFrom::Current(offset) => self.position as i64 + offset,
-    };
-
-    if new_pos < 0 {
-      return Err(io::Error::new(
-        io::ErrorKind::InvalidInput,
-        "Attempted to seek before start of buffer",
-      ));
-    }
-
-    // Allow seeking past end - will create gap filled with zeros on next write
-    self.position = new_pos as usize;
-    Ok(self.position as u64)
+    let len = self.size()?;
+    self.position = seek_position(pos, self.position, len)?;
+    Ok(self.position)
   }
 }
 
-/// Internal state for streaming buffer
-struct StreamingBufferState {
-  buffer: VecDeque<u8>,
-  /// Total bytes written (for tracking)
-  total_written: u64,
-  /// Total bytes read (for tracking)
-  total_read: u64,
-  /// Whether the writer has finished
-  finished: bool,
-  /// Whether the buffer is closed
-  closed: bool,
+impl InputStream for MemoryBuffer {
+  fn size(&mut self) -> io::Result<u64> {
+    Ok(lock(&self.data).len() as u64)
+  }
 }
 
-/// Growable queue for streaming output.
+// ============================================================================
+// Streaming output
+// ============================================================================
+
+struct StreamingState {
+  buffer: VecDeque<u8>,
+  finished: bool,
+}
+
+/// Growable queue between a muxer and JavaScript.
 ///
-/// This buffer is designed for streaming muxer output:
-/// - Producer (muxer) writes encoded data
-/// - Consumer drains bounded chunks via `read()`
-/// - Writes never block the JavaScript thread waiting for that same consumer
-/// - Thread-safe via a mutex and a condition variable for native blocking readers
+/// The muxer and `read()` run on the same thread, so a write never waits for
+/// room: a full queue would never drain. Clones share the queue.
+#[derive(Clone)]
 pub struct StreamingBuffer {
-  inner: Arc<Mutex<StreamingBufferState>>,
-  not_empty: Arc<Condvar>,
-  read_chunk_size: usize,
+  state: Arc<Mutex<StreamingState>>,
+  /// The most bytes one read returns.
+  chunk_size: usize,
 }
 
 impl StreamingBuffer {
-  /// Create a new streaming buffer with the specified read chunk size.
-  pub fn new(capacity: usize) -> Self {
-    let read_chunk_size = capacity.max(1);
+  pub fn new(chunk_size: usize) -> Self {
     Self {
-      inner: Arc::new(Mutex::new(StreamingBufferState {
-        buffer: VecDeque::with_capacity(read_chunk_size),
-        total_written: 0,
-        total_read: 0,
+      state: Arc::new(Mutex::new(StreamingState {
+        buffer: VecDeque::new(),
         finished: false,
-        closed: false,
       })),
-      not_empty: Arc::new(Condvar::new()),
-      read_chunk_size,
+      chunk_size: chunk_size.max(1),
     }
   }
 
-  /// Get the maximum chunk size returned by a read.
-  pub fn capacity(&self) -> usize {
-    self.read_chunk_size
-  }
-
-  /// Clone for sharing between producer and consumer
-  pub fn clone_handle(&self) -> StreamingBufferHandle {
-    StreamingBufferHandle {
-      inner: Arc::clone(&self.inner),
-      not_empty: Arc::clone(&self.not_empty),
-      read_chunk_size: self.read_chunk_size,
-    }
-  }
-
-  /// Write data to the queue without blocking.
-  ///
-  /// Returns the number of bytes written, or an error if closed.
-  pub fn write_nonblocking(&self, data: &[u8]) -> io::Result<usize> {
-    if data.is_empty() {
-      return Ok(0);
-    }
-
-    let mut state = self.inner.lock().unwrap();
-    if state.closed {
-      return Err(io::Error::new(io::ErrorKind::BrokenPipe, "Buffer closed"));
-    }
-    state.buffer.extend(data.iter().copied());
-    state.total_written += data.len() as u64;
-    drop(state);
-    self.not_empty.notify_one();
-
-    Ok(data.len())
-  }
-
-  /// Signal that writing is complete
+  /// Signal that no more data will be written.
   pub fn finish(&self) {
-    let mut state = self.inner.lock().unwrap();
-    state.finished = true;
-    self.not_empty.notify_all();
+    lock(&self.state).finished = true;
   }
 
-  /// Close the buffer (cancels pending operations)
-  pub fn close(&self) {
-    let mut state = self.inner.lock().unwrap();
-    state.closed = true;
-    state.finished = true;
-    self.not_empty.notify_all();
+  /// The next chunk: `None` when there is no data yet, an empty chunk when
+  /// everything was read after `finish`.
+  pub fn read_available(&self) -> Option<Vec<u8>> {
+    let mut state = lock(&self.state);
+    if state.buffer.is_empty() && !state.finished {
+      return None;
+    }
+    let count = state.buffer.len().min(self.chunk_size);
+    Some(state.buffer.drain(..count).collect())
   }
 
-  /// Check if the buffer is finished (no more data will be written)
-  pub fn is_finished(&self) -> bool {
-    let state = self.inner.lock().unwrap();
-    state.finished
-  }
-
-  /// Get total bytes written
-  pub fn total_written(&self) -> u64 {
-    let state = self.inner.lock().unwrap();
-    state.total_written
+  /// Whether everything was written and read.
+  pub fn is_eof(&self) -> bool {
+    let state = lock(&self.state);
+    state.finished && state.buffer.is_empty()
   }
 }
 
 impl Write for StreamingBuffer {
   fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-    self.write_nonblocking(buf)
+    let mut state = lock(&self.state);
+    state
+      .buffer
+      .try_reserve(buf.len())
+      .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+    state.buffer.extend(buf);
+    Ok(buf.len())
   }
 
   fn flush(&mut self) -> io::Result<()> {
     Ok(())
-  }
-}
-
-/// Handle for the consumer side of a streaming buffer
-pub struct StreamingBufferHandle {
-  inner: Arc<Mutex<StreamingBufferState>>,
-  not_empty: Arc<Condvar>,
-  read_chunk_size: usize,
-}
-
-impl StreamingBufferHandle {
-  /// Read available data without blocking
-  ///
-  /// Returns None if buffer is empty but not finished (no data ready yet).
-  /// Returns Some(empty vec) if buffer is empty and finished (EOF).
-  /// Returns Some(data) if data is available.
-  pub fn read_available(&self) -> Option<Vec<u8>> {
-    let mut state = self.inner.lock().unwrap();
-
-    if state.buffer.is_empty() {
-      if state.finished {
-        return Some(Vec::new()); // EOF - empty array signals finished
-      }
-      return None; // No data yet, but not finished
-    }
-
-    let to_read = state.buffer.len().min(self.read_chunk_size);
-    let data: Vec<u8> = state.buffer.drain(..to_read).collect();
-    state.total_read += data.len() as u64;
-
-    Some(data)
-  }
-
-  /// Read data, blocking until data is available or EOF
-  ///
-  /// Returns None on EOF, Some(data) otherwise.
-  pub fn read_blocking(&self) -> Option<Vec<u8>> {
-    loop {
-      let mut state = self.inner.lock().unwrap();
-
-      if !state.buffer.is_empty() {
-        let to_read = state.buffer.len().min(self.read_chunk_size);
-        let data: Vec<u8> = state.buffer.drain(..to_read).collect();
-        state.total_read += data.len() as u64;
-        return Some(data);
-      }
-
-      if state.finished {
-        return None; // EOF
-      }
-
-      // Wait for data
-      state = self.not_empty.wait(state).unwrap();
-
-      if state.closed {
-        return None;
-      }
-    }
-  }
-
-  /// Check if the buffer is finished and empty
-  pub fn is_eof(&self) -> bool {
-    let state = self.inner.lock().unwrap();
-    state.finished && state.buffer.is_empty()
-  }
-
-  /// Get total bytes read
-  pub fn total_read(&self) -> u64 {
-    let state = self.inner.lock().unwrap();
-    state.total_read
   }
 }
 
@@ -497,88 +295,68 @@ mod tests {
   use super::*;
 
   #[test]
-  fn test_memory_buffer_write_read() {
-    let mut buf = MemoryBuffer::new();
-
-    // Write some data
-    buf.write_all(b"Hello, ").unwrap();
-    buf.write_all(b"World!").unwrap();
-
-    assert_eq!(buf.len(), 13);
-    assert_eq!(buf.position(), 13);
-
-    // Seek to start and read
-    buf.seek(SeekFrom::Start(0)).unwrap();
-    let mut output = vec![0u8; 13];
-    buf.read_exact(&mut output).unwrap();
-    assert_eq!(&output, b"Hello, World!");
+  fn memory_buffer_overwrites_and_fills_gaps() {
+    let mut buffer = MemoryBuffer::new();
+    buffer.write_all(b"AAAA").unwrap();
+    buffer.seek(SeekFrom::Start(2)).unwrap();
+    buffer.write_all(b"BB").unwrap();
+    buffer.seek(SeekFrom::End(2)).unwrap();
+    buffer.write_all(b"C").unwrap();
+    assert_eq!(buffer.take_bytes(), b"AABB\0\0C");
+    assert_eq!(buffer.size().unwrap(), 0);
+    assert_eq!(buffer.stream_position().unwrap(), 0);
   }
 
   #[test]
-  fn test_memory_buffer_seek_write() {
-    let mut buf = MemoryBuffer::new();
-
-    // Write at position 0
-    buf.write_all(b"AAAA").unwrap();
-
-    // Seek to position 2 and overwrite
-    buf.seek(SeekFrom::Start(2)).unwrap();
-    buf.write_all(b"BB").unwrap();
-
-    assert_eq!(buf.data(), b"AABB");
+  fn memory_buffer_reader_has_its_own_position() {
+    let mut buffer = MemoryBuffer::new();
+    buffer.write_all(b"0123").unwrap();
+    let mut reader = buffer.reader();
+    let mut two = [0; 2];
+    reader.read_exact(&mut two).unwrap();
+    assert_eq!(&two, b"01");
+    buffer.write_all(b"45").unwrap();
+    let mut rest = Vec::new();
+    reader.read_to_end(&mut rest).unwrap();
+    assert_eq!(rest, b"2345");
   }
 
   #[test]
-  fn test_memory_buffer_seek_past_end() {
-    let mut buf = MemoryBuffer::new();
-
-    // Seek past end
-    buf.seek(SeekFrom::Start(5)).unwrap();
-    buf.write_all(b"X").unwrap();
-
-    // Should have zeros before the X
-    assert_eq!(buf.data(), &[0, 0, 0, 0, 0, b'X']);
+  fn seek_rejects_positions_out_of_range() {
+    let mut input = BufferInput::new(vec![1, 2, 3]);
+    assert!(input.seek(SeekFrom::Current(-1)).is_err());
+    assert!(input.seek(SeekFrom::End(-4)).is_err());
+    assert!(input.seek(SeekFrom::Start(u64::MAX)).is_err());
+    assert_eq!(
+      input.seek(SeekFrom::Start(i64::MAX as u64)).unwrap(),
+      i64::MAX as u64
+    );
+    assert!(input.seek(SeekFrom::Current(1)).is_err());
+    assert_eq!(input.read(&mut [0; 4]).unwrap(), 0);
+    // a failed seek keeps the position
+    input.seek(SeekFrom::Start(1)).unwrap();
+    assert!(input.seek(SeekFrom::Current(i64::MIN)).is_err());
+    let mut rest = Vec::new();
+    input.read_to_end(&mut rest).unwrap();
+    assert_eq!(rest, [2, 3]);
   }
 
   #[test]
-  fn test_memory_buffer_take_data() {
-    let mut buf = MemoryBuffer::new();
-    buf.write_all(b"test").unwrap();
-
-    let data = buf.take_data();
-    assert_eq!(&data, b"test");
-    assert!(buf.is_empty());
-    assert_eq!(buf.position(), 0);
+  fn file_input_rejects_a_directory() {
+    let error = FileInput::open(std::env::temp_dir()).err().unwrap();
+    assert!(!error.to_string().is_empty());
   }
 
   #[test]
-  fn test_streaming_buffer_basic() {
-    let buf = StreamingBuffer::new(1024);
-    let handle = buf.clone_handle();
-
-    // Write some data
-    buf.write_nonblocking(b"Hello").unwrap();
-
-    // Read it back
-    let data = handle.read_available().unwrap();
-    assert_eq!(&data, b"Hello");
-
-    // No more data available
-    assert!(handle.read_available().is_none());
-
-    // Finish and check EOF
-    buf.finish();
-    assert_eq!(handle.read_available(), Some(Vec::new()));
-  }
-
-  #[test]
-  fn test_streaming_buffer_chunks_large_writes() {
-    let buf = StreamingBuffer::new(8);
-    let handle = buf.clone_handle();
-
-    // A write larger than the preferred read chunk must never block.
-    buf.write_nonblocking(b"123456789ABC").unwrap();
-    assert_eq!(handle.read_available().unwrap(), b"12345678");
-    assert_eq!(handle.read_available().unwrap(), b"9ABC");
+  fn streaming_buffer_reads_chunks_until_eof() {
+    let mut buffer = StreamingBuffer::new(8);
+    assert_eq!(buffer.read_available(), None);
+    buffer.write_all(b"123456789ABC").unwrap();
+    assert_eq!(buffer.read_available().unwrap(), b"12345678");
+    buffer.finish();
+    assert!(!buffer.is_eof());
+    assert_eq!(buffer.read_available().unwrap(), b"9ABC");
+    assert!(buffer.is_eof());
+    assert_eq!(buffer.read_available(), Some(Vec::new()));
   }
 }

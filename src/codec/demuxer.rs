@@ -3,23 +3,91 @@
 //! Provides RAII wrapper around AVFormatContext for demuxing operations.
 
 use super::CodecError;
-use super::avio_context::CustomIOContext;
-use super::io_buffer::BufferSource;
+use super::avio_context::{CustomIOContext, restrict_io};
+use super::io_buffer::{BufferInput, FileInput, InputStream};
 use crate::ffi::accessors::{
   ffcodecpar_get_channels, ffcodecpar_get_codec_id, ffcodecpar_get_codec_type,
-  ffcodecpar_get_extradata, ffcodecpar_get_extradata_size, ffcodecpar_get_format,
-  ffcodecpar_get_height, ffcodecpar_get_sample_rate, ffcodecpar_get_width, fffmt_get_duration,
-  fffmt_get_nb_streams, fffmt_get_stream, fffmt_set_pb, ffstream_get_codecpar_const,
-  ffstream_get_duration, ffstream_get_index, ffstream_get_time_base,
+  ffcodecpar_get_color_primaries, ffcodecpar_get_color_range, ffcodecpar_get_color_space,
+  ffcodecpar_get_color_trc, ffcodecpar_get_extradata, ffcodecpar_get_extradata_size,
+  ffcodecpar_get_format, ffcodecpar_get_height, ffcodecpar_get_level, ffcodecpar_get_profile,
+  ffcodecpar_get_sample_rate, ffcodecpar_get_width, fffmt_get_duration, fffmt_get_nb_streams,
+  fffmt_get_stream, fffmt_set_pb, ffstream_get_avg_frame_rate, ffstream_get_codecpar_const,
+  ffstream_get_disposition, ffstream_get_duration, ffstream_get_index, ffstream_get_time_base,
 };
 use crate::ffi::avformat::{
-  AVFormatContext, av_find_best_stream, av_read_frame, av_seek_frame, avformat_close_input,
-  avformat_find_stream_info, avformat_free_context, avformat_open_input, media_type, seek_flag,
+  AVFormatContext, av_find_best_stream, av_find_input_format, av_read_frame, av_seek_frame,
+  avformat_alloc_context, avformat_close_input, avformat_find_stream_info, avformat_free_context,
+  avformat_open_input, disposition, media_type, seek_flag,
 };
-use crate::ffi::{AVCodecID, AVPixelFormat, AVSampleFormat};
-use std::ffi::CString;
+use crate::ffi::avutil::av_opt_set;
+use crate::ffi::error::AVERROR_EOF;
+use crate::ffi::{
+  AVCodecID, AVColorPrimaries, AVColorRange, AVColorSpace, AVColorTransferCharacteristic,
+  AVPixelFormat, AVSampleFormat, FFmpegError,
+};
+use std::ffi::CStr;
 use std::os::raw::c_int;
 use std::ptr::{self, NonNull};
+
+/// The container an input must be.
+///
+/// Probing would accept anything FFmpeg can read, and some of its formats are
+/// playlists: a few lines of text name other files to open. So the caller says
+/// what it takes, and only that demuxer runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputContainer {
+  /// MP4, MOV, AVIF and the other files made of ISO base media boxes
+  IsoBmff,
+  /// Matroska and its subset WebM
+  Matroska,
+  /// JPEG XL, animated or not
+  JpegXl,
+}
+
+/// Decoders that `avformat_find_stream_info` may run to learn what a container
+/// does not say. The rest of FFmpeg's decoders never see the input.
+const PROBE_DECODERS: &CStr = c"h264,hevc,vp8,vp9,av1,libdav1d,libaom-av1,\
+  aac,opus,libopus,mp3,mp3float,flac,vorbis,alac,\
+  pcm_u8,pcm_s16le,pcm_s16be,pcm_s24le,pcm_s24be,pcm_s32le,pcm_s32be,pcm_f32le,pcm_f32be,\
+  pcm_alaw,pcm_mulaw,libjxl,libjxl_anim";
+
+impl InputContainer {
+  /// The FFmpeg demuxer, or `None` when it is probed for among `whitelist`.
+  fn demuxer(self) -> Option<&'static CStr> {
+    match self {
+      Self::IsoBmff => Some(c"mov"),
+      Self::Matroska => Some(c"matroska"),
+      Self::JpegXl => None,
+    }
+  }
+
+  /// The names of the FFmpeg demuxers that may run.
+  fn whitelist(self) -> &'static CStr {
+    match self {
+      Self::IsoBmff => c"mov,mp4,m4a,3gp,3g2,mj2",
+      Self::Matroska => c"matroska,webm",
+      Self::JpegXl => c"jpegxl_anim,jpegxl_pipe",
+    }
+  }
+
+  fn name(self) -> &'static str {
+    match self {
+      Self::IsoBmff => "MP4",
+      Self::Matroska => "Matroska or WebM",
+      Self::JpegXl => "JPEG XL",
+    }
+  }
+
+  /// What a file that starts with `head` is, to explain why it was refused.
+  fn detect(head: &[u8]) -> Option<Self> {
+    if head.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
+      return Some(Self::Matroska);
+    }
+    let boxes: [&[u8]; 6] = [b"ftyp", b"styp", b"moov", b"mdat", b"moof", b"wide"];
+    let box_type = head.get(4..8)?;
+    boxes.contains(&box_type).then_some(Self::IsoBmff)
+  }
+}
 
 /// Media type for stream identification
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,6 +152,37 @@ pub struct StreamInfo {
   pub duration: Option<i64>,
   /// Codec extradata (avcC, hvcC, etc.)
   pub extradata: Option<Vec<u8>>,
+  /// FFmpeg codec profile (negative if unknown)
+  pub profile: i32,
+  /// FFmpeg codec level (negative if unknown)
+  pub level: i32,
+  /// Average frame rate (num, den), 0/0 if unknown (if video)
+  pub frame_rate: (i32, i32),
+  /// Colour description (if video)
+  pub color: StreamColor,
+  /// Whether the stream is cover art, not a video track
+  pub attached_picture: bool,
+}
+
+/// Colour description of a video stream, in FFmpeg (ISO/IEC 23091-2) code points
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamColor {
+  pub primaries: i32,
+  pub transfer: i32,
+  pub matrix: i32,
+  /// AVColorRange
+  pub range: i32,
+}
+
+impl Default for StreamColor {
+  fn default() -> Self {
+    Self {
+      primaries: AVColorPrimaries::Unspecified as i32,
+      transfer: AVColorTransferCharacteristic::Unspecified as i32,
+      matrix: AVColorSpace::Unspecified as i32,
+      range: AVColorRange::Unspecified as i32,
+    }
+  }
 }
 
 /// Demuxer context wrapper
@@ -92,93 +191,96 @@ pub struct StreamInfo {
 pub struct DemuxerContext {
   /// Pointer to AVFormatContext
   ptr: NonNull<AVFormatContext>,
-  /// Custom I/O context (for buffer input)
-  custom_io: Option<CustomIOContext>,
+  /// The input. Dropped after the context that reads it.
+  io: CustomIOContext,
   /// Cached stream information
   streams: Vec<StreamInfo>,
 }
 
 impl DemuxerContext {
   /// Open a file for demuxing
-  pub fn open_file(path: &str) -> Result<Self, CodecError> {
-    let c_path =
-      CString::new(path).map_err(|_| CodecError::InvalidConfig("Invalid path".to_string()))?;
-
-    let mut ctx_ptr: *mut AVFormatContext = ptr::null_mut();
-    let ret =
-      unsafe { avformat_open_input(&mut ctx_ptr, c_path.as_ptr(), ptr::null(), ptr::null_mut()) };
-
-    if ret < 0 || ctx_ptr.is_null() {
-      return Err(CodecError::Ffmpeg(crate::ffi::FFmpegError::from_code(ret)));
-    }
-
-    let mut ctx = Self {
-      ptr: unsafe { NonNull::new_unchecked(ctx_ptr) },
-      custom_io: None,
-      streams: Vec::new(),
-    };
-
-    // Find stream information
-    ctx.find_stream_info()?;
-
-    Ok(ctx)
+  ///
+  /// `path` is only ever a file name, never an FFmpeg URL.
+  pub fn open_file(path: &str, container: InputContainer) -> Result<Self, CodecError> {
+    let file = FileInput::open(path).map_err(|e| CodecError::Container(e.to_string()))?;
+    Self::open(file, container)
   }
 
   /// Open a buffer for demuxing
-  ///
-  /// The source must own its bytes (see `BufferSource`).
-  pub fn open_buffer(source: impl BufferSource + 'static) -> Result<Self, CodecError> {
-    // Create custom I/O context for reading
-    let custom_io = CustomIOContext::new_buffer_read(source).map_err(CodecError::InvalidConfig)?;
-
-    // Allocate format context
-    let ctx_ptr = unsafe {
-      let ptr = crate::ffi::avformat::avformat_alloc_context();
-      if ptr.is_null() {
-        return Err(CodecError::AllocationFailed("AVFormatContext"));
-      }
-      ptr
-    };
-
-    // Set custom I/O
-    unsafe {
-      fffmt_set_pb(ctx_ptr, custom_io.as_ptr());
-    }
-
-    // Open input
-    let mut ctx_ptr_mut = ctx_ptr;
-    let ret =
-      unsafe { avformat_open_input(&mut ctx_ptr_mut, ptr::null(), ptr::null(), ptr::null_mut()) };
-
-    if ret < 0 {
-      // On failure, avformat_open_input frees the context
-      return Err(CodecError::Ffmpeg(crate::ffi::FFmpegError::from_code(ret)));
-    }
-
-    let mut ctx = Self {
-      ptr: unsafe { NonNull::new_unchecked(ctx_ptr_mut) },
-      custom_io: Some(custom_io),
-      streams: Vec::new(),
-    };
-
-    // Find stream information
-    ctx.find_stream_info()?;
-
-    Ok(ctx)
+  pub fn open_buffer(data: Vec<u8>, container: InputContainer) -> Result<Self, CodecError> {
+    Self::open(BufferInput::new(data), container)
   }
 
-  /// Find and parse stream information
-  fn find_stream_info(&mut self) -> Result<(), CodecError> {
-    let ret = unsafe { avformat_find_stream_info(self.ptr.as_ptr(), ptr::null_mut()) };
+  fn open(
+    input: impl InputStream + 'static,
+    container: InputContainer,
+  ) -> Result<Self, CodecError> {
+    let mut io = CustomIOContext::reader(input).map_err(CodecError::AllocationFailed)?;
 
-    if ret < 0 {
-      return Err(CodecError::Ffmpeg(crate::ffi::FFmpegError::from_code(ret)));
+    let format = match container.demuxer() {
+      Some(name) => {
+        let format = unsafe { av_find_input_format(name.as_ptr()) };
+        if format.is_null() {
+          let name = container.name();
+          return Err(CodecError::Container(format!(
+            "This FFmpeg build cannot read {name} files"
+          )));
+        }
+        format
+      }
+      None => ptr::null(),
+    };
+
+    let mut ctx = unsafe { avformat_alloc_context() };
+    if ctx.is_null() {
+      return Err(CodecError::AllocationFailed("AVFormatContext"));
+    }
+    unsafe {
+      fffmt_set_pb(ctx, io.as_ptr());
+      restrict_io(ctx);
+    }
+    let options = [
+      (c"format_whitelist", container.whitelist()),
+      // `restrict_io` already keeps FFmpeg's protocols out of reach
+      (c"protocol_whitelist", c""),
+      (c"codec_whitelist", PROBE_DECODERS),
+    ];
+    for (name, value) in options {
+      let ret = unsafe { av_opt_set(ctx.cast(), name.as_ptr(), value.as_ptr(), 0) };
+      if ret < 0 {
+        unsafe { avformat_free_context(ctx) };
+        return Err(FFmpegError::from_code(ret).into());
+      }
     }
 
-    // Parse stream information
-    self.parse_streams();
+    // Frees the context when it fails, but never our I/O
+    let ret = unsafe { avformat_open_input(&mut ctx, c"".as_ptr(), format, ptr::null_mut()) };
+    if ret < 0 {
+      let error = FFmpegError::from_code(ret);
+      return Err(match InputContainer::detect(&io.input_head()) {
+        Some(found) if found != container && io.error().is_none() => {
+          CodecError::Container(format!(
+            "The input is a {} file, not {}",
+            found.name(),
+            container.name()
+          ))
+        }
+        _ => error.into(),
+      });
+    }
 
-    Ok(())
+    let mut demuxer = Self {
+      // SAFETY: avformat_open_input leaves the context in place when it succeeds
+      ptr: unsafe { NonNull::new_unchecked(ctx) },
+      io,
+      streams: Vec::new(),
+    };
+    let ret = unsafe { avformat_find_stream_info(ctx, ptr::null_mut()) };
+    if ret < 0 {
+      return Err(FFmpegError::from_code(ret).into());
+    }
+    demuxer.parse_streams();
+    Ok(demuxer)
   }
 
   /// Parse stream information from format context
@@ -241,8 +343,8 @@ impl DemuxerContext {
         let h = unsafe { ffcodecpar_get_height(codecpar) };
         let fmt = unsafe { ffcodecpar_get_format(codecpar) };
         (
-          Some(w as u32),
-          Some(h as u32),
+          Some(u32::try_from(w).unwrap_or(0)),
+          Some(u32::try_from(h).unwrap_or(0)),
           Some(AVPixelFormat::from_raw(fmt)),
         )
       } else {
@@ -255,13 +357,28 @@ impl DemuxerContext {
         let ch = unsafe { ffcodecpar_get_channels(codecpar) };
         let fmt = unsafe { ffcodecpar_get_format(codecpar) };
         (
-          Some(sr as u32),
-          Some(ch as u32),
+          Some(u32::try_from(sr).unwrap_or(0)),
+          Some(u32::try_from(ch).unwrap_or(0)),
           Some(AVSampleFormat::from_raw(fmt)),
         )
       } else {
         (None, None, None)
       };
+
+      let mut frame_rate = (0, 0);
+      let mut color = StreamColor::default();
+      if media_type == MediaType::Video {
+        unsafe {
+          ffstream_get_avg_frame_rate(stream, &mut frame_rate.0, &mut frame_rate.1);
+          color = StreamColor {
+            primaries: ffcodecpar_get_color_primaries(codecpar),
+            transfer: ffcodecpar_get_color_trc(codecpar),
+            matrix: ffcodecpar_get_color_space(codecpar),
+            range: ffcodecpar_get_color_range(codecpar),
+          };
+        }
+      }
+      let disposition = unsafe { ffstream_get_disposition(stream) };
 
       self.streams.push(StreamInfo {
         index,
@@ -276,6 +393,11 @@ impl DemuxerContext {
         time_base: (time_base_num, time_base_den),
         duration,
         extradata,
+        profile: unsafe { ffcodecpar_get_profile(codecpar) },
+        level: unsafe { ffcodecpar_get_level(codecpar) },
+        frame_rate,
+        color,
+        attached_picture: disposition & disposition::ATTACHED_PIC != 0,
       });
     }
   }
@@ -314,12 +436,16 @@ impl DemuxerContext {
 
     let ret = unsafe { av_read_frame(self.ptr.as_ptr(), packet.as_mut_ptr()) };
 
-    if ret == crate::ffi::error::AVERROR_EOF {
-      return Ok(None);
+    if ret == AVERROR_EOF {
+      // FFmpeg also reports a failed read as the end of the file
+      return match self.io.error() {
+        Some(code) => Err(FFmpegError::from_code(code).into()),
+        None => Ok(None),
+      };
     }
 
     if ret < 0 {
-      return Err(CodecError::Ffmpeg(crate::ffi::FFmpegError::from_code(ret)));
+      return Err(FFmpegError::from_code(ret).into());
     }
 
     let stream_index = packet.stream_index();
@@ -343,7 +469,7 @@ impl DemuxerContext {
     let ret = unsafe { av_seek_frame(self.ptr.as_ptr(), stream_index, timestamp, flags) };
 
     if ret < 0 {
-      return Err(CodecError::Ffmpeg(crate::ffi::FFmpegError::from_code(ret)));
+      return Err(FFmpegError::from_code(ret).into());
     }
 
     Ok(())
@@ -355,55 +481,17 @@ impl DemuxerContext {
     if duration > 0 { Some(duration) } else { None }
   }
 
-  /// Get the number of streams
-  pub fn num_streams(&self) -> usize {
-    self.streams.len()
-  }
-
   /// Get stream info by index
   pub fn get_stream(&self, index: i32) -> Option<&StreamInfo> {
     self.streams.iter().find(|s| s.index == index)
-  }
-
-  /// Get video stream info (first video stream)
-  pub fn video_stream(&self) -> Option<&StreamInfo> {
-    self
-      .streams
-      .iter()
-      .find(|s| s.media_type == MediaType::Video)
-  }
-
-  /// Get audio stream info (first audio stream)
-  pub fn audio_stream(&self) -> Option<&StreamInfo> {
-    self
-      .streams
-      .iter()
-      .find(|s| s.media_type == MediaType::Audio)
   }
 }
 
 impl Drop for DemuxerContext {
   fn drop(&mut self) {
-    if self.custom_io.is_some() {
-      // For custom I/O (buffer-based demuxing):
-      // Clear pb first so FFmpeg doesn't try to close our custom AVIO context.
-      // Use avformat_free_context instead of avformat_close_input to avoid
-      // any I/O operations that could access the (now-null) pb.
-      // CustomIOContext will properly free the AVIO buffer when dropped.
-      unsafe {
-        fffmt_set_pb(self.ptr.as_ptr(), ptr::null_mut());
-        avformat_free_context(self.ptr.as_ptr());
-      }
-    } else {
-      // For file-based demuxing:
-      // Use avformat_close_input which properly closes the file handle.
-      let mut ptr = self.ptr.as_ptr();
-      unsafe {
-        avformat_close_input(&mut ptr);
-      }
-    }
-
-    // custom_io is dropped automatically, freeing the AVIO context and buffer
+    // Leaves our I/O alone, which FFmpeg knows it did not open
+    let mut ptr = self.ptr.as_ptr();
+    unsafe { avformat_close_input(&mut ptr) };
   }
 }
 

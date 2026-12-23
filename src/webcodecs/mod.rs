@@ -17,6 +17,7 @@ mod chrome_cases;
 pub(crate) mod codec_epoch;
 pub(crate) mod codec_pressure;
 pub mod codec_string;
+pub(crate) mod container_codec;
 pub(crate) mod decoded_frame;
 pub mod demuxer_base;
 mod encoded_audio_chunk;

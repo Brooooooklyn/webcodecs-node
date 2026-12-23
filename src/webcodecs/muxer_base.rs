@@ -4,7 +4,7 @@
 //! to eliminate code duplication across the three implementations.
 
 use crate::codec::Packet;
-use crate::codec::io_buffer::StreamingBufferHandle;
+use crate::codec::io_buffer::StreamingBuffer;
 use crate::codec::muxer::{
   AudioStreamConfig, ContainerFormat, HevcSampleEntry, Hvc1Context, MuxerContext, MuxerOptions,
   MuxerOutput, VideoStreamConfig,
@@ -262,7 +262,7 @@ pub struct MuxerInner<F: MuxerFormat> {
   /// Stored audio track info
   pub audio_track_info: Option<StoredAudioTrackInfo>,
   /// Streaming buffer handle (for streaming mode)
-  pub streaming_handle: Option<StreamingBufferHandle>,
+  pub streaming_handle: Option<StreamingBuffer>,
   /// Whether streaming mode is enabled
   pub is_streaming: bool,
   /// Format-specific options holder (without fast_start - that's handled separately)
@@ -332,7 +332,7 @@ impl<F: MuxerFormat> MuxerInner<F> {
 
   /// Create a new muxer with streaming output mode
   pub fn new_streaming(options: MuxerOptions, buffer_capacity: usize) -> Result<Self> {
-    let muxer =
+    let mut muxer =
       MuxerContext::new(F::FORMAT, MuxerOutput::Streaming(buffer_capacity)).map_err(|e| {
         Error::new(
           Status::GenericFailure,

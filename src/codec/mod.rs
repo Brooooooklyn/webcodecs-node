@@ -227,6 +227,10 @@ pub enum CodecError {
 
   #[error("Hardware acceleration error: {0}")]
   HardwareError(String),
+
+  /// A container that cannot be read or written, in words for the user
+  #[error("{0}")]
+  Container(String),
 }
 
 pub type CodecResult<T> = Result<T, CodecError>;

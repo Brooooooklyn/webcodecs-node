@@ -3,8 +3,8 @@
 //! Provides RAII wrapper around AVFormatContext for muxing operations.
 
 use super::CodecError;
-use super::avio_context::CustomIOContext;
-use super::io_buffer::StreamingBufferHandle;
+use super::avio_context::{CustomIOContext, restrict_io};
+use super::io_buffer::StreamingBuffer;
 use crate::ffi::accessors::{
   ffcodecpar_set_bit_rate, ffcodecpar_set_channels, ffcodecpar_set_codec_id,
   ffcodecpar_set_codec_tag, ffcodecpar_set_codec_type, ffcodecpar_set_extradata,
@@ -191,20 +191,20 @@ impl MuxerContext {
     // Create custom I/O context based on output mode
     // Must be done before wrapping ctx_ptr in NonNull to ensure proper cleanup on failure
     let io_ctx = match output {
-      MuxerOutput::Buffer => match CustomIOContext::new_buffer_write() {
+      MuxerOutput::Buffer => match CustomIOContext::memory_writer() {
         Ok(ctx) => Some(ctx),
         Err(e) => {
           // Free the format context before returning error
           unsafe { avformat_free_context(ctx_ptr) };
-          return Err(CodecError::InvalidConfig(e));
+          return Err(CodecError::AllocationFailed(e));
         }
       },
-      MuxerOutput::Streaming(capacity) => match CustomIOContext::new_streaming_write(capacity) {
+      MuxerOutput::Streaming(capacity) => match CustomIOContext::streaming_writer(capacity) {
         Ok(ctx) => Some(ctx),
         Err(e) => {
           // Free the format context before returning error
           unsafe { avformat_free_context(ctx_ptr) };
-          return Err(CodecError::InvalidConfig(e));
+          return Err(CodecError::AllocationFailed(e));
         }
       },
     };
@@ -215,6 +215,7 @@ impl MuxerContext {
     if let Some(ref io) = io_ctx {
       unsafe {
         fffmt_set_pb(ctx_ptr, io.as_ptr());
+        restrict_io(ctx_ptr);
       }
     }
 
@@ -522,7 +523,7 @@ impl MuxerContext {
     self.finalized = true;
 
     // Flush the I/O context
-    if let Some(ref io) = self.io_ctx {
+    if let Some(ref mut io) = self.io_ctx {
       io.flush();
     }
 
@@ -538,25 +539,25 @@ impl MuxerContext {
       return None;
     }
 
-    self.io_ctx.as_mut().and_then(|io| io.take_buffer_data())
+    self.io_ctx.as_mut().and_then(|io| io.take_memory())
   }
 
   /// Get a handle to the streaming buffer (for streaming mode)
   ///
   /// Returns None if not in streaming mode.
-  pub fn get_streaming_handle(&self) -> Option<StreamingBufferHandle> {
-    self
-      .io_ctx
-      .as_ref()
-      .and_then(|io| io.get_streaming_handle())
+  pub fn get_streaming_handle(&mut self) -> Option<StreamingBuffer> {
+    self.io_ctx.as_mut().and_then(|io| io.streaming_buffer())
   }
 
   /// Finish streaming (for streaming mode)
   ///
   /// Signals that no more data will be written.
-  pub fn finish_streaming(&self) {
-    if let Some(ref io) = self.io_ctx {
-      io.finish_streaming();
+  pub fn finish_streaming(&mut self) {
+    if let Some(ref mut io) = self.io_ctx {
+      io.flush();
+      if let Some(buffer) = io.streaming_buffer() {
+        buffer.finish();
+      }
     }
   }
 
