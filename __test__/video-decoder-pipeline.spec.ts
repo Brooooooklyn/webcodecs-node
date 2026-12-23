@@ -5,14 +5,15 @@
 
 import test from 'ava'
 
-import { VideoDecoder } from '../index.js'
-import type { EncodedVideoChunk, VideoFrame } from '../index.js'
+import { VideoDecoder, VideoFrame } from '../index.js'
+import type { EncodedVideoChunk } from '../index.js'
 import { waitFor } from './helpers/index.js'
 import {
   chunkData,
   collectingDecoder,
   copyChunk,
   encodeVideo,
+  numberedFrame,
   planeAverages,
   readVideo,
   videoCodecs,
@@ -307,7 +308,14 @@ test('a cropped H.264 stream has its visible size', async (t) => {
 
 for (const [name, codec] of Object.entries(videoCodecs)) {
   test(`${name}: a delta frame marked as key is refused where a key frame is required`, async (t) => {
-    const video = await encodeVideo(codec, 4)
+    // The same picture each time: an H.264 encoder may code a new one with intra slices only, and
+    // a decoder can start from that.
+    const video = await encodeVideo(codec, 4, 0, (n, width, height) => {
+      const picture = numberedFrame(0, width, height)
+      const frame = new VideoFrame(picture, { timestamp: picture.timestamp + n * 1000 })
+      picture.close()
+      return frame
+    })
     const { decoder, errors, timestamps, close } = collectingDecoder()
     const delta = video.chunks.findIndex((chunk) => chunk.type === 'delta')
     const wrong = copyChunk(video.chunks[delta], { type: 'key' })
