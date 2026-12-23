@@ -3,6 +3,9 @@
 //! Builds FFmpeg 9.0.2 and all codec dependencies from source for Linux/FreeBSD targets.
 //! Usage: cargo run --release --bin build-ffmpeg -- [OPTIONS]
 
+mod dav1d;
+mod patches;
+
 use std::env;
 use std::fs;
 use std::io;
@@ -60,6 +63,8 @@ struct BuildContext {
   verbose: bool,
   /// Skip building dependencies
   skip_deps: bool,
+  /// Only build the dependencies that the prefix does not have
+  reuse_deps: bool,
   /// Use zig as compiler (if available and not overridden)
   use_zig: bool,
   /// Use system CC/CXX from environment variables (disables zig)
@@ -144,6 +149,7 @@ impl BuildContext {
       jobs,
       verbose,
       skip_deps,
+      reuse_deps: false,
       use_zig,
       use_system_cc,
       zig_wrapper_dir: None,
@@ -152,6 +158,11 @@ impl BuildContext {
 
   fn with_ffmpeg_version(mut self, ffmpeg_version: String) -> Self {
     self.ffmpeg_version = ffmpeg_version;
+    self
+  }
+
+  fn with_reuse_deps(mut self, reuse_deps: bool) -> Self {
+    self.reuse_deps = reuse_deps;
     self
   }
 
@@ -415,6 +426,24 @@ set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
       }
     }
     result
+  }
+
+  /// Point all .pc files to the install directory, which may be a copy or an
+  /// unpacked archive of the directory that they were written for
+  fn relocate_pc_files(&self) -> io::Result<()> {
+    let pkgconfig_dir = self.prefix.join("lib").join("pkgconfig");
+    if !pkgconfig_dir.exists() {
+      return Ok(());
+    }
+    let prefix = self.prefix.to_string_lossy();
+    for entry in fs::read_dir(&pkgconfig_dir)? {
+      let path = entry?.path();
+      if path.extension().is_some_and(|extension| extension == "pc") {
+        let content = fs::read_to_string(&path)?;
+        fs::write(&path, relocate_pc_content(&content, &prefix))?;
+      }
+    }
+    Ok(())
   }
 
   /// Ensure a .pc file exists in pkgconfig directory
@@ -725,15 +754,7 @@ Cflags: -I${{includedir}}{}
       }
 
       // macOS-specific settings (always set deployment target, even for native builds)
-      if cross.os == "darwin" {
-        // Set deployment target for macOS
-        let deployment_target = env::var("MACOSX_DEPLOYMENT_TARGET").unwrap_or_else(|_| {
-          if cross.arch == "aarch64" {
-            "11.0".to_string()
-          } else {
-            "10.13".to_string()
-          }
-        });
+      if let Some(deployment_target) = self.macos_deployment_target() {
         args.push(format!(
           "-DCMAKE_OSX_DEPLOYMENT_TARGET={}",
           deployment_target
@@ -747,6 +768,19 @@ Cflags: -I${{includedir}}{}
       }
     }
     args
+  }
+
+  /// The oldest version of macOS to support, or None for another target
+  fn macos_deployment_target(&self) -> Option<String> {
+    let arch = match &self.target {
+      Some(target) if target.contains("apple-darwin") => target.split('-').next()?,
+      None if cfg!(target_os = "macos") => env::consts::ARCH,
+      _ => return None,
+    };
+    Some(
+      env::var("MACOSX_DEPLOYMENT_TARGET")
+        .unwrap_or_else(|_| if arch == "aarch64" { "11.0" } else { "10.13" }.to_string()),
+    )
   }
 
   /// Log a message if verbose mode is enabled
@@ -2161,7 +2195,7 @@ includedir=${{prefix}}/include
 Name: libjxl
 Description: JPEG XL image format reference implementation
 Version: {}
-Requires: libjxl_threads libhwy libbrotlidec libbrotlienc lcms2
+Requires: libjxl_cms libjxl_threads libhwy libbrotlidec libbrotlienc lcms2
 Libs: -L${{libdir}} -ljxl
 Libs.private: {} -lm
 Cflags: -I${{includedir}}
@@ -2189,11 +2223,9 @@ Cflags: -I${{includedir}}
     );
     fs::write(pkgconfig_dir.join("libjxl_threads.pc"), jxl_threads_pc)?;
 
-    // libjxl_cms.pc (optional, may not be built)
-    let jxl_cms_lib = self.prefix.join("lib").join("libjxl_cms.a");
-    if jxl_cms_lib.exists() {
-      let jxl_cms_pc = format!(
-        r#"prefix={}
+    // libjxl_cms.pc
+    let jxl_cms_pc = format!(
+      r#"prefix={}
 exec_prefix=${{prefix}}
 libdir=${{exec_prefix}}/lib
 includedir=${{prefix}}/include
@@ -2205,11 +2237,9 @@ Requires: lcms2
 Libs: -L${{libdir}} -ljxl_cms
 Cflags: -I${{includedir}}
 "#,
-        prefix_str, jxl_version
-      );
-      fs::write(pkgconfig_dir.join("libjxl_cms.pc"), jxl_cms_pc)?;
-      self.log("Generated libjxl_cms.pc");
-    }
+      prefix_str, jxl_version
+    );
+    fs::write(pkgconfig_dir.join("libjxl_cms.pc"), jxl_cms_pc)?;
 
     self.log("Generated libjxl .pc files");
     self.info("libjxl built successfully");
@@ -2245,6 +2275,11 @@ Cflags: -I${{includedir}}
 
     let source = self.source_dir.join("FFmpeg");
     self.git_clone_at_revision(FFMPEG_REPO, &self.ffmpeg_version, &source)?;
+    if patches::apply(&source, &patches_directory())? {
+      self.info("Applied the patches of webcodecs-node to FFmpeg");
+    } else {
+      self.info("The patches of webcodecs-node are already applied to FFmpeg");
+    }
 
     let prefix_str = self.prefix.to_string_lossy().to_string();
     let include_dir = self.prefix.join("include");
@@ -2252,6 +2287,8 @@ Cflags: -I${{includedir}}
 
     let mut args = vec![
       format!("--prefix={}", prefix_str),
+      // The patches are a part of the version
+      "--extra-version=webcodecs-node".to_string(),
       "--enable-static".to_string(),
       "--disable-shared".to_string(),
       "--enable-pic".to_string(),
@@ -2275,6 +2312,7 @@ Cflags: -I${{includedir}}
       "--enable-libx265".to_string(),
       "--enable-libvpx".to_string(),
       "--enable-libaom".to_string(),
+      "--enable-libdav1d".to_string(),
       // Audio codecs
       "--enable-libopus".to_string(),
       "--enable-libmp3lame".to_string(),
@@ -2337,30 +2375,10 @@ Cflags: -I${{includedir}}
     }
 
     // macOS hardware acceleration via VideoToolbox
-    let is_macos = self
-      .target
-      .as_ref()
-      .map(|t| t.contains("apple-darwin"))
-      .unwrap_or(cfg!(target_os = "macos"));
-
-    if is_macos {
+    if let Some(deployment_target) = self.macos_deployment_target() {
       self.info("Enabling VideoToolbox hardware acceleration...");
       args.push("--enable-videotoolbox".to_string());
       args.push("--enable-audiotoolbox".to_string());
-
-      // Get deployment target from env or use defaults
-      let deployment_target = env::var("MACOSX_DEPLOYMENT_TARGET").unwrap_or_else(|_| {
-        if self
-          .target
-          .as_ref()
-          .map(|t| t.starts_with("aarch64"))
-          .unwrap_or(false)
-        {
-          "11.0".to_string()
-        } else {
-          "10.13".to_string()
-        }
-      });
 
       // Add deployment target to compiler flags
       let extra_cflags = format!(
@@ -2454,7 +2472,10 @@ Cflags: -I${{includedir}}
 
   /// Check prerequisites
   fn check_prerequisites(&self) -> io::Result<()> {
-    let tools = ["git", "make", "cmake", "nasm"];
+    let mut tools = vec!["git", "make", "cmake", "nasm"];
+    if self.needs_dependency("libdav1d.a") {
+      tools.push("meson");
+    }
 
     for tool in &tools {
       if Command::new("which")
@@ -2484,6 +2505,10 @@ Cflags: -I${{includedir}}
     Ok(())
   }
 
+  fn needs_dependency(&self, library: &str) -> bool {
+    !self.skip_deps && !(self.reuse_deps && self.prefix.join("lib").join(library).exists())
+  }
+
   /// Build all dependencies and FFmpeg
   fn build_all(&mut self) -> io::Result<()> {
     // Create directories
@@ -2503,29 +2528,57 @@ Cflags: -I${{includedir}}
       self.ensure_zig_wrappers()?;
     }
 
-    if !self.skip_deps {
-      // Build dependencies in order
-      self.build_zlib()?; // Required for PNG decoder
-      self.build_x264()?;
-      self.build_x265()?;
-      self.build_vpx()?;
-      self.build_aom()?;
-      self.build_opus()?;
-      self.build_lame()?;
-      self.build_ogg()?; // Must be before vorbis
-      self.build_vorbis()?;
-      self.build_webp()?;
+    if self.reuse_deps {
+      self.relocate_pc_files()?;
+    }
+    // The last library that a build installs, and the build
+    type Build = fn(&mut BuildContext) -> io::Result<()>;
+    let dependencies: [(&str, Build); 15] = [
+      ("libz.a", |c| c.build_zlib()), // Required for PNG decoder
+      ("libx264.a", |c| c.build_x264()),
+      ("libx265.a", |c| c.build_x265()),
+      ("libvpx.a", |c| c.build_vpx()),
+      ("libaom.a", |c| c.build_aom()),
+      ("libdav1d.a", |c| c.build_dav1d()),
+      ("libopus.a", |c| c.build_opus()),
+      ("libmp3lame.a", |c| c.build_lame()),
+      ("libogg.a", |c| c.build_ogg()), // Must be before vorbis
+      ("libvorbisfile.a", |c| c.build_vorbis()),
+      ("libwebpmux.a", |c| c.build_webp()),
       // libjxl dependency chain (order matters)
-      self.build_highway()?; // SIMD library (no deps)
-      self.build_brotli()?; // Compression (no deps)
-      self.build_lcms2()?; // Color management (no deps)
-      self.build_libjxl()?; // JPEG XL (depends on highway, brotli, lcms2)
+      ("libhwy.a", |c| c.build_highway()), // SIMD library (no deps)
+      ("libbrotlienc.a", |c| c.build_brotli()), // Compression (no deps)
+      ("liblcms2.a", |c| c.build_lcms2()), // Color management (no deps)
+      ("libjxl_threads.a", |c| c.build_libjxl()), // JPEG XL (depends on highway, brotli, lcms2)
+    ];
+    for (library, build) in dependencies {
+      if self.needs_dependency(library) {
+        build(self)?;
+      } else {
+        self.log(&format!("Not building {library}"));
+      }
     }
 
     // Build FFmpeg
     self.build_ffmpeg()?;
 
     Ok(())
+  }
+}
+
+/// The changes to FFmpeg, see README.md
+fn patches_directory() -> PathBuf {
+  Path::new(env!("CARGO_MANIFEST_DIR")).join("patches")
+}
+
+/// Replace the prefix of a .pc file, also in the paths that repeat it
+fn relocate_pc_content(content: &str, prefix: &str) -> String {
+  match content
+    .lines()
+    .find_map(|line| line.strip_prefix("prefix="))
+  {
+    Some(old) if !old.trim().is_empty() => content.replace(old.trim(), prefix),
+    _ => content.to_string(),
   }
 }
 
@@ -2545,6 +2598,8 @@ OPTIONS:
     -j, --jobs <N>            Parallel build jobs [default: num_cpus]
     -v, --verbose             Enable verbose output
     --skip-deps               Skip building dependencies
+    --reuse-deps              Only build the dependencies that the output directory
+                              does not have, e.g. on top of a released archive
     --use-system-cc           Use system CC/CXX from environment instead of zig
     -h, --help                Show this help message
 
@@ -2582,6 +2637,7 @@ fn parse_args_from(args: impl IntoIterator<Item = String>) -> Result<BuildContex
   let mut jobs = num_cpus::get();
   let mut verbose = false;
   let mut skip_deps = false;
+  let mut reuse_deps = false;
   let mut use_system_cc = false;
 
   let mut i = 1;
@@ -2630,6 +2686,9 @@ fn parse_args_from(args: impl IntoIterator<Item = String>) -> Result<BuildContex
       "--skip-deps" => {
         skip_deps = true;
       }
+      "--reuse-deps" => {
+        reuse_deps = true;
+      }
       "--use-system-cc" => {
         use_system_cc = true;
       }
@@ -2667,7 +2726,8 @@ fn parse_args_from(args: impl IntoIterator<Item = String>) -> Result<BuildContex
       skip_deps,
       use_system_cc,
     )
-    .with_ffmpeg_version(ffmpeg_version),
+    .with_ffmpeg_version(ffmpeg_version)
+    .with_reuse_deps(reuse_deps),
   )
 }
 
@@ -2730,7 +2790,7 @@ mod tests {
     values.iter().map(|value| (*value).to_string()).collect()
   }
 
-  fn run_git(directory: &Path, args: &[&str]) {
+  pub fn run_git(directory: &Path, args: &[&str]) {
     let status = Command::new("git")
       .args(args)
       .current_dir(directory)
@@ -2741,7 +2801,7 @@ mod tests {
     assert!(status.success(), "git {args:?} failed");
   }
 
-  fn temporary_directory(name: &str) -> PathBuf {
+  pub fn temporary_directory(name: &str) -> PathBuf {
     let nonce = SystemTime::now()
       .duration_since(UNIX_EPOCH)
       .unwrap()
@@ -2773,6 +2833,40 @@ mod tests {
       Err(error) => error,
     };
     assert_eq!(error, "Missing argument for --ffmpeg-version");
+  }
+
+  #[test]
+  fn reuses_the_dependencies_of_the_output_directory() {
+    let root = temporary_directory("reuse-deps");
+    let output = root.to_string_lossy().to_string();
+    fs::create_dir_all(root.join("lib")).unwrap();
+    fs::write(root.join("lib").join("libaom.a"), "").unwrap();
+
+    for (flag, aom, dav1d) in [
+      (None, true, true),
+      (Some("--reuse-deps"), false, true),
+      (Some("--skip-deps"), false, false),
+    ] {
+      let mut arguments = args(&["build-ffmpeg", "--output", &output]);
+      arguments.extend(flag.map(str::to_string));
+      let context = parse_args_from(arguments).unwrap();
+      assert_eq!(context.needs_dependency("libaom.a"), aom, "{flag:?}");
+      assert_eq!(context.needs_dependency("libdav1d.a"), dav1d, "{flag:?}");
+    }
+
+    fs::remove_dir_all(root).unwrap();
+  }
+
+  #[test]
+  fn relocates_every_path_of_a_pc_file() {
+    let content = "prefix=/build/ffmpeg\nlibdir=/build/ffmpeg/lib\nincludedir=${prefix}/include\n\
+                   Libs: -L/build/ffmpeg/lib -lx264\n";
+    assert_eq!(
+      relocate_pc_content(content, "/new"),
+      "prefix=/new\nlibdir=/new/lib\nincludedir=${prefix}/include\nLibs: -L/new/lib -lx264\n"
+    );
+    // Would insert the new prefix between all characters
+    assert_eq!(relocate_pc_content("prefix=\n", "/new"), "prefix=\n");
   }
 
   #[test]

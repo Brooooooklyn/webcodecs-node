@@ -14,20 +14,20 @@ binaries. Original project source remains under [MIT](LICENSE); see
 
 ## Configured dependencies
 
-The Unix versions come from `tools/build-ffmpeg/src/main.rs`. Windows uses
+The Unix versions come from `tools/build-ffmpeg/src`. Windows uses
 vcpkg commit `74e6536215718009aae747d86d84b78376bf9e09` plus separately built
 x265 and, on x64, a downloaded rav1e static library. The vcpkg baseline is pinned;
 its port patches and actual resolved build inputs must also be retained.
 
 | Component                  | Build reference                                                                                  | Reference terms and files in `licenses/`                                                                               |
 | -------------------------- | ------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------- |
-| FFmpeg                     | `n9.0.2`, all targets                                                                            | GPL-3.0-or-later for the configured build; `ffmpeg-LICENSE.md.txt`, `ffmpeg-COPYING.*.txt`                             |
+| FFmpeg                     | `n9.0.2` with `tools/build-ffmpeg/patches`, all targets                                          | GPL-3.0-or-later for the configured build; `ffmpeg-LICENSE.md.txt`, `ffmpeg-COPYING.*.txt`                             |
 | x264                       | Unix: unpinned shallow clone; Windows: `0.164.3108` / `31e19f92f00c7003fa115047ce50978bc98c3a0d` | GPL-2.0-or-later; `x264-COPYING.txt`, `x264-x264.h.txt`                                                                |
 | x265                       | `Release_4.1`, multilib with alpha                                                               | GPL-2.0-or-later; `x265-COPYING.txt`, `x265-source-x265.h.txt`                                                         |
 | libvpx                     | `v1.15.2`                                                                                        | BSD-3-Clause and patent grant; `libvpx-LICENSE.txt`, `libvpx-PATENTS.txt`                                              |
 | libaom                     | `v3.13.1`; excluded from Windows x64 recipe                                                      | BSD-2-Clause and AOM patent license; `aom-LICENSE.txt`, `aom-PATENTS.txt`                                              |
 | rav1e                      | `v0.8.1`, Windows x64 prebuilt archive                                                           | BSD-2-Clause and patent grant; `rav1e-LICENSE.txt`, `rav1e-PATENTS.txt`; transitive dependencies require inventory     |
-| dav1d                      | Windows vcpkg `1.5.1`                                                                            | BSD-2-Clause; `dav1d-COPYING.txt`                                                                                      |
+| dav1d                      | `1.5.1`, all targets                                                                             | BSD-2-Clause; `dav1d-COPYING.txt`                                                                                      |
 | Opus                       | `v1.5.2`                                                                                         | BSD-style notice and patent references; `opus-COPYING.txt`                                                             |
 | LAME / libmp3lame / mpghip | `3.100`                                                                                          | GNU Library GPL v2 text and upstream guidance; `lame-COPYING.txt`, `lame-LICENSE.txt`; retain component-level headers  |
 | libogg                     | Unix `v1.3.5`; Windows `v1.3.6`                                                                  | BSD-3-Clause; `ogg-COPYING.txt`, `ogg-windows-COPYING.txt`                                                             |
@@ -38,14 +38,18 @@ its port patches and actual resolved build inputs must also be retained.
 | Highway                    | `1.3.0`                                                                                          | Apache-2.0 / BSD-3-Clause reference texts; `highway-LICENSE.txt`, `highway-LICENSE-BSD3.txt`; inspect file-level terms |
 | Brotli                     | `v1.1.1`                                                                                         | MIT; `brotli-LICENSE.txt`                                                                                              |
 | Little CMS 2               | Unix `lcms2.16`; Windows `lcms2.17`                                                              | MIT; `lcms2-LICENSE.txt`, `lcms2-windows-LICENSE.txt`                                                                  |
-| NVIDIA codec headers       | Linux recipe `n13.0.19.0`, except armv7                                                          | MIT; `nv-codec-headers-nvEncodeAPI.h.txt`                                                                              |
+| NVIDIA codec headers       | `n13.0.19.0`, Linux except armv7, and Windows x64                                                | MIT; `nv-codec-headers-nvEncodeAPI.h.txt`                                                                              |
+| AMD AMF headers            | `v1.5.2`, Windows x64                                                                            | MIT; `amf-LICENSE.txt`                                                                                                 |
 | libjpeg-turbo              | `3.1.0` from Chrome `155.0.8059.79` DEPS, in `vendor/libjpeg-turbo`, all targets                 | IJG License, BSD-3-Clause and zlib; `libjpeg-turbo-LICENSE.md.txt`, `libjpeg-turbo-README.ijg.txt`; see below          |
 | Blink JPEG decoder         | `jpeg_image_decoder.cc` from Chrome `155.0.8059.79`, rewritten as `src/ffi/jpeg_blink.c`         | LGPL-2.1-or-later, MPL-1.1 or GPL-2.0; notice in `src/ffi/jpeg_blink.c`; `ffmpeg-COPYING.LGPLv2.1.txt`                 |
 
 This software is based in part on the work of the Independent JPEG Group.
 FFmpeg's licensing explanation identifies IJG-derived codec files requiring
-this attribution, and so does the IJG License of libjpeg-turbo. The checked-in
-build recipe does not modify FFmpeg's files. `vendor/libjpeg-turbo` is an
+this attribution, and so does the IJG License of libjpeg-turbo. The build recipe
+modifies some of FFmpeg's encoder and decoder wrappers. Each file in
+`tools/build-ffmpeg/patches` states what is changed, why, and when. The archives
+of the FFmpeg releases up to `ffmpeg-n9.0.2-brotli111` were built without these
+changes, and without dav1d except for Windows. `vendor/libjpeg-turbo` is an
 unmodified copy of files from Chromium's libjpeg-turbo tree, and `build.rs`
 compiles it as is. Chromium's own changes to libjpeg-turbo (`jpeglibmangler.h`,
 included from `jpeglib.h`, and the hand-edited `jconfig.h` and `jconfigint.h`)

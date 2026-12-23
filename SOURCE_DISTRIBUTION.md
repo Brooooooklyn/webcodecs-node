@@ -72,6 +72,15 @@ Before another release using this configuration:
    policy settings and FFmpeg's generated `config.h` for Zig, emits compiler
    wrappers/toolchain files, and rewrites pkg-config files. Preserve those
    instructions and the actual patches/configuration, with change notices.
+   FFmpeg itself is modified by `tools/build-ffmpeg/patches`, which all build
+   jobs apply to the upstream tag. Each patch names the changed files, says
+   what it changes and why, and has the date of the change. The patches are
+   under the license of the files that they change (LGPL 2.1 or later; the
+   wrappers for x264 and x265 link GPL libraries). FFmpeg reports the version
+   `n9.0.2-webcodecs-node` if it is built with them; the archives of the
+   releases `ffmpeg-n9.0.2` and `ffmpeg-n9.0.2-brotli111` are built without.
+   The Corresponding Source needs the patches of the commit that built the
+   archive, which its GitHub release names.
    libjpeg-turbo is vendored in `vendor/libjpeg-turbo` as an unmodified copy
    of Chromium's tree; Chromium's changes are listed in its `README.chromium`,
    `CHROMIUM_PIN` records the Chromium revision, and `build.rs` holds the
@@ -79,6 +88,8 @@ Before another release using this configuration:
 4. For Windows, retain the pinned vcpkg ports, resolved source archives and
    patches, triplets, feature selections, installed copyright files, and the
    source/build dependencies for the separately downloaded rav1e staticlib.
+   The x64 build also uses the headers of NVIDIA and AMD named in
+   `THIRD_PARTY_NOTICES.md`; the drivers provide their libraries.
    Keep the x265 alpha/multilib build instructions as well.
 5. Recover the release's resolved Cargo dependencies and toolchains where
    possible. For future releases, record lockfiles, immutable source identities,

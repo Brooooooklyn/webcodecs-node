@@ -11,7 +11,9 @@ link FFmpeg and codec libraries. The checked-in build recipes enable
 `--enable-gpl`, `--enable-version3`, `--enable-libx264`, and `--enable-libx265`.
 FFmpeg describes this configuration as GPL version 3 or later; see its
 [licensing explanation](licenses/ffmpeg-LICENSE.md.txt) and
-[GPLv3 text](licenses/ffmpeg-COPYING.GPLv3.txt).
+[GPLv3 text](licenses/ffmpeg-COPYING.GPLv3.txt). The recipes also apply the
+changes to FFmpeg in `tools/build-ffmpeg/patches`; see
+[SOURCE_DISTRIBUTION.md](SOURCE_DISTRIBUTION.md).
 
 These addons cannot be described as MIT-only distributions. Distribution of
 the combined GPL-covered work must satisfy GPLv3, including the applicable

@@ -301,6 +301,16 @@
       "sha256": "72b60be67644d841bfd54a042875b5846294d357040dd7ac8e38bde20d9e8f97"
     },
     {
+      "file": "amf-LICENSE.txt",
+      "project": "AMF",
+      "upstream": "https://github.com/GPUOpen-LibrariesAndSDKs/AMF",
+      "revision": "eadd00804d5f7e5cd8c85d540073198312870776",
+      "ref": "v1.5.2",
+      "upstreamPath": "LICENSE.txt",
+      "excerpt": false,
+      "sha256": "eb297397aaa455b5668ab67d216b83828466152dab123fa92384c6ec16b74170"
+    },
+    {
       "file": "libjpeg-turbo-LICENSE.md.txt",
       "project": "libjpeg-turbo",
       "upstream": "https://chromium.googlesource.com/chromium/deps/libjpeg_turbo",

@@ -782,6 +782,8 @@ fn link_static_ffmpeg(lib_dir: &Path, target_os: &str, extra_lib_dir: Option<&Pa
     if let Some(path) = static_lib {
       // Use link-arg to specify full path - this forces static linking
       println!("cargo:rustc-link-arg={}", path.display());
+      // Cargo does not notice by itself that another build has replaced the library
+      println!("cargo:rerun-if-changed={}", path.display());
     } else {
       panic!(
         "Static library for {} not found at {}. \
@@ -825,9 +827,11 @@ fn link_static_ffmpeg(lib_dir: &Path, target_os: &str, extra_lib_dir: Option<&Pa
     ("aom", !is_windows_msvc_x64), // AV1 (required except on Windows x64 MSVC)
     ("rav1e", is_windows_msvc_x64), // AV1 encoder (required on Windows x64 MSVC)
     // Optional codec libraries
-    ("dav1d", is_windows_msvc_x64), // AV1 decoder (required on Windows x64 MSVC)
-    ("SvtAv1Enc", false),           // SVT-AV1 encoder
-    ("xvidcore", false),            // Xvid MPEG-4
+    // AV1 decoder (required on Windows x64 MSVC). Elsewhere FFmpeg decodes with libaom if the
+    // archive does not have it.
+    ("dav1d", is_windows_msvc_x64),
+    ("SvtAv1Enc", false), // SVT-AV1 encoder
+    ("xvidcore", false),  // Xvid MPEG-4
     // Image format libraries
     ("webp", false),      // WebP support
     ("webpmux", false),   // WebP muxer
@@ -917,6 +921,7 @@ fn link_static_ffmpeg(lib_dir: &Path, target_os: &str, extra_lib_dir: Option<&Pa
 
   for path in &codec_paths {
     println!("cargo:rustc-link-arg={}", path.display());
+    println!("cargo:rerun-if-changed={}", path.display());
   }
 
   if use_whole_archive && !codec_paths.is_empty() {
