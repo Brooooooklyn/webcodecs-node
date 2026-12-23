@@ -175,9 +175,8 @@ pub struct StreamInfo {
   pub media_type: MediaType,
   /// Codec ID
   pub codec_id: AVCodecID,
-  /// Video width (if video)
+  /// Width and height of the pictures (if video). Either both are known or none.
   pub width: Option<u32>,
-  /// Video height (if video)
   pub height: Option<u32>,
   /// Video pixel format (if video)
   pub pixel_format: Option<AVPixelFormat>,
@@ -379,11 +378,11 @@ impl DemuxerContext {
         let w = unsafe { ffcodecpar_get_width(codecpar) };
         let h = unsafe { ffcodecpar_get_height(codecpar) };
         let fmt = unsafe { ffcodecpar_get_format(codecpar) };
-        (
-          Some(u32::try_from(w).unwrap_or(0)),
-          Some(u32::try_from(h).unwrap_or(0)),
-          Some(AVPixelFormat::from_raw(fmt)),
-        )
+        let (w, h) = match (u32::try_from(w), u32::try_from(h)) {
+          (Ok(w @ 1..), Ok(h @ 1..)) => (Some(w), Some(h)),
+          _ => (None, None),
+        };
+        (w, h, Some(AVPixelFormat::from_raw(fmt)))
       } else {
         (None, None, None)
       };

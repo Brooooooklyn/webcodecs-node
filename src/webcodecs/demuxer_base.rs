@@ -125,9 +125,9 @@ pub struct DemuxerTrackInfo {
   pub codec: String,
   /// Duration in microseconds
   pub duration: Option<i64>,
-  /// Coded width (video only)
+  /// Coded width (video only, and only when it is known)
   pub coded_width: Option<u32>,
-  /// Coded height (video only)
+  /// Coded height (video only, and only when it is known)
   pub coded_height: Option<u32>,
   /// Sample rate (audio only)
   pub sample_rate: Option<u32>,
@@ -140,10 +140,11 @@ pub struct DemuxerTrackInfo {
 pub struct DemuxerVideoDecoderConfig {
   /// Codec string
   pub codec: String,
-  /// Coded width
-  pub coded_width: u32,
+  /// Coded width. Missing, like codedHeight, when nothing tells the size: that is the case for
+  /// some codecs that VideoDecoder does not support.
+  pub coded_width: Option<u32>,
   /// Coded height
-  pub coded_height: u32,
+  pub coded_height: Option<u32>,
   /// Codec-specific description data (avcC/hvcC)
   pub description: Option<Uint8Array>,
   /// Colour space, when the container or the bitstream says it
@@ -566,8 +567,8 @@ impl DemuxerInner {
     let stream = status.stream(status.selected_video_track)?;
     Some(DemuxerVideoDecoderConfig {
       codec: codec_string(stream),
-      coded_width: stream.width.unwrap_or(0),
-      coded_height: stream.height.unwrap_or(0),
+      coded_width: stream.width,
+      coded_height: stream.height,
       description: description(stream).map(Uint8Array::new),
       color_space: stream.color.to_webcodecs(),
     })

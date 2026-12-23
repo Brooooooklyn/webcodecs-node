@@ -118,8 +118,8 @@ runTest('Mp4Demuxer: get video decoder config', async (t) => {
   t.truthy(config, 'Should have video decoder config')
   if (config) {
     t.truthy(config.codec, 'Config should have codec string')
-    t.true(config.codedWidth > 0, 'Config should have width')
-    t.true(config.codedHeight > 0, 'Config should have height')
+    t.true(config.codedWidth! > 0, 'Config should have width')
+    t.true(config.codedHeight! > 0, 'Config should have height')
   }
 
   demuxer.close()

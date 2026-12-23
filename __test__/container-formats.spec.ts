@@ -278,7 +278,7 @@ for (const [name, { codec, format, demuxed, config, colorSpace, containers, avai
       // The same again, without a second encoder: a demuxer's track goes into a muxer
       const remuxer = new container.Muxer(container.options)
       const { codedWidth: width, codedHeight: height, description } = fileConfig
-      remuxer.addVideoTrack({ codec: fileConfig.codec, width, height, framerate: 30, description })
+      remuxer.addVideoTrack({ codec: fileConfig.codec, width: width!, height: height!, framerate: 30, description })
       for (const [i, chunk] of file.video.entries()) {
         remuxer.addVideoChunk(chunk, i === 0 ? { decoderConfig: fileConfig } : undefined)
       }

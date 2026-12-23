@@ -1609,9 +1609,9 @@ export interface DemuxerTrackInfo {
   codec: string
   /** Duration in microseconds */
   duration?: number
-  /** Coded width (video only) */
+  /** Coded width (video only, and only when it is known) */
   codedWidth?: number
-  /** Coded height (video only) */
+  /** Coded height (video only, and only when it is known) */
   codedHeight?: number
   /** Sample rate (audio only) */
   sampleRate?: number
@@ -1623,10 +1623,13 @@ export interface DemuxerTrackInfo {
 export interface DemuxerVideoDecoderConfig {
   /** Codec string */
   codec: string
-  /** Coded width */
-  codedWidth: number
+  /**
+   * Coded width. Missing, like codedHeight, when nothing tells the size: that is the case for
+   * some codecs that VideoDecoder does not support.
+   */
+  codedWidth?: number
   /** Coded height */
-  codedHeight: number
+  codedHeight?: number
   /** Codec-specific description data (avcC/hvcC) */
   description?: Uint8Array
   /** Colour space, when the container or the bitstream says it */
