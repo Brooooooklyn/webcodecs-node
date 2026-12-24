@@ -1343,12 +1343,13 @@ test('ImageDecoder: AVIF track times are f64 seconds truncated to microseconds, 
   }
 })
 
-// 256-byte chunks, 5 ms apart
-const avifStream = (data: Uint8Array) => {
+// 256-byte chunks, 5 ms apart, but the last one not before `rest`
+const avifStream = (data: Uint8Array, rest?: Promise<void>) => {
   let offset = 0
   return new ReadableStream<Uint8Array>({
     async pull(controller) {
       await new Promise((resolve) => setTimeout(resolve, 5))
+      if (offset + 256 >= data.length) await rest
       if (offset >= data.length) return controller.close()
       controller.enqueue(data.slice(offset, offset + 256))
       offset += 256
@@ -1370,7 +1371,9 @@ const avifErrorStream = (data: Uint8Array) => {
 }
 
 test('ImageDecoder: a streamed AVIF with an alpha track is BGRA from its first frame, like Chrome', async (t) => {
-  const decoder = new ImageDecoder({ data: avifStream(avifFixture('panim8_420a.avif')), type: 'image/avif' })
+  let sendRest!: () => void
+  const rest = new Promise<void>((resolve) => (sendRest = resolve))
+  const decoder = new ImageDecoder({ data: avifStream(avifFixture('panim8_420a.avif'), rest), type: 'image/avif' })
   const { image } = await decoder.decode({ frameIndex: 0 })
   t.false(decoder.complete)
   t.is(decoder.tracks.selectedTrack?.frameCount, 3)
@@ -1379,6 +1382,7 @@ test('ImageDecoder: a streamed AVIF with an alpha track is BGRA from its first f
   t.is(image.format, 'BGRA')
   t.is(sha256((await rawCopy(image)).bytes), AVIF_CASES.find((c) => c[0] === 'panim8_420a.avif')![5][0])
   image.close()
+  sendRest()
   await decoder.completed
   decoder.close()
 })
@@ -1833,7 +1837,7 @@ test("ImageDecoder: a streamed AVIF whose samples pass Chrome's 256 MB size hint
   const data = avifFixture('anim8_420.avif')
   new DataView(data.buffer).setUint32(Buffer.from(data).indexOf('stco') + 12, 0x10000000 - 100)
   const metadataError = { name: 'InvalidStateError', message: 'Failed to retrieve track metadata.' }
-  const streamed = new ImageDecoder({ data: avifStream(data), type: 'image/avif' })
+  const streamed = new ImageDecoder({ data: avifStream(data, new Promise(() => {})), type: 'image/avif' })
   const completed = streamed.completed
   await t.throwsAsync(streamed.tracks.ready, metadataError)
   // before the data ended

@@ -280,7 +280,11 @@ impl EventListeners {
       Ok::<_, Error>((id, anchor_callback(env, holder, id, value)?))
     };
     let signal = signal.map(|signal| anchor(signal.raw())).transpose()?;
-    let (id, callback) = anchor(callback.raw())?;
+    let (id, callback) = anchor(callback.raw()).inspect_err(|_| {
+      if let Some((_, signal)) = signal {
+        unsafe { sys::napi_delete_reference(env.raw(), signal as sys::napi_ref) };
+      }
+    })?;
     registry
       .listeners
       .entry(event_type)

@@ -16,15 +16,13 @@ use napi::{check_status, sys};
 use parking_lot::Mutex;
 use tokio::sync::oneshot;
 
+use super::callbacks::{Callback, Callbacks};
 use super::codec_object::{call, report, thrown_value};
 use super::demuxer_base::{DemuxerChunk, DemuxerInner};
 use super::error::{error_value, failed, type_error};
-use super::event_target::{HolderRef, anchor_callback, link_holder, release_callback, upgrade_ref};
 use super::external_memory::{ExternalMemory, Reporting};
 use super::wake::Wake;
 use super::webidl::{Dictionary, FromDictionary, dictionary_arguments, nullable};
-
-type Callback = FunctionRef<Unknown<'static>, UnknownReturnValue>;
 
 /// The dictionary that every demuxer constructor takes.
 pub struct DemuxerInit {
@@ -60,12 +58,6 @@ dictionary_arguments!(DemuxerInit);
 const VIDEO_OUTPUT: u64 = 0;
 const AUDIO_OUTPUT: u64 = 1;
 const ERROR: u64 = 2;
-
-/// Weak refs that the anchor store keeps alive (see `event_target::anchor_store`)
-struct Callbacks {
-  holder: HolderRef,
-  refs: Vec<(u64, usize)>,
-}
 
 /// Gets how the promise of an output callback was settled. An error: it was collected before that.
 pub(crate) type PendingOutput = oneshot::Receiver<Result<()>>;
@@ -173,28 +165,16 @@ impl DemuxerObject {
       inner: OnceCell::new(),
     });
 
-    let mut holder = HolderRef::default();
-    let anchor = holder.prepare_codec_callbacks(env)?;
-    let mut callbacks = Callbacks {
-      holder,
-      refs: Vec::new(),
-    };
-    for (id, callback) in [
-      (VIDEO_OUTPUT, &init.video_output),
-      (AUDIO_OUTPUT, &init.audio_output),
-      (ERROR, &Some(init.error)),
-    ] {
-      if let Some(callback) = callback {
-        let callback = callback.borrow_back(env)?.raw();
-        let holder = anchor.as_ref().map(|anchor| anchor.holder);
-        let anchored = anchor_callback(env, holder, id, callback)?;
-        callbacks.refs.push((id, anchored));
-      }
-    }
+    let callbacks = [
+      (VIDEO_OUTPUT, init.video_output.as_ref()),
+      (AUDIO_OUTPUT, init.audio_output.as_ref()),
+      (ERROR, Some(&init.error)),
+    ];
+    let callbacks = callbacks
+      .into_iter()
+      .filter_map(|(id, callback)| Some((id, callback?)));
+    let callbacks = Callbacks::new(env, &demuxer, callbacks)?;
     object.callbacks.replace(Some(callbacks));
-    if let Some(anchor) = &anchor {
-      link_holder(env, demuxer.raw(), anchor)?;
-    }
 
     let side = object.clone();
     let wake = Wake::new(env, "demuxerCallback", move |env| side.run_task(env))?;
@@ -221,20 +201,13 @@ impl DemuxerObject {
   /// No callback runs any more.
   pub(crate) fn close(&self, env: &Env) {
     self.input.take();
-    if let Some(mut callbacks) = self.callbacks.take() {
-      let holder = callbacks.holder.get(env);
-      for (id, callback) in callbacks.refs {
-        release_callback(env, holder, id, callback);
-      }
-      callbacks.holder.clear(env.raw());
+    if let Some(callbacks) = self.callbacks.take() {
+      callbacks.release(env);
     }
   }
 
   fn callback(&self, env: &Env, id: u64) -> Option<sys::napi_value> {
-    let callbacks = self.callbacks.borrow();
-    let mut refs = callbacks.as_ref()?.refs.iter();
-    let callback = refs.find(|callback| callback.0 == id)?.1;
-    Some(upgrade_ref(env, callback).ok()??.raw())
+    self.callbacks.borrow().as_ref()?.get(env, id)
   }
 
   /// One task per wakeup: each callback is a task of its own to JS, with its microtasks.
@@ -351,11 +324,5 @@ impl Drop for DemuxerObject {
       inner.close();
     }
     unsafe { sys::napi_delete_reference(self.env, self.demuxer) };
-    if let Some(mut callbacks) = self.callbacks.take() {
-      for (_, callback) in callbacks.refs {
-        unsafe { sys::napi_delete_reference(self.env, callback as sys::napi_ref) };
-      }
-      callbacks.holder.clear(self.env);
-    }
   }
 }

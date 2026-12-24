@@ -1453,10 +1453,8 @@ test('ImageDecoder: a streamed JPEG with a bad header rejects completed, like Ch
     const stream = new ReadableStream<Uint8Array>({
       start(controller) {
         controller.enqueue(chunks[0])
-        rest = setTimeout(() => {
-          chunks.slice(1).forEach((chunk) => controller.enqueue(chunk))
-          controller.close()
-        }, 50)
+        // It does not close the stream, which could come before the failure.
+        rest = setTimeout(() => chunks.slice(1).forEach((chunk) => controller.enqueue(chunk)), 50)
       },
       // The failed decoder cancels the stream.
       cancel: () => clearTimeout(rest),

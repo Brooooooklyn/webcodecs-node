@@ -1,6 +1,5 @@
 // The memory of pictures, see src/codec/picture_buffer.rs.
 
-#include <libavcodec/avcodec.h>
 #include <libavutil/buffer.h>
 #include <libavutil/error.h>
 #include <libavutil/frame.h>
@@ -69,24 +68,17 @@ int ffframe_get_picture_buffer(AVFrame *frame, int align, size_t least, uint8_t 
   return 0;
 }
 
-// avcodec_default_get_buffer2()
-int ffpicture_get_decoder_buffer(AVCodecContext *context, AVFrame *frame, int flags) {
+int ffframe_leave_pool(AVFrame *frame) {
 #ifdef NO_POOLS
-  if (context->codec_type == AVMEDIA_TYPE_VIDEO && !context->hw_frames_ctx) {
-    int width = frame->width, height = frame->height, align[AV_NUM_DATA_POINTERS];
-    avcodec_align_dimensions2(context, &frame->width, &frame->height, align);
-    int ret = av_frame_get_buffer(frame, 64);
-    frame->width = width;
-    frame->height = height;
-    return ret;
-  }
-#endif
-  return avcodec_default_get_buffer2(context, frame, flags);
-}
-
-void ffpicture_avoid_pools(AVCodecContext *context) {
-#ifdef NO_POOLS
-  context->get_buffer2 = ffpicture_get_decoder_buffer;
+  if (frame->hw_frames_ctx) return 0;
+  // A frame that shares its memory gets some of its own before it is written.
+  AVFrame *other = av_frame_clone(frame);
+  int ret = other ? av_frame_make_writable(frame) : AVERROR(ENOMEM);
+  av_frame_free(&other);
+  return ret;
+#else
+  (void)frame;
+  return 0;
 #endif
 }
 

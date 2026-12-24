@@ -16,17 +16,13 @@ use napi::threadsafe_function::UnknownReturnValue;
 use napi::{check_status, sys};
 
 use super::CodecState;
+use super::callbacks::{Callback, Callbacks};
 use super::codec_queue::{Output, Wakeups};
 use super::error::{error_value, take_pending_exception, type_error};
-use super::event_target::{
-  DispatchedEvent, EventListeners, HolderRef, anchor_callback, dispatch, link_holder,
-  release_callback, upgrade_ref,
-};
+use super::event_target::{DispatchedEvent, EventListeners, dispatch};
 use super::external_memory::{ExternalMemory, Keeper};
 use super::wake::Wake;
 use super::webidl::{Dictionary, FromDictionary, dictionary_arguments};
-
-type Callback = FunctionRef<Unknown<'static>, UnknownReturnValue>;
 
 /// The dictionary that every codec constructor takes.
 pub struct CodecInit {
@@ -51,14 +47,6 @@ impl FromDictionary<'_> for CodecInit {
 }
 
 dictionary_arguments!(CodecInit);
-
-/// A codec's callbacks: weak refs, kept alive by the anchor store for as long as the codec lives
-/// (see `event_target::anchor_store`). So a callback that refers to its codec is collected with it.
-struct Callbacks {
-  holder: HolderRef,
-  output: usize,
-  error: usize,
-}
 
 const OUTPUT: u64 = 0;
 const ERROR: u64 = 1;
@@ -106,26 +94,9 @@ impl CodecObject {
       busy: Cell::default(),
       memory: RefCell::default(),
     });
-    let mut holder = HolderRef::default();
-    let anchor = holder.prepare_codec_callbacks(env)?;
-    let anchored = |id, callback: &Callback| {
-      let callback = callback.borrow_back(env)?.raw();
-      anchor_callback(
-        env,
-        anchor.as_ref().map(|anchor| anchor.holder),
-        id,
-        callback,
-      )
-    };
-    let callbacks = Callbacks {
-      output: anchored(OUTPUT, &init.output)?,
-      error: anchored(ERROR, &init.error)?,
-      holder,
-    };
+    let callbacks = [(OUTPUT, &init.output), (ERROR, &init.error)];
+    let callbacks = Callbacks::new(env, &codec, callbacks)?;
     object.callbacks.replace(Some(callbacks));
-    if let Some(anchor) = &anchor {
-      link_holder(env, codec.raw(), anchor)?;
-    }
     Ok(object)
   }
 
@@ -159,20 +130,22 @@ impl CodecObject {
   pub(crate) fn close(&self, env: &Env) -> Option<sys::napi_value> {
     self.state.set(CodecState::Closed);
     let callbacks = self.callbacks.take()?;
-    let error = upgrade_ref(env, callbacks.error).ok().flatten();
+    let error = callbacks.get(env, ERROR);
     callbacks.release(env);
-    Some(error?.raw())
+    error
   }
 
   /// Hand an output to JS.
   pub(crate) fn output(&self, env: &Env, output: Output) {
-    let callback = self.callbacks.borrow().as_ref().map(|all| all.output);
-    let Some(callback) = callback.and_then(|callback| upgrade_ref(env, callback).ok()?) else {
+    let callbacks = self.callbacks.borrow();
+    let callback = callbacks.as_ref().and_then(|all| all.get(env, OUTPUT));
+    drop(callbacks);
+    let Some(callback) = callback else {
       return;
     };
     match output.into_args(env.raw()) {
       Ok(args) => {
-        call(env, callback.raw(), &args);
+        call(env, callback, &args);
       }
       Err(error) => report(env, thrown_value(env, error)),
     }
@@ -250,26 +223,11 @@ impl CodecObject {
   }
 }
 
-impl Callbacks {
-  fn release(mut self, env: &Env) {
-    let holder = self.holder.get(env);
-    release_callback(env, holder, OUTPUT, self.output);
-    release_callback(env, holder, ERROR, self.error);
-    self.holder.clear(env.raw());
-  }
-}
-
 /// Only the refs: this can run in a finalizer, which must not touch JS objects.
 impl Drop for CodecObject {
   fn drop(&mut self) {
     unsafe { sys::napi_delete_reference(self.env, self.codec) };
     self.listeners.delete_refs(self.env);
-    if let Some(mut callbacks) = self.callbacks.take() {
-      for callback in [callbacks.output, callbacks.error] {
-        unsafe { sys::napi_delete_reference(self.env, callback as sys::napi_ref) };
-      }
-      callbacks.holder.clear(self.env);
-    }
   }
 }
 

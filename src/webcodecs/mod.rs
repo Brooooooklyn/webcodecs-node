@@ -15,6 +15,7 @@ mod avif_rgb;
 mod bitstream;
 mod bmp_decoder;
 mod buffer_source;
+mod callbacks;
 #[cfg(test)]
 mod chrome_cases;
 mod codec_core;

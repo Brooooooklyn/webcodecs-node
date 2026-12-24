@@ -135,6 +135,15 @@ function twice() {
   }
 }
 
+/** Small outputs for a JS thread that does not take them, more than Node.js drains at the end */
+function outputs() {
+  const decoder = keep(new lib.AudioDecoder({ output: keep, error: report }))
+  decoder.configure({ codec: 'pcm-s16', sampleRate: 48_000, numberOfChannels: 1 })
+  for (let i = 0; i < 5000; i++) {
+    decoder.decode(new lib.EncodedAudioChunk({ type: 'key', timestamp: i * 200, data: new Uint8Array(20) }))
+  }
+}
+
 async function everything() {
   const chunks = await encoded()
   const file = muxed(chunks, { fastStart: true }).finalize()
@@ -161,7 +170,12 @@ async function main() {
 if (isMainThread) void main()
 else {
   void everything().then(() => {
-    parentPort.postMessage('done')
-    if (workerData.mode === 'terminate') setInterval(report, 1000)
+    if (workerData.mode !== 'terminate') return parentPort.postMessage('done')
+    outputs()
+    setImmediate(() => {
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500)
+      parentPort.postMessage('done')
+      while (true);
+    })
   })
 }
