@@ -1,8 +1,8 @@
 //! The promises of an ImageDecoder that are settled on the JS thread: `completed` and the decode() calls
 
 use crate::webcodecs::error::{
-  DOMExceptionName, abort_error, dom_exception_for_rejection, native_dom_exception_error,
-  native_range_error, take_pending_exception,
+  DOMExceptionName, abort_error, dom_exception_for_rejection, error_value,
+  native_dom_exception_error, native_range_error, take_pending_exception,
 };
 use napi::bindgen_prelude::*;
 use std::cell::RefCell;
@@ -222,14 +222,6 @@ pub(super) fn settle_call(
     // SAFETY: as above; the deferred was not settled
     unsafe { napi::sys::napi_reject_deferred(env.raw(), deferred, exception.raw()) };
   }
-}
-
-/// `error` as a JS value: the JS value it holds, as it is (a DOMException is no native Error,
-/// which `JsError::into_value` would replace with a new Error), else a new Error with its message
-pub(super) fn error_value(env: &Env, error: Error) -> napi::sys::napi_value {
-  // SAFETY: on the JS thread, with its env
-  unsafe { ToNapiValue::to_napi_value(env.raw(), error) }
-    .unwrap_or_else(|error| unsafe { napi::JsError::from(error).into_value(env.raw()) })
 }
 
 /// What a decode() call rejects with for `error`: the JS error it names

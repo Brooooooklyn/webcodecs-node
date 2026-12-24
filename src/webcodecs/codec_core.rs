@@ -23,7 +23,7 @@ use super::demuxer_base::panic_payload_message;
 use super::env_workers;
 use super::error::{
   abort_error, dom_exception_for_rejection, error_as_dom_exception, invalid_state_error,
-  take_pending_exception, throw_invalid_state_error,
+  take_pending_exception, throw_invalid_state_error, unless_env_ends,
 };
 use super::event_target::{
   AddEventListenerOptions, DispatchedEvent, EventHandler, EventListener, EventListenerOptions,
@@ -301,7 +301,7 @@ impl<W: CodecWork> Codec<W> {
   pub(crate) fn dispatch_event(&self, env: &Env, event: DispatchedEvent) -> Result<bool> {
     self.js.object.dispatch(env, &event);
     self.js.keep_alive(env);
-    event.is_not_canceled()
+    unless_env_ends(env, event.is_not_canceled(), || true)
   }
 }
 

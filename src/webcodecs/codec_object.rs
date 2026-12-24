@@ -15,11 +15,11 @@ use napi::bindgen_prelude::*;
 use napi::threadsafe_function::{
   ThreadsafeFunction, ThreadsafeFunctionCallMode, UnknownReturnValue,
 };
-use napi::{JsError, check_status, sys};
+use napi::{check_status, sys};
 
 use super::CodecState;
 use super::codec_queue::{Output, Wakeups};
-use super::error::{take_pending_exception, type_error};
+use super::error::{error_value, take_pending_exception, type_error};
 use super::event_target::{
   DispatchedEvent, EventListeners, HolderRef, anchor_callback, dispatch, link_holder,
   release_callback, upgrade_ref,
@@ -335,7 +335,7 @@ pub(crate) fn call(
 pub(crate) fn thrown_value(env: &Env, error: Error) -> sys::napi_value {
   match take_pending_exception(env) {
     Ok(Some(thrown)) => thrown.raw(),
-    _ => unsafe { JsError::from(error).into_value(env.raw()) },
+    _ => error_value(env, error),
   }
 }
 

@@ -1183,7 +1183,7 @@ macro_rules! demuxer_members {
         env: &'env Env,
         path: webidl::StrictString,
       ) -> Result<PromiseRaw<'env, ()>> {
-        self.inner.load_file(env, path.0)
+        webidl::no_promise_when_env_ends(env, self.inner.load_file(env, path.0))
       }
 
       /// Load a file that is already in memory
@@ -1200,7 +1200,7 @@ macro_rules! demuxer_members {
         env: &'env Env,
         data: Unknown,
       ) -> Result<PromiseRaw<'env, ()>> {
-        self.inner.load_buffer(env, data)
+        webidl::no_promise_when_env_ends(env, self.inner.load_buffer(env, data))
       }
 
       /// Get all tracks
@@ -1252,12 +1252,12 @@ macro_rules! demuxer_members {
       pub fn demux(&self, env: &Env, count: Option<webidl::UnsignedLong>) -> Result<()> {
         let session = self.inner.demux(count.map(|count| count.0))?;
         // The promise that nobody gets keeps the process alive until the end
-        env.spawn_future(async move {
+        let promise = env.spawn_future(async move {
           // The error callback has already been told of any failure
           let _ = session.await;
           Ok(())
-        })?;
-        Ok(())
+        });
+        $crate::webcodecs::error::unless_env_ends(env, promise.map(|_| ()), || ())
       }
 
       /// Demux packets asynchronously (awaitable version of demux)
@@ -1283,7 +1283,8 @@ macro_rules! demuxer_members {
         count: Option<webidl::UnsignedLong>,
       ) -> Result<PromiseRaw<'env, ()>> {
         let session = self.inner.demux(count.map(|count| count.0));
-        env.spawn_future(async move { session?.await })
+        let promise = env.spawn_future(async move { session?.await });
+        webidl::no_promise_when_env_ends(env, promise)
       }
 
       /// Seek to a timestamp in microseconds

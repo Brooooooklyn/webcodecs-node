@@ -11,7 +11,7 @@ use napi::bindgen_prelude::*;
 
 use super::error::{
   dom_exception_for_rejection, native_type_error, take_pending_exception, throw_as_native_error,
-  type_error,
+  type_error, undefined, unless_env_ends,
 };
 
 /// A dictionary argument or member. Chrome reads the members once each and in alphabetical order,
@@ -221,10 +221,19 @@ pub(crate) fn promise<'env, T: ToNapiValue>(
   env: &'env Env,
   body: impl FnOnce() -> Result<PromiseRaw<'env, T>>,
 ) -> Result<PromiseRaw<'env, T>> {
-  let error = match body() {
-    Ok(promise) => return Ok(promise),
-    Err(error) => error,
-  };
+  let promise = body().or_else(|error| rejected(env, error));
+  no_promise_when_env_ends(env, promise)
+}
+
+/// A method that made no promise because its env ends returns undefined, see [`unless_env_ends`].
+pub(crate) fn no_promise_when_env_ends<'env, T>(
+  env: &'env Env,
+  promise: Result<PromiseRaw<'env, T>>,
+) -> Result<PromiseRaw<'env, T>> {
+  unless_env_ends(env, promise, || PromiseRaw::new(env.raw(), undefined(env)))
+}
+
+fn rejected<T>(env: &Env, error: Error) -> Result<PromiseRaw<'_, T>> {
   let rejection = match take_pending_exception(env)? {
     Some(exception) => exception,
     None => match error.reason.strip_prefix("TypeError:") {

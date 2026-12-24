@@ -151,6 +151,57 @@ pub fn take_pending_exception(env: &Env) -> Result<Option<Unknown<'_>>> {
   }))
 }
 
+/// Whether no JS can run in `env` any more, after `worker.terminate()` or `process.exit()`. Not
+/// known while an exception is pending: then it says no.
+fn env_ends(env: &Env) -> bool {
+  let mut pending = false;
+  let mut equal = false;
+  let value = undefined(env);
+  unsafe {
+    napi::sys::napi_is_exception_pending(env.raw(), &mut pending);
+    // Refused like every call that could run JS, which this one never does
+    !pending
+      && napi::sys::napi_strict_equals(env.raw(), value, value, &mut equal)
+        != napi::sys::Status::napi_ok
+  }
+}
+
+pub(crate) fn undefined(env: &Env) -> napi::sys::napi_value {
+  let mut undefined = std::ptr::null_mut();
+  unsafe { napi::sys::napi_get_undefined(env.raw(), &mut undefined) };
+  undefined
+}
+
+/// `result`, or `value()` when it failed because its env ends. For methods in which JS runs whose
+/// exceptions they handle, and for those that make a promise, because napi-rs calls JS for that.
+///
+/// `worker.terminate()` stops the JS that runs. If native code has called it, that sees a failed
+/// call, and V8 stops the JS below when the native code returns. But V8 forgets this if an error
+/// with a `code` is made in between, which napi-rs does for an `Err` (`napi_create_error()` of Node
+/// 22 to 26 sets the `code` without a `TryCatch`). JS then goes on, and nothing can be thrown into
+/// it any more: `for (;;) await call()` never ends, and neither does the worker.
+pub(crate) fn unless_env_ends<T>(
+  env: &Env,
+  result: Result<T>,
+  value: impl FnOnce() -> T,
+) -> Result<T> {
+  result.or_else(|error| match env_ends(env) {
+    true => Ok(value()),
+    false => Err(error),
+  })
+}
+
+/// `error` as a JS value: the JS value it holds, as it is (a DOMException is no native Error,
+/// which `JsError::into_value` would replace with a new Error), else a new Error with its message.
+/// Undefined when the env ends, for the reason that [`unless_env_ends`] tells.
+pub(crate) fn error_value(env: &Env, error: Error) -> napi::sys::napi_value {
+  if env_ends(env) {
+    return undefined(env);
+  }
+  // SAFETY: on the JS thread, with its env
+  unsafe { ToNapiValue::to_napi_value(env.raw(), error) }.unwrap_or_else(|_| undefined(env))
+}
+
 /// For a synchronous method: throw the native JS error that `error`'s "Name: message" prefix
 /// names (a TypeError for "TypeError", a DOMException for a DOMException name), so JS gets a real
 /// `TypeError` / `DOMException` instead of a plain `Error` with the name in its message.

@@ -12,13 +12,13 @@ use std::sync::{Arc, Weak};
 
 use napi::bindgen_prelude::*;
 use napi::threadsafe_function::{ThreadsafeFunctionCallMode, UnknownReturnValue};
-use napi::{JsError, check_status, sys};
+use napi::{check_status, sys};
 use parking_lot::Mutex;
 use tokio::sync::oneshot;
 
 use super::codec_object::{Wake, call, report, thrown_value};
 use super::demuxer_base::{DemuxerChunk, DemuxerInner};
-use super::error::{failed, type_error};
+use super::error::{error_value, failed, type_error};
 use super::event_target::{HolderRef, anchor_callback, link_holder, release_callback, upgrade_ref};
 use super::external_memory::{ExternalMemory, Reporting};
 use super::webidl::{Dictionary, FromDictionary, dictionary_arguments, nullable};
@@ -283,7 +283,7 @@ impl DemuxerObject {
       }
       Some(Task::Error(reason, done)) => {
         if let Some(callback) = self.callback(env, ERROR) {
-          let error = unsafe { JsError::from(failed(reason)).into_value(env.raw()) };
+          let error = error_value(env, failed(reason));
           call(env, callback, &[error]);
         }
         let _ = done.send(());

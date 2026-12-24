@@ -105,6 +105,7 @@ Static linking only. `build.rs` takes, in this order: `FFMPEG_DIR`, `ffmpeg-<tar
 
 - Every argument and every dictionary goes through `webidl.rs`: `FromDictionary` for dictionaries, `Instance` for objects of our classes. Members are read once, in the order of WebIDL (alphabetical). `__test__/webidl-conversions.spec.ts` compares with Chrome.
 - JS code runs in getters, `valueOf()`, and **whenever a promise is made or settled** (`then`, `constructor`). Hold no lock there, look up buffers after the last getter, and start work that others wait for before the promise is made. `__test__/reentrancy.spec.ts` calls every method from inside every other.
+- `worker.terminate()` can interrupt that code. A method that then returns an `Err` without a pending exception makes V8 forget it, and an endless loop in the worker never ends. So methods that make a promise go through `webidl::promise()` or `no_promise_when_env_ends()`, and `error::error_value()` makes the errors (`error::unless_env_ends()` tells more).
 - Buffers of JS are only touched through `buffer_source.rs`: inputs are copied at once, outputs are written before control returns to JS.
 - Every `#[napi]` function has `catch_unwind` (a unit test in `lib.rs` checks it), because a panic that leaves one ends the process. Every constructor calls `webidl::check_new()`, or throws `illegal_constructor()`.
 - Native objects have type tags with the version of the package: `build.ts` copies it from `package.json` into `Cargo.toml`.
