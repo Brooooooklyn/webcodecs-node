@@ -6,10 +6,10 @@ This directory contains tests ported from the [W3C Web Platform Tests](https://g
 
 | Status      | Count |
 | ----------- | ----- |
-| **Passing** | 1381  |
+| **Passing** | 1374  |
 | **Skipped** | 6     |
 | **Failing** | 18    |
-| **Total**   | 1405  |
+| **Total**   | 1398  |
 
 ## Test Files Overview
 
@@ -71,14 +71,14 @@ spec.
 
 | File                        | Tests      | Status       | Notes                                |
 | --------------------------- | ---------- | ------------ | ------------------------------------ |
-| `encoded-chunk-wpt.spec.ts` | 51 passing | **Complete** | EncodedVideoChunk, EncodedAudioChunk |
+| `encoded-chunk-wpt.spec.ts` | 53 passing | **Complete** | EncodedVideoChunk, EncodedAudioChunk |
 
 ### ImageDecoder Tests
 
 | File                        | Tests      | Status       | Notes                                                                                        |
 | --------------------------- | ---------- | ------------ | -------------------------------------------------------------------------------------------- |
 | `image-decoder-wpt.spec.ts` | 33 passing | **Complete** | PNG, JPEG, GIF, WebP, AVIF                                                                   |
-| `../image-decoder.spec.ts`  | 57 passing | **Complete** | Options: desiredWidth/Height (JPEG only, like Chrome), preferAnimation, colorSpaceConversion |
+| `../image-decoder.spec.ts`  | 56 passing | **Complete** | Options: desiredWidth/Height (JPEG only, like Chrome), preferAnimation, colorSpaceConversion |
 
 ### VideoEncoder Tests
 

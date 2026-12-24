@@ -65,7 +65,7 @@ __test__/                 # ava specs; helpers/, fixtures/, integration/, wpt/ (
 ```bash
 pnpm build             # Release build. Downloads the pinned FFmpeg archive unless FFMPEG_DIR is set
 pnpm build:debug
-pnpm test              # ava, about 3900 tests in 5 minutes on 4 cores
+pnpm test              # ava, about 4000 tests in 5 minutes on 4 cores
 cargo test --lib       # Rust unit tests
 pnpm typecheck
 pnpm lint              # oxlint
