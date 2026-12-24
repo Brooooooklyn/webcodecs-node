@@ -18,7 +18,7 @@ use super::tracks::{define, new_list, update_list};
 use crate::ffi::AVCodecID;
 use crate::webcodecs::buffer_source::{self, Uint8ArrayCopy};
 use crate::webcodecs::error::{
-  failed, invalid_state_error, throw_invalid_state_error, throw_type_error,
+  construct, failed, invalid_state_error, throw_invalid_state_error, throw_type_error,
 };
 use crate::webcodecs::external_memory::{ExternalMemory, KeepsMemory};
 use crate::webcodecs::webidl::{FromDictionary, check_new, promise, string};
@@ -103,6 +103,10 @@ impl ImageDecoder {
   #[napi(catch_unwind, constructor)]
   pub fn new<'env>(env: &'env Env, this: This, init: ImageDecoderInit<'env>) -> Result<Self> {
     check_new::<Self>(env, &this)?;
+    construct(env, || Self::make(env, this, init))
+  }
+
+  fn make<'env>(env: &'env Env, this: This, init: ImageDecoderInit<'env>) -> Result<Self> {
     let id = NEXT_DECODER_ID.fetch_add(1, Ordering::Relaxed);
     let codec_id = parse_mime_type(&init.mime_type).ok();
 

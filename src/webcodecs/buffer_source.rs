@@ -241,7 +241,8 @@ impl TransferList {
     options.set("transfer", list)?;
     let clone: Function<FnArgs<((), Object)>, Unknown> =
       env.get_global()?.get_named_property("structuredClone")?;
-    clone.call(((), options).into()).map(drop)
+    // Unlike call(), apply() leaves an exception pending, so that the end of the env stays one.
+    clone.apply((), ((), options).into()).map(drop)
   }
 }
 

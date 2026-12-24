@@ -38,7 +38,19 @@ const CALLING_JS = {
   'copyTo() of a closed frame': () => objects.closed.copyTo(new Uint8Array(6)),
   'isTypeSupported()': () => webcodecs.ImageDecoder.isTypeSupported({ toString: () => spin('image/gif') }),
   'ImageDecoder.decode()': () => objects.images.decode(slow('frameIndex', 0)),
-  'loadBuffer()': () => objects.demuxer.loadBuffer(slow('byteLength', 0)),
+  'new ImageDecoder() of a stream': () =>
+    new webcodecs.ImageDecoder({ type: 'image/gif', data: { getReader: () => objects.reader } }),
+  transfer: () =>
+    new webcodecs.EncodedVideoChunk({
+      type: 'key',
+      timestamp: 0,
+      data: new Uint8Array(4),
+      transfer: [new ArrayBuffer(8)],
+    }),
+  'addEventListener() after one with a signal': () => objects.encoder.addEventListener('other', () => {}),
+  // Node calls the hook when a codec or a demuxer makes its threadsafe function.
+  'new VideoDecoder() with async_hooks': () => objects.hooked(() => new webcodecs.VideoDecoder(objects.callbacks)),
+  'new Mp4Demuxer() with async_hooks': () => objects.hooked(() => new webcodecs.Mp4Demuxer(objects.callbacks)),
 }
 
 const file = () => {
@@ -73,7 +85,21 @@ function makeObjects() {
   closed.close()
   const gif = Buffer.from('R0lGODlhAQABAAAAACwAAAAAAQABAAA=', 'base64')
   const images = new webcodecs.ImageDecoder({ type: 'image/gif', data: gif })
-  const demuxer = new webcodecs.MkvDemuxer({ error() {} })
+  const callbacks = { output() {}, error() {} }
+  const reader = {
+    closed: Promise.resolve(),
+    cancel: () => Promise.resolve(),
+    read: () => spin(new Promise(() => {})),
+  }
+  const { signal } = new AbortController()
+  encoder.addEventListener('signal', () => {}, { signal })
+  Object.defineProperty(signal, 'aborted', { get: () => spin(false) })
+  globalThis.structuredClone = () => spin()
+  const hook = require('node:async_hooks').createHook({ init: (id, type) => void (type !== 'PROMISE' && spin()) })
+  const hooked = (make) => {
+    hook.enable()
+    return make()
+  }
   // The exception of a closed frame is made by JS of Node.
   globalThis.DOMException = class extends DOMException {
     constructor(...args) {
@@ -81,7 +107,7 @@ function makeObjects() {
       spin()
     }
   }
-  return { encoder, frame, closed, images, demuxer }
+  return { encoder, frame, closed, images, callbacks, reader, hooked }
 }
 
 const awaitForever = async (start) => {

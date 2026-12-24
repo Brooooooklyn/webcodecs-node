@@ -191,6 +191,19 @@ pub(crate) fn unless_env_ends<T>(
   })
 }
 
+/// For a constructor in which JS runs whose exceptions it handles, or during which Node calls the
+/// hooks of `async_hooks`: the object, or an error when the env ends, see [`unless_env_ends`]. A
+/// constructor cannot return undefined, but napi-rs throws an error that is there already as it is,
+/// without a `code`. It would also make one with a `code` when it cannot wrap the object, so this
+/// looks at the env after a success too.
+pub(crate) fn construct<T>(env: &Env, make: impl FnOnce() -> Result<T>) -> Result<T> {
+  let made = make();
+  if env_ends(env) {
+    return Err(native_type_error(env, "The environment ends")?.into());
+  }
+  made
+}
+
 /// `error` as a JS value: the JS value it holds, as it is (a DOMException is no native Error,
 /// which `JsError::into_value` would replace with a new Error), else a new Error with its message.
 /// Undefined when the env ends, for the reason that [`unless_env_ends`] tells.

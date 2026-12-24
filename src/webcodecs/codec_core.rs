@@ -22,12 +22,13 @@ use super::codec_queue::{CodecQueue, Item, Output, Wakeups};
 use super::demuxer_base::panic_payload_message;
 use super::env_workers;
 use super::error::{
-  abort_error, dom_exception_for_rejection, error_as_dom_exception, invalid_state_error,
+  abort_error, construct, dom_exception_for_rejection, error_as_dom_exception, invalid_state_error,
   take_pending_exception, throw_invalid_state_error, unless_env_ends,
 };
 use super::event_target::{
   AddEventListenerOptions, DispatchedEvent, EventHandler, EventListener, EventListenerOptions,
 };
+use super::webidl::no_promise_when_env_ends;
 use crate::codec::Sink;
 
 /// The FFmpeg side of a codec, unconfigured by default. Every method hands over what is finished
@@ -89,6 +90,10 @@ pub(crate) struct Codec<W: CodecWork> {
 impl<W: CodecWork> Codec<W> {
   /// `this` is the object under construction.
   pub(crate) fn new(env: &Env, this: This, init: CodecInit) -> Result<Self> {
+    construct(env, || Self::make(env, this, init))
+  }
+
+  fn make(env: &Env, this: This, init: CodecInit) -> Result<Self> {
     let js = JsSide {
       queue: Queue::<W>::default(),
       object: CodecObject::new(env, this.object, init)?,
@@ -221,6 +226,10 @@ impl<W: CodecWork> Codec<W> {
 
   /// Returns a Promise, also when flush() is not allowed.
   pub(crate) fn flush<'env>(&self, env: &'env Env) -> Result<PromiseRaw<'env, Unknown<'env>>> {
+    no_promise_when_env_ends(env, self.start_flush(env))
+  }
+
+  fn start_flush<'env>(&self, env: &'env Env) -> Result<PromiseRaw<'env, Unknown<'env>>> {
     // Before the state is read, as this can run user JS (see `release`)
     let (flush, promise) = new_promise(env)?;
     let state = match self.state() {
@@ -267,7 +276,8 @@ impl<W: CodecWork> Codec<W> {
   ) -> Result<()> {
     if let Some(codec) = self.js.object.codec(env) {
       let listeners = &self.js.object.listeners;
-      listeners.add(env, codec, event_type, callback, options)?;
+      let added = listeners.add(env, codec, event_type, callback, options);
+      unless_env_ends(env, added, || ())?;
     }
     self.js.keep_alive(env);
     Ok(())

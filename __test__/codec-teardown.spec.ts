@@ -1799,6 +1799,6 @@ test('a worker that is terminated in the middle of endless loops ends, without p
     works.filter((work) => !work.endsWith(': ok')),
     [],
   )
-  t.is(works.length, 15)
+  t.is(works.length, 19)
   t.is(stderr, '')
 })

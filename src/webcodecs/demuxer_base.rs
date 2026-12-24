@@ -20,7 +20,7 @@ use crate::webcodecs::encoded_audio_chunk::{
 use crate::webcodecs::encoded_video_chunk::{
   EncodedVideoChunk, EncodedVideoChunkInner, EncodedVideoChunkType,
 };
-use crate::webcodecs::error::{codec_error, failed, throw_as_native_error, type_error};
+use crate::webcodecs::error::{codec_error, construct, failed, throw_as_native_error, type_error};
 use crate::webcodecs::external_memory::Reporting;
 use crate::webcodecs::orientation::Orientation;
 use crate::webcodecs::video_frame::VideoColorSpaceInit;
@@ -1100,7 +1100,7 @@ pub struct Demuxer {
 impl Demuxer {
   /// `this` is the object under construction.
   pub fn new(env: &Env, this: This, container: InputContainer, init: DemuxerInit) -> Result<Self> {
-    let (object, calls) = DemuxerObject::new(env, this.object, init)?;
+    let (object, calls) = construct(env, || DemuxerObject::new(env, this.object, init))?;
     let inner = Arc::new(DemuxerInner::new(container, calls));
     object.set_inner(&inner);
     Ok(Self { inner, object })
