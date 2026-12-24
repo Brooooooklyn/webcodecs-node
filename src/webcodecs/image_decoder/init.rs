@@ -5,7 +5,8 @@ use crate::webcodecs::VideoFrame;
 use crate::webcodecs::buffer_source::{self, TransferList};
 use crate::webcodecs::error::type_error;
 use crate::webcodecs::webidl::{
-  self, Dictionary, FromDictionary, boolean, enforced_unsigned_long, enumeration, string,
+  Dictionary, FromDictionary, boolean, dictionary_arguments, enforced_unsigned_long, enumeration,
+  string,
 };
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
@@ -84,14 +85,7 @@ pub(super) fn is_readable_stream(value: Unknown) -> Result<bool> {
   Ok(get_reader.get_type()? == ValueType::Function)
 }
 
-impl FromNapiValue for ImageDecoderInit<'_> {
-  unsafe fn from_napi_value(
-    env: napi::sys::napi_env,
-    value: napi::sys::napi_value,
-  ) -> Result<Self> {
-    unsafe { webidl::argument(env, value) }
-  }
-}
+dictionary_arguments!(ImageDecoderInit<'_>);
 
 /// Image decode options
 #[napi(object, object_from_js = false)]

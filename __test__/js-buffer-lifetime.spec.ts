@@ -273,6 +273,46 @@ test('a description shrunk by a later config getter is never read from freed pag
   t.deepEqual(result, { decoder: 'configured', mp4: 'ok', webm: 'ok' })
 })
 
+test('a constructor does not read a buffer that Symbol.hasInstance shrank', (t) => {
+  // The constructors ask whether they were called with `new`, after they converted their arguments.
+  const result = runChild(`
+    ${CHILD_PRELUDE}
+    const SIZE = 4 << 20;
+    const samples = { sampleRate: 48000, numberOfFrames: SIZE / 4, numberOfChannels: 1, timestamp: 0 };
+    const cases = {
+      AudioData: (data) => [{ format: 'f32', ...samples, data }],
+      EncodedAudioChunk: (data) => [{ type: 'key', timestamp: 0, data }],
+      EncodedVideoChunk: (data) => [{ type: 'key', timestamp: 0, data }],
+      ImageDecoder: (data) => [{ type: 'image/png', data }],
+      VideoFrame: (data) => [data, { format: 'RGBA', codedWidth: 1024, codedHeight: 1024, timestamp: 0 }],
+    };
+    const results = {};
+    for (const [name, args] of Object.entries(cases)) {
+      const data = resizable(new Uint8Array(SIZE).fill(7));
+      const shrink = () => { data.buffer.resize(0); return true; };
+      Object.defineProperty(lib[name], Symbol.hasInstance, { configurable: true, value: shrink });
+      try {
+        const object = new lib[name](...args(data));
+        const copy = new Uint8Array(object.byteLength);
+        object.copyTo(copy);
+        results[name] = copy.every((byte) => byte === 7) && copy.length === SIZE;
+      } catch (error) {
+        results[name] = error.name + ': ' + error.message;
+      }
+      results[name] = [results[name], data.length];
+    }
+    print(results);
+  `)
+  t.deepEqual(result, {
+    AudioData: [`TypeError: data buffer too small: need ${4 << 20} bytes, got 0`, 0],
+    // Copied as the last step of the conversion
+    EncodedAudioChunk: [true, 0],
+    EncodedVideoChunk: [true, 0],
+    ImageDecoder: ['TypeError: No image data provided', 0],
+    VideoFrame: [`TypeError: data is too small: need ${4 << 20} bytes, got 0`, 0],
+  })
+})
+
 test('copyTo ignores an oversized own byteLength and never calls destination getters', (t) => {
   // Before the fix an oversized byteLength made Rust slice past the buffer and
   // abort the process, and a byteLength getter that closed the AudioData

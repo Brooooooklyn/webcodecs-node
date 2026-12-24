@@ -104,7 +104,7 @@ pub(crate) unsafe fn argument<'env, T: FromDictionary<'env>>(
 
 /// Lets napi-rs convert the arguments of these types.
 macro_rules! dictionary_arguments {
-  ($($name:ident),*) => {
+  ($($name:ty),*) => {
     $(impl ::napi::bindgen_prelude::FromNapiValue for $name {
       unsafe fn from_napi_value(
         env: ::napi::sys::napi_env,
@@ -125,6 +125,8 @@ fn class_name<T>() -> &'static str {
 
 /// For the constructor of `T`: a TypeError if it was called without `new`, which Node-API allows.
 /// With `new`, `this` is an object of `T` or a class that extends it, and has no native part yet.
+///
+/// Can run JS, which may give the class a `Symbol.hasInstance`. Look up buffers after it.
 pub(crate) fn check_new<T: JavaScriptClassExt>(env: &Env, this: &This) -> Result<()> {
   let mut native = std::ptr::null_mut();
   let is_new = unsafe { napi::sys::napi_unwrap(env.raw(), this.raw(), &mut native) }

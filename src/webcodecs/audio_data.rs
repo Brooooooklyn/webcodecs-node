@@ -5,7 +5,7 @@
 
 use crate::codec::Frame;
 use crate::ffi::AVSampleFormat;
-use crate::webcodecs::buffer_source::{self, BufferSource, RawBufferSource, TransferList};
+use crate::webcodecs::buffer_source::{self, BufferSource, TransferList};
 use crate::webcodecs::error::{native_range_error, throw_invalid_state_error, throw_type_error};
 use crate::webcodecs::external_memory::{ExternalMemory, KeepsMemory};
 use crate::webcodecs::webidl::{
@@ -248,7 +248,7 @@ fn compute_copy_plan(
 
 /// Options for creating an AudioData (W3C WebCodecs spec)
 /// Note: Per spec, data is included in the init object
-pub struct AudioDataInit {
+pub struct AudioDataInit<'env> {
   /// Sample format (required)
   pub format: AudioSampleFormat,
   /// Sample rate in Hz (required) - W3C spec uses float
@@ -259,17 +259,17 @@ pub struct AudioDataInit {
   pub number_of_channels: u32,
   /// Timestamp in microseconds (required)
   pub timestamp: i64,
-  /// Raw audio sample data (required) - BufferSource per spec. The constructor copies it to its
-  /// frame before JS runs again.
-  data: RawBufferSource,
+  /// Raw audio sample data (required) - BufferSource per spec. Only a handle: the constructor looks
+  /// up the bytes after the last JS that it runs, and copies them to its frame at once.
+  data: BufferSource<'env>,
   /// Buffers to detach, once nothing can fail any more
   transfer: Option<TransferList>,
 }
 
-impl FromDictionary<'_> for AudioDataInit {
+impl<'env> FromDictionary<'env> for AudioDataInit<'env> {
   const NAME: &'static str = "AudioDataInit";
 
-  fn read(init: &Dictionary) -> Result<Self> {
+  fn read(init: &Dictionary<'env>) -> Result<Self> {
     let data = init.require("data", BufferSource::convert)?;
     let format = init.require("format", enumeration)?;
     let number_of_channels = init.require("numberOfChannels", enforced_unsigned_long)?;
@@ -283,7 +283,7 @@ impl FromDictionary<'_> for AudioDataInit {
       number_of_frames,
       number_of_channels,
       timestamp,
-      data: data.locate()?,
+      data,
       transfer,
     })
   }
@@ -306,7 +306,7 @@ impl FromDictionary<'_> for AudioDataCopyToOptions {
   }
 }
 
-dictionary_arguments!(AudioDataCopyToOptions, AudioDataInit);
+dictionary_arguments!(AudioDataCopyToOptions, AudioDataInit<'_>);
 
 /// Options for copyTo operation
 #[napi(object, object_from_js = false)]
@@ -380,10 +380,11 @@ impl AudioData {
     let channels = init.number_of_channels as usize;
     let channel_size = init.number_of_frames as usize * init.format.bytes_per_sample();
     let size = channel_size * channels;
-    if init.data.len() < size {
+    let samples = init.data.locate()?;
+    if samples.len() < size {
       let message = format!(
         "data buffer too small: need {size} bytes, got {}",
-        init.data.len()
+        samples.len()
       );
       return throw_type_error(&env, &message);
     }
@@ -402,7 +403,7 @@ impl AudioData {
     } else {
       size
     };
-    init.data.read(|data| {
+    samples.read(|data| {
       for (plane, samples) in data[..size].chunks_exact(plane_size).enumerate() {
         if let Some(target) = frame.audio_channel_data_mut(plane) {
           target.copy_from_slice(samples);
