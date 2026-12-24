@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use crate::codec::{
   CodecContext, CodecError, CodecResult, Frame, HwDeviceContext, HwFrameContext, Packet, Sink,
+  media_foundation,
 };
 use crate::ffi::accessors::{
   ffctx_set_bit_rate, ffctx_set_framerate, ffctx_set_height, ffctx_set_pix_fmt, ffctx_set_qmax,
@@ -201,7 +202,10 @@ impl OpenEncoder {
     } else {
       None
     };
-    context.open()?;
+    match encoder.backend {
+      EncoderBackend::MediaFoundation => media_foundation::open(&mut context)?,
+      _ => context.open()?,
+    }
     let x264_rate = match options::target_rate(settings) {
       Some(bit_rate) if encoder.backend == EncoderBackend::X264 => {
         // x264 keeps the peak at the bit rate by itself.

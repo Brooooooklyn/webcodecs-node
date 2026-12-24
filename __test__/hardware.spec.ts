@@ -310,3 +310,28 @@ test('hardware encoding: no-preference fallback', async (t) => {
 
   encoder.close()
 })
+
+// FFmpeg shut Media Foundation down below the other encoders of the process when the machine had no
+// encoder for one of the codecs, and they waited for ever. On macOS only two encoders get hardware.
+const testAtOnce = process.platform === 'darwin' ? test.skip : test
+
+testAtOnce('hardware encoding: encoders that open at the same time do not disturb each other', async (t) => {
+  for (let round = 0; round < 4; round++) {
+    // Forget which encoders are missing, so that all of them are tried again
+    resetHardwareFallbackState()
+    const encoders = ['avc1.42001f', 'hvc1.1.6.L93.B0', 'av01.0.04M.08', 'avc1.42001f'].map(async (codec) => {
+      const { encoder, chunks, errors } = createTestEncoder()
+      encoder.configure({ codec, width: 320, height: 240, hardwareAcceleration: 'prefer-hardware' })
+      for (let i = 0; i < 3; i++) {
+        const frame = generateSolidColorI420Frame(320, 240, TestColors.green, i * 33_333)
+        encoder.encode(frame, { keyFrame: i === 0 })
+        frame.close()
+      }
+      await encoder.flush()
+      encoder.close()
+      t.deepEqual(errors, [])
+      t.is(chunks.length, 3, codec)
+    })
+    await Promise.all(encoders)
+  }
+})

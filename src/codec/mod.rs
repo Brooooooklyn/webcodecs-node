@@ -15,6 +15,7 @@ pub mod hwdevice;
 pub mod hwframes;
 pub mod io_buffer;
 pub mod jpeg;
+mod media_foundation;
 pub mod muxer;
 pub mod packet;
 mod picture_buffer;

@@ -28,7 +28,7 @@ src/
 │   │   └── level.rs, x264_rate.rs
 │   ├── audio/            # Audio encoding and decoding sessions; refusal.rs names the option at fault
 │   ├── muxer.rs, demuxer.rs, decode_order.rs, io_buffer.rs, avio_context.rs   # Containers
-│   ├── hwdevice.rs, hwframes.rs                                               # Hardware
+│   ├── hwdevice.rs, hwframes.rs, media_foundation.rs                          # Hardware
 │   └── jpeg.rs           # Blink's JPEG decoder on Chrome's libjpeg-turbo (vendor/)
 ├── webcodecs/            # The classes that JS sees
 │   ├── webidl.rs         # Conversion of every argument and dictionary, as WebIDL defines it
@@ -157,6 +157,7 @@ The modules `ffi`, `codec` and `webcodecs` are private, so rustc finds unused co
 - **Narrow HEVC**: pictures up to 32 samples wide use coding tree units of 16 and stay below level 5, where x265 crashes with them. A width of 16 needs the x265 patch.
 - **One description per stream**: an encoder that is opened again for another pace or bitrate keeps the level and the frame rate of the first one (`declared` in `session.rs`). x265 has to know the real rates, so its new parameter sets are dropped (`continue_stream()`). A stream also stays with the encoder that it started with: hardware goes on without a slot if it lost its own during a `flush()`, and software does not change to hardware when a slot gets free or the settings begin to fit it (`hardware_out` in `session.rs`).
 - **Fallback**: an encoder that fails before its first packet is replaced by the next candidate, and its frames are encoded again (`session.rs`).
+- **Media Foundation**: FFmpeg gives its count of the platform back twice when the machine has no encoder for a codec, which stops the encoders on other threads. `codec/media_foundation.rs` takes one more before.
 - **Hardware**: frames live in system memory and are uploaded. `no-preference` uses hardware on macOS only. The paths for Linux and Windows are tested with substitutes, not with GPUs.
 
 ## Decoders: what is not obvious
