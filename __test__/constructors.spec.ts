@@ -126,6 +126,12 @@ for (const name of classNames) {
   })
 }
 
+function runScript(script: string) {
+  const { WEBCODECS_LOG: _, ...env } = process.env
+  const options = { cwd: join(import.meta.dirname, '..'), env, timeout: 60_000 }
+  return promisify(execFile)(process.execPath, ['-e', script], options)
+}
+
 test('objects of a second copy of the package are as good', async (t) => {
   // Loading the file again makes new classes, as a second file does.
   const script = `
@@ -147,8 +153,88 @@ test('objects of a second copy of the package are as good', async (t) => {
     try { new first.VideoFrame({ odd: true }, init) } catch (error) { seen.push(error.message) }
     console.log(JSON.stringify(seen))
   `
-  const { WEBCODECS_LOG: _, ...env } = process.env
-  const options = { cwd: join(import.meta.dirname, '..'), env, timeout: 60_000 }
-  const { stdout } = await promisify(execFile)(process.execPath, ['-e', script], options)
+  const { stdout } = await runScript(script)
   t.deepEqual(JSON.parse(stdout), [false, 5, 6, false, 5, 6, 5, 'mine'])
+})
+
+test('copyTo() works in turns with the classes of two copies of the package', async (t) => {
+  // This ended the process: each turn added a cleanup hook to an env that had it already.
+  const script = `
+    const first = require('./index.js')
+    const file = Object.keys(require.cache).find((name) => name.endsWith('.node'))
+    const second = { exports: {} }
+    process.dlopen(second, file)
+    const init = { format: 'RGBA', codedWidth: 4, codedHeight: 4, timestamp: 0 }
+    const pixels = Uint8Array.from({ length: 64 }, (_, i) => i)
+    const turns = [first, second.exports, first, second.exports, first].map(async ({ VideoFrame }) => {
+      const frame = new VideoFrame(pixels, init)
+      const copy = new Uint8Array(64)
+      await frame.copyTo(copy)
+      frame.close()
+      const resizable = await new VideoFrame(pixels, init).copyTo(new Uint8Array(new ArrayBuffer(64, { maxByteLength: 65 })))
+        .then(() => 'copied', (error) => error.name)
+      return [copy.every((value, i) => value === i), resizable]
+    })
+    Promise.all(turns).then((seen) => console.log(JSON.stringify(seen)))
+  `
+  const { stdout } = await runScript(script)
+  const seen = JSON.parse(stdout)
+  t.deepEqual(seen, Array(5).fill([true, 'TypeError']))
+})
+
+for (const maker of ['first', 'second']) {
+  test(`frames that the ${maker} of two copies of the package made can outlive its env`, async (t) => {
+    // Their bytes were taken off the count of an env that Node had freed. V8 learns of them only
+    // above 256 MiB, so there have to be many. Node fails a process that ends with a signal.
+    const script = `
+      const loaded = { first: require('./index.js') }
+      const file = Object.keys(require.cache).find((name) => name.endsWith('.node'))
+      const second = { exports: {} }
+      process.dlopen(second, file)
+      loaded.second = second.exports
+      const maker = loaded.${maker}
+      const keeper = loaded.${maker === 'first' ? 'second' : 'first'}
+      const init = { format: 'I420', codedWidth: 4096, codedHeight: 4096, timestamp: 0 }
+      const pixels = new Uint8Array(4096 * 4096 * 1.5)
+      globalThis.frames = Array.from({ length: 16 }, () => {
+        const frame = new maker.VideoFrame(pixels, init)
+        const kept = new keeper.VideoFrame(frame)
+        frame.close()
+        return kept
+      })
+      console.log(frames.length)
+    `
+    const { stdout } = await runScript(script)
+    t.is(stdout.trim(), '16')
+  })
+}
+
+test('observers of one copy of the package on a frame of the other', async (t) => {
+  // A frame has observers from both, and is collected or closed after the env of either one ended.
+  const script = `
+    const loaded = [require('./index.js')]
+    const file = Object.keys(require.cache).find((name) => name.endsWith('.node'))
+    for (let i = 0; i < 2; i++) {
+      const copy = { exports: {} }
+      process.dlopen(copy, file)
+      loaded.push(copy.exports)
+    }
+    const init = { format: 'RGBA', codedWidth: 64, codedHeight: 64, timestamp: 0 }
+    const calls = []
+    const observed = (name) => loaded.map(({ VideoFrame }, maker) => {
+      const frame = new VideoFrame(new Uint8Array(64 * 64 * 4), init)
+      for (const [i, { registerVideoFrameCloseObserver }] of loaded.entries()) {
+        registerVideoFrameCloseObserver(frame, () => calls.push(name + maker + i))
+      }
+      return frame
+    })
+    for (const frame of observed('closed')) frame.close()
+    globalThis.kept = observed('kept')
+    console.log(JSON.stringify(calls))
+  `
+  const { stdout } = await runScript(script)
+  t.deepEqual(
+    JSON.parse(stdout),
+    [0, 1, 2].flatMap((maker) => [0, 1, 2].map((observer) => `closed${maker}${observer}`)),
+  )
 })

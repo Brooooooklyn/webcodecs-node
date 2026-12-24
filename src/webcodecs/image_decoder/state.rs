@@ -353,7 +353,7 @@ pub(super) fn update_loop(env: &Env, inner: &Arc<Mutex<ImageDecoderInner>>) {
   // Its jobs can hold the decoder
   drop(unused);
   if let Some(memory) = memory {
-    memory.lock().update(env.raw(), Keeper::Open, bytes);
+    memory.lock().update(Keeper::Open, bytes);
   }
 }
 

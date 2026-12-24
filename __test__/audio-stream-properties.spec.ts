@@ -15,6 +15,7 @@ import {
   type AudioEncoderConfig,
   type AudioSampleFormat,
 } from '../index.js'
+import { underAsan } from './helpers/asan.js'
 import { audioData, chunkBytes, collectAudio, decodeAll, encodeAll } from './helpers/audio-codec.js'
 import { hasOpusPrediction } from './helpers/ffmpeg-archive.js'
 
@@ -492,7 +493,7 @@ test('held audio needs little more memory than its samples', async (t) => {
   t.true(outputs.length > 7000)
   // 120 samples of 8 bytes, and the objects around them
   const each = held / outputs.length
-  t.true(each < 15_000, `${each} bytes for each output of 960`)
+  t.true(underAsan || each < 15_000, `${each} bytes for each output of 960`)
   for (const data of outputs) data.close()
   decoder.close()
 })

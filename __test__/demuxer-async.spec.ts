@@ -364,6 +364,8 @@ test('a demuxer and what its callbacks refer to are collected without close()', 
       loaded: (d) => d.loadBuffer(file),
       ended: (d) => d.loadBuffer(file).then(() => d.demuxAsync()),
       iterated: (d) => d.loadBuffer(file).then(() => d[Symbol.asyncIterator]().next()),
+      // Something that the demuxer keeps alive refers to its iterator.
+      circular: (d) => d.loadBuffer(file).then(() => (d.iterator = d[Symbol.asyncIterator]()).next()),
       failed: (d) => d.loadBuffer(file.subarray(0, 100)).catch(() => {}),
       unsettled: (d, unsettled) => (unsettled.on = true, d.loadBuffer(file).then(() => d.demuxAsync())),
       // Nothing refers to it while it works, and all chunks come.
@@ -400,8 +402,51 @@ test('a demuxer and what its callbacks refer to are collected without close()', 
     `,
     '--expose-gc',
   )
-  const left = { made: 0, loaded: 0, ended: 0, iterated: 0, failed: 0, unsettled: 0, dropped: 0 }
+  const left = { made: 0, loaded: 0, ended: 0, iterated: 0, circular: 0, failed: 0, unsettled: 0, dropped: 0 }
   t.deepEqual(JSON.parse(output), left)
+})
+
+test('every function of an async iterator keeps its demuxer alive', (t) => {
+  // They read the memory of a demuxer that had been collected.
+  const output = run(
+    `
+    const muxer = new lib.WebMMuxer()
+    muxer.addVideoTrack({ codec: 'vp8', width: 16, height: 16 })
+    for (let i = 0; i < 10; i++) {
+      muxer.addVideoChunk(new lib.EncodedVideoChunk({ type: 'key', timestamp: i * 1000, data: new Uint8Array(10) }))
+    }
+    const file = muxer.finalize()
+    const collect = async () => {
+      for (let round = 0; round < 10; round++) {
+        await new Promise((resolve) => setTimeout(resolve, 5))
+        global.gc()
+      }
+    }
+    const load = async (take) => {
+      const demuxer = new lib.WebMDemuxer({ error() {} })
+      await demuxer.loadBuffer(file)
+      return take(demuxer)
+    }
+    const all = (take) => Promise.all(Array.from({ length: 20 }, () => load(take)))
+    const nexts = await all((demuxer) => demuxer[Symbol.asyncIterator]().next)
+    const throws = await all((demuxer) => demuxer[Symbol.asyncIterator]().throw)
+    const iterators = await all((demuxer) => demuxer[Symbol.asyncIterator]())
+    const makers = await all((demuxer) => demuxer[Symbol.asyncIterator])
+    await collect()
+    let count = 0
+    for (const next of [...nexts, ...iterators.map(({ next }) => next)]) {
+      while (!(await next()).done) count++
+    }
+    const reasons = await Promise.all(throws.map((fail) => fail(1).catch((reason) => reason)))
+    // Not the iterator of a demuxer that it once belonged to
+    const refused = makers.map((make) => {
+      try { return make.call({}) } catch (error) { return error.name }
+    })
+    console.log(JSON.stringify([count, ...new Set(reasons), ...new Set(refused)]))
+    `,
+    '--expose-gc',
+  )
+  t.deepEqual(JSON.parse(output), [400, 1, 'TypeError'])
 })
 
 // ============================================================================

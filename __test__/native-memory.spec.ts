@@ -8,6 +8,8 @@ import { promisify } from 'node:util'
 
 import test from 'ava'
 
+import { underAsan } from './helpers/asan.js'
+
 const execFileAsync = promisify(execFile)
 
 /** Runs a scenario of the probe, which never calls gc(). */
@@ -71,7 +73,7 @@ const testLinux = process.platform === 'linux' ? test : test.skip
 for (const format of ['I420', 'RGBA']) {
   testLinux(`the memory of ${format} pictures goes back to the system`, async (t) => {
     const { left } = await probe<{ left: number }>('pictures', format)
-    t.true(left < 300, `${left} MB in use after 4 encoders were closed`)
+    t.true(underAsan || left < 300, `${left} MB in use after 4 encoders were closed`)
   })
 }
 

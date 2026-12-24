@@ -1158,19 +1158,6 @@ macro_rules! demuxer_members {
   ($class:ident, $init:ident, $container:expr) => {
     pub type $init = DemuxerInit;
 
-    impl AsyncGenerator for $class {
-      type Yield = DemuxerChunk;
-      type Next = ();
-      type Return = ();
-
-      fn next(
-        &mut self,
-        _value: Option<Self::Next>,
-      ) -> impl Future<Output = Result<Option<Self::Yield>>> + Send + 'static {
-        self.inner.next_chunk()
-      }
-    }
-
     #[napi]
     impl $class {
       /// Create a demuxer. It reads nothing before `load()` or `loadBuffer()`.
@@ -1213,6 +1200,18 @@ macro_rules! demuxer_members {
         data: Unknown,
       ) -> Result<PromiseRaw<'env, ()>> {
         webidl::no_promise_when_env_ends(env, self.inner.load_buffer(env, data))
+      }
+
+      /// The next chunk for the async iterator, null at the end. class_shape.js makes the iterator
+      /// and takes this method away from the class. Not `#[napi(async_iterator)]`: there `next()`
+      /// has a pointer to the demuxer that does not keep it alive.
+      #[napi(catch_unwind, skip_typescript)]
+      pub fn next_chunk<'env>(
+        &self,
+        env: &'env Env,
+      ) -> Result<PromiseRaw<'env, Option<DemuxerChunk>>> {
+        let chunk = self.inner.next_chunk();
+        webidl::no_promise_when_env_ends(env, env.spawn_future(chunk))
       }
 
       /// Get all tracks

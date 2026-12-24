@@ -32,6 +32,7 @@ use crate::codec::packet::MAX_DATA_SIZE;
 pub(crate) enum BufferSourceKind {
   /// A `Uint8Array` (this includes Node.js `Buffer`).
   Uint8Array,
+  Uint16Array,
   /// Any other TypedArray.
   OtherTypedArray,
   DataView,
@@ -444,10 +445,10 @@ pub(crate) unsafe fn inspect(
       len,
       byte_offset,
       buffer,
-      kind: if kind == sys::TypedarrayType::uint8_array {
-        BufferSourceKind::Uint8Array
-      } else {
-        BufferSourceKind::OtherTypedArray
+      kind: match kind {
+        sys::TypedarrayType::uint8_array => BufferSourceKind::Uint8Array,
+        sys::TypedarrayType::uint16_array => BufferSourceKind::Uint16Array,
+        _ => BufferSourceKind::OtherTypedArray,
       },
       shared: is_shared_buffer(env, buffer)?,
     }));
@@ -613,6 +614,21 @@ pub(crate) unsafe fn inspect_uint8_array(
   match unsafe { inspect(env, value)? } {
     Some(raw) if raw.kind() == BufferSourceKind::Uint8Array => Ok(raw),
     _ => Err(Error::new(Status::InvalidArg, "Expected a Uint8Array")),
+  }
+}
+
+/// Like [`inspect`], but only for a `Uint16Array`. Its length is that of its bytes.
+///
+/// # Safety
+///
+/// `env` and `value` must be valid handles for the current native call.
+pub(crate) unsafe fn inspect_uint16_array(
+  env: sys::napi_env,
+  value: sys::napi_value,
+) -> Result<RawBufferSource> {
+  match unsafe { inspect(env, value)? } {
+    Some(raw) if raw.kind() == BufferSourceKind::Uint16Array => Ok(raw),
+    _ => Err(type_error("Expected a Uint16Array")),
   }
 }
 

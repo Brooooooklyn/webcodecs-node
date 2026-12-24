@@ -375,7 +375,7 @@ impl ImageDecoder {
       }
       let value = match result {
         Ok(result) => {
-          result.image.report_memory(env.raw());
+          result.image.report_memory();
           // SAFETY: on the JS thread, with its env
           unsafe { ImageDecodeResult::to_napi_value(env.raw(), result) }
             .map_err(|error| decode_rejection(env, error))

@@ -659,6 +659,28 @@ test('createVideoFrameFromRGBA16Float: data detached by an init getter throws Ty
   t.is(data.length, 0)
 })
 
+test('createVideoFrameFromRGBA16Float: takes shared and unaligned parts of a buffer, and no other array', async (t) => {
+  const samples = [0x3c00, 0, 0x3800, 0x3c00, 0, 0x3c00, 0, 0x3c00]
+  const init = { codedWidth: 2, codedHeight: 1, timestamp: 0 }
+  for (const buffer of [new ArrayBuffer(32), new SharedArrayBuffer(32)]) {
+    const data = new Uint16Array(buffer, 2, 8)
+    data.set(samples)
+    const frame = createVideoFrameFromRGBA16Float(data, init)
+    data.fill(0)
+    t.deepEqual([...copyVideoFrameRGBA16Float(frame)], samples)
+    frame.close()
+  }
+  for (const data of [
+    new Uint8Array(16),
+    new Int16Array(8),
+    new DataView(new ArrayBuffer(16)),
+    new ArrayBuffer(16),
+    {},
+  ]) {
+    t.throws(() => createVideoFrameFromRGBA16Float(data as Uint16Array, init), { instanceOf: TypeError })
+  }
+})
+
 test('createVideoFrameFromRGBA16Float: validation errors are TypeErrors and rotation/flip are accepted', (t) => {
   type Init = Parameters<typeof createVideoFrameFromRGBA16Float>[1]
   const data = () => new Uint16Array(2 * 2 * 4)

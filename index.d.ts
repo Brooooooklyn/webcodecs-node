@@ -628,11 +628,6 @@ export declare class ImageTrackList {
  *
  * MKV supports almost any video and audio codec. WebM files are Matroska
  * files, so this reads them too.
- *
- * This type implements JavaScript's async iterable protocol.
- * It can be used with `for await...of` loops.
- *
- * @see https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Iteration_protocols#the_async_iterator_and_async_iterable_protocols
  */
 export declare class MkvDemuxer {
   /** Create a demuxer. It reads nothing before `load()` or `loadBuffer()`. */
@@ -829,11 +824,6 @@ export declare class MkvMuxer {
  *
  * demuxer.close();
  * ```
- *
- * This type implements JavaScript's async iterable protocol.
- * It can be used with `for await...of` loops.
- *
- * @see https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Iteration_protocols#the_async_iterator_and_async_iterable_protocols
  */
 export declare class Mp4Demuxer {
   /** Create a demuxer. It reads nothing before `load()` or `loadBuffer()`. */
@@ -1318,11 +1308,6 @@ export declare class VideoFrame {
  * WebM Demuxer for reading encoded video and audio from WebM container
  *
  * WebM typically contains VP8, VP9, or AV1 video with Opus or Vorbis audio.
- *
- * This type implements JavaScript's async iterable protocol.
- * It can be used with `for await...of` loops.
- *
- * @see https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Iteration_protocols#the_async_iterator_and_async_iterable_protocols
  */
 export declare class WebMDemuxer {
   /** Create a demuxer. It reads nothing before `load()` or `loadBuffer()`. */

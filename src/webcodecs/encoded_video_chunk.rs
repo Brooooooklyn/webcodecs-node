@@ -152,8 +152,8 @@ impl From<EncodedVideoChunkInner> for EncodedVideoChunk {
 }
 
 impl KeepsMemory for EncodedVideoChunk {
-  fn report_memory(&self, env: napi::sys::napi_env) {
-    self.memory.report(env, self.inner.data.as_slice().len());
+  fn report_memory(&self) {
+    self.memory.report(self.inner.data.as_slice().len());
   }
 }
 
@@ -170,7 +170,7 @@ impl EncodedVideoChunk {
       duration_us: init.duration,
       dts_us: None,
     });
-    chunk.report_memory(env.raw());
+    chunk.report_memory();
     Ok(chunk)
   }
 

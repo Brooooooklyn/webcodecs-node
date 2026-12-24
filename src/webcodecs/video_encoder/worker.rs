@@ -142,11 +142,14 @@ impl Encoder {
     let mut frame = visible_part(&frame, request.visible_rect)
       .map_err(|error| format!("OperationError: Failed to access frame: {error}"))?;
     if request.is_padded_rgb {
-      match frame.format() {
-        AVPixelFormat::Rgba => frame.set_format(AVPixelFormat::Rgb0),
-        AVPixelFormat::Bgra => frame.set_format(AVPixelFormat::Bgr0),
-        _ => {}
-      }
+      let padded = match frame.format() {
+        AVPixelFormat::Rgba => AVPixelFormat::Rgb0,
+        AVPixelFormat::Bgra => AVPixelFormat::Bgr0,
+        other => other,
+      };
+      frame
+        .relabel(padded)
+        .map_err(|error| format!("OperationError: Failed to access frame: {error}"))?;
     }
 
     if request.orientation != self.output.orientation {

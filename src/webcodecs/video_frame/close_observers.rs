@@ -13,8 +13,10 @@ use crate::webcodecs::webidl::Instance;
 
 use super::VideoFrame;
 
-// Callbacks are weak native references kept alive by the per-env anchor store in
-// event_target.rs. This keeps a callback that captures its frame collectible with that frame.
+/// The observers of one frame that were registered in one env.
+///
+/// Callbacks are weak native references kept alive by the per-env anchor store in
+/// event_target.rs. This keeps a callback that captures its frame collectible with that frame.
 struct FrameCloseObservers {
   env: napi::sys::napi_env,
   next_id: u64,
@@ -25,13 +27,20 @@ struct FrameCloseObservers {
 }
 
 impl FrameCloseObservers {
-  fn new(env: napi::sys::napi_env, next_id: u64) -> Self {
+  fn new(env: napi::sys::napi_env) -> Self {
     Self {
       env,
-      next_id,
+      next_id: 0,
       callbacks: Vec::new(),
       holder: Default::default(),
     }
+  }
+
+  fn notify(mut self) -> Result<()> {
+    let env = Env::from_raw(self.env);
+    let holder = self.holder.get(&env);
+    self.holder.clear(self.env);
+    call_observers(&env, holder, self.callbacks)
   }
 
   /// Delete every napi_ref this entry owns (JS thread).
@@ -44,22 +53,56 @@ impl FrameCloseObservers {
 }
 
 thread_local! {
-  static CLOSE_OBSERVERS: RefCell<HashMap<u64, FrameCloseObservers>> = RefCell::new(HashMap::new());
+  /// By the id of the frame. There can be several copies of this package on a thread, each with an
+  /// env of its own, and a frame can have observers from all of them and outlive any of them.
+  static CLOSE_OBSERVERS: RefCell<HashMap<u64, Vec<FrameCloseObservers>>> =
+    RefCell::new(HashMap::new());
+}
+
+/// Forgets the observers of an env before it ends. Runs when the module loads into it.
+pub(crate) fn follow_env_of_close_observers(env: &Env) -> Result<()> {
+  env.add_env_cleanup_hook(env.raw() as usize, |env| {
+    // Node deletes the references of an env when it tears the env down.
+    let _ = CLOSE_OBSERVERS.try_with(|registry| {
+      registry.borrow_mut().retain(|_, observers| {
+        observers.retain(|observers| observers.env as usize != env);
+        !observers.is_empty()
+      });
+    });
+  })?;
+  Ok(())
+}
+
+/// Calls `f` with the observers of `env` for a frame.
+fn with_observers<T>(env: &Env, frame: u64, f: impl FnOnce(&mut FrameCloseObservers) -> T) -> T {
+  CLOSE_OBSERVERS.with_borrow_mut(|registry| {
+    let all = registry.entry(frame).or_default();
+    let env = env.raw();
+    let index = all.iter().position(|observers| observers.env == env);
+    let index = index.unwrap_or_else(|| {
+      all.push(FrameCloseObservers::new(env));
+      all.len() - 1
+    });
+    f(&mut all[index])
+  })
 }
 
 /// Runs the callbacks of a frame that was closed.
-pub(super) fn notify(env: &Env, observer_id: u64) -> Result<()> {
+pub(super) fn notify(observer_id: u64) -> Result<()> {
   // Expire consumers synchronously on explicit close. Garbage collection
   // releases observer references without expiring independently owned images.
-  let observers = CLOSE_OBSERVERS.with(|registry| registry.borrow_mut().remove(&observer_id));
-  let (holder, callbacks) = match observers {
-    Some(mut entry) => {
-      let holder = entry.holder.get(env);
-      entry.holder.clear(env.raw());
-      (holder, std::mem::take(&mut entry.callbacks))
-    }
-    None => (None, Vec::new()),
-  };
+  let observers = CLOSE_OBSERVERS.with_borrow_mut(|registry| registry.remove(&observer_id));
+  observers
+    .unwrap_or_default()
+    .into_iter()
+    .try_for_each(FrameCloseObservers::notify)
+}
+
+fn call_observers(
+  env: &Env,
+  holder: Option<napi::sys::napi_value>,
+  callbacks: Vec<(u64, usize)>,
+) -> Result<()> {
   let mut thrown = Vec::new();
   for (id, reference) in callbacks {
     let callback = event_target::upgrade_ref(env, reference)?;
@@ -100,7 +143,7 @@ impl Drop for VideoFrame {
     // an image. Removing its callbacks must not perform an explicit close.
     let _ = CLOSE_OBSERVERS.try_with(|registry| {
       let observers = registry.borrow_mut().remove(&self.observer_id);
-      if let Some(observers) = observers {
+      for observers in observers.into_iter().flatten() {
         observers.delete_refs();
       }
     });
@@ -128,11 +171,7 @@ pub fn register_video_frame_close_observer(
   // Linking a new holder can run JS when code that ran before this module
   // loaded replaced WeakMap methods, and that JS may close or register on
   // frames, so no borrow is held across it.
-  let (id, anchor) = CLOSE_OBSERVERS.with(|registry| {
-    let mut registry = registry.borrow_mut();
-    let observers = registry
-      .entry(frame.observer_id)
-      .or_insert_with(|| FrameCloseObservers::new(env.raw(), 0));
+  let (id, anchor) = with_observers(&env, frame.observer_id, |observers| {
     let id = observers.next_id;
     observers.next_id += 1;
     (id, observers.holder.prepare(&env))
@@ -143,10 +182,8 @@ pub fn register_video_frame_close_observer(
   {
     // An unlinked holder keeps nothing alive: forget it so the next
     // registration makes a new one.
-    CLOSE_OBSERVERS.with(|registry| {
-      if let Some(observers) = registry.borrow_mut().get_mut(&frame.observer_id) {
-        observers.holder.clear(env.raw());
-      }
+    with_observers(&env, frame.observer_id, |observers| {
+      observers.holder.clear(env.raw());
     });
     return Err(error);
   }
@@ -157,13 +194,8 @@ pub fn register_video_frame_close_observer(
     event_target::release_callback(&env, holder, id, reference);
     return throw_invalid_state_error(&env, "VideoFrame is closed");
   }
-  CLOSE_OBSERVERS.with(|registry| {
-    registry
-      .borrow_mut()
-      .entry(frame.observer_id)
-      .or_insert_with(|| FrameCloseObservers::new(env.raw(), id + 1))
-      .callbacks
-      .push((id, reference));
+  with_observers(&env, frame.observer_id, |observers| {
+    observers.callbacks.push((id, reference));
   });
   Ok(())
 }

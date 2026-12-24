@@ -589,10 +589,7 @@ impl AudioEncoderSession {
       && (frame_size == 0 || samples == frame_size)
     {
       let mut frame = frame.shallow_clone()?;
-      match self.settings.channel_layout() {
-        Some(mask) => frame.set_channel_layout(mask),
-        None => frame.set_channels(self.settings.channels),
-      }
+      frame.set_channel_layout(self.settings.channel_layout())?;
       return self.encode_frame(frame, output);
     }
     self.buffer.push(frame, range)?;

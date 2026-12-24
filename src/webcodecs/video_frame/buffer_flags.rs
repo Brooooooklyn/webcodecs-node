@@ -1,5 +1,8 @@
 //! Whether a buffer of JS can change its size.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+
 use napi::bindgen_prelude::*;
 
 use crate::webcodecs::buffer_source::RawBufferSource;
@@ -20,42 +23,40 @@ use crate::webcodecs::buffer_source::RawBufferSource;
 /// grow.
 #[derive(Clone, Copy)]
 struct BufferFlagGetters {
-  env: napi::sys::napi_env,
   resizable: napi::sys::napi_ref,
   growable: napi::sys::napi_ref,
 }
 
 thread_local! {
-  // Each env runs on its own thread. Its cleanup hook empties the slot.
-  static BUFFER_FLAG_GETTERS: std::cell::Cell<Option<BufferFlagGetters>> =
-    const { std::cell::Cell::new(None) };
+  // Those of the envs on this thread, by env pointer. Each env's one cleanup hook removes its entry
+  // before the env goes away.
+  static BUFFER_FLAG_GETTERS: RefCell<HashMap<usize, BufferFlagGetters>> =
+    RefCell::new(HashMap::new());
+}
+
+fn captured_getters(env: &Env) -> Option<BufferFlagGetters> {
+  BUFFER_FLAG_GETTERS.with_borrow(|getters| getters.get(&(env.raw() as usize)).copied())
 }
 
 /// Captures the buffer flag getters of `env`, once per env.
 pub(crate) fn capture_buffer_flag_getters(env: &Env) -> Result<()> {
-  if BUFFER_FLAG_GETTERS
-    .get()
-    .is_some_and(|getters| getters.env == env.raw())
-  {
+  if captured_getters(env).is_some() {
     return Ok(());
   }
   let getters = BufferFlagGetters {
-    env: env.raw(),
     resizable: prototype_getter_ref(env, c"ArrayBuffer", c"resizable")?,
     growable: prototype_getter_ref(env, c"SharedArrayBuffer", c"growable")?,
   };
   unsafe extern "C" fn forget(env: *mut std::ffi::c_void) {
-    let _ = BUFFER_FLAG_GETTERS.try_with(|slot| {
-      if slot.get().is_some_and(|getters| getters.env.cast() == env) {
-        slot.set(None);
-      }
+    let _ = BUFFER_FLAG_GETTERS.try_with(|getters| {
+      getters.borrow_mut().remove(&(env as usize));
     });
   }
   // Node deletes the references of an env when it tears the env down.
   napi::check_status!(unsafe {
     napi::sys::napi_add_env_cleanup_hook(env.raw(), Some(forget), env.raw().cast())
   })?;
-  BUFFER_FLAG_GETTERS.set(Some(getters));
+  BUFFER_FLAG_GETTERS.with_borrow_mut(|all| all.insert(env.raw() as usize, getters));
   Ok(())
 }
 
@@ -128,16 +129,9 @@ fn buffer_flag(
   buffer: napi::sys::napi_value,
   pick: impl Fn(&BufferFlagGetters) -> napi::sys::napi_ref,
 ) -> Result<bool> {
-  let getters = match BUFFER_FLAG_GETTERS.get() {
-    Some(getters) if getters.env == env.raw() => getters,
-    // The load hook runs for every env, so this is only a fallback.
-    _ => {
-      capture_buffer_flag_getters(env)?;
-      BUFFER_FLAG_GETTERS
-        .get()
-        .ok_or_else(|| Error::from_reason("buffer flag getters missing"))?
-    }
-  };
+  // The load hook runs for every env
+  let getters =
+    captured_getters(env).ok_or_else(|| Error::from_reason("buffer flag getters missing"))?;
   let reference = pick(&getters);
   if reference.is_null() {
     return Ok(false);

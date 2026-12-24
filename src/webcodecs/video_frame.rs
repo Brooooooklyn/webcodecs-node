@@ -17,6 +17,7 @@ mod resource;
 mod rgba16_float;
 
 pub(crate) use buffer_flags::capture_buffer_flag_getters;
+pub(crate) use close_observers::follow_env_of_close_observers;
 pub use color_space::{
   VideoColorPrimaries, VideoColorSpace, VideoColorSpaceInit, VideoMatrixCoefficients,
   VideoTransferCharacteristics,
@@ -93,8 +94,8 @@ pub struct VideoFrame {
 }
 
 impl KeepsMemory for VideoFrame {
-  fn report_memory(&self, env: napi::sys::napi_env) {
-    self.if_open(|inner| inner.resource.report_memory(env));
+  fn report_memory(&self) {
+    self.if_open(|inner| inner.resource.report_memory());
   }
 }
 
@@ -124,7 +125,7 @@ impl VideoFrame {
     check_new::<Self>(&env, &this)?;
     let frame =
       Self::from_source(env, source, init).map_err(|error| throw_as_native_error(&env, error))?;
-    frame.report_memory(env.raw());
+    frame.report_memory();
     Ok(frame)
   }
 
@@ -298,10 +299,10 @@ impl VideoFrame {
   /// Note: timestamp and duration remain accessible after close; rotation becomes 0,
   /// flip false, codedRect and visibleRect null, every colorSpace field becomes null,
   /// and callbacks registered with registerVideoFrameCloseObserver run synchronously.
-  #[napi(catch_unwind, ts_args_type = "")]
-  pub fn close(&self, env: Env) -> Result<()> {
+  #[napi(catch_unwind)]
+  pub fn close(&self) -> Result<()> {
     *self.inner.lock() = None;
-    close_observers::notify(&env, self.observer_id)
+    close_observers::notify(self.observer_id)
   }
 
   // ========================================================================

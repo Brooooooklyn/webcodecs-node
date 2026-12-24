@@ -128,7 +128,7 @@ static int ff_set_extradata(uint8_t** extradata, int* extradata_size, const uint
     if (!data || size <= 0) {
         return 0;
     }
-    *extradata = av_mallocz(size + AV_INPUT_BUFFER_PADDING_SIZE);
+    *extradata = av_mallocz((size_t)size + AV_INPUT_BUFFER_PADDING_SIZE);
     if (!*extradata) {
         return AVERROR(ENOMEM);
     }
@@ -359,11 +359,15 @@ void ffctx_set_sample_fmt(AVCodecContext* ctx, int sample_fmt) {
     ctx->sample_fmt = sample_fmt;
 }
 
+/* The functions of FFmpeg that fill a layout do not free the channel map of the one before. */
+
 void ffctx_set_channels(AVCodecContext* ctx, int channels) {
+    av_channel_layout_uninit(&ctx->ch_layout);
     av_channel_layout_default(&ctx->ch_layout, channels);
 }
 
 void ffctx_set_channel_layout(AVCodecContext* ctx, uint64_t channel_layout) {
+    av_channel_layout_uninit(&ctx->ch_layout);
     av_channel_layout_from_mask(&ctx->ch_layout, channel_layout);
 }
 
@@ -392,10 +396,12 @@ void ffframe_set_sample_rate(AVFrame* frame, int sample_rate) {
 }
 
 void ffframe_set_channels(AVFrame* frame, int channels) {
+    av_channel_layout_uninit(&frame->ch_layout);
     av_channel_layout_default(&frame->ch_layout, channels);
 }
 
 void ffframe_set_channel_layout(AVFrame* frame, uint64_t channel_layout) {
+    av_channel_layout_uninit(&frame->ch_layout);
     av_channel_layout_from_mask(&frame->ch_layout, channel_layout);
 }
 
@@ -419,8 +425,10 @@ int ffframe_get_channels(const AVFrame* frame) {
  * Audio Frame Data Access (extended_data for planar audio)
  * ============================================================================ */
 
+/** NULL for a plane that the frame does not have. */
 uint8_t* ffframe_extended_data_plane(AVFrame* frame, int plane) {
-    if (frame->extended_data == NULL) {
+    int planes = av_sample_fmt_is_planar(frame->format) ? frame->ch_layout.nb_channels : 1;
+    if (frame->extended_data == NULL || plane < 0 || plane >= planes) {
         return NULL;
     }
     return frame->extended_data[plane];
@@ -596,6 +604,7 @@ int ffcodecpar_get_channels(const AVCodecParameters* par) {
 }
 
 void ffcodecpar_set_channels(AVCodecParameters* par, int channels) {
+    av_channel_layout_uninit(&par->ch_layout);
     av_channel_layout_default(&par->ch_layout, channels);
 }
 

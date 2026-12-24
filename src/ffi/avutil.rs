@@ -29,6 +29,9 @@ unsafe extern "C" {
   /// Ensure the frame is writable, copying data if needed
   pub fn av_frame_make_writable(frame: *mut AVFrame) -> c_int;
 
+  /// Whether nobody else refers to the buffers of the frame
+  pub fn av_frame_is_writable(frame: *mut AVFrame) -> c_int;
+
   /// Copy frame data from src to dst
   pub fn av_frame_copy(dst: *mut AVFrame, src: *const AVFrame) -> c_int;
 

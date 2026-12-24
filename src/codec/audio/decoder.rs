@@ -3,6 +3,7 @@
 use super::mp3;
 use super::options::{OptionValue, set_option};
 use super::{SAMPLE_RATES, opus::OpusHead, samples_to_us};
+use crate::codec::packet::data_size;
 use crate::codec::{CodecContext, CodecError, CodecResult, Frame, Packet, Sink};
 use crate::ffi::{
   self, AV_NOPTS_VALUE, AVCodecID,
@@ -67,8 +68,7 @@ impl AudioDecoderSettings {
       // The session drops priming samples itself, to move the timestamps along
       ffctx_set_flags2(ctx, codec_flag2::SKIP_MANUAL);
       if let Some(description) = self.description.as_deref().filter(|data| !data.is_empty()) {
-        let size = i32::try_from(description.len())
-          .map_err(|_| CodecError::InvalidConfig("description too large".into()))?;
+        let size = data_size(description.len())?;
         ffi::check_error(ffctx_set_extradata(ctx, description.as_ptr(), size))?;
       }
     }

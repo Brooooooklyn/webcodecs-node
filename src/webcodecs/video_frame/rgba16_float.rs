@@ -3,6 +3,7 @@
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
 
+use crate::webcodecs::buffer_source::{self, RawBufferSource};
 use crate::webcodecs::encoded_video_chunk::AlphaOption;
 use crate::webcodecs::error::{throw_as_native_error, type_error};
 use crate::webcodecs::external_memory::KeepsMemory;
@@ -33,10 +34,10 @@ pub fn create_video_frame_from_rgba16_float(
       alpha,
       ..FromDictionary::read(&init)?
     };
-    // Read the typed array only after `init` is converted: its getters may detach the buffer.
-    let data = unsafe { Uint16Array::from_napi_value(env.raw(), data.raw())? };
-    let frame = VideoFrame::from_rgba16_float(data, init)?;
-    frame.report_memory(env.raw());
+    // Look for the samples only after `init` is converted: its getters may detach the buffer.
+    let data = unsafe { buffer_source::inspect_uint16_array(env.raw(), data.raw())? };
+    let frame = VideoFrame::from_rgba16_float(&data, init)?;
+    frame.report_memory();
     Ok(frame)
   };
   create().map_err(|error| throw_as_native_error(&env, error))
@@ -61,7 +62,7 @@ pub fn copy_video_frame_rgba16_float(env: Env, frame: Instance<VideoFrame>) -> R
 impl VideoFrame {
   /// Native host interop for a retained rgba16float canvas image.
   /// Public WebCodecs pixel formats intentionally have no alias for this resource.
-  fn from_rgba16_float(data: Uint16Array, init: VideoFrameConstructorInit) -> Result<Self> {
+  fn from_rgba16_float(data: &RawBufferSource, init: VideoFrameConstructorInit) -> Result<Self> {
     let required = |name: &str| type_error(&format!("{name} is required"));
     let width = init.coded_width.ok_or_else(|| required("codedWidth"))?;
     let height = init.coded_height.ok_or_else(|| required("codedHeight"))?;
@@ -71,7 +72,7 @@ impl VideoFrame {
       .and_then(|n| n.checked_mul(4))
       .filter(|_| width > 0 && height > 0)
       .ok_or_else(|| type_error("invalid rgba16float image dimensions"))?;
-    if data.len() != expected {
+    if data.len() / 2 != expected {
       return Err(type_error(
         "rgba16float image size does not match its dimensions",
       ));
@@ -90,7 +91,11 @@ impl VideoFrame {
     let (display_width, display_height) =
       parse_display_size(init.display_width, init.display_height)?
         .unwrap_or((visible.width, visible.height));
-    let resource = VideoFrameResource::from_rgba16_float((width, height), data.to_vec().into());
+    let samples = data.read(|bytes| {
+      let samples = bytes.as_chunks().0.iter().copied();
+      Ok(samples.map(u16::from_ne_bytes).collect())
+    })?;
+    let resource = VideoFrameResource::from_rgba16_float((width, height), samples);
     let resource = match init.alpha {
       Some(AlphaOption::Discard) => resource.discard_alpha()?,
       _ => resource,

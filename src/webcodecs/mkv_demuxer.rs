@@ -13,7 +13,7 @@ use napi_derive::napi;
 ///
 /// MKV supports almost any video and audio codec. WebM files are Matroska
 /// files, so this reads them too.
-#[napi(async_iterator)]
+#[napi]
 pub struct MkvDemuxer {
   inner: Demuxer,
 }

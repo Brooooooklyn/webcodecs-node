@@ -40,6 +40,12 @@ int ffframe_get_picture_buffer(AVFrame *frame, int align, size_t least, uint8_t 
     if (sizes[i] > SIZE_MAX - total) return AVERROR(EINVAL);
     total += sizes[i];
   }
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer)
+  // It only watches over what comes from the allocator
+  if (least > 0) return av_frame_get_buffer(frame, align);
+#endif
+#endif
   if (total < least) return av_frame_get_buffer(frame, align);
 
   uint8_t *data = take(total);

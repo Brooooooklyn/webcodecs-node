@@ -19,7 +19,8 @@ use crate::ffi::{
   },
   avutil::{
     av_frame_alloc, av_frame_apply_cropping, av_frame_copy, av_frame_copy_props, av_frame_free,
-    av_frame_get_buffer, av_frame_make_writable, av_frame_ref, av_image_get_linesize,
+    av_frame_get_buffer, av_frame_is_writable, av_frame_make_writable, av_frame_ref,
+    av_image_get_linesize,
   },
 };
 use std::ptr::NonNull;
@@ -132,9 +133,17 @@ impl Frame {
     unsafe { ffframe_get_format(self.as_ptr()) }
   }
 
-  /// Set pixel format
-  pub fn set_format(&mut self, format: AVPixelFormat) {
-    unsafe { ffframe_set_format(self.as_mut_ptr(), format.as_raw()) }
+  /// Give the samples another name, for a format whose planes have the same sizes. Fails for others:
+  /// their planes would end outside of the buffers.
+  pub fn relabel(&mut self, format: AVPixelFormat) -> Result<(), CodecError> {
+    let planes = |frame: &Self| [0, 1, 2, 3].map(|plane| frame.plane_len(plane));
+    let (before, sizes) = (self.format_raw(), planes(self));
+    unsafe { ffframe_set_format(self.as_mut_ptr(), format.as_raw()) };
+    if planes(self) != sizes {
+      unsafe { ffframe_set_format(self.as_mut_ptr(), before) };
+      return Err(CodecError::UnsupportedPixelFormat(format));
+    }
+    Ok(())
   }
 
   // ========================================================================
@@ -263,9 +272,9 @@ impl Frame {
     unsafe { ffframe_get_nb_samples(self.as_ptr()) as u32 }
   }
 
-  /// Set number of audio samples per channel
-  #[inline]
-  pub fn set_nb_samples(&mut self, nb_samples: u32) {
+  /// Leave out the samples of each channel after the first `nb_samples`
+  pub fn truncate_samples(&mut self, nb_samples: u32) {
+    let nb_samples = nb_samples.min(self.nb_samples());
     unsafe { ffframe_set_nb_samples(self.as_mut_ptr(), nb_samples as i32) }
   }
 
@@ -281,16 +290,22 @@ impl Frame {
     unsafe { ffframe_get_channels(self.as_ptr()) as u32 }
   }
 
-  /// Set number of audio channels
-  #[inline]
-  pub fn set_channels(&mut self, channels: u32) {
-    unsafe { ffframe_set_channels(self.as_mut_ptr(), channels as i32) }
-  }
-
-  /// Set audio channel layout mask
-  #[inline]
-  pub fn set_channel_layout(&mut self, layout: u64) {
-    unsafe { ffframe_set_channel_layout(self.as_mut_ptr(), layout) }
+  /// Say which speakers the channels belong to: those of a channel mask, or without one FFmpeg's
+  /// default for so many channels. Fails for a mask of another number of channels.
+  pub fn set_channel_layout(&mut self, mask: Option<u64>) -> Result<(), CodecError> {
+    let channels = self.channels();
+    match mask {
+      None => unsafe { ffframe_set_channels(self.as_mut_ptr(), channels as i32) },
+      Some(mask) if mask.count_ones() == channels => unsafe {
+        ffframe_set_channel_layout(self.as_mut_ptr(), mask)
+      },
+      Some(mask) => {
+        return Err(CodecError::InvalidConfig(format!(
+          "channel mask {mask:#x} for {channels} channels"
+        )));
+      }
+    }
+    Ok(())
   }
 
   /// Get audio sample format
@@ -357,6 +372,10 @@ impl Frame {
   /// Bytes from the first sample of a plane to its last one. The last row ends there: in a frame
   /// that the decoder cropped, its padding may lie outside of the buffer.
   pub(super) fn plane_len(&self, plane: usize) -> Option<usize> {
+    // av_image_get_linesize() reads what lies behind its tables for more
+    if plane >= 4 {
+      return None;
+    }
     let format = self.format_raw();
     let stride = usize::try_from(self.linesize(plane)).ok()?;
     let index = i32::try_from(plane).ok()?;
@@ -383,11 +402,12 @@ impl Frame {
     (!data.is_null()).then(|| unsafe { std::slice::from_raw_parts(data, len) })
   }
 
-  /// See `plane_data`
+  /// Like `plane_data`, to write. `None` also when a clone shares the samples, see `make_writable`.
   pub fn plane_data_mut(&mut self, plane: usize) -> Option<&mut [u8]> {
     let data = self.data_mut(plane);
-    let len = self.plane_len(plane)?;
-    // SAFETY: as above, and `&mut self` makes the slice the only one of this frame
+    let len = self.plane_len(plane).filter(|_| self.is_unshared())?;
+    // SAFETY: as above. No other frame refers to the samples, and `&mut self` makes the slice the
+    // only one of this frame.
     (!data.is_null()).then(|| unsafe { std::slice::from_raw_parts_mut(data, len) })
   }
 
@@ -424,7 +444,7 @@ impl Frame {
     unsafe { ffframe_extended_data_plane(self.ptr.as_ptr() as *mut _, channel as i32) as *const u8 }
   }
 
-  /// Get mutable pointer to audio channel data
+  /// Get mutable pointer to audio channel data, null when there is no such channel
   pub fn audio_data_mut(&mut self, channel: usize) -> *mut u8 {
     unsafe { ffframe_extended_data_plane(self.as_mut_ptr(), channel as i32) }
   }
@@ -438,11 +458,13 @@ impl Frame {
     (!data.is_null()).then(|| unsafe { std::slice::from_raw_parts(data, size) })
   }
 
-  /// Like `audio_channel_data`, to write
+  /// Like `audio_channel_data`, to write. `None` also when a clone shares the samples.
   pub fn audio_channel_data_mut(&mut self, channel: usize) -> Option<&mut [u8]> {
-    let size = self.audio_channel_size(channel)?;
+    let size = self
+      .audio_channel_size(channel)
+      .filter(|_| self.is_unshared())?;
     let data = self.audio_data_mut(channel);
-    // SAFETY: the buffers of a frame hold all of its samples.
+    // SAFETY: the buffers of a frame hold all of its samples, and no other frame refers to them.
     (!data.is_null()).then(|| unsafe { std::slice::from_raw_parts_mut(data, size) })
   }
 
@@ -465,6 +487,12 @@ impl Frame {
   // ========================================================================
   // Lifecycle
   // ========================================================================
+
+  /// Whether no other frame, and no decoder, refers to the samples
+  fn is_unshared(&self) -> bool {
+    // SAFETY: only reads the counts of the buffers
+    unsafe { av_frame_is_writable(self.ptr.as_ptr()) > 0 }
+  }
 
   /// Give the frame buffers of its own, copying them when they are shared (a decoder may keep
   /// a reference to the frames it outputs), so that its pixels can be edited in place.
@@ -557,14 +585,26 @@ impl Frame {
   /// Narrow this reference to a rect of the picture. The samples stay shared and untouched;
   /// the rect must start on a chroma sample.
   pub fn crop(&mut self, x: u32, y: u32, width: u32, height: u32) -> Result<(), CodecError> {
-    self.set_crop(x, y, width, height);
+    self.set_crop(x, y, width, height)?;
     self.apply_crop()
   }
 
-  /// Say which rect of the picture to show, for `apply_crop()`.
-  pub fn set_crop(&mut self, x: u32, y: u32, width: u32, height: u32) {
+  /// Say which rect of the picture to show, for `apply_crop()`. Fails for one that sticks out, which
+  /// FFmpeg does not notice.
+  pub fn set_crop(&mut self, x: u32, y: u32, width: u32, height: u32) -> Result<(), CodecError> {
+    let is_inside = |start: u32, size: u32, all: u32| {
+      size > 0 && start.checked_add(size).is_some_and(|end| end <= all)
+    };
+    if !is_inside(x, width, self.width()) || !is_inside(y, height, self.height()) {
+      return Err(CodecError::InvalidConfig(format!(
+        "no {width}x{height} at {x}, {y} in a picture of {}x{}",
+        self.width(),
+        self.height()
+      )));
+    }
     let [x, y, width, height] = [x, y, width, height].map(|value| value as i32);
     unsafe { ffframe_set_crop(self.as_mut_ptr(), x, y, width, height) };
+    Ok(())
   }
 
   /// Narrow this reference to the rect it says to show.
@@ -602,6 +642,64 @@ unsafe impl Sync for Frame {}
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  /// What of a frame a slice covers is worked out from its fields, so these do not leave the buffers.
+  #[test]
+  fn a_frame_does_not_claim_more_than_it_has() {
+    let mut picture = Frame::new_video(64, 48, AVPixelFormat::Yuv420p).unwrap();
+    assert!(picture.relabel(AVPixelFormat::Yuv444p).is_err());
+    assert!(picture.relabel(AVPixelFormat::Nv12).is_err());
+    assert_eq!(picture.format(), AVPixelFormat::Yuv420p);
+    picture.relabel(AVPixelFormat::Yuvj420p).unwrap();
+    assert_eq!(picture.format(), AVPixelFormat::Yuvj420p);
+    assert!([4, 7, 8, usize::MAX].map(|plane| picture.plane_data(plane).is_none()) == [true; 4]);
+
+    let mut samples = Frame::new_audio(1000, 2, 48_000, AVSampleFormat::Fltp).unwrap();
+    assert!(samples.audio_data(2).is_null());
+    assert!(samples.audio_data(100).is_null());
+    assert!(samples.set_channel_layout(Some(0x3F)).is_err());
+    samples.set_channel_layout(Some(0x3)).unwrap();
+    samples.set_channel_layout(None).unwrap();
+    assert_eq!(samples.channels(), 2);
+    samples.truncate_samples(5000);
+    assert_eq!(samples.nb_samples(), 1000);
+    samples.truncate_samples(10);
+    assert_eq!(samples.audio_channel_data(1).unwrap().len(), 40);
+  }
+
+  #[test]
+  fn a_crop_is_inside_of_the_picture() {
+    let picture = Frame::new_video(64, 48, AVPixelFormat::Bgra).unwrap();
+    let crop = |x, y, width, height| picture.shallow_clone().unwrap().crop(x, y, width, height);
+    for (x, y, width, height) in [
+      (1000, 0, 10, 8),
+      (0, 40, 64, 48),
+      (60, 0, 5, 1),
+      (0, 0, 65, 1),
+      (0, 0, 0, 8),
+      (u32::MAX, 0, 2, 2),
+    ] {
+      let result = crop(x, y, width, height);
+      assert!(result.is_err(), "{width}x{height} at {x}, {y}");
+    }
+    for (x, y, width, height) in [(0, 0, 64, 48), (63, 47, 1, 1), (4, 8, 60, 40)] {
+      crop(x, y, width, height).unwrap();
+    }
+  }
+
+  #[test]
+  fn shared_samples_cannot_be_written() {
+    let mut picture = Frame::new_video(64, 48, AVPixelFormat::Yuv420p).unwrap();
+    let mut samples = Frame::new_audio(10, 2, 48_000, AVSampleFormat::Fltp).unwrap();
+    let clones = [&picture, &samples].map(|frame| frame.shallow_clone().unwrap());
+    assert!(picture.plane_data(0).is_some() && picture.plane_data_mut(0).is_none());
+    assert!(samples.audio_channel_data(0).is_some() && samples.audio_channel_data_mut(0).is_none());
+    drop(clones);
+    let clone = picture.shallow_clone().unwrap();
+    picture.make_writable().unwrap();
+    assert!(picture.plane_data_mut(0).is_some() && samples.audio_channel_data_mut(0).is_some());
+    assert_ne!(picture.data(0), clone.data(0));
+  }
 
   #[test]
   fn test_frame_allocation() {

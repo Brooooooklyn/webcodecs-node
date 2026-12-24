@@ -4,7 +4,9 @@ use napi::bindgen_prelude::*;
 use napi_derive::napi;
 
 use super::error::take_pending_exception;
-use super::video_frame::{capture_buffer_flag_getters, install_dom_rect_read_only_shape};
+use super::video_frame::{
+  capture_buffer_flag_getters, follow_env_of_close_observers, install_dom_rect_read_only_shape,
+};
 
 /// Runs each time the module loads into an env (the main thread or a worker), after napi-rs has
 /// defined the exported classes and before page code can use the module. napi-rs keeps one
@@ -16,10 +18,12 @@ use super::video_frame::{capture_buffer_flag_getters, install_dom_rect_read_only
 pub fn on_module_load(exports: Object, env: Env) -> Result<()> {
   // Codec event listeners and VideoFrame close observers. Cannot fail.
   super::event_target::install_callback_anchor_store(&env);
+  super::external_memory::follow_env(&env)?;
+  follow_env_of_close_observers(&env)?;
   super::buffer_source::capture_typed_array_set(&env)?;
   capture_buffer_flag_getters(&env)?;
   super::webidl::capture_iterator_symbol(&env)?;
-  // Nothing depends on these two.
+  // Without these two the package still works, but for the async iterators of the demuxers.
   for shaped in [
     install_dom_rect_read_only_shape(&env, &exports),
     shape_classes(&env, exports),

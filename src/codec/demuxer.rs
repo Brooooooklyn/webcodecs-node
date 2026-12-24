@@ -502,8 +502,14 @@ impl DemuxerContext {
     Ok(Some((packet, stream_index)))
   }
 
-  /// Seek to the last keyframe at or before `timestamp`, which is in the time base of the stream
+  /// Seek to the last keyframe at or before `timestamp`, which is in the time base of the stream, or
+  /// in microseconds for the stream -1, which is any
   pub fn seek(&mut self, stream_index: i32, timestamp: i64) -> Result<(), CodecError> {
+    // FFmpeg takes any index and reads what lies there
+    let exists = |index| unsafe { !fffmt_get_stream(self.ptr.as_ptr(), index).is_null() };
+    if stream_index != -1 && !u32::try_from(stream_index).is_ok_and(exists) {
+      return Err(CodecError::InvalidState("No such stream".to_string()));
+    }
     let ret = unsafe {
       av_seek_frame(
         self.ptr.as_ptr(),
@@ -601,7 +607,47 @@ unsafe impl Send for DemuxerContext {}
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::codec::Packet;
   use crate::codec::io_buffer::BufferInput;
+  use crate::codec::muxer::{
+    AudioStreamConfig, ContainerFormat, Layout, MuxerContext, MuxerOutput,
+  };
+  use crate::ffi::AVSampleFormat;
+
+  #[test]
+  fn a_seek_needs_a_stream_of_the_file() {
+    let mut muxer = MuxerContext::new(ContainerFormat::Mkv, MuxerOutput::Buffer).unwrap();
+    let index = muxer
+      .add_audio_stream(&AudioStreamConfig {
+        codec_id: AVCodecID::Mp3,
+        sample_rate: 48_000,
+        channels: 2,
+        sample_format: AVSampleFormat::Fltp,
+        frame_size: Some(1152),
+        priming: 0,
+        bits_per_sample: None,
+        extradata: None,
+      })
+      .unwrap();
+    let layout = Layout::Matroska { live: false };
+    muxer.write_header(layout, &[0]).unwrap();
+    for i in 0..10 {
+      let mut packet = Packet::new().unwrap();
+      packet.copy_data_from(&[0xFF, 0xFB, 0x90, 0]).unwrap();
+      packet.set_stream_index(index);
+      packet.set_pts(24 * i);
+      packet.set_dts(24 * i);
+      muxer.write_packet(&mut packet).unwrap();
+    }
+    muxer.write_trailer().unwrap();
+    let file = BufferInput::new(muxer.take_buffer().unwrap());
+    let mut demuxer = DemuxerContext::open(file, InputContainer::Matroska).unwrap();
+    for missing in [1, 1000, -2, i32::MIN, i32::MAX] {
+      assert!(demuxer.seek(missing, 0).is_err(), "{missing}");
+    }
+    demuxer.seek(index, 0).unwrap();
+    demuxer.seek(-1, 0).unwrap();
+  }
 
   #[test]
   fn an_image_has_a_meta_box_and_no_movie() {

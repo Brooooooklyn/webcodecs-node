@@ -161,7 +161,7 @@ fn choose(frame: &mut Frame, source: DecodedSource) -> Result<Choice, CodecError
     _ => None,
   };
   if let Some(yuv) = relabel {
-    frame.set_format(yuv);
+    frame.relabel(yuv)?;
     frame.set_color_range(AVColorRange::Jpeg);
     let format = VideoPixelFormat::from_av_format(yuv).unwrap_or(VideoPixelFormat::I420);
     return Ok(Choice::Keep(format));
@@ -326,7 +326,7 @@ fn skia_image(
     frame.make_writable()?;
     edit_pixels(&mut frame, swap, alpha)?;
   }
-  frame.set_format(AVPixelFormat::Bgra);
+  frame.relabel(AVPixelFormat::Bgra)?;
   frame.set_colorspace(AVColorSpace::Rgb);
   frame.set_color_range(AVColorRange::Jpeg);
   Ok((frame, format))

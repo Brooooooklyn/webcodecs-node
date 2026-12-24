@@ -54,12 +54,12 @@ impl VideoFrameResource {
   }
 
   /// Tells V8 of the memory. JS thread
-  pub(super) fn report_memory(&self, env: sys::napi_env) {
+  pub(super) fn report_memory(&self) {
     let bytes = match &self.pixels {
       Pixels::Software { frame, .. } => frame.byte_size(),
       Pixels::Rgba16Float { pixels, .. } => size_of_val(&**pixels),
     };
-    self.memory.report_open(env, bytes);
+    self.memory.report_open(bytes);
   }
 
   pub(super) fn dimensions(&self) -> (u32, u32) {

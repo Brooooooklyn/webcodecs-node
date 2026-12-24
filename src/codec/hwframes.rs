@@ -140,7 +140,7 @@ mod tests {
     surface.set_color_range(AVColorRange::Jpeg);
     surface.set_colorspace(AVColorSpace::Bt709);
     // What FFmpeg has not done for a surface when it gives it out.
-    surface.set_crop(4, 2, 60, 46);
+    surface.set_crop(4, 2, 60, 46).unwrap();
 
     let mut frame = Frame::new_video(64, 48, AVPixelFormat::Nv12).unwrap();
     let (luma, chroma) = (frame.data(0), frame.data(1));

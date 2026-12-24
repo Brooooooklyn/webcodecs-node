@@ -145,7 +145,7 @@ impl CodecObject {
   pub(crate) fn keeps(&self, bytes: u64) {
     let bytes = usize::try_from(bytes).unwrap_or(usize::MAX);
     let mut memory = self.memory.borrow_mut();
-    memory.update(self.env, Keeper::Codec, bytes);
+    memory.update(Keeper::Codec, bytes);
   }
 
   /// JS may drop the codec. Also when it goes away the codec is still the target of its events.

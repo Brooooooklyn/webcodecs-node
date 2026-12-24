@@ -37,7 +37,7 @@ use napi_derive::napi;
 ///
 /// demuxer.close();
 /// ```
-#[napi(async_iterator)]
+#[napi]
 pub struct Mp4Demuxer {
   inner: Demuxer,
 }

@@ -130,9 +130,73 @@ jobs:
         run: cargo clippy --all-targets -p pixel-simd ${{ matrix.settings.target && format('--target {0}', matrix.settings.target) || '' }} -- -D warnings
       - name: Test
         run: cargo test --release -p pixel-simd ${{ matrix.settings.target && format('--target {0}', matrix.settings.target) || '' }}
+        env:
+          CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS: 'true'
       - name: Bench
         if: matrix.settings.bench
         run: cargo run --release -p pixel-simd --example bench
+
+  # Reads outside of a slice and other undefined behaviour in the SIMD code
+  miri:
+    name: Miri
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri, rust-src
+      - name: Test
+        run: tools/miri.sh
+
+  # Freed memory that is used or freed again, in our code and in what FFmpeg allocates
+  asan:
+    name: AddressSanitizer - ${{ matrix.tests }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - tests: Rust
+          # ava splits the spec files by these numbers
+          - tests: Node.js 1/2
+            part: '0'
+          - tests: Node.js 2/2
+            part: '1'
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install
+        uses: dtolnay/rust-toolchain@nightly
+      - name: Install clang, libc++ and NASM
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang llvm libclang-rt-18-dev libc++-dev libc++abi-dev nasm
+      - name: Rust unit tests
+        if: ${{ !matrix.part }}
+        run: tools/asan.sh unit
+      - name: setup pnpm
+        if: matrix.part
+        uses: pnpm/action-setup@v6
+      - name: Setup node
+        if: matrix.part
+        uses: actions/setup-node@v7
+        with:
+          node-version: 26
+          cache: pnpm
+      - name: Install dependencies
+        if: matrix.part
+        run: pnpm install
+      - name: Build
+        if: matrix.part
+        run: tools/asan.sh build
+      - name: Test
+        if: matrix.part
+        run: tools/asan.sh test
+        env:
+          CI_NODE_INDEX: ${{ matrix.part }}
+          CI_NODE_TOTAL: '2'
 
   build:
     strategy:
@@ -524,6 +588,8 @@ jobs:
     needs:
       - lint
       - pixel-simd
+      - miri
+      - asan
       - test-macOS-windows-binding
       - test-linux-binding
     steps:

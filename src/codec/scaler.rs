@@ -212,15 +212,23 @@ impl Scaler {
   ///
   /// The destination frame must already have buffers allocated with the correct format/dimensions
   pub fn scale(&self, src: &Frame, dst: &mut Frame) -> CodecResult<()> {
-    // Verify dimensions match
-    if src.width() != self.src_width
-      || src.height() != self.src_height
-      || dst.width() != self.dst_width
-      || dst.height() != self.dst_height
+    // sws_scale() only gets pointers, so nothing else tells it that a frame is smaller, or has
+    // fewer planes, than what this scaler was made for.
+    let of = |frame: &Frame| (frame.format(), frame.width(), frame.height());
+    if of(src) != (self.src_format, self.src_width, self.src_height)
+      || of(dst) != (self.dst_format, self.dst_width, self.dst_height)
     {
-      return Err(CodecError::InvalidConfig(
-        "Frame dimensions don't match scaler configuration".into(),
-      ));
+      return Err(CodecError::InvalidConfig(format!(
+        "scaler from {:?} {}x{} to {:?} {}x{} given {:?} and {:?}",
+        self.src_format,
+        self.src_width,
+        self.src_height,
+        self.dst_format,
+        self.dst_width,
+        self.dst_height,
+        of(src),
+        of(dst)
+      )));
     }
 
     // Prepare source data pointers and strides
@@ -345,6 +353,19 @@ mod tests {
   fn test_converter_creation() {
     let converter = Scaler::new_converter(1920, 1080, AVPixelFormat::Rgba, AVPixelFormat::Yuv420p);
     assert!(converter.is_ok());
+  }
+
+  /// sws_scale() would read the planes that such a frame lacks.
+  #[test]
+  fn frames_of_another_format_are_refused() {
+    let scaler = Scaler::new_converter(64, 64, AVPixelFormat::Yuv420p, AVPixelFormat::Rgba);
+    let scaler = scaler.unwrap();
+    let nv12 = Frame::new_video(64, 64, AVPixelFormat::Nv12).unwrap();
+    assert!(scaler.scale_alloc(&nv12).is_err());
+    let i420 = Frame::new_video(64, 64, AVPixelFormat::Yuv420p).unwrap();
+    let mut packed = Frame::new_video(64, 64, AVPixelFormat::Rgb24).unwrap();
+    assert!(scaler.scale(&i420, &mut packed).is_err());
+    assert!(scaler.scale_alloc(&i420).is_ok());
   }
 
   /// BT.709 limited-range tags [primaries, trc, matrix, range].

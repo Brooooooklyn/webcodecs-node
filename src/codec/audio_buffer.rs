@@ -105,9 +105,7 @@ impl AudioSampleBuffer {
       )));
     }
     let mut frame = Frame::new_audio(samples as u32, self.channels, self.sample_rate, self.format)?;
-    if let Some(layout) = self.channel_layout {
-      frame.set_channel_layout(layout);
-    }
+    frame.set_channel_layout(self.channel_layout)?;
     let range = self.consumed..self.consumed + samples * self.stride;
     for (channel, plane) in self.planes.iter().enumerate() {
       frame

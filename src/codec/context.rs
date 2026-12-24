@@ -21,6 +21,7 @@ use crate::ffi::{
 };
 use std::ffi::{CString, c_char, c_int};
 use std::ptr::NonNull;
+use std::sync::Arc;
 
 use parking_lot::Mutex;
 
@@ -57,8 +58,9 @@ unsafe extern "C" fn get_buffer(
 /// Safe wrapper around AVCodecContext
 pub struct CodecContext {
   ptr: NonNull<AVCodecContext>,
-  /// Boxed, because `ptr` points to it.
-  started_pictures: Option<Box<StartedPictures>>,
+  /// `ptr` points to it, so it is shared and not boxed: a `Box` that moves with this may assume
+  /// that nothing else refers to what is in it.
+  started_pictures: Option<Arc<StartedPictures>>,
   codec: *const AVCodec,
 }
 
@@ -206,8 +208,8 @@ impl CodecContext {
 
   /// Makes a software decoder tell which packets it starts a picture for. Call it before `open()`.
   pub fn track_pictures(&mut self) {
-    let started = self.started_pictures.insert(Box::default());
-    let started = std::ptr::from_ref(&**started).cast_mut().cast();
+    let started = Arc::as_ptr(self.started_pictures.insert(Arc::default()));
+    let started = started.cast_mut().cast();
     unsafe { ffctx_set_get_buffer(self.ptr.as_ptr(), get_buffer, started) }
   }
 

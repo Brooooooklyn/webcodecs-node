@@ -203,6 +203,8 @@ pub struct MuxerContext {
   io: CustomIOContext,
   /// How the header was written. `None` before.
   layout: Option<Layout>,
+  /// Whether the trailer was written
+  finished: bool,
   /// Whether no packet has come since the last flush
   flushed: bool,
   /// Whether a call has failed
@@ -232,9 +234,33 @@ impl MuxerContext {
       ptr,
       io,
       layout: None,
+      finished: false,
       flushed: false,
       failed: false,
     })
+  }
+
+  /// Fails unless streams can be added and the header written.
+  fn check_before_header(&self) -> Result<(), CodecError> {
+    match self.layout {
+      Some(_) => Err(CodecError::InvalidState("the header is written".into())),
+      None => Ok(()),
+    }
+  }
+
+  /// Fails unless the header is written and the trailer is not. Before and after that FFmpeg's muxers
+  /// have no memory of their own, which they do not check.
+  fn check_writing(&self) -> Result<(), CodecError> {
+    if self.failed || (self.layout.is_some() && !self.finished) {
+      // What failed, `call()` says.
+      return Ok(());
+    }
+    let message = if self.finished {
+      "the trailer is written"
+    } else {
+      "the header is not written"
+    };
+    Err(CodecError::InvalidState(message.into()))
   }
 
   /// Call FFmpeg, unless it failed before. The output only remembers its errors.
@@ -300,6 +326,7 @@ impl MuxerContext {
     &mut self,
     extradata: Option<&[u8]>,
   ) -> Result<(*mut AVStream, *mut AVCodecParameters), CodecError> {
+    self.check_before_header()?;
     let stream = unsafe { avformat_new_stream(self.ptr.as_ptr(), ptr::null()) };
     if stream.is_null() {
       return Err(CodecError::AllocationFailed("AVStream"));
@@ -349,6 +376,7 @@ impl MuxerContext {
   /// `starts` has the earliest decode timestamp of each stream, zero or less, in units of the
   /// stream. Fragments cannot hold negative ones, so their header says how far they are shifted.
   pub fn write_header(&mut self, layout: Layout, starts: &[i64]) -> Result<(), CodecError> {
+    self.check_before_header()?;
     for (name, value) in layout.options() {
       self.set_option(name, value)?;
     }
@@ -419,6 +447,7 @@ impl MuxerContext {
   /// the header must be written. In a fragmented MP4 file, the first one after
   /// a flush has to come at least two units after the last one of its stream.
   pub fn write_packet(&mut self, packet: &mut Packet) -> Result<(), CodecError> {
+    self.check_writing()?;
     if let Some(Layout::FragmentedMp4 { .. }) = self.layout {
       self.keep_fragment_time(packet)?;
     }
@@ -427,11 +456,13 @@ impl MuxerContext {
 
   /// Write the packets that wait for those of the other streams
   pub fn write_queued(&mut self) -> Result<(), CodecError> {
+    self.check_writing()?;
     self.call(|context| unsafe { av_interleaved_write_frame(context, ptr::null_mut()) })
   }
 
   /// Write a packet past the queue, or without one end the fragment or cluster.
   fn write_unqueued(&mut self, packet: Option<&mut Packet>) -> Result<(), CodecError> {
+    self.check_writing()?;
     let packet = packet.map_or(ptr::null_mut(), Packet::as_mut_ptr);
     self.call(|context| unsafe { av_write_frame(context, packet) })
   }
@@ -454,6 +485,8 @@ impl MuxerContext {
 
   /// Write the trailer. Must be called once, after the header and all packets.
   pub fn write_trailer(&mut self) -> Result<(), CodecError> {
+    self.check_writing()?;
+    self.finished = true;
     self.call(|context| unsafe { av_write_trailer(context) })?;
     self.io.flush();
     self.call(|_| 0)
@@ -576,6 +609,47 @@ mod tests {
       muxer.write_packet(&mut packet).unwrap();
       muxer.flush(Some((index, start))).unwrap();
       muxer.write_trailer().unwrap();
+      assert!(!muxer.take_buffer().unwrap().is_empty());
+    }
+  }
+
+  /// FFmpeg's muxers crash when these come out of order.
+  #[test]
+  fn nothing_is_written_before_the_header_or_after_the_trailer() {
+    let layouts = [
+      (ContainerFormat::Mp4, mp4(false, false)),
+      (ContainerFormat::Mkv, Layout::Matroska { live: false }),
+    ];
+    for (format, layout) in layouts {
+      let mut muxer = MuxerContext::new(format, MuxerOutput::Buffer).unwrap();
+      let stream = AudioStreamConfig {
+        codec_id: AVCodecID::Mp3,
+        sample_rate: 48_000,
+        channels: 2,
+        sample_format: AVSampleFormat::Fltp,
+        frame_size: Some(1152),
+        priming: 0,
+        bits_per_sample: None,
+        extradata: None,
+      };
+      let index = muxer.add_audio_stream(&stream).unwrap();
+      let refuses = |muxer: &mut MuxerContext| {
+        let mut packet = Packet::new().unwrap();
+        packet.copy_data_from(&[1, 2, 3]).unwrap();
+        packet.set_stream_index(index);
+        packet.set_pts(0);
+        packet.set_dts(0);
+        muxer.write_packet(&mut packet).is_err()
+          && muxer.write_queued().is_err()
+          && muxer.flush(Some((index, 0))).is_err()
+          && muxer.write_trailer().is_err()
+      };
+      assert!(refuses(&mut muxer));
+      muxer.write_header(layout, &[0]).unwrap();
+      assert!(muxer.write_header(layout, &[0]).is_err());
+      assert!(muxer.add_audio_stream(&stream).is_err());
+      muxer.write_trailer().unwrap();
+      assert!(refuses(&mut muxer));
       assert!(!muxer.take_buffer().unwrap().is_empty());
     }
   }

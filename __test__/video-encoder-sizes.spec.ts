@@ -9,6 +9,7 @@ import { execFile } from 'node:child_process'
 import test from 'ava'
 
 import type { VideoEncoderConfig } from '../index.js'
+import { underAsan } from './helpers/asan.js'
 import { av1Encoder, hasAv1LayersAndQuantizer } from './helpers/ffmpeg-archive.js'
 
 const FRAMES = 30
@@ -16,10 +17,12 @@ const FRAMES = 30
 // CI sets WEBCODECS_LOG. The child runs without it: execFile() ends a child whose log is above 1 MiB.
 const env: NodeJS.ProcessEnv = {
   ...process.env,
-  // Where this library does not exist, the loader only prints a warning.
-  LD_PRELOAD: 'libc_malloc_debug.so.0',
-  GLIBC_TUNABLES: 'glibc.malloc.check=3',
-  MALLOC_CHECK_: '3',
+  // Where this library does not exist, the loader only prints a warning. AddressSanitizer checks the heap itself.
+  ...(!underAsan && {
+    LD_PRELOAD: 'libc_malloc_debug.so.0',
+    GLIBC_TUNABLES: 'glibc.malloc.check=3',
+    MALLOC_CHECK_: '3',
+  }),
 }
 delete env.WEBCODECS_LOG
 

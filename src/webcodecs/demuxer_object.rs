@@ -222,7 +222,7 @@ impl DemuxerObject {
   /// loadBuffer() copied so many bytes.
   pub(crate) fn report_input(&self, bytes: usize) {
     let input = ExternalMemory::default();
-    input.report_open(self.env, bytes);
+    input.report_open(bytes);
     self.input.set(input);
   }
 

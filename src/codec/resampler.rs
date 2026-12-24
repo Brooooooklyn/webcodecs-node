@@ -137,7 +137,7 @@ impl Resampler {
       ffi::check_error(unsafe { swr_inject_silence(self.ptr.as_ptr(), filter as i32) })?;
     }
     let mut rest = self.run(std::ptr::null(), 0)?;
-    rest.set_nb_samples(missing.min(rest.nb_samples() as u64) as u32);
+    rest.truncate_samples(u32::try_from(missing).unwrap_or(u32::MAX));
     Ok(rest)
   }
 
@@ -169,7 +169,7 @@ impl Resampler {
       )
     };
     ffi::check_error(converted)?;
-    output.set_nb_samples(converted as u32);
+    output.truncate_samples(converted as u32);
     self.received += input_samples as u64;
     self.produced += converted as u64;
     Ok(output)
@@ -191,6 +191,12 @@ impl ChannelLayout {
   fn new(channels: u32, mask: Option<u64>) -> CodecResult<Self> {
     let mut layout = Self(unsafe { std::mem::zeroed() });
     match mask {
+      // swresample goes by the layout, and would read or write channels that a frame does not have.
+      Some(mask) if mask.count_ones() != channels => {
+        return Err(CodecError::InvalidConfig(format!(
+          "channel mask {mask:#x} for {channels} channels"
+        )));
+      }
       Some(mask) => {
         ffi::check_error(unsafe { av_channel_layout_from_mask(&mut layout.0, mask) })?;
       }
@@ -238,6 +244,15 @@ mod tests {
 
   fn convert_all(resampler: &mut Resampler, input: &Frame) -> CodecResult<Frame> {
     resampler.convert(input, 0..input.nb_samples() as usize)
+  }
+
+  #[test]
+  fn a_layout_has_the_channels_of_the_target() {
+    let [stereo, quad] = [2, 4].map(|channels| spec(channels, 48000, AVSampleFormat::Fltp));
+    let four = Some(0x33);
+    assert!(Resampler::new(stereo, quad, four).is_ok());
+    assert!(Resampler::new(stereo, stereo, four).is_err());
+    assert!(Resampler::new(quad, stereo, four).is_err());
   }
 
   #[test]

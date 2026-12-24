@@ -351,9 +351,9 @@ impl Samples {
 }
 
 impl KeepsMemory for AudioData {
-  fn report_memory(&self, env: napi::sys::napi_env) {
+  fn report_memory(&self) {
     if let Some(samples) = &*self.samples.lock() {
-      samples.memory.report_open(env, samples.frame.byte_size());
+      samples.memory.report_open(samples.frame.byte_size());
     }
   }
 }
@@ -421,7 +421,7 @@ impl AudioData {
       format: init.format,
       timestamp_us: init.timestamp,
     };
-    data.report_memory(env.raw());
+    data.report_memory();
     Ok(data)
   }
 

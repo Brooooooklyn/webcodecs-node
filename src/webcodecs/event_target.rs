@@ -636,25 +636,21 @@ pub(crate) fn dispatch(
     }
   }
 
-  // DOM: composedPath returns [codec] during dispatch. Outside our dispatch
-  // the captured raw codec handle may be stale (its handle scope has ended),
-  // so the wrapper forwards to the native prototype method instead — which
-  // returns [] for a non-dispatching event and the real path during a native
-  // re-dispatch. This stays safe even if the wrapper is extracted and called
-  // after the event property is deleted.
-  if let Some(ref codec) = codec_obj {
-    let codec_raw = codec.raw() as usize;
+  // DOM: composedPath returns [codec] during dispatch. Outside our dispatch the wrapper forwards to
+  // the native prototype method, which returns [] for a non-dispatching event and the real path
+  // during a native re-dispatch. The codec comes from the event, as for the getters: a handle that
+  // the closure keeps would dangle once this function has returned.
+  if codec_obj.is_some() {
     let dispatching = in_dispatch.clone();
     if let Ok(wrapper) = env.create_function_from_closure::<(), Unknown, _>(
       "composedPath",
       move |ctx: FunctionCallContext| -> Result<Unknown> {
+        let this = ctx.this::<Unknown>()?;
         if !dispatching.load(Ordering::SeqCst) {
-          let this = ctx.this::<Unknown>()?;
           return call_event_proto_method(ctx.env, this.raw(), "composedPath");
         }
+        let codec = sym_prop(ctx.env, this.raw())?;
         let mut path = ctx.env.create_array(1)?;
-        let codec =
-          unsafe { Object::from_napi_value(ctx.env.raw(), codec_raw as sys::napi_value) }?;
         path.set_element(0, codec)?;
         unsafe { Unknown::from_napi_value(ctx.env.raw(), path.raw()) }
       },
@@ -711,8 +707,7 @@ pub(crate) fn dispatch(
   in_dispatch.store(false, Ordering::SeqCst);
 
   // Remove the dispatch-time method wrappers so listeners retaining the event
-  // fall back to the prototype methods — the wrappers' captured raw napi_values
-  // are only valid within this dispatcher's handle scope.
+  // fall back to the prototype methods.
   let _ = event_obj.delete_named_property("stopImmediatePropagation");
   let _ = event_obj.delete_named_property("composedPath");
 

@@ -12,7 +12,7 @@ use napi_derive::napi;
 /// WebM Demuxer for reading encoded video and audio from WebM container
 ///
 /// WebM typically contains VP8, VP9, or AV1 video with Opus or Vorbis audio.
-#[napi(async_iterator)]
+#[napi]
 pub struct WebMDemuxer {
   inner: Demuxer,
 }
