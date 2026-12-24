@@ -29,7 +29,6 @@ pub use layout::PlaneLayout;
 pub use pixel_format::VideoPixelFormat;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
@@ -40,11 +39,10 @@ use crate::webcodecs::error::{invalid_state_error, throw_as_native_error};
 use crate::webcodecs::external_memory::KeepsMemory;
 use crate::webcodecs::webidl::{check_new, promise};
 
+use close_observers::CloseObservers;
 use geometry::{Rect, is_display_size_within_limits, natural_size_for_display_aspect};
 pub(crate) use geometry::{is_display_aspect_within_limits, parse_rotation};
 use resource::VideoFrameResource;
-
-static NEXT_FRAME_ID: AtomicU64 = AtomicU64::new(1);
 
 /// VideoFrameMetadata - metadata associated with a VideoFrame (W3C spec)
 /// Members defined in VideoFrame Metadata Registry - currently empty per spec
@@ -85,7 +83,7 @@ impl VideoFrameInner {
 /// This is a WebCodecs-compliant VideoFrame implementation backed by FFmpeg.
 #[napi]
 pub struct VideoFrame {
-  observer_id: u64,
+  close_observers: CloseObservers,
   /// `None` once the frame is closed.
   inner: Mutex<Option<VideoFrameInner>>,
   /// Frame metadata lives outside the detachable resource per WebCodecs.
@@ -103,7 +101,7 @@ impl KeepsMemory for VideoFrame {
 impl VideoFrame {
   fn from_inner(timestamp_us: i64, duration_us: Option<i64>, inner: VideoFrameInner) -> Self {
     Self {
-      observer_id: NEXT_FRAME_ID.fetch_add(1, Ordering::Relaxed),
+      close_observers: CloseObservers::default(),
       timestamp_us,
       duration_us,
       inner: Mutex::new(Some(inner)),
@@ -302,7 +300,7 @@ impl VideoFrame {
   #[napi(catch_unwind)]
   pub fn close(&self) -> Result<()> {
     *self.inner.lock() = None;
-    close_observers::notify(self.observer_id)
+    self.close_observers.notify()
   }
 
   // ========================================================================

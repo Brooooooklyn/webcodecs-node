@@ -60,7 +60,7 @@ const VIDEO_OUTPUT: u64 = 0;
 const AUDIO_OUTPUT: u64 = 1;
 const ERROR: u64 = 2;
 
-/// Weak refs that the anchor store keeps alive (see `event_target::AnchorStore`)
+/// Weak refs that the anchor store keeps alive (see `event_target::anchor_store`)
 struct Callbacks {
   holder: HolderRef,
   refs: Vec<(u64, usize)>,

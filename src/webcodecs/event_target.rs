@@ -20,6 +20,7 @@ use super::codec_object::thrown_value;
 use super::error::{
   invalid_state_error, new_event, take_pending_exception, throw_as_native_error, type_error,
 };
+use super::intrinsics::{self, Intrinsic};
 use super::webidl::{
   Dictionary, FromDictionary, boolean, dictionary_arguments, is_dictionary, string,
 };
@@ -181,7 +182,7 @@ impl FromDictionary<'_> for EventListenerOptions {
 dictionary_arguments!(AddEventListenerOptions, EventListenerOptions);
 
 /// A registered event listener. `callback` is a WEAK napi_ref — the JS
-/// callback is kept alive by the per-env anchor store (see [`AnchorStore`]),
+/// callback is kept alive by the per-env anchor store (see [`anchor_store`]),
 /// so the codec→listener edge never roots the listener and a retained-event
 /// cycle stays collectable.
 struct EventListenerEntry {
@@ -208,7 +209,7 @@ pub(crate) struct EventListeners(RefCell<Registry>);
 #[derive(Default)]
 struct Registry {
   listeners: HashMap<String, Vec<EventListenerEntry>>,
-  /// The codec's anchor holder (see [`AnchorStore`]).
+  /// The codec's anchor holder (see [`anchor_store`]).
   holder: HolderRef,
   next_listener_id: u64,
   /// The ondequeue event handler property value (weak napi_ref, kept alive by
@@ -584,7 +585,7 @@ pub(crate) fn dispatch(
     ) else {
       continue;
     };
-    let _ = define_getter(env, event_obj.raw(), name, getter_fn.raw());
+    define_getter(env, event_obj.raw(), name, getter_fn.raw());
   }
 
   {
@@ -601,7 +602,7 @@ pub(crate) fn dispatch(
           .or(Ok(0))
       },
     ) {
-      let _ = define_getter(env, event_obj.raw(), "eventPhase", phase_fn.raw());
+      define_getter(env, event_obj.raw(), "eventPhase", phase_fn.raw());
     }
   }
 
@@ -683,7 +684,7 @@ pub(crate) fn dispatch(
     // DOM spec: remove "once" listeners before invoking so a re-entrant
     // dispatchEvent inside the listener cannot observe it again. A weak ref is
     // empty only if code that ran before this module loaded intercepted the
-    // anchor store (see [`AnchorStore`]): drop that dead entry as well.
+    // anchor store (see [`anchor_store`]): drop that dead entry as well.
     if item.once || func.is_none() {
       listeners.0.borrow_mut().forget(env, event_type, item);
     }
@@ -895,7 +896,7 @@ pub(crate) fn upgrade_ref(env: &Env, refr: usize) -> Result<Option<Unknown<'stat
   })))
 }
 
-/// Keep `fn_raw` alive through `holder` (see [`AnchorStore`]) and return a
+/// Keep `fn_raw` alive through `holder` (see [`anchor_store`]) and return a
 /// weak napi_ref for invoking it. Without a holder (no store), falls back to a
 /// strong ref so the callback stays callable, trading collectability for
 /// correctness on that path. JS thread; runs no JS.
@@ -932,6 +933,49 @@ fn anchor_key(env: &Env, id: u64) -> Result<sys::napi_value> {
   Ok(env.create_string(id.to_string())?.raw())
 }
 
+/// Makes the maps of [`anchor_store`]. Called when the module loads, before any user code can call
+/// into the module.
+///
+/// Never fails, so it cannot stop the other load-time work: without a store,
+/// callbacks fall back to strong refs. (Unit-test builds do not run the hook.)
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn install_callback_anchor_store(env: &Env) {
+  if create_anchor_store(env).is_err() {
+    // No usable WeakMap. Clear whatever the attempt threw.
+    let _ = take_pending_exception(env);
+  }
+}
+
+#[cfg_attr(test, allow(dead_code))]
+fn create_anchor_store(env: &Env) -> Result<()> {
+  let env_raw = env.raw();
+  unsafe {
+    let global = env.get_global()?.raw();
+    let ctor = get_named_raw(env_raw, global, "WeakMap")?;
+    let proto = get_named_raw(env_raw, ctor, "prototype")?;
+    let set = get_named_raw(env_raw, proto, "set")?;
+    for f in [ctor, set] {
+      let mut t = sys::ValueType::napi_undefined;
+      check_status!(sys::napi_typeof(env_raw, f, &mut t))?;
+      if t != sys::ValueType::napi_function {
+        return Err(Error::new(Status::FunctionExpected, "WeakMap is unusable"));
+      }
+    }
+    for map in [Intrinsic::ListenerAnchors, Intrinsic::CallbackAnchors] {
+      let mut value = ptr::null_mut();
+      check_status!(sys::napi_new_instance(
+        env_raw,
+        ctor,
+        0,
+        ptr::null(),
+        &mut value
+      ))?;
+      intrinsics::keep(env, map, value)?;
+    }
+    intrinsics::keep(env, Intrinsic::WeakMapSet, set)
+  }
+}
+
 /// Per-env store that keeps registered callbacks (codec event listeners,
 /// VideoFrame close observers and the output and error callbacks of codecs)
 /// alive through a GC-traceable edge from their owner object, with nothing
@@ -962,104 +1006,18 @@ fn anchor_key(env: &Env, id: u64) -> Result<sys::napi_value> {
 /// collected. If the store cannot be created at load (no usable `WeakMap`),
 /// callbacks fall back to strong refs: no missed events, but a callback that
 /// captures its owner is not collected.
-#[derive(Clone, Copy)]
-struct AnchorStore {
-  map: sys::napi_ref,
-  codec_callbacks: sys::napi_ref,
-  set: sys::napi_ref,
-}
-
-thread_local! {
-  /// Anchor stores of the envs on this thread (the main thread or a
-  /// worker_thread, possibly with the module loaded more than once), by env
-  /// pointer. An env cleanup hook removes the entry before its env goes away,
-  /// so a reused pointer never finds a stale store.
-  static ANCHOR_STORES: RefCell<HashMap<usize, AnchorStore>> = RefCell::new(HashMap::new());
-}
-
-/// Create this env's anchor store. Called from the module load hook
-/// (`module_load::on_module_load`; napi-rs keeps one such hook per crate),
-/// before any user code can call into the module.
 ///
-/// Never fails, so it cannot stop the other load-time work: without a store,
-/// callbacks fall back to strong refs. (Unit-test builds do not run the hook.)
-#[cfg_attr(test, allow(dead_code))]
-pub(crate) fn install_callback_anchor_store(env: &Env) {
-  let key = env.raw() as usize;
-  let Ok(store) = create_anchor_store(env) else {
-    // No usable WeakMap. Clear whatever the attempt threw.
-    let _ = take_pending_exception(env);
-    return;
-  };
-  // The env frees its own refs on teardown; the hook only forgets the
-  // handles, so a later env at the same address never finds them.
-  let forget = env.add_env_cleanup_hook(key, |key| {
-    let _ = ANCHOR_STORES.try_with(|stores| stores.borrow_mut().remove(&key));
-  });
-  if forget.is_err() {
-    for r in [store.map, store.codec_callbacks, store.set] {
-      unsafe { sys::napi_delete_reference(env.raw(), r) };
-    }
-    return;
-  }
-  ANCHOR_STORES.with(|stores| stores.borrow_mut().insert(key, store));
+/// Gives out the map and the `set` function in the caller's handle scope. None when the module runs
+/// without a store.
+fn anchor_store(env: &Env, map: Intrinsic) -> Option<[sys::napi_value; 2]> {
+  let env = env.raw();
+  Some([
+    intrinsics::get(env, map)?,
+    intrinsics::get(env, Intrinsic::WeakMapSet)?,
+  ])
 }
 
-#[cfg_attr(test, allow(dead_code))]
-fn create_anchor_store(env: &Env) -> Result<AnchorStore> {
-  let env_raw = env.raw();
-  unsafe {
-    let global = env.get_global()?.raw();
-    let ctor = get_named_raw(env_raw, global, "WeakMap")?;
-    let proto = get_named_raw(env_raw, ctor, "prototype")?;
-    let set = get_named_raw(env_raw, proto, "set")?;
-    for f in [ctor, set] {
-      let mut t = sys::ValueType::napi_undefined;
-      check_status!(sys::napi_typeof(env_raw, f, &mut t))?;
-      if t != sys::ValueType::napi_function {
-        return Err(Error::new(Status::FunctionExpected, "WeakMap is unusable"));
-      }
-    }
-    let mut values = [ptr::null_mut(), ptr::null_mut(), set];
-    for map in &mut values[..2] {
-      check_status!(sys::napi_new_instance(env_raw, ctor, 0, ptr::null(), map))?;
-    }
-    let mut refs = [ptr::null_mut(); 3];
-    for (slot, value) in refs.iter_mut().zip(values) {
-      check_status!(sys::napi_create_reference(env_raw, value, 1, slot))?;
-    }
-    let [map, codec_callbacks, set] = refs;
-    Ok(AnchorStore {
-      map,
-      codec_callbacks,
-      set,
-    })
-  }
-}
-
-/// The map `which` picks from this env's anchor store and the `set` function,
-/// fetched in the caller's handle scope. None when the module runs without a
-/// store.
-fn anchor_store(
-  env: &Env,
-  which: fn(&AnchorStore) -> sys::napi_ref,
-) -> Option<[sys::napi_value; 2]> {
-  let store = ANCHOR_STORES
-    .try_with(|stores| stores.borrow().get(&(env.raw() as usize)).copied())
-    .ok()
-    .flatten()?;
-  let refs = [which(&store), store.set];
-  let mut values = [ptr::null_mut(); 2];
-  for (value, r) in values.iter_mut().zip(refs) {
-    let status = unsafe { sys::napi_get_reference_value(env.raw(), r, value) };
-    if status != sys::Status::napi_ok || value.is_null() {
-      return None;
-    }
-  }
-  Some(values)
-}
-
-/// An owner's weak napi_ref to its holder (see [`AnchorStore`]), so finding
+/// An owner's weak napi_ref to its holder (see [`anchor_store`]), so finding
 /// the holder runs no JS. JS thread only; the owner deletes the ref with
 /// [`Self::clear`] when it goes away.
 #[derive(Default)]
@@ -1085,19 +1043,15 @@ impl HolderRef {
   /// The holder to anchor in, made and recorded first if there is none. Runs
   /// no JS. None when the module runs without a store.
   pub(crate) fn prepare(&mut self, env: &Env) -> Result<Option<Anchor>> {
-    self.prepare_in(env, |store| store.map)
+    self.prepare_in(env, Intrinsic::ListenerAnchors)
   }
 
   /// [`Self::prepare`] for the output and error callbacks of a codec.
   pub(crate) fn prepare_codec_callbacks(&mut self, env: &Env) -> Result<Option<Anchor>> {
-    self.prepare_in(env, |store| store.codec_callbacks)
+    self.prepare_in(env, Intrinsic::CallbackAnchors)
   }
 
-  fn prepare_in(
-    &mut self,
-    env: &Env,
-    map: fn(&AnchorStore) -> sys::napi_ref,
-  ) -> Result<Option<Anchor>> {
+  fn prepare_in(&mut self, env: &Env, map: Intrinsic) -> Result<Option<Anchor>> {
     let Some(store) = anchor_store(env, map) else {
       return Ok(None);
     };
@@ -1242,10 +1196,19 @@ fn call_event_proto_method(
   }
 }
 
+/// Not on an event that is frozen or has a property of its own that cannot be changed. Its listeners
+/// run all the same.
+fn define_getter(env: &Env, obj: sys::napi_value, name: &str, getter_fn: sys::napi_value) {
+  if try_define_getter(env, obj, name, getter_fn).is_err() {
+    // Else the next call into JS fails, which is the one of the first listener.
+    let _ = take_pending_exception(env);
+  }
+}
+
 /// Install `getter_fn` as an own getter `name` on `obj` via
 /// `Object.defineProperty(obj, name, { get, configurable, enumerable })` —
 /// raw N-API because the Object constructor is a function value.
-fn define_getter(
+fn try_define_getter(
   env: &Env,
   obj: sys::napi_value,
   name: &str,

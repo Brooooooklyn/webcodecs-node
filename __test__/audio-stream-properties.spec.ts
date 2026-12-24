@@ -16,7 +16,7 @@ import {
   type AudioSampleFormat,
 } from '../index.js'
 import { underAsan } from './helpers/asan.js'
-import { audioData, chunkBytes, collectAudio, decodeAll, encodeAll } from './helpers/audio-codec.js'
+import { audioData, chunkBytes, collectAudio, decodeAll, encodeAll, noise } from './helpers/audio-codec.js'
 import { hasOpusPrediction } from './helpers/ffmpeg-archive.js'
 
 /** Lets no shift go unnoticed: no two stretches of it are alike */
@@ -522,5 +522,31 @@ test('tiny inputs add up', async (t) => {
     const last = chunks.at(-1)!
     const end = last.timestamp + last.duration!
     t.true(codec === 'opus' ? end === 120_000 : Math.abs(end - 100_000) <= 1, `${codec} ends at ${end}`)
+  }
+})
+
+/** FFmpeg's ALAC encoder has too little room for 3 or more channels with up to 3 samples, and ends the process. */
+test('a last chunk with a few samples of every number of channels is lossless too', async (t) => {
+  for (const codec of ['alac', 'flac']) {
+    for (let numberOfChannels = 1; numberOfChannels <= 8; numberOfChannels++) {
+      for (const frames of [1, 2, 3, 4, 7, 15, 16, 17, 33, 4097, 4098, 4099, 4111]) {
+        const signal = noise(1, frames)
+        const { chunks, decoderConfig } = await encodeAll({ codec, sampleRate: 48000, numberOfChannels }, signal, {
+          frames,
+        })
+        const { channels } = await decodeAll(decoderConfig, chunks)
+        const label = `${codec}, ${numberOfChannels} channels, ${frames} samples`
+        t.deepEqual(
+          channels.map((samples) => samples.length),
+          Array(numberOfChannels).fill(frames),
+          label,
+        )
+        const difference = channels.flatMap((samples, c) =>
+          [...samples].map((value, i) => Math.abs(value - signal(i, c))),
+        )
+        // They have 16 bits.
+        t.true(Math.max(...difference) < 1.01 / 32768, `${Math.max(...difference)}: ${label}`)
+      }
+    }
   }
 })

@@ -15,8 +15,6 @@
 //!   fresh Uint8Array views. The engine handles mixed-width worker accesses;
 //!   Rust never dereferences a shared-memory pointer.
 
-use std::cell::RefCell;
-use std::collections::HashMap;
 use std::ops::Range;
 use std::ptr;
 
@@ -24,6 +22,7 @@ use napi::bindgen_prelude::*;
 use napi::{check_status, sys};
 
 use super::error::{throw_type_error, type_error};
+use super::intrinsics::{self, Intrinsic};
 use super::webidl::sequence;
 use crate::codec::packet::MAX_DATA_SIZE;
 
@@ -247,24 +246,14 @@ impl TransferList {
   }
 }
 
-#[derive(Clone, Copy)]
-struct TypedArrayIntrinsics {
-  set: sys::napi_ref,
-  constructor: sys::napi_ref,
-}
-
 fn create_uint8_view(
   env: sys::napi_env,
   buffer: sys::napi_value,
   byte_offset: usize,
   len: usize,
 ) -> Result<sys::napi_value> {
-  let constructor_ref = TYPED_ARRAY_INTRINSICS
-    .with(|intrinsics| intrinsics.borrow().get(&(env as usize)).copied())
-    .map(|intrinsics| intrinsics.constructor)
+  let constructor = intrinsics::get(env, Intrinsic::Uint8Array)
     .ok_or_else(|| Error::from_reason("Uint8Array constructor intrinsic is unavailable"))?;
-  let mut constructor = ptr::null_mut();
-  check_status!(unsafe { sys::napi_get_reference_value(env, constructor_ref, &mut constructor) })?;
   let mut offset = ptr::null_mut();
   let mut length = ptr::null_mut();
   check_status!(unsafe { sys::napi_create_double(env, byte_offset as f64, &mut offset) })?;
@@ -277,21 +266,10 @@ fn create_uint8_view(
   Ok(view)
 }
 
-thread_local! {
-  // The `TypedArray.set` and constructor refs of the envs on this thread, by
-  // env pointer. Each env's one cleanup hook removes its entry before the env goes away.
-  static TYPED_ARRAY_INTRINSICS: RefCell<HashMap<usize, TypedArrayIntrinsics>> =
-    RefCell::new(HashMap::new());
-}
-
 /// Captures Uint8Array.prototype.set before page code can use the module.
 /// Replacing the prototype property later cannot change the stored reference.
 pub(crate) fn capture_typed_array_set(env: &Env) -> Result<()> {
   let raw_env = env.raw();
-  let key = raw_env as usize;
-  if TYPED_ARRAY_INTRINSICS.with(|intrinsics| intrinsics.borrow().contains_key(&key)) {
-    return Ok(());
-  }
   let mut global = ptr::null_mut();
   check_status!(unsafe { sys::napi_get_global(raw_env, &mut global) })?;
   let mut constructor = ptr::null_mut();
@@ -313,38 +291,8 @@ pub(crate) fn capture_typed_array_set(env: &Env) -> Result<()> {
       "Uint8Array.prototype.set is not a function",
     ));
   }
-  let mut reference = ptr::null_mut();
-  check_status!(unsafe { sys::napi_create_reference(raw_env, function, 1, &mut reference) })?;
-  let mut constructor_reference = ptr::null_mut();
-  check_status!(unsafe {
-    sys::napi_create_reference(raw_env, constructor, 1, &mut constructor_reference)
-  })?;
-  unsafe extern "C" fn forget(env: *mut std::ffi::c_void) {
-    let _ = TYPED_ARRAY_INTRINSICS.try_with(|intrinsics| {
-      intrinsics.borrow_mut().remove(&(env as usize));
-    });
-  }
-  if let Err(error) =
-    check_status!(unsafe { sys::napi_add_env_cleanup_hook(raw_env, Some(forget), raw_env.cast()) })
-  {
-    if !reference.is_null() {
-      unsafe { sys::napi_delete_reference(raw_env, reference) };
-    }
-    if !constructor_reference.is_null() {
-      unsafe { sys::napi_delete_reference(raw_env, constructor_reference) };
-    }
-    return Err(error);
-  }
-  TYPED_ARRAY_INTRINSICS.with(|intrinsics| {
-    intrinsics.borrow_mut().insert(
-      key,
-      TypedArrayIntrinsics {
-        set: reference,
-        constructor: constructor_reference,
-      },
-    )
-  });
-  Ok(())
+  intrinsics::keep(env, Intrinsic::TypedArraySet, function)?;
+  intrinsics::keep(env, Intrinsic::Uint8Array, constructor)
 }
 
 fn typed_array_set(
@@ -352,17 +300,13 @@ fn typed_array_set(
   target: sys::napi_value,
   source: sys::napi_value,
 ) -> Result<()> {
-  let function = TYPED_ARRAY_INTRINSICS
-    .with(|intrinsics| intrinsics.borrow().get(&(env as usize)).copied())
-    .map(|intrinsics| intrinsics.set)
+  let function = intrinsics::get(env, Intrinsic::TypedArraySet)
     .ok_or_else(|| Error::from_reason("TypedArray.set intrinsic is unavailable"))?;
-  let mut function_value = ptr::null_mut();
-  check_status!(unsafe { sys::napi_get_reference_value(env, function, &mut function_value) })?;
   let mut result = ptr::null_mut();
   // Both arguments are fresh Uint8Arrays. The intrinsic's typed-array source
   // path uses internal slots and does not read user properties or run user code.
   check_status!(unsafe {
-    sys::napi_call_function(env, target, function_value, 1, &source, &mut result)
+    sys::napi_call_function(env, target, function, 1, &source, &mut result)
   })?;
   Ok(())
 }

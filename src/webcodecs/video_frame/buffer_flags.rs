@@ -1,17 +1,15 @@
 //! Whether a buffer of JS can change its size.
 
-use std::cell::RefCell;
-use std::collections::HashMap;
-
 use napi::bindgen_prelude::*;
 
 use crate::webcodecs::buffer_source::RawBufferSource;
+use crate::webcodecs::intrinsics::{self, Intrinsic};
 
-/// The engine's own `ArrayBuffer.prototype.resizable` and `SharedArrayBuffer.prototype.growable`
-/// getters, captured when the module loads into an env.
+/// Captures the engine's own `ArrayBuffer.prototype.resizable` and
+/// `SharedArrayBuffer.prototype.growable` getters when the module loads into an env.
 /// Calling them reads the buffer's internal state and runs no page code, like Chrome: a later
 /// patch to those prototypes, or an own property on a buffer, does not change the result.
-/// A getter that was missing at load time is null and reads as `false`.
+/// A getter that was missing at load time reads as `false`.
 ///
 /// Limit: Node-API has no call that reads these flags, so they are looked up through the env's
 /// globals. Code that patches those prototypes, or `Object.getOwnPropertyDescriptor`, before the
@@ -21,52 +19,24 @@ use crate::webcodecs::buffer_source::RawBufferSource;
 /// comes before the write, and runs no JS while it writes. Only the thread that owns an ArrayBuffer
 /// can resize or detach it, and that thread is inside copyTo; a growable SharedArrayBuffer can only
 /// grow.
-#[derive(Clone, Copy)]
-struct BufferFlagGetters {
-  resizable: napi::sys::napi_ref,
-  growable: napi::sys::napi_ref,
-}
-
-thread_local! {
-  // Those of the envs on this thread, by env pointer. Each env's one cleanup hook removes its entry
-  // before the env goes away.
-  static BUFFER_FLAG_GETTERS: RefCell<HashMap<usize, BufferFlagGetters>> =
-    RefCell::new(HashMap::new());
-}
-
-fn captured_getters(env: &Env) -> Option<BufferFlagGetters> {
-  BUFFER_FLAG_GETTERS.with_borrow(|getters| getters.get(&(env.raw() as usize)).copied())
-}
-
-/// Captures the buffer flag getters of `env`, once per env.
 pub(crate) fn capture_buffer_flag_getters(env: &Env) -> Result<()> {
-  if captured_getters(env).is_some() {
-    return Ok(());
+  for (class, key, intrinsic) in [
+    (c"ArrayBuffer", c"resizable", Intrinsic::Resizable),
+    (c"SharedArrayBuffer", c"growable", Intrinsic::Growable),
+  ] {
+    if let Some(getter) = prototype_getter(env, class, key)? {
+      intrinsics::keep(env, intrinsic, getter)?;
+    }
   }
-  let getters = BufferFlagGetters {
-    resizable: prototype_getter_ref(env, c"ArrayBuffer", c"resizable")?,
-    growable: prototype_getter_ref(env, c"SharedArrayBuffer", c"growable")?,
-  };
-  unsafe extern "C" fn forget(env: *mut std::ffi::c_void) {
-    let _ = BUFFER_FLAG_GETTERS.try_with(|getters| {
-      getters.borrow_mut().remove(&(env as usize));
-    });
-  }
-  // Node deletes the references of an env when it tears the env down.
-  napi::check_status!(unsafe {
-    napi::sys::napi_add_env_cleanup_hook(env.raw(), Some(forget), env.raw().cast())
-  })?;
-  BUFFER_FLAG_GETTERS.with_borrow_mut(|all| all.insert(env.raw() as usize, getters));
   Ok(())
 }
 
-/// A reference to `Object.getOwnPropertyDescriptor(globalThis[class].prototype, key).get`, or null
-/// if there is none.
-fn prototype_getter_ref(
+/// `Object.getOwnPropertyDescriptor(globalThis[class].prototype, key).get`, if there is one.
+fn prototype_getter(
   env: &Env,
   class: &std::ffi::CStr,
   key: &std::ffi::CStr,
-) -> Result<napi::sys::napi_ref> {
+) -> Result<Option<napi::sys::napi_value>> {
   use napi::sys;
   let env = env.raw();
   let named = |object: sys::napi_value, name: &std::ffi::CStr| -> Result<sys::napi_value> {
@@ -86,7 +56,7 @@ fn prototype_getter_ref(
   napi::check_status!(unsafe { sys::napi_get_global(env, &mut global) })?;
   let constructor = named(global, class)?;
   if !is_type(constructor, sys::ValueType::napi_function)? {
-    return Ok(std::ptr::null_mut());
+    return Ok(None);
   }
   let prototype = named(constructor, c"prototype")?;
   let object = named(global, c"Object")?;
@@ -112,51 +82,32 @@ fn prototype_getter_ref(
     )
   })?;
   if !is_type(descriptor, sys::ValueType::napi_object)? {
-    return Ok(std::ptr::null_mut());
+    return Ok(None);
   }
   let getter = named(descriptor, c"get")?;
   if !is_type(getter, sys::ValueType::napi_function)? {
-    return Ok(std::ptr::null_mut());
+    return Ok(None);
   }
-  let mut reference = std::ptr::null_mut();
-  napi::check_status!(unsafe { sys::napi_create_reference(env, getter, 1, &mut reference) })?;
-  Ok(reference)
-}
-
-/// Calls the captured getter that `pick` selects on `buffer`.
-fn buffer_flag(
-  env: &Env,
-  buffer: napi::sys::napi_value,
-  pick: impl Fn(&BufferFlagGetters) -> napi::sys::napi_ref,
-) -> Result<bool> {
-  // The load hook runs for every env
-  let getters =
-    captured_getters(env).ok_or_else(|| Error::from_reason("buffer flag getters missing"))?;
-  let reference = pick(&getters);
-  if reference.is_null() {
-    return Ok(false);
-  }
-  let mut getter = std::ptr::null_mut();
-  napi::check_status!(unsafe {
-    napi::sys::napi_get_reference_value(env.raw(), reference, &mut getter)
-  })?;
-  let mut value = std::ptr::null_mut();
-  napi::check_status!(unsafe {
-    napi::sys::napi_call_function(env.raw(), buffer, getter, 0, std::ptr::null(), &mut value)
-  })?;
-  let mut flag = false;
-  napi::check_status!(unsafe { napi::sys::napi_get_value_bool(env.raw(), value, &mut flag) })?;
-  Ok(flag)
+  Ok(Some(getter))
 }
 
 /// Whether `source` is on a resizable ArrayBuffer or a growable SharedArrayBuffer. Runs no page
-/// code (see the limit on `BufferFlagGetters`).
+/// code (see the limit on `capture_buffer_flag_getters`).
 pub(super) fn is_resizable(env: &Env, source: &RawBufferSource) -> Result<bool> {
-  buffer_flag(env, source.buffer(), |getters| {
-    if source.is_shared() {
-      getters.growable
-    } else {
-      getters.resizable
-    }
-  })
+  let env = env.raw();
+  let flag = match source.is_shared() {
+    true => Intrinsic::Growable,
+    false => Intrinsic::Resizable,
+  };
+  let Some(getter) = intrinsics::get(env, flag) else {
+    return Ok(false);
+  };
+  let mut value = std::ptr::null_mut();
+  napi::check_status!(unsafe {
+    let buffer = source.buffer();
+    napi::sys::napi_call_function(env, buffer, getter, 0, std::ptr::null(), &mut value)
+  })?;
+  let mut flag = false;
+  napi::check_status!(unsafe { napi::sys::napi_get_value_bool(env, value, &mut flag) })?;
+  Ok(flag)
 }

@@ -41,7 +41,8 @@ case "$command" in
     cp target/asan/$target/release/libwebcodecs_node.so webcodecs.linux-x64-gnu.node
     ;;
   test)
-    # Many tests run programs of their own, whose reports nobody would see. Node.js leaks by design.
+    # Many tests run programs of their own, whose reports nobody would see. ava and Node.js do not
+    # free everything at the end, so only leaks.spec.ts looks for leaks, in programs of ours.
     rm -rf $logs
     mkdir -p $logs
     ASAN_OPTIONS+=":detect_leaks=0:log_path=$PWD/$logs/asan:log_exe_name=1"

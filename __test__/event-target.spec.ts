@@ -1041,6 +1041,29 @@ test('an event cannot be dispatched by its own listener', (t) => {
   codec.close()
 })
 
+const unchangeable: Record<string, (event: Event) => Event> = {
+  sealed: Object.seal,
+  frozen: Object.freeze,
+  'made with a target of its own': (event) => Object.defineProperty(event, 'target', { value: {} }),
+}
+
+for (const [name, change] of Object.entries(unchangeable)) {
+  test(`every listener gets an event that is ${name}`, async (t) => {
+    // The first one was left out, and an uncaught TypeError came instead.
+    const codec = new VideoEncoder({ output: () => {}, error: () => {} })
+    const event = change(new Event('test'))
+    const seen: unknown[] = []
+    codec.addEventListener('test', (got) => seen.push(got === event), { once: true })
+    codec.addEventListener('test', { handleEvent: (got: Event) => seen.push(got === event) })
+    t.true(codec.dispatchEvent(event))
+    t.deepEqual(seen, [true, true])
+    await new Promise((resolve) => setImmediate(resolve))
+    codec.dispatchEvent('test')
+    t.is(seen.length, 3)
+    codec.close()
+  })
+}
+
 test('page code in the signal of a listener can call the codec', (t) => {
   const codec = new VideoEncoder({ output: () => {}, error: () => {} })
   const seen: string[] = []

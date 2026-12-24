@@ -446,7 +446,9 @@ jobs:
           - host: windows-11-arm
             target: aarch64-pc-windows-msvc
             architecture: arm64
-          - host: macos-latest
+          # An Intel CPU. In the emulator of the others, Node.js itself sometimes ends with
+          # "async hook stack has become corrupted (actual: 11974, expected: 11974)".
+          - host: macos-15-intel
             target: x86_64-apple-darwin
             architecture: x64
           - host: macos-latest

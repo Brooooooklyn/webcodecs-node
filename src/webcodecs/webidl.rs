@@ -4,15 +4,13 @@
 //! An `Err` of these functions is a pending JS exception, one that a getter or `valueOf` threw, or a
 //! reason that starts with "TypeError:". [`argument`] throws it, [`promise`] rejects with it.
 
-use std::cell::RefCell;
-use std::collections::HashMap;
-
 use napi::bindgen_prelude::*;
 
 use super::error::{
   dom_exception_for_rejection, native_type_error, take_pending_exception, throw_as_native_error,
   type_error, undefined, unless_env_ends,
 };
+use super::intrinsics::{self, Intrinsic};
 
 /// A dictionary argument or member. Chrome reads the members once each and in alphabetical order,
 /// so do the same: getters can tell.
@@ -456,78 +454,35 @@ fn call_with_no_arguments<'env>(
   Ok(unsafe { Unknown::from_raw_unchecked(env, result) })
 }
 
-thread_local! {
-  // The `Symbol.iterator` refs of the envs on this thread, by env pointer. Each env's one cleanup
-  // hook removes its entry before the env goes away, so a reused pointer never finds a stale ref.
-  static ITERATOR_SYMBOLS: RefCell<HashMap<usize, napi::sys::napi_ref>> =
-    RefCell::new(HashMap::new());
-}
-
-/// Captures `Symbol.iterator` of `env`, once per env.
+/// Captures `Symbol.iterator` when the module loads.
 pub(super) fn capture_iterator_symbol(env: &Env) -> Result<()> {
   use napi::sys;
-  let key = env.raw() as usize;
-  if ITERATOR_SYMBOLS.with(|symbols| symbols.borrow().contains_key(&key)) {
-    return Ok(());
-  }
-  let env = env.raw();
+  let raw_env = env.raw();
   let mut global = std::ptr::null_mut();
-  napi::check_status!(unsafe { sys::napi_get_global(env, &mut global) })?;
+  napi::check_status!(unsafe { sys::napi_get_global(raw_env, &mut global) })?;
   let mut symbol = std::ptr::null_mut();
   napi::check_status!(unsafe {
-    sys::napi_get_named_property(env, global, c"Symbol".as_ptr(), &mut symbol)
+    sys::napi_get_named_property(raw_env, global, c"Symbol".as_ptr(), &mut symbol)
   })?;
   let mut kind = 0;
-  napi::check_status!(unsafe { sys::napi_typeof(env, symbol, &mut kind) })?;
-  let mut reference = std::ptr::null_mut();
+  napi::check_status!(unsafe { sys::napi_typeof(raw_env, symbol, &mut kind) })?;
   if kind == sys::ValueType::napi_function {
     let mut iterator = std::ptr::null_mut();
     napi::check_status!(unsafe {
-      sys::napi_get_named_property(env, symbol, c"iterator".as_ptr(), &mut iterator)
+      sys::napi_get_named_property(raw_env, symbol, c"iterator".as_ptr(), &mut iterator)
     })?;
-    napi::check_status!(unsafe { sys::napi_typeof(env, iterator, &mut kind) })?;
+    napi::check_status!(unsafe { sys::napi_typeof(raw_env, iterator, &mut kind) })?;
     if kind == sys::ValueType::napi_symbol {
-      napi::check_status!(unsafe { sys::napi_create_reference(env, iterator, 1, &mut reference) })?;
+      intrinsics::keep(env, Intrinsic::IteratorSymbol, iterator)?;
     }
   }
-  unsafe extern "C" fn forget(env: *mut std::ffi::c_void) {
-    let _ = ITERATOR_SYMBOLS.try_with(|symbols| {
-      symbols.borrow_mut().remove(&(env as usize));
-    });
-  }
-  // Node deletes the references of an env when it tears the env down.
-  if let Err(error) =
-    napi::check_status!(unsafe { sys::napi_add_env_cleanup_hook(env, Some(forget), env.cast()) })
-  {
-    if !reference.is_null() {
-      unsafe { sys::napi_delete_reference(env, reference) };
-    }
-    return Err(error);
-  }
-  ITERATOR_SYMBOLS.with(|symbols| symbols.borrow_mut().insert(key, reference));
   Ok(())
 }
 
 /// The `Symbol.iterator` captured for `env`.
 fn iterator_symbol<'env>(env: napi::sys::napi_env) -> Result<Unknown<'env>> {
-  let key = env as usize;
-  let reference = match ITERATOR_SYMBOLS.with(|symbols| symbols.borrow().get(&key).copied()) {
-    Some(reference) => reference,
-    // The load hook runs for every env, so this is only a fallback.
-    None => {
-      capture_iterator_symbol(&Env::from_raw(env))?;
-      ITERATOR_SYMBOLS
-        .with(|symbols| symbols.borrow().get(&key).copied())
-        .ok_or_else(|| Error::from_reason("Symbol.iterator missing"))?
-    }
-  };
-  if reference.is_null() {
-    return Err(Error::from_reason(
-      "Symbol.iterator was not a symbol when the module loaded",
-    ));
-  }
-  let mut symbol = std::ptr::null_mut();
-  napi::check_status!(unsafe { napi::sys::napi_get_reference_value(env, reference, &mut symbol) })?;
+  let symbol = intrinsics::get(env, Intrinsic::IteratorSymbol)
+    .ok_or_else(|| Error::from_reason("Symbol.iterator was not a symbol when the module loaded"))?;
   Ok(unsafe { Unknown::from_raw_unchecked(env, symbol) })
 }
 

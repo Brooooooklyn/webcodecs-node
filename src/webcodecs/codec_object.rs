@@ -54,7 +54,7 @@ impl FromDictionary<'_> for CodecInit {
 dictionary_arguments!(CodecInit);
 
 /// A codec's callbacks: weak refs, kept alive by the anchor store for as long as the codec lives
-/// (see `event_target::AnchorStore`). So a callback that refers to its codec is collected with it.
+/// (see `event_target::anchor_store`). So a callback that refers to its codec is collected with it.
 struct Callbacks {
   holder: HolderRef,
   output: usize,

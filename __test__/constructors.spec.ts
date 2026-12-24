@@ -5,6 +5,8 @@
  */
 
 import { execFile } from 'node:child_process'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { mock } from 'node:test'
 import { promisify } from 'node:util'
@@ -129,7 +131,7 @@ for (const name of classNames) {
 function runScript(script: string) {
   const { WEBCODECS_LOG: _, ...env } = process.env
   const options = { cwd: join(import.meta.dirname, '..'), env, timeout: 60_000 }
-  return promisify(execFile)(process.execPath, ['-e', script], options)
+  return promisify(execFile)(process.execPath, ['--expose-gc', '-e', script], options)
 }
 
 test('objects of a second copy of the package are as good', async (t) => {
@@ -210,13 +212,18 @@ for (const maker of ['first', 'second']) {
 }
 
 test('observers of one copy of the package on a frame of the other', async (t) => {
-  // A frame has observers from both, and is collected or closed after the env of either one ended.
+  // A frame has observers from all, and is collected or closed after the env of either one ended. The
+  // third copy is another file, as in the node_modules of another package, with variables of its own.
+  const directory = mkdtempSync(join(tmpdir(), 'webcodecs-copy-'))
+  t.teardown(() => rmSync(directory, { recursive: true, force: true }))
   const script = `
     const loaded = [require('./index.js')]
     const file = Object.keys(require.cache).find((name) => name.endsWith('.node'))
-    for (let i = 0; i < 2; i++) {
+    const other = ${JSON.stringify(join(directory, 'copy.node'))}
+    require('node:fs').copyFileSync(file, other)
+    for (const path of [file, other]) {
       const copy = { exports: {} }
-      process.dlopen(copy, file)
+      process.dlopen(copy, path)
       loaded.push(copy.exports)
     }
     const init = { format: 'RGBA', codedWidth: 64, codedHeight: 64, timestamp: 0 }
@@ -228,7 +235,10 @@ test('observers of one copy of the package on a frame of the other', async (t) =
       }
       return frame
     })
+    const open = observed('open')
     for (const frame of observed('closed')) frame.close()
+    open.length = 0
+    for (let i = 0; i < 4; i++) gc()
     globalThis.kept = observed('kept')
     console.log(JSON.stringify(calls))
   `

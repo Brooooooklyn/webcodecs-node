@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use napi::bindgen_prelude::*;
 use napi::threadsafe_function::UnknownReturnValue;
@@ -53,19 +54,90 @@ impl FrameCloseObservers {
 }
 
 thread_local! {
-  /// By the id of the frame. There can be several copies of this package on a thread, each with an
-  /// env of its own, and a frame can have observers from all of them and outlive any of them.
+  /// By [`CloseObservers::key`]. There can be several envs on a thread, one for each time that this
+  /// module was loaded, and a frame can have observers from all of them and outlive any of them.
   static CLOSE_OBSERVERS: RefCell<HashMap<u64, Vec<FrameCloseObservers>>> =
     RefCell::new(HashMap::new());
+}
+
+/// Which modules know observers of a frame, and under which key. A second file of this package in the
+/// process, say in the `node_modules` of an image package, takes the frames of the first, but has
+/// a `CLOSE_OBSERVERS` of its own.
+#[derive(Default)]
+pub(super) struct CloseObservers(RefCell<Vec<(u64, &'static Module)>>);
+
+struct Module {
+  notify: fn(u64) -> Result<()>,
+  forget: fn(u64),
+}
+
+static THIS_MODULE: Module = Module {
+  notify: notify_all,
+  forget: forget_all,
+};
+
+impl CloseObservers {
+  /// Of the frame, for the observers in this module
+  fn key(&self) -> u64 {
+    static NEXT_KEY: AtomicU64 = AtomicU64::new(1);
+    let mut modules = self.0.borrow_mut();
+    let known = modules
+      .iter()
+      .find(|(_, module)| std::ptr::eq(*module, &THIS_MODULE));
+    if let Some((key, _)) = known {
+      return *key;
+    }
+    let key = NEXT_KEY.fetch_add(1, Ordering::Relaxed);
+    modules.push((key, &THIS_MODULE));
+    key
+  }
+
+  /// Runs the callbacks of the frame, which was closed.
+  pub(super) fn notify(&self) -> Result<()> {
+    // Expire consumers synchronously on explicit close. Garbage collection
+    // releases observer references without expiring independently owned images.
+    let modules = self.0.borrow().clone();
+    modules
+      .into_iter()
+      .try_for_each(|(key, module)| (module.notify)(key))
+  }
+}
+
+impl Drop for CloseObservers {
+  fn drop(&mut self) {
+    // A frame wrapper can be collected while its external texture still owns
+    // an image. Removing its callbacks must not perform an explicit close.
+    for (key, module) in self.0.take() {
+      (module.forget)(key);
+    }
+  }
+}
+
+fn notify_all(key: u64) -> Result<()> {
+  let observers = CLOSE_OBSERVERS.with_borrow_mut(|registry| registry.remove(&key));
+  observers
+    .unwrap_or_default()
+    .into_iter()
+    .try_for_each(FrameCloseObservers::notify)
+}
+
+fn forget_all(key: u64) {
+  let _ = CLOSE_OBSERVERS.try_with(|registry| {
+    let observers = registry.borrow_mut().remove(&key);
+    for observers in observers.into_iter().flatten() {
+      observers.delete_refs();
+    }
+  });
 }
 
 /// Forgets the observers of an env before it ends. Runs when the module loads into it.
 pub(crate) fn follow_env_of_close_observers(env: &Env) -> Result<()> {
   env.add_env_cleanup_hook(env.raw() as usize, |env| {
-    // Node deletes the references of an env when it tears the env down.
     let _ = CLOSE_OBSERVERS.try_with(|registry| {
       registry.borrow_mut().retain(|_, observers| {
-        observers.retain(|observers| observers.env as usize != env);
+        for ended in observers.extract_if(.., |observers| observers.env as usize == env) {
+          ended.delete_refs();
+        }
         !observers.is_empty()
       });
     });
@@ -74,9 +146,9 @@ pub(crate) fn follow_env_of_close_observers(env: &Env) -> Result<()> {
 }
 
 /// Calls `f` with the observers of `env` for a frame.
-fn with_observers<T>(env: &Env, frame: u64, f: impl FnOnce(&mut FrameCloseObservers) -> T) -> T {
+fn with_observers<T>(env: &Env, key: u64, f: impl FnOnce(&mut FrameCloseObservers) -> T) -> T {
   CLOSE_OBSERVERS.with_borrow_mut(|registry| {
-    let all = registry.entry(frame).or_default();
+    let all = registry.entry(key).or_default();
     let env = env.raw();
     let index = all.iter().position(|observers| observers.env == env);
     let index = index.unwrap_or_else(|| {
@@ -85,17 +157,6 @@ fn with_observers<T>(env: &Env, frame: u64, f: impl FnOnce(&mut FrameCloseObserv
     });
     f(&mut all[index])
   })
-}
-
-/// Runs the callbacks of a frame that was closed.
-pub(super) fn notify(observer_id: u64) -> Result<()> {
-  // Expire consumers synchronously on explicit close. Garbage collection
-  // releases observer references without expiring independently owned images.
-  let observers = CLOSE_OBSERVERS.with_borrow_mut(|registry| registry.remove(&observer_id));
-  observers
-    .unwrap_or_default()
-    .into_iter()
-    .try_for_each(FrameCloseObservers::notify)
 }
 
 fn call_observers(
@@ -137,19 +198,6 @@ fn call_observers(
   Ok(())
 }
 
-impl Drop for VideoFrame {
-  fn drop(&mut self) {
-    // A frame wrapper can be collected while its external texture still owns
-    // an image. Removing its callbacks must not perform an explicit close.
-    let _ = CLOSE_OBSERVERS.try_with(|registry| {
-      let observers = registry.borrow_mut().remove(&self.observer_id);
-      for observers in observers.into_iter().flatten() {
-        observers.delete_refs();
-      }
-    });
-  }
-}
-
 /// Native image consumers subscribe to explicit close without changing the browser interface.
 #[napi(
   catch_unwind,
@@ -171,7 +219,8 @@ pub fn register_video_frame_close_observer(
   // Linking a new holder can run JS when code that ran before this module
   // loaded replaced WeakMap methods, and that JS may close or register on
   // frames, so no borrow is held across it.
-  let (id, anchor) = with_observers(&env, frame.observer_id, |observers| {
+  let key = frame.close_observers.key();
+  let (id, anchor) = with_observers(&env, key, |observers| {
     let id = observers.next_id;
     observers.next_id += 1;
     (id, observers.holder.prepare(&env))
@@ -182,7 +231,7 @@ pub fn register_video_frame_close_observer(
   {
     // An unlinked holder keeps nothing alive: forget it so the next
     // registration makes a new one.
-    with_observers(&env, frame.observer_id, |observers| {
+    with_observers(&env, key, |observers| {
       observers.holder.clear(env.raw());
     });
     return Err(error);
@@ -194,7 +243,7 @@ pub fn register_video_frame_close_observer(
     event_target::release_callback(&env, holder, id, reference);
     return throw_invalid_state_error(&env, "VideoFrame is closed");
   }
-  with_observers(&env, frame.observer_id, |observers| {
+  with_observers(&env, key, |observers| {
     observers.callbacks.push((id, reference));
   });
   Ok(())

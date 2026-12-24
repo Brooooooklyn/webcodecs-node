@@ -17,6 +17,12 @@ use crate::ffi::{
   },
 };
 
+/// A shorter last frame of ALAC is written without compression, which any decoder understands.
+/// FFmpeg's encoder reserves too little for the headers that compression needs with 3 and more
+/// channels, and ends the process when up to 3 samples do not make up for that. So few samples get
+/// no smaller by it anyway.
+const ALAC_COMPRESSES_FROM: usize = 16;
+
 /// Everything that decides the encoded stream
 #[derive(Debug, Clone, PartialEq)]
 pub struct AudioEncoderSettings {
@@ -218,6 +224,14 @@ impl AudioEncoderSettings {
   /// Open the encoder. The only place that does, so a configuration reported as
   /// supported is one that opened with every option in effect.
   pub(super) fn open(&self) -> CodecResult<OpenEncoder> {
+    self.open_with(|_| Ok(()))
+  }
+
+  /// `add_options` comes after all others.
+  fn open_with(
+    &self,
+    add_options: impl FnOnce(&mut CodecContext) -> CodecResult<()>,
+  ) -> CodecResult<OpenEncoder> {
     let mut context = CodecContext::new_encoder_by_name(self.encoder_name())?;
     let input = self.encoder_input();
     // SAFETY: the context is valid and not open yet
@@ -233,6 +247,7 @@ impl AudioEncoderSettings {
       ffctx_set_thread_count(ctx, 1);
     }
     self.set_codec_options(&mut context)?;
+    add_options(&mut context)?;
     context.open()?;
     Ok(OpenEncoder {
       frame_size: context.frame_size() as usize,
@@ -561,6 +576,12 @@ impl AudioEncoderSession {
   /// their last packets out at the end of the stream, which nothing can follow.
   fn end_stream(&mut self, output: &mut dyn Sink<EncodedAudio>) -> CodecResult<()> {
     let rest = self.buffer.len();
+    if self.settings.codec == AudioEncoderCodec::Alac && (1..ALAC_COMPRESSES_FROM).contains(&rest) {
+      // It gives out every packet at once, so nothing is lost with the open one.
+      let level = OptionValue::Int(0);
+      let open = |context: &mut _| set_option(context, c"compression_level", level);
+      self.encoder = Some(self.settings.open_with(open)?);
+    }
     if rest > 0 {
       let frame = self.buffer.take(rest)?;
       self.encode_frame(frame, output)?;

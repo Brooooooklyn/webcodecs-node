@@ -36,6 +36,7 @@ mod hevc_sample_entry;
 mod hw_fallback;
 mod image_decoder;
 mod image_hints;
+mod intrinsics;
 mod jxl;
 mod mkv_demuxer;
 mod mkv_muxer;

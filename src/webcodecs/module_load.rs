@@ -16,10 +16,11 @@ use super::video_frame::{
 // Only napi's load-time registration calls this, and `cargo test` builds leave it out.
 #[cfg_attr(test, allow(dead_code))]
 pub fn on_module_load(exports: Object, env: Env) -> Result<()> {
-  // Codec event listeners and VideoFrame close observers. Cannot fail.
-  super::event_target::install_callback_anchor_store(&env);
+  super::intrinsics::follow_env(&env)?;
   super::external_memory::follow_env(&env)?;
   follow_env_of_close_observers(&env)?;
+  // Codec event listeners and VideoFrame close observers. Cannot fail.
+  super::event_target::install_callback_anchor_store(&env);
   super::buffer_source::capture_typed_array_set(&env)?;
   capture_buffer_flag_getters(&env)?;
   super::webidl::capture_iterator_symbol(&env)?;

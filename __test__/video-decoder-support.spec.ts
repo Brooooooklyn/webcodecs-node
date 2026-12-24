@@ -3,6 +3,7 @@
  */
 
 import test from 'ava'
+import type { ExecutionContext } from 'ava'
 
 import { EncodedVideoChunk, VideoDecoder } from '../index.js'
 import type { VideoDecoderConfig } from '../index.js'
@@ -132,15 +133,31 @@ test('hardware that is not there does not make a config unsupported', async (t) 
   }
 })
 
+/**
+ * Decodes with prefer-hardware. The decoder of the Macs of CI, which are virtual machines, sometimes
+ * refuses a valid picture ("vt decoder cb: output image buffer is null: -12909"). Software takes over for
+ * the first picture. For a later one it is an error, as in Chrome, and the application has to decode again.
+ */
+async function decodeOnHardware(t: ExecutionContext, { config, chunks }: Parameters<typeof decodeVideo>[0]) {
+  const video = { config: { ...config, hardwareAcceleration: 'prefer-hardware' as const }, chunks }
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await decodeVideo(video)
+    } catch (error) {
+      // AVERROR_UNKNOWN, what FFmpeg makes of it
+      const refused = process.platform === 'darwin' && String(error).includes('FFmpeg error -1313558101')
+      if (!refused || attempt === 3) throw error
+      t.log(`Attempt ${attempt}: ${String(error)}`)
+    }
+  }
+}
+
 for (const [name, codec] of Object.entries(videoCodecs)) {
   test(`${name}: prefer-hardware decodes, on hardware or not`, async (t) => {
     const { config, chunks } = await encodeVideo(codec, 12)
     for (const count of [12, 3]) {
-      const video = {
-        config: { ...config, hardwareAcceleration: 'prefer-hardware' as const },
-        chunks: chunks.slice(0, count),
-      }
-      const frames = await decodeVideo(video)
+      const video = { config, chunks: chunks.slice(0, count) }
+      const frames = await decodeOnHardware(t, video)
       t.deepEqual(
         frames.map((frame) => frame.timestamp),
         video.chunks.map((chunk) => chunk.timestamp),

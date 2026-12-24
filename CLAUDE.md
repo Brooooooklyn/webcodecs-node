@@ -34,6 +34,7 @@ src/
 │   ├── webidl.rs         # Conversion of every argument and dictionary, as WebIDL defines it
 │   ├── buffer_source.rs  # Reads and writes ArrayBuffers and views safely
 │   ├── error.rs, event_target.rs
+│   ├── intrinsics.rs     # Values of the engine that are looked up at the load, and freed with the env
 │   ├── external_memory.rs # What V8 knows of native memory; report it for every object that keeps much.
 │   │                     # Codecs count with an estimate (CodecWork::memory()) and have a limit of their own
 │   ├── codec_core.rs     # What the four codec classes share, see "Threads"
@@ -80,7 +81,7 @@ A quick release build for tests: `CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RE
 
 Memory errors are looked for in two ways, both in CI:
 
-- `tools/asan.sh unit`, `tools/asan.sh build` and `tools/asan.sh test`: AddressSanitizer on the Rust unit tests and on all of ava, on Linux x64. The addon that it builds is only good for `tools/asan.sh test`.
+- `tools/asan.sh unit`, `tools/asan.sh build` and `tools/asan.sh test`: AddressSanitizer on the Rust unit tests and on all of ava, on Linux x64. The addon that it builds is only good for `tools/asan.sh test`. Leaks are looked for in the unit tests and in `__test__/leaks.spec.ts`.
 - `tools/miri.sh`: Miri on `crates/pixel-simd`, with the scalar and the x86 paths. The unsafe code of the main crate calls FFmpeg or Node-API, which Miri cannot run.
 
 Known failures (`test.failing`) are listed in the output of ava: differences from the specification or Chrome that are deliberate or cannot be fixed here. A few depend on the FFmpeg archive.
@@ -114,7 +115,7 @@ Static linking only. `build.rs` takes, in this order: `FFMPEG_DIR`, `ffmpeg-<tar
 - `worker.terminate()` can interrupt that code. A method that then returns an `Err` without a pending exception makes V8 forget it, and an endless loop in the worker never ends. So methods that make a promise go through `webidl::promise()` or `no_promise_when_env_ends()`, constructors that make a threadsafe function or call JS through `error::construct()`, and `error::error_value()` makes the errors (`error::unless_env_ends()` tells more). `Function::call()` of napi-rs takes the exception away, `apply()` leaves it.
 - Buffers of JS are only touched through `buffer_source.rs`: inputs are copied at once, outputs are written before control returns to JS.
 - Every `#[napi]` function has `catch_unwind` (a unit test in `lib.rs` checks it), because a panic that leaves one ends the process. Every constructor calls `webidl::check_new()`, or throws `illegal_constructor()`.
-- **A thread can have several envs, and an object can outlive the one that made it.** Every load of the `.node` file into a thread makes an env, and the classes of one load take the objects of another (they have the same type tags). So state per env is a map with the env as key, that a cleanup hook clears, and nothing keeps an env to use it after that. `__test__/constructors.spec.ts` loads the package twice.
+- **A thread can have several envs, and an object can outlive the one that made it.** Every load of the `.node` file into a thread makes an env, and the classes of one load take the objects of another (they have the same type tags). So state per env is a map with the env as key, that a cleanup hook clears, and nothing keeps an env to use it after that. Values of the engine that are needed later go into `intrinsics.rs`. Every `napi_ref` has to be deleted, because Node.js does not do it at the end of an env. The package can also be there as two files, each with `static`s of its own, so an object keeps a function pointer to the file that has something to do for it later (`ExternalMemory`, `CloseObservers`). `__test__/constructors.spec.ts` loads the package twice, and a copy of the file.
 - **No `#[napi(async_iterator)]`**: the functions of its iterators have a raw pointer to the object, which nothing keeps alive. `class_shape.js` makes the iterators of the demuxers.
 - Native objects have type tags with the version of the package: `build.ts` copies it from `package.json` into `Cargo.toml`.
 
