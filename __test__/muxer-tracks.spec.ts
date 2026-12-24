@@ -71,6 +71,7 @@ function videoAt(chunk: EncodedVideoChunk, timestamp: number): EncodedVideoChunk
 const milliseconds = (times: number[]) => times.map((time) => Math.round(time / 1000))
 
 const sorted = (times: number[]) => times.toSorted((a, b) => a - b)
+const isSorted = (times: number[]) => times.every((time, i) => i === 0 || time >= times[i - 1])
 
 /** What another implementation reads from the file, in decode order. */
 async function readWithMediabunny(file: Uint8Array) {
@@ -331,40 +332,127 @@ for (const { name, Muxer, Demuxer } of [
   })
 }
 
+/** The pictures of a stream in decode order, by when they are shown. */
+const DECODE_ORDERS = {
+  'without B-frames': (count: number) => Array.from({ length: count }, (_, i) => i),
+  'I P B B': (count: number) => bFrames(count, [3, 1, 2]),
+  'with a pyramid': (count: number) => bFrames(count, [4, 2, 1, 3]),
+}
+
+function bFrames(count: number, group: number[]): number[] {
+  const order = [0]
+  for (let start = 0; start + group.length < count; start += group.length) {
+    order.push(...group.map((picture) => start + picture))
+  }
+  return order
+}
+
 test('Mp4Muxer: a video that starts before zero is not early without durations', async (t) => {
   // At 10 fps, in the order I P B b b
   const reordered = await demuxAll(Mp4Demuxer, fixture('wpt/h264_sei.mp4'))
   const { description } = reordered.videoConfig!
-  const plain = await encodeVideo({ codec: H264 })
-  const plainDescription = plain[0].metadata!.decoderConfig!.description
-  for (const [framesPerSecond, start, expected] of [
-    [30, -40_000, [-40_000, 0, 26_667, 60_000]],
-    [30, -20_000, [0, 13_333, 46_667, 80_000]],
-    // The second one is a B-frame that comes after the third
-    [30, -90_000, [-90_000, -56_667, 0, 10_000]],
-    // The first picture may last 33 ms, so more than one seems to be on screen at zero
-    [60, -30_000, [0, 0, 3_333, 20_000]],
-    [120, -30_000, [0, 0, 0, 0, 3_333, 11_667]],
-  ] as const) {
-    for (const [chunks, given] of [
-      [plain.map(({ chunk }) => chunk), plainDescription],
-      [reordered.video, description],
-    ] as const) {
-      const muxer = new Mp4Muxer()
-      muxer.addVideoTrack({ codec: H264, ...size, description: given })
-      const order = sorted(timestamps(chunks))
-      for (const chunk of chunks) {
-        const timestamp = Math.round(start + (order.indexOf(chunk.timestamp) * 1e6) / framesPerSecond)
-        muxer.addVideoChunk(new EncodedVideoChunk({ type: chunk.type, timestamp, data: chunkData(chunk) }))
+  const [key, delta] = reordered.video.map(chunkData)
+  for (const [name, orderOf] of Object.entries(DECODE_ORDERS)) {
+    for (const framesPerSecond of [5, 10, 15, 24, 30, 50, 60, 120]) {
+      for (const start of [-5_000, -20_000, -30_000, -90_000, -380_000, -503_000]) {
+        const count = Math.ceil((framesPerSecond * 0.6) / 8) * 8 + 9
+        const timeOf = (picture: number) => Math.round(start + (picture * 1e6) / framesPerSecond)
+        const muxer = new Mp4Muxer()
+        muxer.addVideoTrack({ codec: H264, ...size, description })
+        for (const [i, picture] of orderOf(count).entries()) {
+          const [type, data] = i === 0 ? (['key', key] as const) : (['delta', delta] as const)
+          muxer.addVideoChunk(new EncodedVideoChunk({ type, timestamp: timeOf(picture), data }))
+        }
+        const { video } = await demuxAll(Mp4Demuxer, muxer.finalize())
+        muxer.close()
+        // The picture that is on screen at zero starts there. Less than a millisecond is nothing.
+        const expected = sorted(orderOf(count).map(timeOf)).map((time, i, all) => {
+          const isOnScreen = time > -1000 || (all[i + 1] ?? Infinity) > 1000
+          return time < 0 && isOnScreen ? 0 : time
+        })
+        const starts = sorted(timestamps(video))
+        t.true(
+          starts.length === expected.length && starts.every((time, i) => Math.abs(time - expected[i]) <= 1000),
+          `${name}, ${framesPerSecond} fps from ${start}: ${starts.slice(0, 20).join()}`,
+        )
       }
-      const { video } = await demuxAll(Mp4Demuxer, muxer.finalize())
+    }
+  }
+})
+
+test('Mp4Muxer: the chunks of an encoder with B-frames stay in time before zero, without durations', async (t) => {
+  for (const framesPerSecond of [10, 50, 120]) {
+    const times = Array.from({ length: 80 }, (_, i) => Math.round(-503_000 + (i * 1e6) / framesPerSecond))
+    const video = await encodeVideo(
+      { codec: HEVC, latencyMode: 'quality', framerate: undefined },
+      { timestamps: times, frame: { duration: undefined } },
+    )
+    t.false(isSorted(timestamps(video.map(({ chunk }) => chunk))), 'there are B-frames')
+    const muxer = new Mp4Muxer()
+    muxer.addVideoTrack({ codec: HEVC, ...size })
+    for (const { chunk, metadata } of video) muxer.addVideoChunk(chunk, metadata)
+    const result = await demuxAll(Mp4Demuxer, muxer.finalize())
+    muxer.close()
+    const starts = sorted(timestamps(result.video))
+    const expected = times.map((time, i) => (time < 0 && times[i + 1] > 0 ? 0 : time))
+    t.true(
+      starts.every((time, i) => Math.abs(time - expected[i]) <= 1000),
+      `${framesPerSecond} fps: ${starts.join()}`,
+    )
+  }
+})
+
+test('Mp4Muxer: flush() and finalize() write the first chunks of a video that starts before zero', async (t) => {
+  const video = (await encodeVideo({ codec: H264 }, { timestamps: [-130_000, -90_000, -50_000, -10_000] })).map(
+    ({ chunk, metadata }) => ({ metadata, chunk: plainVideo(chunk) }),
+  )
+  for (const flushAt of [undefined, 0, 1, 2]) {
+    const muxer = new Mp4Muxer()
+    muxer.addVideoTrack({ codec: H264, ...size })
+    for (const [i, { chunk, metadata }] of video.entries()) {
+      muxer.addVideoChunk(chunk, metadata)
+      if (i === flushAt) muxer.flush()
+    }
+    const result = await demuxAll(Mp4Demuxer, muxer.finalize())
+    muxer.close()
+    t.deepEqual(milliseconds(timestamps(result.video)), [-130, -90, -50, 0], `flush after ${flushAt}`)
+  }
+})
+
+test('Mp4Demuxer: seek() goes to the last key frame at or before the time', async (t) => {
+  const reordered = await demuxAll(Mp4Demuxer, fixture('wpt/h264_sei.mp4'))
+  const { description } = reordered.videoConfig!
+  const [key, delta] = reordered.video.map(chunkData)
+  // I P B B, and later I B B P B B, whose first B-frames are shown before the I: open GOPs
+  const open = [0, 3, 1, 2, 6, 4, 5].concat(
+    [12, 24, 36].flatMap((i) => [i, -2, -1, 3, 1, 2, 6, 4, 5, 9, 7, 8].map((k, j) => (j ? i + k : i))),
+  )
+  const closed = Array.from({ length: 48 }, (_, i) => i)
+  for (const order of [open, closed]) {
+    for (const framesPerSecond of [23.976, 25, 29.97]) {
+      const timeOf = (picture: number) => Math.round((picture * 1e6) / framesPerSecond)
+      const muxer = new Mp4Muxer()
+      muxer.addVideoTrack({ codec: H264, ...size, description })
+      for (const picture of order) {
+        const [type, data] = picture % 12 === 0 ? (['key', key] as const) : (['delta', delta] as const)
+        muxer.addVideoChunk(new EncodedVideoChunk({ type, timestamp: timeOf(picture), data }))
+      }
+      const demuxer = new Mp4Demuxer({ error: (error) => t.fail(error.message) })
+      await demuxer.loadBuffer(muxer.finalize())
       muxer.close()
-      const starts = sorted(timestamps(video)).slice(0, expected.length)
-      // Pictures at the same time are a unit of 11 us apart
-      t.true(
-        starts.every((time, i) => Math.abs(time - expected[i]) <= 40),
-        `${framesPerSecond} fps from ${start}: ${starts.join()}`,
-      )
+      const keys: number[] = []
+      for await (const { videoChunk } of demuxer) if (videoChunk?.type === 'key') keys.push(videoChunk.timestamp)
+      t.is(keys.length, 4)
+      for (const [i, time] of keys.entries()) {
+        for (const before of [0, 1, 20_000, 60_000, 100_000]) {
+          if (time < before) continue
+          demuxer.seek(time - before)
+          const { value } = await demuxer[Symbol.asyncIterator]().next()
+          const found = [value?.videoChunk?.timestamp, value?.videoChunk?.type]
+          t.deepEqual(found, [keys[before ? i - 1 : i], 'key'], `${time} - ${before}`)
+        }
+      }
+      demuxer.close()
     }
   }
 })

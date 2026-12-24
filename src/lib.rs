@@ -108,13 +108,6 @@ fn init() {
   use tracing_subscriber::prelude::*;
   use tracing_subscriber::util::SubscriberInitExt;
 
-  // Set FFmpeg log level to allow all messages through to our callback
-  // The tracing subscriber will handle actual filtering
-  unsafe {
-    ffi::avutil::av_log_set_level(ffi::avutil::log_level::INFO);
-    ffi::avutil::av_log_set_callback(Some(ffmpeg_log_callback));
-  }
-
   // `WEBCODECS_LOG= node app.js` turns the log off, but an empty filter is `error`.
   let value = std::env::var_os("WEBCODECS_LOG").filter(|value| !value.is_empty());
   // `Targets` works without the `regex` feature.
@@ -132,6 +125,18 @@ fn init() {
       Targets::new()
     })
   });
+  // The finest level that the filter lets through, so that FFmpeg formats nothing for nobody.
+  let ffmpeg_level = if targets.would_enable("ffmpeg", &tracing::Level::TRACE) {
+    ffi::avutil::log_level::TRACE
+  } else if targets.would_enable("ffmpeg", &tracing::Level::DEBUG) {
+    ffi::avutil::log_level::VERBOSE
+  } else {
+    ffi::avutil::log_level::INFO
+  };
+  unsafe {
+    ffi::avutil::av_log_set_level(ffmpeg_level);
+    ffi::avutil::av_log_set_callback(Some(ffmpeg_log_callback));
+  }
   // stdout belongs to the application, which may write media to it.
   let log = tracing_subscriber::fmt::layer().with_writer(std::io::stderr);
   let _ = tracing_subscriber::registry()

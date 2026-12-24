@@ -111,6 +111,7 @@ This version does what the WebCodecs specification and Chrome do in many places 
 - After an error `state` is `'failed'`, and every method reports the same error until you call `close()`. `loadBuffer()`, `seek()`, `demux()` and the track selection throw `TypeError` for arguments of a wrong type or range, for example `demux(-1)`.
 - `demux()` keeps the process alive until it ends, and an output callback may return a promise to slow it down. When that promise rejects, demuxing ends with the error; 1.5 went on.
 - `Mp4Demuxer` refuses AVIF and HEIF pictures. Use `ImageDecoder` for AVIF.
+- `seek()` starts at the last key frame that is shown at or before the time, also in MP4. 1.5 could go one too far back for the exact `timestamp` of a key frame, and one too far ahead in H.265 files with open GOPs, as FFmpeg makes them.
 - `seek()` throws when a read of the input takes longer than a second. In a file without an index it reads up to the target, as in 1.5, and your program waits for that time.
 - Video configs have `rotation`, `flip`, `displayAspectWidth` and `displayAspectHeight` when the file has them, so the frames of an upright phone video have `displayWidth` and `displayHeight` swapped. Draw them with their `rotation`, or leave these members out of the decoder's config for the result of 1.5.
 - `codedWidth` and `codedHeight` are missing when the size of a track is not known, and optional in the types. They were 0.
@@ -166,5 +167,5 @@ This version does what the WebCodecs specification and Chrome do in many places 
 - `Object.prototype.toString.call(frame)` gives `[object VideoFrame]`, and so on for all classes.
 - The garbage collector knows how much memory frames, `AudioData`, chunks, codecs, demuxers and image decoders keep. It frees the ones that nobody closed sooner.
 - Encoding needs less memory. On Linux with glibc, the memory of closed frames goes back to the system.
-- The log goes to stderr instead of stdout. A `WEBCODECS_LOG` that does not parse is reported and ignored; it ended the process. An empty one is no log; it logged errors.
+- The log goes to stderr instead of stdout. A `WEBCODECS_LOG` that does not parse is reported and ignored; it ended the process. An empty one is no log; it logged errors. `ffmpeg=debug` and `ffmpeg=trace` show the finer messages of FFmpeg, which never came.
 - `isConfigSupported()`, `ImageDecoder.decode()` and `ImageDecoder.isTypeSupported()` reject for every wrong argument; some made them throw.

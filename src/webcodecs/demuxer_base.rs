@@ -207,6 +207,11 @@ const MAX_PENDING_OUTPUTS: usize = 64;
 const READ_AHEAD_PACKETS: usize = 32;
 const READ_AHEAD_BYTES: usize = 1 << 20;
 
+/// What seek() reads at most to find where the video starts. The packets of the other tracks can come
+/// before it, a second of them in FFmpeg's MP4 demuxer.
+const SEEK_AHEAD_PACKETS: usize = 512;
+const SEEK_AHEAD_BYTES: usize = 16 << 20;
+
 /// The longest that seek() lets the JS thread wait for one read of the input. A file without an
 /// index has to be read up to the target, however long that takes.
 const SEEK_LIMIT: Duration = Duration::from_secs(1);
@@ -314,6 +319,7 @@ impl DemuxerStatus {
 /// What a loaded demuxer reads
 struct Source {
   demuxer: DemuxerContext,
+  container: InputContainer,
   /// The last descriptions that packets brought, by stream. A stream without one has
   /// had only the description of its decoder config. An error says why its packets do not fit that.
   new_descriptions: HashMap<i32, std::result::Result<LaterDescription, String>>,
@@ -328,6 +334,7 @@ impl Source {
     Ok(Self {
       can_read_ahead: input.is_seekable(),
       demuxer: DemuxerContext::open(input, container)?,
+      container,
       new_descriptions: HashMap::new(),
       ahead: VecDeque::new(),
     })
@@ -339,14 +346,50 @@ impl Source {
     if !self.can_read_ahead || !self.ahead.is_empty() {
       return;
     }
+    self.read_ahead_until(count, READ_AHEAD_BYTES, |_, _| false);
+  }
+
+  /// Read until `is_last` says so of a packet and its stream, there are `count` packets or `most_bytes`
+  /// of them, or no more come.
+  fn read_ahead_until(
+    &mut self,
+    count: usize,
+    most_bytes: usize,
+    is_last: impl Fn(&Packet, i32) -> bool,
+  ) {
     let mut bytes = 0;
-    while self.ahead.len() < count && bytes < READ_AHEAD_BYTES {
+    while self.ahead.len() < count && bytes < most_bytes {
       let read = self.demuxer.read_packet();
-      let size = read.as_ref().ok().and_then(Option::as_ref);
-      let size = size.map(|(packet, _)| packet.as_slice().len());
+      let size = match &read {
+        Ok(Some((packet, stream))) if !is_last(packet, *stream) => Some(packet.as_slice().len()),
+        _ => None,
+      };
       self.ahead.push_back(read);
       let Some(size) = size else { break };
       bytes += size;
+    }
+  }
+
+  /// Drop what was read ahead, but not the descriptions in it: FFmpeg names one only when it differs
+  /// from that of the packet that it read before.
+  fn forget_ahead(&mut self) {
+    for (packet, stream_index) in std::mem::take(&mut self.ahead)
+      .into_iter()
+      .flatten()
+      .flatten()
+    {
+      self.note_description(&packet, stream_index);
+    }
+  }
+
+  /// Remember the description that a packet brings, if any.
+  fn note_description(&mut self, packet: &Packet, stream_index: i32) {
+    if let Some(current) = packet.new_extradata()
+      && let Some(stream) = self.demuxer.get_stream(stream_index)
+      && let Some(first) = description(stream)
+    {
+      let change = LaterDescription::new(stream.codec_id, &first, current);
+      self.new_descriptions.insert(stream_index, change);
     }
   }
 
@@ -366,16 +409,11 @@ impl Source {
       let Some((mut packet, stream_index)) = packet else {
         return Ok(None);
       };
+      self.note_description(&packet, stream_index);
       // A stream that appeared after the header, and that no track stands for
       let Some(stream) = self.demuxer.get_stream(stream_index) else {
         continue;
       };
-      if let Some(current) = packet.new_extradata()
-        && let Some(first) = description(stream)
-      {
-        let change = LaterDescription::new(stream.codec_id, &first, current);
-        self.new_descriptions.insert(stream_index, change);
-      }
       let [video, audio] = status.lock().selected_tracks();
       if Some(stream_index) == video {
         if let Some(change) = self.new_descriptions.get(&stream_index) {
@@ -393,7 +431,7 @@ impl Source {
     }
   }
 
-  /// Seek to the last key frame before `timestamp`, in microseconds.
+  /// Seek to the last key frame at or before `timestamp`, in microseconds.
   fn seek(&mut self, video_track: Option<i32>, timestamp: i64) -> CodecResult<()> {
     // FFmpeg is not called again after an error
     if let Some(error) = self.ahead.pop_back_if(|read| read.is_err()) {
@@ -403,14 +441,27 @@ impl Source {
     // FFmpeg takes a time in the stream's time base, or in microseconds when no
     // stream is named
     let time_base = self.demuxer.get_stream(stream_index).map(|s| s.time_base);
-    let timestamp = match time_base {
-      Some((num @ 1.., den @ 1..)) => {
-        saturate(i128::from(timestamp) * i128::from(den) / (1_000_000 * i128::from(num)))
+    let target = time_base.map_or(timestamp, |time_base| to_units(timestamp, time_base));
+    self.demuxer.seek(stream_index, target)?;
+    self.forget_ahead();
+
+    // FFmpeg's MP4 demuxer finds the key frame by its decode time. One that others overtake (an open
+    // GOP) is found although it is shown after the target.
+    if video_track.is_some() && self.container == InputContainer::IsoBmff && self.can_read_ahead {
+      let is_video = |_: &Packet, stream| stream == stream_index;
+      self.read_ahead_until(SEEK_AHEAD_PACKETS, SEEK_AHEAD_BYTES, is_video);
+      if let Some(Ok(Some((key, stream)))) = self.ahead.back()
+        && *stream == stream_index
+        && key.pts() > target
+        && key.dts() != AV_NOPTS_VALUE
+      {
+        let delay = key.pts().saturating_sub(key.dts()).max(0);
+        self
+          .demuxer
+          .seek(stream_index, target.saturating_sub(delay))?;
+        self.forget_ahead();
       }
-      _ => timestamp,
-    };
-    self.demuxer.seek(stream_index, timestamp)?;
-    self.ahead.clear();
+    }
     Ok(())
   }
 }
@@ -1150,6 +1201,8 @@ macro_rules! demuxer_members {
       }
 
       /// Seek to a timestamp in microseconds
+      ///
+      /// The next chunk of the video track is the last key frame that is shown at or before it.
       #[napi(catch_unwind, ts_args_type = "timestampUs: number")]
       pub fn seek(&self, timestamp_us: webidl::LongLong) -> Result<()> {
         self.inner.seek(timestamp_us.0)
@@ -1291,6 +1344,22 @@ fn to_microseconds(value: i64, time_base: (i32, i32)) -> i64 {
   }
 }
 
+/// The last time in the units of a stream that is at or before `time` once `to_microseconds` has
+/// rounded it, so that the timestamp of a chunk leads back to that chunk.
+fn to_units(time: i64, time_base: (i32, i32)) -> i64 {
+  let (num @ 1.., den @ 1..) = time_base else {
+    return time;
+  };
+  let (time, den) = (i128::from(time), i128::from(den));
+  let unit = 1_000_000 * i128::from(num);
+  // It rounds towards zero
+  saturate(if time < 0 {
+    (time * den).div_euclid(unit)
+  } else {
+    ((time + 1) * den - 1).div_euclid(unit)
+  })
+}
+
 /// The presentation time of a packet in microseconds. FFmpeg may know only the
 /// decode time, or (in a broken file) neither, which becomes 0.
 fn packet_timestamp(packet: &Packet, time_base: (i32, i32)) -> i64 {
@@ -1342,6 +1411,29 @@ mod tests {
     );
     assert_eq!(to_microseconds(i64::MAX, (1, 1)), i64::MAX);
     assert_eq!(to_microseconds(i64::MIN + 1, (i32::MAX, 1)), i64::MIN);
+  }
+
+  #[test]
+  fn a_timestamp_leads_back_to_its_chunk() {
+    let time_bases = [
+      (1, 24_000),
+      (1001, 30_000),
+      (1, 90_000),
+      (1, 1000),
+      (1, 1_000_000),
+    ];
+    for time_base in time_bases {
+      for units in (-200..200).chain([1 << 40]) {
+        let time = to_microseconds(units, time_base);
+        assert_eq!(to_units(time, time_base), units, "{time_base:?}");
+        assert!(to_microseconds(to_units(time - 1, time_base), time_base) < time);
+      }
+    }
+    // Several units in a microsecond: all of them are at that time
+    assert_eq!(to_units(5, (1, 10_000_000)), 59);
+    assert_eq!(to_units(1000, (1, 0)), 1000);
+    assert_eq!(to_units(i64::MAX, (1, i32::MAX)), i64::MAX);
+    assert_eq!(to_units(i64::MIN, (1, i32::MAX)), i64::MIN);
   }
 
   #[test]

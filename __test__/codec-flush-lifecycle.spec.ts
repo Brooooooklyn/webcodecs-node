@@ -667,7 +667,7 @@ function runFlushAtomicityProbe(): FlushAtomicityResult {
   // Synchronous draining keeps a busy AVA parent from filling the trace pipe
   // and blocking the codec worker before it can answer Flush.
   const result = spawnSync(process.execPath, ['__test__/helpers/flush-atomicity-probe.cjs'], {
-    env: { ...process.env, WEBCODECS_LOG: 'trace', FLUSH_ATOMICITY_ITERATIONS: '2000' },
+    env: { ...process.env, WEBCODECS_LOG: 'webcodecs=trace', FLUSH_ATOMICITY_ITERATIONS: '2000' },
     encoding: 'utf8',
     timeout: 60_000,
     maxBuffer: 32 * 1024 * 1024,

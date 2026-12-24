@@ -602,19 +602,17 @@ impl VideoTrack {
     } else {
       self.duration_of_framerate()
     };
-    let start = if target.has_late_header() {
-      times.picture_start(chunk.pts, duration)
-    } else {
-      chunk.pts
-    };
-    let fitting = ChunkTimes {
-      pts: start,
+    let timed = ChunkTimes {
+      pts: chunk.pts,
       dts: chunk.dts.filter(|_| self.reorders()),
       duration,
     };
-    let (times, ready) = times
-      .push(fitting)
-      .map_err(|error| track.time_error(chunk.pts, error))?;
+    let pushed = if target.has_late_header() {
+      times.push_picture(timed)
+    } else {
+      times.push(timed)
+    };
+    let (times, ready) = pushed.map_err(|error| track.time_error(chunk.pts, error))?;
     Ok(VideoStep {
       hvc1,
       color: config

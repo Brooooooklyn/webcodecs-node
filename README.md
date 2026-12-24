@@ -224,7 +224,7 @@ import { WebMDemuxer } from '@napi-rs/webcodecs'
 
 const demuxer = new WebMDemuxer({ error: (e) => console.error(e) })
 await demuxer.load('./video.webm')
-demuxer.seek(1_000_000) // to the key frame at or before 1 second
+demuxer.seek(1_000_000) // to the last key frame at or before 1 second
 
 for await (const { chunkType, videoChunk, audioChunk } of demuxer) {
   console.log(chunkType, (videoChunk ?? audioChunk)?.timestamp)
@@ -522,7 +522,7 @@ A player can only seek to key frames. In quality mode there is one at least ever
 
 - Without a `bitrate`, it is 2 Mbit/s for 1280x720 at 30 fps, scaled by the number of pixels and the `framerate`, and at least 10 kbit/s.
 - The software encoders keep the bitrate by the **timestamps** of the frames. `framerate` only says what to expect (30 by default).
-- `bitrateMode` is `'variable'` by default. `'constant'` keeps closer to the rate from moment to moment, `'quantizer'` leaves the choice to you, frame by frame:
+- `bitrateMode` is `'variable'` by default. `'constant'` keeps closer to the rate from moment to moment; VP9 streams with a variable rate come out 10 to 30 % larger. `'quantizer'` leaves the choice to you, frame by frame:
 
 ```typescript
 import { VideoEncoder } from '@napi-rs/webcodecs'
@@ -543,7 +543,7 @@ encoder.close()
 
 The size has to fit the level of an H.264 or H.265 codec string, as in Chrome: `avc1.42001E` (level 3.0) is not supported at 1920x1080, `avc1.420028` (level 4.0) is. A bitrate or framerate above the level is accepted; the stream then declares the level that it needs for its bitrate and frame rate at the start.
 
-A stream keeps its `description` when frames come faster or slower than announced, and when only the bitrate changes, so that one file can hold it. A new one comes with another size, codec string, colour space or `framerate`, and for H.265 also with another `latencyMode` and when `bitrateMode` changes from or to `'quantizer'`. MP4, WebM and MKV refuse chunks with another `description`.
+A stream keeps its `description` when frames come faster or slower than announced, and when only the bitrate changes, so that one file can hold it. A new one comes with another size, codec string or colour space, and for H.265 also with another `framerate`, `latencyMode` or `alpha`, and when `bitrateMode` changes from or to `'quantizer'`. For H.264 and H.265 only an MP4 file that is not fragmented can hold several descriptions, H.265 with `sampleEntry: 'hev1'`. The other files refuse chunks with another one.
 
 ### Alpha
 

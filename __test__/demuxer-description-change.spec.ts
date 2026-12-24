@@ -167,6 +167,25 @@ for (const [name, { lengthSizeAt, ...encoderConfig }] of Object.entries(CODECS))
   }
 }
 
+test('the description of a part that was read ahead is not lost by a seek', async (t) => {
+  const parts = await encodeParts({ codec: 'avc1.64001E' })
+  const demuxer = new Mp4Demuxer({ error: (error) => t.fail(error.message) })
+  await demuxer.loadBuffer(mux(parts.slice(0, 2)))
+  // The second key frame of the second part. seek() reads it, and the next one drops what was read.
+  const first = FRAMES + 3
+  demuxer.seek(first * FRAME)
+  demuxer.seek(first * FRAME)
+  const chunks: EncodedVideoChunk[] = []
+  for await (const { videoChunk } of demuxer) if (videoChunk) chunks.push(videoChunk)
+  const pictures = await decode(demuxer.videoDecoderConfig!, chunks.map(copyOf))
+  demuxer.close()
+  t.is(pictures.length, 2)
+  for (const [i, { data, width, height }] of pictures.entries()) {
+    t.deepEqual({ width, height }, PARTS[1])
+    t.true(samplePsnr(data, planarSamples('I420', width, height, 3 + i), 8) > 28)
+  }
+})
+
 /** An hvcC record with a VPS, an SPS and these PPS. */
 function hvcc(pictureSets: number[][]): Uint8Array {
   const header = new Uint8Array(23)

@@ -240,6 +240,17 @@ impl Timeline {
 
   /// The application's time at an encoder position, relative to the frame at or before it.
   fn timestamp_at(&self, position: i64) -> i64 {
+    // An encoder that reorders starts to decode before its first frame. That takes as long as the
+    // frames after it, which it had all seen before the first packet, really last. The position of
+    // the second one is a guess.
+    if let Some(first) = self.entries.front()
+      && first.position == 0
+      && position < 0
+    {
+      let ahead = self.timestamp_at(position.saturating_neg());
+      let lead = ahead.saturating_sub(first.timestamp).max(1);
+      return first.timestamp.saturating_sub(lead);
+    }
     let base = self
       .entries
       .iter()

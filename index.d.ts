@@ -689,7 +689,11 @@ export declare class MkvDemuxer {
    * `for await (const chunk of demuxer) { ... }`
    */
   demuxAsync(count?: number | undefined | null): Promise<void>
-  /** Seek to a timestamp in microseconds */
+  /**
+   * Seek to a timestamp in microseconds
+   *
+   * The next chunk of the video track is the last key frame that is shown at or before it.
+   */
   seek(timestampUs: number): void
   /** Close the demuxer and release resources */
   close(): void
@@ -886,7 +890,11 @@ export declare class Mp4Demuxer {
    * `for await (const chunk of demuxer) { ... }`
    */
   demuxAsync(count?: number | undefined | null): Promise<void>
-  /** Seek to a timestamp in microseconds */
+  /**
+   * Seek to a timestamp in microseconds
+   *
+   * The next chunk of the video track is the last key frame that is shown at or before it.
+   */
   seek(timestampUs: number): void
   /** Close the demuxer and release resources */
   close(): void
@@ -1371,7 +1379,11 @@ export declare class WebMDemuxer {
    * `for await (const chunk of demuxer) { ... }`
    */
   demuxAsync(count?: number | undefined | null): Promise<void>
-  /** Seek to a timestamp in microseconds */
+  /**
+   * Seek to a timestamp in microseconds
+   *
+   * The next chunk of the video track is the last key frame that is shown at or before it.
+   */
   seek(timestampUs: number): void
   /** Close the demuxer and release resources */
   close(): void

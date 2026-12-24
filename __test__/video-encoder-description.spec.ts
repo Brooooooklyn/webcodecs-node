@@ -138,5 +138,20 @@ for (const name of Object.keys(STREAMS)) {
   test(keepsItsDescription, 'avc1.64001F', 320, 240, name)
   test(keepsItsDescription, 'av01.0.05M.08', 320, 240, name)
 }
+// The picture parameters of H.264 name a quantizer that all others are relative to. H.265 has more in
+// its description that depends on this.
+const quantizers = { bitrateMode: 'quantizer' } as const
+STREAMS['from a bitrate to quantizers'] = {
+  frames: [[30, 40]],
+  change: (encoder, config) => encoder.configure({ ...config, ...quantizers }),
+}
+STREAMS['from quantizers to a bitrate'] = {
+  config: quantizers,
+  frames: [[30, 40]],
+  change: (encoder, config) => encoder.configure({ ...config, bitrateMode: 'variable' }),
+}
+for (const name of ['from a bitrate to quantizers', 'from quantizers to a bitrate']) {
+  test(keepsItsDescription, 'avc1.64001F', 320, 240, name)
+}
 // Here x265 would come to another level without a number in the codec string.
 for (const name of ['60 fps', '10 fps', 'a new bitrate']) test(keepsItsDescription, 'hevc', 1280, 720, name)

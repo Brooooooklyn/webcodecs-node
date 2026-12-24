@@ -245,6 +245,7 @@ pub mod log_level {
   pub const WARNING: c_int = 24;
   pub const INFO: c_int = 32;
   pub const VERBOSE: c_int = 40;
+  pub const TRACE: c_int = 56;
 }
 
 /// Whether FFmpeg was built with the patches of `tools/build-ffmpeg`, for what they change in the

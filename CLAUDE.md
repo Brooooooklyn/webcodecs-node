@@ -140,7 +140,7 @@ The modules `ffi`, `codec` and `webcodecs` are private, so rustc finds unused co
 ## Encoders: what is not obvious
 
 - **Capabilities, not names**: `EncoderCapabilities::probe()` decides what is possible with the linked FFmpeg. A configuration that no encoder can honour is refused; nothing is ignored silently.
-- **Rates follow the timestamps** of the frames (`timeline.rs`), not `framerate`. x264 cannot do that itself, so `x264_rate.rs` sets the rate of every frame.
+- **Rates follow the timestamps** of the frames (`timeline.rs`), not `framerate`. x264 cannot do that itself, so `x264_rate.rs` sets the rate of every frame. A change is spread over frames, because x264 spoils a frame that wants far more than its buffer holds.
 - **Latency modes**: `realtime` has no lookahead, no B-frames and no periodic key frames. `quality` spends more time; only HEVC looks ahead and reorders.
 - **x265 has one frame thread.** More of them save about 10 % of the time on 4 cores, but make the first pictures of a clip 1 to 2 dB worse, and x265 can then wait for ever at the end of an encode.
 - **x264 with several threads is not deterministic** when it keeps a rate. Tests that compare bytes use pictures below 128 rows, or quantizers.
@@ -163,6 +163,8 @@ The modules `ffi`, `codec` and `webcodecs` are private, so rustc finds unused co
 
 - Chunks go in with their timestamps in microseconds, in decode order. `decode_order.rs` makes up the decode times and refuses what the file cannot hold, before it changes anything.
 - The time scale of MP4 video is 1/90000 without a framerate, microseconds with `framerate: 0`, else a multiple of the rate above 100000.
+- FFmpeg's MP4 demuxer shows a track that starts before zero early, unless its decode times start as long before it as its pictures last. So the first 8 chunks of such a video wait when they have no duration (`push_picture()` in `decode_order.rs`).
+- FFmpeg's MP4 demuxer seeks by decode times. `Source::seek()` in `demuxer_base.rs` reads up to the key frame that it found, and seeks again when that is shown after the target.
 - Rotation, flip and aspect ratio come from the `decoderConfig` of the first chunk (`Display` in `muxer_track.rs`) and go into the display matrix and the sample aspect ratio. Demuxers leave out what a `VideoFrame` cannot be shown with. The ratio of a container is about the size that the container gives, before the cropping of the bitstream.
 - Encoder delay of audio: files start at a negative time, as an edit list (MP4) or `CodecDelay` (Matroska).
 - States: muxer `configuring -> muxing -> finalized -> closed`, demuxer `unloaded -> ready -> demuxing -> ended -> closed`. `failed` is reached from any state in which FFmpeg is called, keeps the first error, and only `close()` leaves it.
@@ -170,7 +172,7 @@ The modules `ffi`, `codec` and `webcodecs` are private, so rustc finds unused co
 
 ## Logging
 
-`WEBCODECS_LOG=<target>=<level>,...` or a level, with the targets `ffmpeg` and `webcodecs`, to stderr, set up in `src/lib.rs`. FFmpeg's messages go through `ffmpeg_log_callback()`.
+`WEBCODECS_LOG=<target>=<level>,...` or a level, with the targets `ffmpeg` and `webcodecs`, to stderr, set up in `src/lib.rs`. FFmpeg's messages go through `ffmpeg_log_callback()`; its level follows the filter.
 
 ## Known limitations
 

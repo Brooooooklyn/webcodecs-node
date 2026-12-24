@@ -227,21 +227,23 @@ fn x264(
   }
 }
 
-/// The base quantizer of an encoder that is moved to the wanted one by a region of interest.
-pub const ROI_BASE_QP: i32 = 26;
+/// The base quantizer of an encoder that is told the wanted one frame by frame, or moved there by a
+/// region of interest. x264 writes it into the picture parameter set, and takes the same when it
+/// keeps a rate, so the description stays when `bitrateMode` changes.
+pub const BASE_QP: i32 = 26;
 
 fn whole_frame_quantizer(options: &mut Options, encoder: &EncoderCandidate) {
   match encoder.capabilities.frame_quantizer {
     FrameQuantizer::FrameQp => {
       options
-        .set("crf", DEFAULT_QP)
+        .set("crf", BASE_QP)
         .set("aq-mode", 0)
         .set("frame_qp", 1);
     }
     FrameQuantizer::RegionOfInterest => {
       // Regions work through adaptive quantization: a strength of 0 would turn both off.
       options
-        .set("crf", ROI_BASE_QP)
+        .set("crf", BASE_QP)
         .set("aq-mode", 1)
         .set("aq-strength", 0.001);
     }
@@ -320,7 +322,7 @@ fn x265(
     params.push("cutree=0".into());
     match encoder.capabilities.frame_quantizer {
       FrameQuantizer::RegionOfInterest => {
-        options.set("crf", ROI_BASE_QP);
+        options.set("crf", BASE_QP);
         params.extend(["aq-mode=1", "aq-strength=0.001", "ipratio=1", "qcomp=1"].map(String::from));
       }
       FrameQuantizer::FrameQp => {
@@ -569,6 +571,9 @@ fn aom(
   }
   if settings.temporal_layers > 1 {
     options.set("temporal_layers", settings.temporal_layers);
+    // With three layers in realtime mode, libaom 3.13 counts the neighbours for warped motion before
+    // it merges blocks. Decoders count them after that, and lose their place in the stream.
+    params.push("enable-warped-motion=0");
   }
   options.set("aom-params", params.join(":"));
 }

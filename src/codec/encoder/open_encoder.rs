@@ -13,7 +13,7 @@ use crate::ffi::log::QuietLog;
 use crate::ffi::{AVHWDeviceType, AVPixelFormat, AVRational};
 
 use super::backend::{EncoderBackend, EncoderCandidate, FrameQuantizer};
-use super::options::{self, DEFAULT_Q_INDEX, DEFAULT_QP, EncoderOption, ROI_BASE_QP};
+use super::options::{self, BASE_QP, DEFAULT_Q_INDEX, DEFAULT_QP, EncoderOption};
 use super::session::{EncodedPacket, HardwareGate, HardwarePermit, SessionError, StreamInfo};
 use super::settings::{ColorTags, FrameParams, RateControl, VideoCodec, VideoEncoderSettings};
 use super::timeline::{Slot, Timeline, frame_time, is_close};
@@ -341,7 +341,7 @@ impl OpenEncoder {
       FrameQuantizer::FrameQp => frame.set_quality((quantizer + 1) * FF_QP2LAMBDA),
       FrameQuantizer::RegionOfInterest => {
         let range = 51 + 6 * (i32::from(settings.bit_depth) - 8);
-        frame.add_quantizer_offset(quantizer - ROI_BASE_QP, range)?;
+        frame.add_quantizer_offset(quantizer - BASE_QP, range)?;
       }
       FrameQuantizer::MaxQuantizer => unsafe {
         ffctx_set_qmax(self.context.as_mut_ptr(), vp9_max_quantizer(quantizer));

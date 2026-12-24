@@ -22,7 +22,9 @@ const modules: Record<string, () => Promise<object> | object> = {
 }
 
 const root = join(import.meta.dirname, '..')
-const examples = [...readFileSync(join(root, 'README.md'), 'utf8').matchAll(/^(#+ .+)$|^```typescript\n([^]*?)^```$/gm)]
+const examples = [
+  ...readFileSync(join(root, 'README.md'), 'utf8').matchAll(/^(#+ .+)$|^```typescript\r?\n([^]*?)^```$/gm),
+]
   .reduce<{ title: string; code: string }[]>((found, [, heading, code]) => {
     if (heading) found.push({ title: heading.replace(/^#+ /, ''), code: '' })
     else found.push({ title: found.at(-1)!.title, code })

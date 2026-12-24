@@ -16,6 +16,9 @@ const MAX_REORDER: usize = 16;
 /// Frame duration to assume when nothing tells it, in microseconds
 const DEFAULT_SPACING: i64 = 33_333;
 
+/// So many chunks show how long a picture lasts, whatever the order of their B-frames
+const CHUNKS_FOR_SPACING: usize = 8;
+
 /// The longest time between made up decode timestamps, in microseconds. A longer duration says
 /// that there is a gap in the stream, or nothing at all.
 const MAX_SPACING: i64 = 1_000_000;
@@ -68,6 +71,8 @@ enum Source {
 struct DecodeOrder {
   /// How many pictures can come before one that is shown earlier. `None`: the stream does not say.
   depth: Option<usize>,
+  /// How long the first pictures last, if that is known
+  spacing: Option<i64>,
   source: Source,
 }
 
@@ -127,7 +132,8 @@ impl DecodeOrder {
     };
     let held = std::mem::take(held);
     let least_depth = self.depth.unwrap_or(if more { MAX_REORDER } else { 0 });
-    let mut waiting = lead_in(&held, least_depth);
+    let spacing = self.spacing.unwrap_or_else(|| likely_spacing(&held));
+    let mut waiting = lead_in(&held, least_depth, spacing);
     let times = held
       .iter()
       .map(|chunk| chunk.at(next_dts(&mut waiting, chunk.pts)))
@@ -150,31 +156,36 @@ fn next_dts(waiting: &mut BinaryHeap<Reverse<i64>>, pts: i64) -> i64 {
 /// Timestamps from before the first picture, one for each picture that others
 /// overtake, so that no decode timestamp is later than its presentation. At least
 /// `least_depth` pictures overtake.
-fn lead_in(chunks: &[ChunkTimes], least_depth: usize) -> BinaryHeap<Reverse<i64>> {
-  let mut times: Vec<i64> = chunks.iter().map(|chunk| chunk.pts).collect();
+fn lead_in(chunks: &[ChunkTimes], least_depth: usize, spacing: i64) -> BinaryHeap<Reverse<i64>> {
+  let times: Vec<i64> = chunks.iter().map(|chunk| chunk.pts).collect();
   let overtaken = |(i, time): (usize, &i64)| times[..i].iter().filter(|&t| t > time).count();
   let depth = times.iter().enumerate().map(overtaken).max().unwrap_or(0);
   let depth = depth.max(least_depth) as i64;
-  times.sort_unstable();
-  let first = times.first().copied().unwrap_or(0);
-  let mut gaps: Vec<i64> = times
-    .windows(2)
-    .map(|w| w[1].saturating_sub(w[0]))
-    .collect();
-  gaps.sort_unstable();
-  let duration = chunks.first().map_or(0, |chunk| chunk.duration);
-  // The median, which a jump of the timestamps does not change. Those that come in between are not
-  // there yet, so it can be several pictures long.
-  let gap = gaps.get(gaps.len() / 2).copied();
-  let spacing = if duration > 0 {
-    duration
-  } else {
-    gap.map_or(DEFAULT_SPACING, |gap| gap.min(DEFAULT_SPACING))
-  };
-  let spacing = spacing.clamp(1, MAX_SPACING);
+  let first = times.iter().min().copied().unwrap_or(0);
   (1..=depth)
     .map(|k| Reverse(first.saturating_sub(k * spacing)))
     .collect()
+}
+
+/// How long a picture lasts, as far as the first few chunks tell. Those that come in between are not
+/// there yet, so the time from one to the next can be that of several pictures.
+fn likely_spacing(chunks: &[ChunkTimes]) -> i64 {
+  match chunks.first().map(|chunk| chunk.duration) {
+    Some(duration @ 1..) => duration.min(MAX_SPACING),
+    _ => usual_gap(chunks).map_or(DEFAULT_SPACING, |gap| gap.min(DEFAULT_SPACING)),
+  }
+}
+
+/// The usual time from one picture to the next: the median, which a jump of the timestamps does not
+/// change.
+fn usual_gap(chunks: &[ChunkTimes]) -> Option<i64> {
+  let mut times: Vec<i64> = chunks.iter().map(|chunk| chunk.pts).collect();
+  times.sort_unstable();
+  let gaps = times.windows(2).map(|w| w[1].saturating_sub(w[0]));
+  let mut gaps: Vec<i64> = gaps.collect();
+  gaps.sort_unstable();
+  let gap = gaps.get(gaps.len() / 2)?;
+  Some((*gap).clamp(1, MAX_SPACING))
 }
 
 /// What a container asks of the times of a stream, in the stream's units
@@ -282,6 +293,9 @@ pub struct TrackTimes {
   time_base: AVRational,
   /// Time that the container adds to all timestamps, in microseconds. They are rounded after that.
   offset: i64,
+  /// See `push_picture`. The first chunks, held back until they tell how long a picture lasts. `None`
+  /// after that
+  opening: Option<Vec<ChunkTimes>>,
   order: DecodeOrder,
   timeline: Timeline,
   /// The time between the last two chunks in units of the stream. One that does not tell its
@@ -301,6 +315,7 @@ impl TrackTimes {
     Self {
       time_base,
       offset: 0,
+      opening: Some(Vec::new()),
       order: DecodeOrder::default(),
       timeline: Timeline::new(rules, units(1_000).max(1), units(MAX_LEAD)),
       step: units(usual_duration),
@@ -343,7 +358,7 @@ impl TrackTimes {
 
   /// Whether times are held back.
   pub fn is_holding(&self) -> bool {
-    self.order.is_holding()
+    self.opening.as_ref().is_some_and(|held| !held.is_empty()) || self.order.is_holding()
   }
 
   /// The decode timestamp of the last packet
@@ -362,21 +377,79 @@ impl TrackTimes {
   /// ready, from the first one that was held back, and what to go on with. A chunk is refused
   /// right away, not when the times that are held back turn out not to fit.
   pub fn push(mut self, chunk: ChunkTimes) -> Result<(Self, Vec<Times>), TimeError> {
+    self.check_duration(chunk)?;
+    let ready = self.order.push(chunk);
+    let ready = self.fit(ready)?;
+    self.check_held()?;
+    Ok((self, ready))
+  }
+
+  /// The same for a picture in a file with an edit list. FFmpeg's demuxer shows such a track early
+  /// that starts before zero, unless two things are right: the picture that is on screen at zero
+  /// starts there, and the decode times start before the first picture by as long as the pictures
+  /// last. A chunk without a duration has to wait until others tell how long that is.
+  pub fn push_picture(mut self, chunk: ChunkTimes) -> Result<(Self, Vec<Times>), TimeError> {
+    self.check_duration(chunk)?;
+    let ready = if let Some(held) = &mut self.opening {
+      held.push(chunk);
+      if held.len() < chunks_to_open(held, self.order.depth) {
+        Vec::new()
+      } else {
+        self.open(false)
+      }
+    } else {
+      self.show(chunk)
+    };
+    let ready = self.fit(ready)?;
+    self.check_held()?;
+    Ok((self, ready))
+  }
+
+  fn check_duration(&self, chunk: ChunkTimes) -> Result<(), TimeError> {
     if self.units(chunk.duration) > self.timeline.rules.limit {
       return Err(TimeError::Duration);
     }
-    let ready = self.order.push(chunk);
-    let ready = self.fit(ready)?;
+    Ok(())
+  }
+
+  fn check_held(&self) -> Result<(), TimeError> {
     if self.is_holding() {
       self.clone().release(false)?;
     }
-    Ok((self, ready))
+    Ok(())
+  }
+
+  /// Let the first chunks go. `more`: they are fewer than it takes, and others are to come.
+  fn open(&mut self, more: bool) -> Vec<Times> {
+    let Some(held) = self.opening.take_if(|held| !held.is_empty()) else {
+      return Vec::new();
+    };
+    if held[0].duration == 0
+      && !more
+      && held.iter().any(|chunk| chunk.pts < 0)
+      && let Some(gap) = usual_gap(&held)
+    {
+      self.order.spacing = Some(gap);
+      self.step = self.units(gap);
+      self.step_before = self.step;
+    }
+    held
+      .into_iter()
+      .flat_map(|chunk| self.show(chunk))
+      .collect()
+  }
+
+  /// Give a picture that is on screen at zero its start, and then its decode time.
+  fn show(&mut self, mut chunk: ChunkTimes) -> Vec<Times> {
+    chunk.pts = self.picture_start(chunk.pts, chunk.duration);
+    self.order.push(chunk)
   }
 
   /// Return the times that are held back, if any. See `DecodeOrder::release`.
   pub fn release(&mut self, more: bool) -> Result<Vec<Times>, TimeError> {
     let mut next = self.clone();
-    let ready = next.order.release(more);
+    let mut ready = next.open(more);
+    ready.extend(next.order.release(more));
     match next.fit(ready) {
       Ok(ready) => {
         *self = next;
@@ -403,7 +476,7 @@ impl TrackTimes {
   /// starts before zero and shows the next one at zero already, so the whole track is early. When a
   /// picture is on screen at zero, it starts there. Times that are less than a millisecond apart are
   /// taken for the same. `duration` is 0 if nobody said.
-  pub fn picture_start(&mut self, timestamp: i64, duration: i64) -> i64 {
+  fn picture_start(&mut self, timestamp: i64, duration: i64) -> i64 {
     if timestamp >= 0 {
       return timestamp;
     }
@@ -456,6 +529,21 @@ impl TrackTimes {
       duration => self.units(duration),
     };
     Ok(Times { pts, dts, duration })
+  }
+}
+
+/// How many chunks have to be there to tell when the pictures of a track start, with these at hand.
+fn chunks_to_open(held: &[ChunkTimes], depth: Option<usize>) -> usize {
+  let is_reordered = depth != Some(0) && held.iter().all(|chunk| chunk.dts.is_none());
+  if held.first().is_none_or(|chunk| chunk.duration > 0) {
+    1
+  } else if held.iter().any(|chunk| chunk.pts < 0) {
+    CHUNKS_FOR_SPACING
+  } else if is_reordered {
+    // Another one may come that is shown before zero
+    depth.unwrap_or(MAX_REORDER) + 1
+  } else {
+    1
   }
 }
 
@@ -725,6 +813,42 @@ mod tests {
       assert_eq!(durations(&[0, 1000, 2000])[2], 1000);
       let paused = durations(&[0, 40, 80, 5000, 5040]);
       assert_eq!(paused, [40, 40, 40, after_pause, 40]);
+    }
+  }
+
+  #[test]
+  fn a_picture_waits_until_it_is_clear_how_long_it_lasts() {
+    // 100 ms each, in the order I P B b b
+    let order = [0, 4, 2, 1, 3, 8, 6, 5, 7, 12];
+    let start = -250_000;
+    let mut times = track(Some(2));
+    let mut packets = Vec::new();
+    for (i, picture) in order.into_iter().enumerate() {
+      let chunk = ChunkTimes {
+        pts: start + picture * 100_000,
+        dts: None,
+        duration: 0,
+      };
+      let (next, ready) = times.push_picture(chunk).unwrap();
+      times = next;
+      packets.extend(ready);
+      assert_eq!(times.is_holding(), i < 7);
+      assert_eq!(packets.is_empty(), i < 7);
+    }
+    let pts: Vec<i64> = packets.iter().map(|packet| packet.pts).collect();
+    assert_eq!(pts, [-250, 150, 0, -150, 50, 550, 350, 250, 450, 950]);
+    assert_eq!((packets[0].dts, packets[1].dts), (-450, -350));
+
+    // Nothing waits when it is known, or does not matter.
+    for (pts, duration, dts) in [
+      (-250_000, 40_000, None),
+      (0, 0, None),
+      (0, 0, Some(-100_000)),
+    ] {
+      let depth = if dts.is_some() { 2 } else { 0 };
+      let chunk = ChunkTimes { pts, dts, duration };
+      let (times, ready) = track(Some(depth)).push_picture(chunk).unwrap();
+      assert_eq!((ready.len(), times.is_holding()), (1, false));
     }
   }
 

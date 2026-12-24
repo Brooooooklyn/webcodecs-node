@@ -10,7 +10,7 @@ import test from 'ava'
 
 import { VideoFrame } from '../index.js'
 import type { VideoEncoderConfig } from '../index.js'
-import { openEncoder, planarSamples } from './helpers/encode.js'
+import { decodeOutputs, openEncoder, planarSamples, samplePsnr } from './helpers/encode.js'
 import { av1Encoder, hasAv1LayersAndQuantizer, hasPatchedEncoders } from './helpers/ffmpeg-archive.js'
 
 const WIDTH = 320
@@ -183,6 +183,65 @@ for (const name of CODEC_NAMES) {
     })
   }
 }
+
+/** A page of text: dark marks on white, different on every page. */
+function page(number: number): Uint8Array {
+  const samples = new Uint8Array(WIDTH * HEIGHT * 1.5).fill(240, 0, WIDTH * HEIGHT).fill(128, WIDTH * HEIGHT)
+  let state = number * 7919 + 1
+  for (let y = 10; y < HEIGHT - 10; y++) {
+    if (y % 24 >= 8) continue
+    for (let x = 16; x < WIDTH - 16 - ((number * 37 + y - (y % 24)) % 90); x += 2) {
+      state = (state * 1103515245 + 12345) & 0x7fffffff
+      if ((state >> 16) % 3 === 0) samples.fill(30, y * WIDTH + x, y * WIDTH + x + 2)
+    }
+  }
+  return samples
+}
+
+/**
+ * How well every new page comes out, one every `milliseconds`, after five seconds of the first one at
+ * 30 fps. With `bitrate` the pages have another one than the config.
+ */
+async function showPages(config: Partial<VideoEncoderConfig>, pages: number, milliseconds: number, bitrate?: number) {
+  const handle = openEncoder({
+    width: WIDTH,
+    height: HEIGHT,
+    hardwareAcceleration: 'prefer-software',
+    ...config,
+  } as VideoEncoderConfig)
+  const still = 150
+  let time = 0
+  const show = (number: number) => {
+    const init = { format: 'I420', codedWidth: WIDTH, codedHeight: HEIGHT, timestamp: Math.round(time) } as const
+    handle.encode(new VideoFrame(page(number), init))
+  }
+  for (let i = 0; i < still; i++, time += 1e6 / 30) show(0)
+  if (bitrate) handle.encoder.configure({ width: WIDTH, height: HEIGHT, ...config, bitrate } as VideoEncoderConfig)
+  for (let i = 1; i <= pages; i++, time += milliseconds * 1000) show(i)
+  await handle.encoder.flush()
+  handle.encoder.close()
+  const pictures = await decodeOutputs(handle.outputs)
+  return pictures.slice(still).map(({ data }, i) => {
+    const luma = WIDTH * HEIGHT
+    return samplePsnr(data.subarray(0, luma), page(i + 1).subarray(0, luma), 8)
+  })
+}
+
+test('H.264: no new picture is lost when frames come more slowly or the bit rate rises', async (t) => {
+  for (const latencyMode of LATENCIES) {
+    for (const bitrateMode of MODES) {
+      const config = { codec: CODECS['H.264'], latencyMode, bitrateMode }
+      const results = {
+        'a page a second after 30 frames': await showPages({ ...config, bitrate: 1_000_000 }, 25, 1000),
+        '30 times the bit rate': await showPages({ ...config, bitrate: 100_000 }, 25, 1000 / 30, 3_000_000),
+      }
+      for (const [change, psnr] of Object.entries(results)) {
+        const text = psnr.map((decibels) => decibels.toFixed()).join(' ')
+        t.true(psnr.length === 25 && Math.min(...psnr) > 32, `${latencyMode} ${bitrateMode}, ${change}: ${text} dB`)
+      }
+    }
+  }
+})
 
 test('VP9 holds a variable rate in quality mode as well', async (t) => {
   const config = { latencyMode: 'quality', bitrateMode: 'variable' } as const

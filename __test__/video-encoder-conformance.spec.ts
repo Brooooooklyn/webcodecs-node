@@ -23,6 +23,7 @@ import {
 } from './helpers/bitstream.js'
 import {
   decodeOutputs,
+  FRAME_US,
   encodeMovingFrames,
   movingFrame,
   openEncoder,
@@ -415,6 +416,50 @@ for (const name of CODEC_NAMES) {
     })
   }
 }
+
+/**
+ * A picture with much detail in which blocks of all sizes move in all directions, some of them with
+ * a turn or a zoom.
+ */
+function busyPicture(width: number, height: number, index: number): Uint8Array {
+  const samples = new Uint8Array(width * height * 1.5).fill(128)
+  const angle = Math.sin(index / 40) / 4
+  const zoom = 1 + Math.sin(index / 25) / 20
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const [dx, dy] = [x - width / 2, y - height / 2]
+      const isMiddle = dx * dx + dy * dy < (height / 3) ** 2
+      const u = isMiddle ? (dx * Math.cos(angle) - dy * Math.sin(angle)) * zoom + index : x + 3 * index
+      const v = isMiddle ? (dx * Math.sin(angle) + dy * Math.cos(angle)) * zoom : y + 2 * Math.sin(index / 7)
+      const noise = Math.sin(Math.floor(u / 3) * 12.9898 + Math.floor(v / 3) * 78.233) * 43758.5453
+      samples[y * width + x] = 128 + 60 * Math.sin(u / 11) * Math.cos(v / 9) + 10 * (noise - Math.floor(noise) - 0.5)
+    }
+  }
+  return samples
+}
+
+test('AV1: a long stream with three layers decodes, and does without the upper ones', async (t) => {
+  if (!hasAv1LayersAndQuantizer()) return t.pass('needs the patched FFmpeg')
+  const [width, height, frames] = [320, 192, 300]
+  const handle = openEncoder(configOf('AV1', { width, height, scalabilityMode: 'L1T3', latencyMode: 'realtime' }))
+  const init = { format: 'I420', codedWidth: width, codedHeight: height } as const
+  for (let i = 0; i < frames; i++) {
+    const timestamp = i * FRAME_US
+    handle.encode(new VideoFrame(busyPicture(width, height, i), { ...init, timestamp }))
+  }
+  await handle.encoder.flush()
+  handle.encoder.close()
+  assertNoErrors(t, handle)
+  const all = await decodeOutputs(handle.outputs)
+  t.is(all.length, frames)
+  for (const kept of [0, 1]) {
+    const lower = handle.outputs.filter(({ metadata }) => metadata!.svc!.temporalLayerId! <= kept)
+    const pictures = await decodeOutputs(lower, handle.outputs)
+    t.is(pictures.length, lower.length)
+    const wrong = pictures.filter(({ timestamp, data }) => !Buffer.from(data).equals(all[timestamp / FRAME_US].data))
+    t.is(wrong.length, 0, `pictures that differ without the layers above ${kept}`)
+  }
+})
 
 test('scalability modes without droppable layers are refused', async (t) => {
   const modes = ['L1T4', 'L2T1', 'L2T2', 'L2T1_KEY', 'L2T2h', 'L3T3', 'S2T1', 'S3T3', 'L9T9', 'nonsense', '']

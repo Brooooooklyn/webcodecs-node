@@ -8,7 +8,7 @@
 //! A rate that changes would still take long to arrive. x264 finds its quantizer from the bits
 //! it wanted to spend, faded out over four times its buffer. When the target changes, that sum
 //! is lifted to what it would be if the new target had always been there, and the buffer starts
-//! over partly filled.
+//! over partly filled. One frame cannot always lift it all the way: see `MOST_OF_BUFFER`.
 
 use super::timeline::{Slot, is_close};
 
@@ -18,6 +18,11 @@ pub const MOST_BITS: f64 = 2e9;
 /// How full the buffer is after a change. Below half, x264 saves bits until it is there. This is
 /// where that saving and the bits in the buffer cancel out over the next second.
 const FILL_AFTER_CHANGE: f64 = 0.3;
+
+/// The most bits for a frame during a change, relative to what is in the buffer. x264 keeps the frame
+/// below that, less up to a quarter of the frame's own bits. With four times as many or more nothing is
+/// left, and the picture gets the coarsest quantizer.
+const MOST_OF_BUFFER: f64 = 2.0;
 
 /// The bit rate and the buffer size to set for one frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,6 +44,8 @@ pub struct X264Rate {
   frames: f64,
   seconds: f64,
   changing: bool,
+  /// The most that can be in the buffer. How much of it the packets took is not known here.
+  buffered: f64,
 }
 
 impl X264Rate {
@@ -51,6 +58,7 @@ impl X264Rate {
       frames: 0.0,
       seconds: 0.0,
       changing: false,
+      buffered: f64::INFINITY,
     }
   }
 
@@ -74,7 +82,8 @@ impl X264Rate {
     if self.changing {
       let missing = bit_rate * self.seconds - self.wanted_bits;
       if missing > bits / 10.0 {
-        bits += missing;
+        // What does not fit is still missing at the next frame.
+        bits = (bits + missing).min(MOST_OF_BUFFER * self.buffered);
       } else {
         buffer_size *= FILL_AFTER_CHANGE;
         self.changing = false;
@@ -84,6 +93,7 @@ impl X264Rate {
     bits = bits.min(MOST_BITS / self.frames_per_second.max(1.25));
     buffer_size = buffer_size.max(1.25 * bits).min(MOST_BITS);
 
+    self.buffered = (self.buffered + bits).min(buffer_size);
     let kept = 1.0 - 0.25 * bits / buffer_size;
     self.wanted_bits = (self.wanted_bits + bits) * kept;
     self.seconds = (self.seconds + seconds) * kept;
@@ -159,6 +169,23 @@ mod tests {
     assert_eq!(slower[29].bit_rate, 3_000_000);
     let wanted = rate.wanted_bits / rate.seconds;
     assert!((wanted / 1e6 - 1.0).abs() < 0.05, "{wanted}");
+  }
+
+  #[test]
+  fn a_change_takes_no_more_than_two_buffers_at_once() {
+    let slide = 1_000_000;
+    for (new, duration) in [(3_000_000, FRAME), (300_000, slide), (3_000_000, slide)] {
+      let mut rate = X264Rate::new(30.0, 300_000);
+      let before = run(&mut rate, 300_000, FRAME, 200);
+      let after = run(&mut rate, new, duration, 60);
+      let frames = [&before[199..], &after].concat();
+      for pair in frames.windows(2) {
+        let bits = pair[1].bit_rate as f64 / 30.0;
+        assert!(bits <= 2.01 * f64::from(pair[0].buffer_size), "{pair:?}");
+      }
+      let wanted = rate.wanted_bits / rate.seconds;
+      assert!((wanted / f64::from(new) - 1.0).abs() < 0.05, "{wanted}");
+    }
   }
 
   #[test]
