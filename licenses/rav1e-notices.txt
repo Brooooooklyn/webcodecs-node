@@ -1,0 +1,185 @@
+Notices in the files of rav1e v0.8.1, for Windows x64 that are linked into the addon
+and that its license files do not repeat
+
+================================================================================
+src/x86/
+Targets: Windows x64 only
+--------------------------------------------------------------------------------
+
+Copyright notices of the dav1d code in rav1e 0.8.1
+==================================================
+
+These assembly files of rav1e come from dav1d and are part of the static
+library for Windows x64. The lines are those of the files, the terms are the
+same in all.
+
+Copyright © 2021, VideoLAN and dav1d authors
+Copyright © 2021, Two Orioles, LLC
+  src/x86/cdef16_avx2.asm src/x86/ipred16_avx2.asm src/x86/ipred16_sse.asm
+  src/x86/looprestoration16_avx2.asm src/x86/looprestoration16_avx512.asm
+  src/x86/looprestoration16_sse.asm src/x86/looprestoration_avx512.asm
+  src/x86/mc16_avx2.asm src/x86/mc16_sse.asm
+
+Copyright © 2018-2021, VideoLAN and dav1d authors
+Copyright © 2018, Two Orioles, LLC
+  src/x86/ipred_avx2.asm src/x86/ipred_sse.asm src/x86/itx_avx2.asm
+  src/x86/itx_sse.asm
+
+Copyright © 2020, VideoLAN and dav1d authors
+Copyright © 2020, Two Orioles, LLC
+  src/x86/cdef_avx512.asm src/x86/ipred_avx512.asm src/x86/mc16_avx512.asm
+  src/x86/mc_avx512.asm
+
+Copyright © 2018, VideoLAN and dav1d authors
+Copyright © 2018, Two Orioles, LLC
+  src/x86/cdef_avx2.asm src/x86/cdef_rav1e.asm
+  src/x86/looprestoration_avx2.asm
+
+Copyright © 2018, VideoLAN and dav1d authors
+Copyright © 2018, Two Orioles, LLC
+Copyright © 2018, VideoLabs
+  src/x86/looprestoration_sse.asm src/x86/mc_sse.asm
+
+Copyright © 2022, VideoLAN and dav1d authors
+Copyright © 2022, Two Orioles, LLC
+  src/x86/cdef16_avx512.asm src/x86/ipred16_avx512.asm
+
+Copyright (c) 2019-2022, The rav1e contributors. All rights reserved
+Copyright © 2018, VideoLAN and dav1d authors
+Copyright © 2018, Two Orioles, LLC
+  src/x86/tables.asm
+
+Copyright © 2018, VideoLAN and dav1d authors
+Copyright © 2018, Two Orioles, LLC
+Copyright © 2019, VideoLabs
+  src/x86/cdef_sse.asm
+
+Copyright © 2018-2021, VideoLAN and dav1d authors
+Copyright © 2018-2021, Two Orioles, LLC
+  src/x86/mc_avx2.asm
+
+Copyright © 2020-2023, VideoLAN and dav1d authors
+Copyright © 2020-2023, Two Orioles, LLC
+  src/x86/itx_avx512.asm
+
+Copyright © 2021, VideoLAN and dav1d authors
+Copyright © 2021, Two Orioles, LLC
+Copyright (c) 2017-2021, The rav1e contributors
+Copyright (c) 2021, Nathan Egge
+  src/x86/cdef16_sse.asm
+
+Copyright © 2021, VideoLAN and dav1d authors
+Copyright © 2021, Two Orioles, LLC
+Copyright © 2017-2021, The rav1e contributors
+Copyright © 2020, Nathan Egge
+Copyright © 2021, Matthias Dressel
+  src/x86/itx16_sse.asm
+
+Copyright © 2021, VideoLAN and dav1d authors
+Copyright © 2021, Two Orioles, LLC
+Copyright © 2021, Matthias Dressel
+  src/x86/itx16_avx2.asm
+
+Copyright © 2022-2023, VideoLAN and dav1d authors
+Copyright © 2022-2023, Two Orioles, LLC
+  src/x86/itx16_avx512.asm
+
+Terms of all these files:
+
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR
+ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND
+ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+================================================================================
+src/ec.rs, src/rdo.rs, src/rdo_tables.rs, src/capi.rs, src/x86/sad_sse2.asm,
+src/x86/sad_avx.asm
+Targets: Windows x64 only
+--------------------------------------------------------------------------------
+
+// Copyright (c) 2001-2016, Alliance for Open Media. All rights reserved
+// Copyright (c) 2017-2022, The rav1e contributors. All rights reserved
+//
+// This source code is subject to the terms of the BSD 2 Clause License and
+// the Alliance for Open Media Patent License 1.0. If the BSD 2 Clause License
+// was not distributed with this source code in the LICENSE file, you can
+// obtain it at www.aomedia.org/license/software. If the Alliance for Open
+// Media Patent License 1.0 was not distributed with this source code in the
+// PATENTS file, you can obtain it at www.aomedia.org/license/patent.
+
+// Copyright (c) 2001-2016, Alliance for Open Media. All rights reserved
+// Copyright (c) 2017-2019, The rav1e contributors. All rights reserved
+//
+// This source code is subject to the terms of the BSD 2 Clause License and
+// the Alliance for Open Media Patent License 1.0. If the BSD 2 Clause License
+// was not distributed with this source code in the LICENSE file, you can
+// obtain it at www.aomedia.org/license/software. If the Alliance for Open
+// Media Patent License 1.0 was not distributed with this source code in the
+// PATENTS file, you can obtain it at www.aomedia.org/license/patent.
+
+// Copyright (c) 2001-2016, Alliance for Open Media. All rights reserved
+// Copyright (c) 2017-2023, The rav1e contributors. All rights reserved
+//
+// This source code is subject to the terms of the BSD 2 Clause License and
+// the Alliance for Open Media Patent License 1.0. If the BSD 2 Clause License
+// was not distributed with this source code in the LICENSE file, you can
+// obtain it at www.aomedia.org/license/software. If the Alliance for Open
+// Media Patent License 1.0 was not distributed with this source code in the
+// PATENTS file, you can obtain it at www.aomedia.org/license/patent.
+
+;
+; Copyright (c) 2016, Alliance for Open Media. All rights reserved
+;
+; This source code is subject to the terms of the BSD 2 Clause License and
+; the Alliance for Open Media Patent License 1.0. If the BSD 2 Clause License
+; was not distributed with this source code in the LICENSE file, you can
+; obtain it at www.aomedia.org/license/software. If the Alliance for Open
+; Media Patent License 1.0 was not distributed with this source code in the
+; PATENTS file, you can obtain it at www.aomedia.org/license/patent.
+;
+
+================================================================================
+src/ext/x86/x86inc.asm
+Targets: Windows x64 only
+--------------------------------------------------------------------------------
+
+;*****************************************************************************
+;* x86inc.asm: x86 abstraction layer
+;*****************************************************************************
+;* Copyright (C) 2005-2022 x264 project
+;*
+;* Authors: Loren Merritt <lorenm@u.washington.edu>
+;*          Henrik Gramner <henrik@gramner.com>
+;*          Anton Mitrofanov <BugMaster@narod.ru>
+;*          Fiona Glaser <fiona@x264.com>
+;*
+;* Permission to use, copy, modify, and/or distribute this software for any
+;* purpose with or without fee is hereby granted, provided that the above
+;* copyright notice and this permission notice appear in all copies.
+;*
+;* THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+;* WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+;* MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+;* ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+;* WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+;* ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+;* OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+;*****************************************************************************

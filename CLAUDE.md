@@ -5,7 +5,7 @@ The W3C WebCodecs API for Node.js: a native addon in Rust (napi-rs) with a stati
 - **For users**: [README.md](README.md) (API, examples, supported codecs and options, limits) and [docs/upgrading-from-1.5.md](docs/upgrading-from-1.5.md). Do not repeat their contents here; keep them right when behaviour changes. `__test__/readme.spec.ts` runs every TypeScript example of the README.
 - **FFmpeg build**: [tools/build-ffmpeg/README.md](tools/build-ffmpeg/README.md) (tool, patches, how to make a release and move the pins).
 - **Web Platform Tests**: [`__test__/wpt/README.md`](__test__/wpt/README.md) (results and known differences).
-- **Licences**: [LICENSES.md](LICENSES.md). The source is MIT; the published binaries contain GPL code.
+- **Licences**: [LICENSES.md](LICENSES.md). The source is MIT; the published binaries contain GPL code, so their complete source is published with them ([SOURCE_DISTRIBUTION.md](SOURCE_DISTRIBUTION.md)). See "Licences" below for what a change of dependencies needs.
 
 ## Architecture
 
@@ -53,7 +53,8 @@ src/
 └── lib.rs                # Logging setup, exports, rules checked by unit tests
 
 crates/pixel-simd/        # Pixel loops with SIMD paths
-tools/build-ffmpeg/       # Builds the FFmpeg archives: patches/, tests/, src/
+tools/build-ffmpeg/       # Builds the FFmpeg archives: patches/, tests/, src/, sources.json (every upstream revision)
+tools/source-archive/     # Collects the source of an FFmpeg release and of a version of the package
 vendor/libjpeg-turbo/     # Chrome's version. The skill sync-chrome-vendor moves it and the ported rules
 __test__/                 # ava specs; helpers/, fixtures/, integration/, wpt/ (upstream/ is unmodified)
 ```
@@ -80,7 +81,7 @@ Known failures (`test.failing`) are listed in the output of ava: differences fro
 
 ## FFmpeg
 
-Static linking only. `build.rs` takes, in this order: `FFMPEG_DIR`, `ffmpeg-<target>/` in the repository, the pinned release archive (tag and SHA-256 of all 9 targets are in `build.rs`), pkg-config, common paths.
+Static linking only. `build.rs` takes, in this order: `FFMPEG_DIR`, `ffmpeg-<target>/` in the repository, the pinned release archive (tag and SHA-256 of all 9 targets and of the source archive are in `build.rs`), pkg-config, common paths.
 
 - **Patches**: `tools/build-ffmpeg/patches/{ffmpeg,x265}`. They add private options to the encoder wrappers (temporal layers, a quantizer per frame, live rate changes) and fix hangs and crashes on broken files.
 - **The code has to work with archives with and without the patches.** So capabilities are asked at run time (`codec/encoder/backend.rs`, `av_opt_find()`), never assumed. Tests ask `__test__/helpers/ffmpeg-archive.ts` what to expect, so that a feature that goes missing fails a test.
@@ -90,6 +91,13 @@ Static linking only. `build.rs` takes, in this order: `FFMPEG_DIR`, `ffmpeg-<tar
 | ------------------ | ----------- | ---------------------------------- |
 | Windows x64 (MSVC) | rav1e       | as everywhere                      |
 | the 8 others       | libaom      | x265, x264, libvpx, ...            |
+
+## Licences
+
+- The notices of the Rust crates are made from `Cargo.lock` when the packages are prepared (`tools/rust-notices.mjs`). It fails for a crate without a license file.
+- A library that is new, updated or linked in another way needs its license and the notices in its file headers in `licenses/` (with `manifest.json`) and in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), and its revision in `tools/build-ffmpeg/sources.json`.
+- Code that is ported from another project keeps the notice of that project at the top of the file.
+- The publish job uploads the source archive of the version first, and stops if it cannot be downloaded without credentials.
 
 ## Rules for the code
 

@@ -1,3 +1,9 @@
+// Skia's notice, for `blend_over` and the count of the frames, which follow its
+// src/codec/SkPngRustCodec.cpp:
+// Copyright 2024 Google LLC
+// Use of this source code is governed by a BSD-style license that can be found in
+// licenses/skia-LICENSE.txt.
+
 //! PNG and APNG as Chrome 155 reads and draws them.
 //!
 //! Chrome decodes PNG with Skia's SkPngRustCodec over the png crate 0.18.1, and Blink's

@@ -1,3 +1,13 @@
+// Wuffs' notice, for the order of the rows and other parts that follow its std/gif/decode_gif.wuffs,
+// rewritten in Rust and changed:
+// Copyright 2017 The Wuffs Authors.
+// Licensed under the Apache License, Version 2.0, which is in licenses/wuffs-LICENSE.txt.
+//
+// Skia's notice, for the rules of its src/codec/SkWuffsCodec.cpp:
+// Copyright 2018 Google LLC
+// Use of this source code is governed by a BSD-style license that can be found in
+// licenses/skia-LICENSE.txt.
+
 //! GIF decoder with Chrome 155's frames.
 //!
 //! Chrome decodes GIF with Wuffs v0.3 (skia src/codec/SkWuffsCodec.cpp) and draws

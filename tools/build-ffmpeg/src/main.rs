@@ -6,6 +6,7 @@
 mod dav1d;
 mod patches;
 mod release_build;
+mod sources;
 
 use std::env;
 use std::fs;
@@ -13,44 +14,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-// Version constants
-const DEFAULT_FFMPEG_VERSION: &str = "n9.0.2";
-const X264_REPO: &str = "https://code.videolan.org/videolan/x264.git";
-/// x264 has no tags. This is the master branch, as in the archives up to `ffmpeg-n9.0.2-brotli111`.
-/// The older 31e19f92, which vcpkg builds for Windows, holds a constant bit rate less well with the
-/// slices of `tune=zerolatency`, and has no 10-bit SIMD code for arm64.
-const X264_COMMIT: &str = "0480cb05fa188d37ae87e8f4fd8f1aea3711f7ee";
-const X265_REPO: &str = "https://bitbucket.org/multicoreware/x265_git.git";
-const X265_BRANCH: &str = "Release_4.1";
-const VPX_REPO: &str = "https://chromium.googlesource.com/webm/libvpx";
-const VPX_BRANCH: &str = "v1.15.2";
-const AOM_REPO: &str = "https://aomedia.googlesource.com/aom";
-const AOM_BRANCH: &str = "v3.13.1";
-const OPUS_REPO: &str = "https://github.com/xiph/opus.git";
-const OPUS_BRANCH: &str = "v1.5.2";
-// SourceForge serves an HTML error page instead of the tarball from some
-// networks; the Debian mirror is a plain static file server.
-const LAME_URL: &str = "https://deb.debian.org/debian/pool/main/l/lame/lame_3.100.orig.tar.gz";
-const OGG_REPO: &str = "https://github.com/xiph/ogg.git";
-const OGG_BRANCH: &str = "v1.3.5";
-const VORBIS_REPO: &str = "https://github.com/xiph/vorbis.git";
-const VORBIS_BRANCH: &str = "v1.3.7";
-const WEBP_REPO: &str = "https://chromium.googlesource.com/webm/libwebp";
-const WEBP_BRANCH: &str = "v1.6.0";
-const NV_CODEC_HEADERS_REPO: &str = "https://github.com/FFmpeg/nv-codec-headers.git";
-const NV_CODEC_HEADERS_BRANCH: &str = "n13.0.19.0";
-const FFMPEG_REPO: &str = "https://github.com/FFmpeg/FFmpeg.git";
-const ZLIB_REPO: &str = "https://github.com/madler/zlib.git";
-const ZLIB_VERSION: &str = "v1.3.1";
-// JPEG XL and dependencies
-const HIGHWAY_REPO: &str = "https://github.com/google/highway.git";
-const HIGHWAY_BRANCH: &str = "1.3.0";
-const BROTLI_REPO: &str = "https://github.com/google/brotli.git";
-const BROTLI_BRANCH: &str = "v1.1.1";
-const LCMS2_REPO: &str = "https://github.com/mm2/Little-CMS.git";
-const LCMS2_BRANCH: &str = "lcms2.16";
-const LIBJXL_REPO: &str = "https://github.com/libjxl/libjxl.git";
-const LIBJXL_BRANCH: &str = "v0.11.1";
+use sha2::{Digest, Sha256};
+
+use crate::sources::GitSource;
 
 /// Build context containing all configuration
 struct BuildContext {
@@ -147,7 +113,10 @@ impl BuildContext {
     };
 
     Self {
-      ffmpeg_version: DEFAULT_FFMPEG_VERSION.to_string(),
+      ffmpeg_version: GitSource::of("FFmpeg")
+        .reference
+        .unwrap_or_default()
+        .to_string(),
       prefix,
       source_dir,
       target,
@@ -870,6 +839,20 @@ Cflags: -I${{includedir}}{}
     self.check_revision(commit, dest)
   }
 
+  /// Get a source that `sources.json` pins. `directory` is its name there.
+  fn checkout(&self, directory: &str) -> io::Result<PathBuf> {
+    let dest = self.source_dir.join(directory);
+    let source = GitSource::of(directory);
+    match source.reference {
+      Some(reference) => {
+        self.git_clone(source.repository, Some(reference), &dest)?;
+        self.check_revision(source.commit, &dest)?;
+      }
+      None => self.git_fetch_commit(source.repository, source.commit, &dest)?,
+    }
+    Ok(dest)
+  }
+
   /// Clone a repository at a specific revision and reject stale source reuse.
   fn git_clone_at_revision(&self, url: &str, revision: &str, dest: &Path) -> io::Result<()> {
     self.git_clone(url, Some(revision), dest)?;
@@ -906,8 +889,8 @@ Cflags: -I${{includedir}}{}
     Ok(())
   }
 
-  /// Download and extract a tarball
-  fn download_tarball(&self, url: &str, dest: &Path) -> io::Result<()> {
+  /// Download a tarball, check its digest and extract it
+  fn download_tarball(&self, url: &str, sha256: &str, dest: &Path) -> io::Result<()> {
     if dest.exists() {
       self.log(&format!("Source already exists: {}", dest.display()));
       return Ok(());
@@ -925,14 +908,14 @@ Cflags: -I${{includedir}}{}
       .current_dir(&self.source_dir);
     self.run_command_visible(&mut cmd)?;
 
-    // Fail fast with a clear message when the mirror returned an error page
-    // instead of the archive (tar would otherwise fail with an opaque error).
-    let bytes = fs::read(&tarball)?;
-    if bytes.len() < 2 || bytes[0] != 0x1f || bytes[1] != 0x8b {
+    let digest: String = Sha256::digest(fs::read(&tarball)?)
+      .iter()
+      .map(|byte| format!("{byte:02x}"))
+      .collect();
+    if digest != sha256 {
       fs::remove_file(&tarball)?;
       return Err(io::Error::other(format!(
-        "Downloaded file from {} is not a gzip archive",
-        url
+        "{url} has the SHA-256 digest {digest} instead of {sha256}"
       )));
     }
 
@@ -1104,8 +1087,7 @@ Cflags: -I${{includedir}}{}
   fn build_zlib(&self) -> io::Result<()> {
     self.info("Building zlib...");
 
-    let source = self.source_dir.join("zlib");
-    self.git_clone(ZLIB_REPO, Some(ZLIB_VERSION), &source)?;
+    let source = self.checkout("zlib")?;
 
     let build_dir = source.join("_build");
     fs::create_dir_all(&build_dir)?;
@@ -1130,7 +1112,7 @@ Cflags: -I${{includedir}}{}
     self.ensure_pc_file(
       "zlib",
       &build_dir,
-      ZLIB_VERSION.trim_start_matches('v'),
+      GitSource::of("zlib").version(),
       "zlib compression library",
       "",
       "",
@@ -1144,8 +1126,7 @@ Cflags: -I${{includedir}}{}
   fn build_x264(&self) -> io::Result<()> {
     self.info("Building x264...");
 
-    let source = self.source_dir.join("x264");
-    self.git_fetch_commit(X264_REPO, X264_COMMIT, &source)?;
+    let source = self.checkout("x264")?;
 
     let prefix_str = self.prefix.to_string_lossy();
     let mut args = vec![
@@ -1181,8 +1162,7 @@ Cflags: -I${{includedir}}{}
   fn build_x265(&mut self) -> io::Result<()> {
     self.info("Building x265 (multi-lib: 8/10/12-bit)...");
 
-    let source = self.source_dir.join("x265_git");
-    self.git_clone(X265_REPO, Some(X265_BRANCH), &source)?;
+    let source = self.checkout("x265_git")?;
 
     // Fetch tags for version detection (shallow clone doesn't include tags)
     let mut cmd = Command::new("git");
@@ -1418,7 +1398,7 @@ Libs.private: -lstdc++ -lm -lpthread -ldl
 Cflags: -I${{includedir}}
 "#,
       prefix_str,
-      X265_BRANCH.trim_start_matches("Release_")
+      GitSource::of("x265_git").version()
     );
     fs::write(pkgconfig_dir.join("x265.pc"), x265_pc)?;
     self.log("Generated x265.pc");
@@ -1431,8 +1411,7 @@ Cflags: -I${{includedir}}
   fn build_vpx(&self) -> io::Result<()> {
     self.info("Building libvpx...");
 
-    let source = self.source_dir.join("libvpx");
-    self.git_clone(VPX_REPO, Some(VPX_BRANCH), &source)?;
+    let source = self.checkout("libvpx")?;
 
     let prefix_str = self.prefix.to_string_lossy();
     let mut args = vec![
@@ -1493,8 +1472,7 @@ Cflags: -I${{includedir}}
   fn build_aom(&self) -> io::Result<()> {
     self.info("Building libaom...");
 
-    let source = self.source_dir.join("aom");
-    self.git_clone(AOM_REPO, Some(AOM_BRANCH), &source)?;
+    let source = self.checkout("aom")?;
 
     let build_dir = source.join("_build");
     fs::create_dir_all(&build_dir)?;
@@ -1542,7 +1520,7 @@ Cflags: -I${{includedir}}
     self.ensure_pc_file(
       "aom",
       &build_dir,
-      AOM_BRANCH.trim_start_matches('v'),
+      GitSource::of("aom").version(),
       "AV1 codec library",
       "",
       "-lm -lpthread",
@@ -1603,8 +1581,7 @@ Cflags: -I${{includedir}}
   fn build_opus(&self) -> io::Result<()> {
     self.info("Building opus...");
 
-    let source = self.source_dir.join("opus");
-    self.git_clone(OPUS_REPO, Some(OPUS_BRANCH), &source)?;
+    let source = self.checkout("opus")?;
 
     let build_dir = source.join("_build");
     fs::create_dir_all(&build_dir)?;
@@ -1629,7 +1606,7 @@ Cflags: -I${{includedir}}
     self.ensure_pc_file(
       "opus",
       &build_dir,
-      OPUS_BRANCH.trim_start_matches('v'),
+      GitSource::of("opus").version(),
       "Opus audio codec",
       "-I${includedir}/opus",
       "-lm",
@@ -1644,7 +1621,8 @@ Cflags: -I${{includedir}}
     self.info("Building lame...");
 
     let source = self.source_dir.join("lame-3.100");
-    self.download_tarball(LAME_URL, &source)?;
+    let (url, sha256) = sources::lame();
+    self.download_tarball(url, sha256, &source)?;
 
     let prefix_str = self.prefix.to_string_lossy();
     let mut args = vec![
@@ -1703,8 +1681,7 @@ Cflags: -I${{includedir}}
   fn build_ogg(&self) -> io::Result<()> {
     self.info("Building libogg...");
 
-    let source = self.source_dir.join("ogg");
-    self.git_clone(OGG_REPO, Some(OGG_BRANCH), &source)?;
+    let source = self.checkout("ogg")?;
 
     let build_dir = source.join("_build");
     fs::create_dir_all(&build_dir)?;
@@ -1743,7 +1720,7 @@ Libs: -L${{libdir}} -logg
 Cflags: -I${{includedir}}
 "#,
       prefix_str,
-      OGG_BRANCH.trim_start_matches('v')
+      GitSource::of("ogg").version()
     );
     fs::write(pkgconfig_dir.join("ogg.pc"), ogg_pc)?;
     self.log("Generated ogg.pc");
@@ -1756,8 +1733,7 @@ Cflags: -I${{includedir}}
   fn build_vorbis(&self) -> io::Result<()> {
     self.info("Building libvorbis...");
 
-    let source = self.source_dir.join("vorbis");
-    self.git_clone(VORBIS_REPO, Some(VORBIS_BRANCH), &source)?;
+    let source = self.checkout("vorbis")?;
 
     let build_dir = source.join("_build");
     fs::create_dir_all(&build_dir)?;
@@ -1801,7 +1777,7 @@ Libs.private: -lm
 Cflags: -I${{includedir}}
 "#,
       prefix_str,
-      VORBIS_BRANCH.trim_start_matches('v')
+      GitSource::of("vorbis").version()
     );
     fs::write(pkgconfig_dir.join("vorbis.pc"), vorbis_pc)?;
 
@@ -1820,7 +1796,7 @@ Libs.private: -lm
 Cflags: -I${{includedir}}
 "#,
       prefix_str,
-      VORBIS_BRANCH.trim_start_matches('v')
+      GitSource::of("vorbis").version()
     );
     fs::write(pkgconfig_dir.join("vorbisenc.pc"), vorbisenc_pc)?;
 
@@ -1839,7 +1815,7 @@ Libs.private: -lm
 Cflags: -I${{includedir}}
 "#,
       prefix_str,
-      VORBIS_BRANCH.trim_start_matches('v')
+      GitSource::of("vorbis").version()
     );
     fs::write(pkgconfig_dir.join("vorbisfile.pc"), vorbisfile_pc)?;
     self.log("Generated vorbis .pc files with -lm dependency");
@@ -1852,8 +1828,7 @@ Cflags: -I${{includedir}}
   fn build_webp(&self) -> io::Result<()> {
     self.info("Building libwebp...");
 
-    let source = self.source_dir.join("libwebp");
-    self.git_clone(WEBP_REPO, Some(WEBP_BRANCH), &source)?;
+    let source = self.checkout("libwebp")?;
 
     let build_dir = source.join("_build");
     fs::create_dir_all(&build_dir)?;
@@ -1933,8 +1908,7 @@ Cflags: -I${{includedir}}
   fn build_highway(&self) -> io::Result<()> {
     self.info("Building highway (SIMD library)...");
 
-    let source = self.source_dir.join("highway");
-    self.git_clone(HIGHWAY_REPO, Some(HIGHWAY_BRANCH), &source)?;
+    let source = self.checkout("highway")?;
 
     // Use _build instead of build to avoid conflict with Bazel's BUILD file on case-insensitive filesystems (macOS)
     let build_dir = source.join("_build");
@@ -1978,7 +1952,9 @@ Libs: -L${{libdir}} -lhwy
 Libs.private: {} -lm
 Cflags: -I${{includedir}}
 "#,
-      prefix_str, HIGHWAY_BRANCH, cxx_lib
+      prefix_str,
+      GitSource::of("highway").version(),
+      cxx_lib
     );
     fs::write(pkgconfig_dir.join("libhwy.pc"), hwy_pc)?;
     self.log("Generated libhwy.pc");
@@ -1991,8 +1967,7 @@ Cflags: -I${{includedir}}
   fn build_brotli(&self) -> io::Result<()> {
     self.info("Building brotli...");
 
-    let source = self.source_dir.join("brotli");
-    self.git_clone_at_revision(BROTLI_REPO, BROTLI_BRANCH, &source)?;
+    let source = self.checkout("brotli")?;
 
     let build_dir = source.join("_build");
     fs::create_dir_all(&build_dir)?;
@@ -2018,7 +1993,7 @@ Cflags: -I${{includedir}}
     let pkgconfig_dir = self.prefix.join("lib").join("pkgconfig");
     fs::create_dir_all(&pkgconfig_dir)?;
 
-    let brotli_version = BROTLI_BRANCH.trim_start_matches('v');
+    let brotli_version = GitSource::of("brotli").version();
 
     // libbrotlicommon.pc
     let brotlicommon_pc = format!(
@@ -2083,8 +2058,7 @@ Cflags: -I${{includedir}}
   fn build_lcms2(&self) -> io::Result<()> {
     self.info("Building lcms2...");
 
-    let source = self.source_dir.join("lcms2");
-    self.git_clone(LCMS2_REPO, Some(LCMS2_BRANCH), &source)?;
+    let source = self.checkout("lcms2")?;
 
     let prefix_str = self.prefix.to_string_lossy().to_string();
     let mut args = vec![
@@ -2108,7 +2082,7 @@ Cflags: -I${{includedir}}
     // Ensure lcms2.pc exists with correct content
     let pkgconfig_dir = self.prefix.join("lib").join("pkgconfig");
     fs::create_dir_all(&pkgconfig_dir)?;
-    let lcms2_version = LCMS2_BRANCH.trim_start_matches("lcms");
+    let lcms2_version = GitSource::of("lcms2").version();
 
     let lcms2_pc = format!(
       r#"prefix={}
@@ -2136,8 +2110,7 @@ Cflags: -I${{includedir}}
   fn build_libjxl(&self) -> io::Result<()> {
     self.info("Building libjxl...");
 
-    let source = self.source_dir.join("libjxl");
-    self.git_clone(LIBJXL_REPO, Some(LIBJXL_BRANCH), &source)?;
+    let source = self.checkout("libjxl")?;
 
     let build_dir = source.join("_build");
     fs::create_dir_all(&build_dir)?;
@@ -2183,7 +2156,7 @@ Cflags: -I${{includedir}}
     // Generate .pc files for libjxl components
     let pkgconfig_dir = self.prefix.join("lib").join("pkgconfig");
     fs::create_dir_all(&pkgconfig_dir)?;
-    let jxl_version = LIBJXL_BRANCH.trim_start_matches('v');
+    let jxl_version = GitSource::of("libjxl").version();
 
     // libjxl.pc
     // Use libc++ for zig builds, libstdc++ for GCC builds
@@ -2252,12 +2225,7 @@ Cflags: -I${{includedir}}
   fn install_nv_codec_headers(&self) -> io::Result<()> {
     self.info("Installing nv-codec-headers...");
 
-    let source = self.source_dir.join("nv-codec-headers");
-    self.git_clone(
-      NV_CODEC_HEADERS_REPO,
-      Some(NV_CODEC_HEADERS_BRANCH),
-      &source,
-    )?;
+    let source = self.checkout("nv-codec-headers")?;
 
     // nv-codec-headers uses a simple Makefile with PREFIX
     let mut cmd = Command::new("make");
@@ -2276,7 +2244,12 @@ Cflags: -I${{includedir}}
     self.info("Building FFmpeg...");
 
     let source = self.source_dir.join("FFmpeg");
-    self.git_clone_at_revision(FFMPEG_REPO, &self.ffmpeg_version, &source)?;
+    let pinned = GitSource::of("FFmpeg");
+    if pinned.reference == Some(&self.ffmpeg_version) {
+      self.checkout("FFmpeg")?;
+    } else {
+      self.git_clone_at_revision(pinned.repository, &self.ffmpeg_version, &source)?;
+    }
     if patches::apply(&source, &patches_directory("ffmpeg"))? {
       self.info("Applied the patches of webcodecs-node to FFmpeg");
     } else {
@@ -2658,7 +2631,10 @@ EXAMPLE:
 fn parse_args_from(args: impl IntoIterator<Item = String>) -> Result<BuildContext, String> {
   let args: Vec<String> = args.into_iter().collect();
 
-  let mut ffmpeg_version = DEFAULT_FFMPEG_VERSION.to_string();
+  let mut ffmpeg_version = GitSource::of("FFmpeg")
+    .reference
+    .unwrap_or_default()
+    .to_string();
   let mut output = PathBuf::from("./ffmpeg-build");
   let mut source_dir = PathBuf::from("./ffmpeg-src");
   let mut target: Option<String> = None;
@@ -2990,7 +2966,7 @@ mod tests {
     run_git(&checkout, &["tag", "--no-sign", "v1.1.0"]);
     fs::write(checkout.join("version"), "1.1.1\n").unwrap();
     run_git(&checkout, &["commit", "--quiet", "-am", "Brotli 1.1.1"]);
-    run_git(&checkout, &["tag", "--no-sign", BROTLI_BRANCH]);
+    run_git(&checkout, &["tag", "--no-sign", "v1.1.1"]);
     run_git(&checkout, &["checkout", "--quiet", "v1.1.0"]);
 
     let context = BuildContext::new(
@@ -3004,8 +2980,8 @@ mod tests {
     );
     let error = context.build_brotli().unwrap_err();
     let message = error.to_string();
-    let expected = format!("not requested revision {BROTLI_BRANCH}");
-    assert!(message.contains(expected.as_str()), "{message}");
+    let commit = GitSource::of("brotli").commit;
+    assert!(message.contains(commit), "{message}");
 
     fs::remove_dir_all(root).unwrap();
   }

@@ -1,3 +1,11 @@
+// Notices of libyuv and CrabbyAvif, for the code this file ports from them, changed in 2026:
+// Copyright 2011 The LibYuv Project Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be found in
+// licenses/libyuv-LICENSE.txt. An additional intellectual property rights grant can be found
+// in licenses/libyuv-PATENTS.txt.
+// Copyright 2024 Google LLC
+// Licensed under the Apache License, Version 2.0, in licenses/crabbyavif-LICENSE.txt.
+
 //! Decoded AVIF YUV(A) to 8-bit BGRA, byte for byte as Chrome 155 converts it: CrabbyAvif
 //! 3da6b895 rgb::Image::convert_from_yuv (BGRA, automatic chroma upsampling, unpremultiplied
 //! output) on the C rows of libyuv 2dd42573, or CrabbyAvif's f32 rgb_impl for the matrices

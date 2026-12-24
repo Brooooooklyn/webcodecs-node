@@ -59,6 +59,16 @@ jobs:
       - name: Install dependencies
         run: pnpm install
 
+      # Before anything that would update it
+      - name: Cargo.lock fits
+        run: cargo metadata --locked --format-version 1 > /dev/null
+
+      - name: Every linked crate has its license
+        run: node tools/rust-notices.mjs > /dev/null
+
+      - name: The source of the pinned FFmpeg release is published
+        run: node tools/source-archive/check-published.mjs
+
       - name: Lint
         run: pnpm lint
 
@@ -527,6 +537,8 @@ jobs:
           cache: pnpm
       - name: Install dependencies
         run: pnpm install
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
       - name: Download all artifacts
         uses: actions/download-artifact@v8
         with:
@@ -535,6 +547,9 @@ jobs:
         run: pnpm napi create-npm-dirs
       - name: Move artifacts
         run: pnpm artifacts
+      # Fails if Cargo.lock does not fit, or if a binary is missing
+      - name: Collect the source of the binaries
+        run: node tools/source-archive/addon.mjs npm release-source
       - name: Prepare license notices for every npm package
         run: pnpm licenses:prepare
       - name: Check packed license files
@@ -544,17 +559,47 @@ jobs:
       - name: List packages
         run: ls -R ./npm
         shell: bash
-      - name: Publish
+      - name: Look for a release
+        id: release
         run: |
-          npm config set provenance true
           if git log -1 --pretty=%B | grep "^v\?[0-9]\+\.[0-9]\+\.[0-9]\+$";
           then
-            npm publish --access public
+            echo "tag=latest" >> "$GITHUB_OUTPUT"
           elif git log -1 --pretty=%B | grep "^v\?[0-9]\+\.[0-9]\+\.[0-9]\+";
           then
-            npm publish --tag next --access public
+            echo "tag=next" >> "$GITHUB_OUTPUT"
           else
             echo "Not a release, skipping publish"
           fi
+      # The GPL asks for the source of the binaries, so it has to be there first
+      - name: Publish the source
+        if: steps.release.outputs.tag
+        run: |
+          version=$(node -p 'require("./package.json").version')
+          file=webcodecs-$version-source.tar.gz
+          # napi prepublish adds the binaries to this release. `gh release view` also finds drafts, whose files
+          # nobody can download, so a draft that was left behind does not count
+          if ! assets=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/v$version" --jq '.assets[].name'); then
+            options=()
+            if [[ $version == *-* ]]; then options+=(--prerelease); fi
+            gh release create "v$version" "release-source/$file" \
+              --target "$GITHUB_SHA" --title "v$version" --notes "" "${options[@]}"
+          elif grep -Fxq "$file" <<< "$assets"; then
+            # Then the job runs again. The next step fails if this is not the same file
+            echo "The release has $file already. If it is the one of another commit, and no package of this version is on npm, delete it"
+          else
+            gh release upload "v$version" "release-source/$file"
+          fi
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Check that everyone can download the source
+        if: steps.release.outputs.tag
+        run: node tools/source-archive/check-published.mjs release-source
+      - name: Publish
+        if: steps.release.outputs.tag
+        run: |
+          npm config set provenance true
+          npm publish --tag "$NPM_TAG" --access public
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NPM_TAG: ${{ steps.release.outputs.tag }}

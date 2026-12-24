@@ -141,7 +141,7 @@ const SCALE: [(u32, u32); 9] = [
 
 impl Bitfield {
   /// None for a mask the image crate rejects: not contiguous, or past `bits`. A field wider
-  /// than 8 bits keeps its top 8.
+  /// than 8 bits keeps its top 8. This is that crate's function (MIT, licenses/image-LICENSE.txt).
   pub fn from_mask(mask: u32, bits: u32) -> Option<Bitfield> {
     if mask == 0 {
       return Some(Bitfield::default());

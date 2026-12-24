@@ -1,9 +1,19 @@
 // libwebp's notice, for the code this file ports from it (the files named below):
 // Copyright 2010 Google Inc. All Rights Reserved.
 // Copyright 2012 Google Inc. All Rights Reserved.
+// Copyright 2015 Google Inc. All Rights Reserved.
 // Use of this source code is governed by a BSD-style license that can be found in
 // licenses/libwebp-COPYING.txt. An additional intellectual property rights grant can be found
 // in licenses/libwebp-PATENTS.txt.
+//
+// Blink's notices, for `draw` and `blend_non_premultiplied`, which follow its
+// webp_image_decoder.cc and image_frame.cc:
+// Copyright 2010 The Chromium Authors
+// Use of this source code is governed by a BSD-style license that can be found in
+// licenses/chromium-LICENSE.txt.
+// Copyright (C) 2006 Apple Computer, Inc.  All rights reserved.
+// Copyright (C) 2008, 2009 Google, Inc.
+// The conditions are in licenses/blink-image-frame-notice.txt.
 
 //! WebP as Chrome 155 reads and draws it.
 //!
@@ -792,7 +802,8 @@ impl DemuxFrame {
 
 /// What Blink draws each frame of an animation on (ImageDecoder::FindRequiredPreviousFrame: the
 /// frame before it, or a clear canvas), and whether it labels the frame BGRA: the alpha flag
-/// (`flags`), or a background with alpha (WEBPImageDecoder::OnInitFrameBuffer, DecodeSingleFrame)
+/// (`flags`), or a background with alpha (WEBPImageDecoder::OnInitFrameBuffer, DecodeSingleFrame).
+/// The rule for the clear canvas is IsKeyFrame of libwebp (src/demux/anim_decode.c).
 pub(crate) fn links(demux: &Demux, flags: u32) -> Vec<FrameLink> {
   let canvas = Rect::new(
     demux.canvas_width.max(0) as u32,

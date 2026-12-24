@@ -1,3 +1,11 @@
+// Notices of libyuv and CrabbyAvif, for the code this file ports from them, changed in 2026:
+// Copyright 2011 The LibYuv Project Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be found in
+// licenses/libyuv-LICENSE.txt. An additional intellectual property rights grant can be found
+// in licenses/libyuv-PATENTS.txt.
+// Copyright 2024 Google LLC
+// Licensed under the Apache License, Version 2.0, in licenses/crabbyavif-LICENSE.txt.
+
 //! x86_64 rows of `avif`: SSE2 (every x86_64 CPU) and AVX2. Each does whole vectors from the
 //! start and returns how many pixels (sample pairs for the upsampling) it did; the scalar code
 //! does the rest. The AVX2 rows do the operations of the SSE2 rows on twice the lanes, and

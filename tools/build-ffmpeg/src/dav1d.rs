@@ -6,9 +6,6 @@ use std::process::Command;
 
 use crate::BuildContext;
 
-const DAV1D_REPO: &str = "https://code.videolan.org/videolan/dav1d.git";
-const DAV1D_BRANCH: &str = "1.5.1";
-
 /// Older versions do not recognize the linker of `zig cc`.
 const MESON_FOR_ZIG: (u32, u32) = (1, 6);
 
@@ -31,8 +28,7 @@ impl BuildContext {
   pub fn build_dav1d(&self) -> io::Result<()> {
     self.info("Building dav1d...");
 
-    let source = self.source_dir.join("dav1d");
-    self.git_clone_at_revision(DAV1D_REPO, DAV1D_BRANCH, &source)?;
+    let source = self.checkout("dav1d")?;
 
     // Meson does not take over changed options into an existing directory
     let build_dir = source.join("_build");

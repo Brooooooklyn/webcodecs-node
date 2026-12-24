@@ -14,6 +14,20 @@ The workflow [`ffmpeg-build.yml`](../../.github/workflows/ffmpeg-build.yml) runs
 it builds FFmpeg with MSVC and takes the codecs from vcpkg. The ports in [`tools/vcpkg-overlays`](../vcpkg-overlays) replace
 those of vcpkg: a newer Brotli, and a dav1d that MSVC 14.52 (Visual Studio 2026) compiles.
 
+## Sources
+
+[`sources.json`](sources.json) pins every source by its commit or digest: for this tool, the Windows jobs, and the source
+archive. The build fails if a tag has moved. A unit test compares the workflow with the file, and
+[`checkout.sh`](checkout.sh) checks the commits there. `--ffmpeg-version` builds another tag of FFmpeg, for a test.
+
+To update a library, change `ref` and `commit`, and for Windows the vcpkg commit or a port in `tools/vcpkg-overlays`, with
+the names and digests below `windows`. Also update [THIRD_PARTY_NOTICES.md](../../THIRD_PARTY_NOTICES.md) and `licenses`:
+compare the license files, and the notices in the headers of new files.
+
+The binaries contain GPL code, so each release needs its source at the same place.
+[`tools/source-archive/ffmpeg.mjs`](../source-archive/ffmpeg.mjs) collects it, and the workflow runs it for every release.
+To build from such an archive without the servers of upstream, follow its README.
+
 ## Optimized libraries
 
 A build ends with a check that all libraries are optimized and have no debug assertions, because a build system that does
@@ -113,18 +127,19 @@ CC="zig cc -target x86_64-linux-gnu" CXX="zig c++ -target x86_64-linux-gnu" \
 `build.rs` downloads the archives of one release, and only accepts the digests that it knows. The addon keeps using the old
 archives until both are changed:
 
-1. Run the workflow _Build FFmpeg Static_ on the branch with the changes, with a `release_tag` that does not exist yet, such
-   as `ffmpeg-n9.0.2-webcodecs1`. Never use the tag of an existing release: released versions of the addon refer to its
-   archives and digests.
-2. List the digests of the nine archives:
+1. Run the workflow _Build FFmpeg Static_ on the branch with the changes, with a new `release_tag` like
+   `ffmpeg-<version of FFmpeg>-<name>`. Without a tag, it only builds. Never use the tag of an existing release: released
+   versions of the addon refer to its archives and digests.
+2. List the digests of the nine archives and the source archive:
 
    ```bash
-   gh release view ffmpeg-n9.0.2-webcodecs1 --json assets --jq '.assets[] | "\(.name) \(.digest)"'
+   gh release view "$TAG" --json assets --jq '.assets[] | "\(.name) \(.digest)"'
    ```
 
-3. In `build.rs`, set `DEFAULT_FFMPEG_RELEASE_TAG` to the new tag, and replace the nine digests in
+3. In `build.rs`, set `DEFAULT_FFMPEG_RELEASE_TAG` to the new tag, and replace the ten digests in
    `DEFAULT_FFMPEG_ARCHIVE_SHA256`.
-4. Commit this as one change. CI then builds and tests the addon with the new archives on all targets.
+4. Commit this as one change. CI then builds and tests the addon with the new archives on all targets, and fails if the source
+   archive is not the one that `build.rs` names.
 
 To test a release before that, set `FFMPEG_RELEASE_TAG`, and `FFMPEG_ARCHIVE_SHA256` to the digest of the archive for the
 target.

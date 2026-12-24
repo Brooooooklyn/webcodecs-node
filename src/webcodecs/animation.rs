@@ -1,3 +1,8 @@
+// Skia's notice, for `SkiaFrames`, a rewrite of code in its src/codec/SkCodec.cpp:
+// Copyright 2015 Google Inc.
+// Use of this source code is governed by a BSD-style license that can be found in
+// licenses/skia-LICENSE.txt.
+
 //! How the frames of an animation are drawn on one another: what GIF, APNG and WebP share
 
 /// Rect with exclusive right and bottom edges

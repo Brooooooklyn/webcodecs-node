@@ -1,5 +1,5 @@
 {
-  "scope": "Reference notices for configured upstream dependencies; not an attested bill of materials for any binary. See THIRD_PARTY_NOTICES.md.",
+  "scope": "The texts for THIRD_PARTY_NOTICES.md. Excerpts are the notices in the headers of source files.",
   "files": [
     {
       "file": "x264-COPYING.txt",
@@ -192,6 +192,16 @@
       "sha256": "6dbd60437f8ef91d8de1f08ad75882547fd4931bfcc3566a0735f28db1484d31"
     },
     {
+      "file": "lcms2-notices.txt",
+      "project": "lcms2",
+      "upstream": "https://github.com/mm2/Little-CMS.git",
+      "revision": "453bafeb85b4ef96498866b7a8eadcc74dff9223",
+      "ref": "lcms2.16",
+      "upstreamPath": "src/cmssm.c",
+      "excerpt": true,
+      "sha256": "3e087d7571d576bdea839297b4ad3c1d77d6315a985521d4697a2cdfc0a57ef0"
+    },
+    {
       "file": "libjxl-LICENSE.txt",
       "project": "libjxl",
       "upstream": "https://github.com/libjxl/libjxl.git",
@@ -358,6 +368,273 @@
       "upstreamPath": "simd/nasm/jsimdext.inc",
       "excerpt": false,
       "sha256": "000b2df5469d2f94ea20a1b3d638b94031dad296f006600e1dbff79eded5facb"
+    },
+    {
+      "file": "aom-notices.txt",
+      "project": "libaom",
+      "upstream": "https://aomedia.googlesource.com/aom",
+      "revision": "d772e334cc724105040382a977ebb10dfd393293",
+      "ref": "v3.13.1",
+      "excerpt": true,
+      "sha256": "684ac3e357eff4d289808860d61a8068735f8c0d16a07a63c7b3207c4ae15ab9"
+    },
+    {
+      "file": "dav1d-notices.txt",
+      "project": "dav1d",
+      "upstream": "https://code.videolan.org/videolan/dav1d.git",
+      "revision": "42b2b24fb8819f1ed3643aa9cf2a62f03868e3aa",
+      "ref": "1.5.1",
+      "excerpt": true,
+      "sha256": "b28606dbe71daaa69d7b72b618f3d434e8dd630f9a8da061b59610fd14072958"
+    },
+    {
+      "file": "ffmpeg-notices.txt",
+      "project": "FFmpeg",
+      "upstream": "https://github.com/FFmpeg/FFmpeg.git",
+      "revision": "946fcce07b6dcd0331c8cc609192aeff5e1924f8",
+      "ref": "n9.0.2",
+      "excerpt": true,
+      "sha256": "89d0e53fdd4e64dfc5d9cb987d2e25039d59536572da282619f5189b1b014349"
+    },
+    {
+      "file": "highway-notices.txt",
+      "project": "Highway",
+      "upstream": "https://github.com/google/highway.git",
+      "revision": "ac0d5d297b13ab1b89f48484fc7911082d76a93f",
+      "ref": "1.3.0",
+      "excerpt": true,
+      "sha256": "4b22d4acd0b4d01fc61c7f4347384f88d31058c2633944ab82675d3eaacd43b9"
+    },
+    {
+      "file": "lame-notices.txt",
+      "project": "LAME",
+      "upstream": "https://deb.debian.org/debian/pool/main/l/lame/lame_3.100.orig.tar.gz",
+      "excerpt": true,
+      "sha256": "a144d6e4f92e880dc4c69b28f2e4aac0c1f73bec576b484a8444ca9e073f975d"
+    },
+    {
+      "file": "libjxl-notices.txt",
+      "project": "libjxl",
+      "upstream": "https://github.com/libjxl/libjxl.git",
+      "revision": "794a5dcf0d54f9f0b20d288a12e87afb91d20dfc",
+      "ref": "v0.11.1",
+      "excerpt": true,
+      "sha256": "af235cf85f872449d7b3a9f97623c8571c3c2e9a81dd59a316740ad62e814f27"
+    },
+    {
+      "file": "libvpx-notices.txt",
+      "project": "libvpx",
+      "upstream": "https://chromium.googlesource.com/webm/libvpx",
+      "revision": "d168454ecd099805c675d4a98c66f4891373302a",
+      "ref": "v1.15.2",
+      "excerpt": true,
+      "sha256": "e1bb64a3d5a5bfed6e5f85175d48d63a144e4a359cf487952b59e8e1b953514c"
+    },
+    {
+      "file": "nv-codec-headers-notices.txt",
+      "project": "nv-codec-headers",
+      "upstream": "https://github.com/FFmpeg/nv-codec-headers.git",
+      "revision": "e844e5b26f46bb77479f063029595293aa8f812d",
+      "ref": "n13.0.19.0",
+      "excerpt": true,
+      "sha256": "ddc298140800794dd215559261002a6a5eef5bd72575df55341a2ce0104ea641"
+    },
+    {
+      "file": "opus-notices.txt",
+      "project": "Opus",
+      "upstream": "https://github.com/xiph/opus.git",
+      "revision": "ddbe48383984d56acd9e1ab6a090c54ca6b735a6",
+      "ref": "v1.5.2",
+      "excerpt": true,
+      "sha256": "a0bfddaf2fed5768315f980c2178eace5acef1c8a93ba85e99832383a0b9fecb"
+    },
+    {
+      "file": "rav1e-notices.txt",
+      "project": "rav1e",
+      "upstream": "https://github.com/xiph/rav1e.git",
+      "revision": "1fe82de02510767539e89b2ee6fa846920ae2686",
+      "ref": "v0.8.1",
+      "excerpt": true,
+      "sha256": "d8fafb1c87745e678d175723c80934908995cd8956f128e0690a1e023cc89e3e"
+    },
+    {
+      "file": "vorbis-notices.txt",
+      "project": "libvorbis",
+      "upstream": "https://github.com/xiph/vorbis.git",
+      "revision": "0657aee69dec8508a0011f47f3b69d7538e9d262",
+      "ref": "v1.3.7",
+      "excerpt": true,
+      "sha256": "44d43ffa43290e92ca3b883a87ee8e1e978c39728a38be61d6d7ddc5fc5e322e"
+    },
+    {
+      "file": "x264-notices.txt",
+      "project": "x264",
+      "upstream": "https://code.videolan.org/videolan/x264.git",
+      "excerpt": true,
+      "sha256": "45c8df11b7a246297f1654b9d30bd7325cc97b09752fb5050554438c3adf54de"
+    },
+    {
+      "file": "x265-notices.txt",
+      "project": "x265",
+      "upstream": "https://bitbucket.org/multicoreware/x265_git.git",
+      "revision": "32e25ffcf810c5fe284901859b369270824c4596",
+      "ref": "Release_4.1",
+      "excerpt": true,
+      "sha256": "0ed237ec2200d3063e1604a630871d38eace6fd015e56edc5d81dada66be9bbe"
+    },
+    {
+      "file": "rav1e-crates.txt",
+      "project": "Rust crates and standard library in rav1e.lib",
+      "excerpt": false,
+      "sha256": "400ccb346e837f737a6bc2729e2f35397e24764db93f17be7a169f09420d8aec"
+    },
+    {
+      "file": "libyuv-LICENSE.txt",
+      "project": "libyuv",
+      "upstream": "https://chromium.googlesource.com/libyuv/libyuv",
+      "revision": "2dd4257364d39c38d79465c4ddc4b93137fe729b",
+      "ref": "2dd4257364d39c38d79465c4ddc4b93137fe729b",
+      "upstreamPath": "LICENSE",
+      "excerpt": false,
+      "sha256": "2b2cc1180c7e6988328ad2033b04b80117419db9c4c584918bbb3cfec7e9364f"
+    },
+    {
+      "file": "libyuv-PATENTS.txt",
+      "project": "libyuv",
+      "upstream": "https://chromium.googlesource.com/libyuv/libyuv",
+      "revision": "2dd4257364d39c38d79465c4ddc4b93137fe729b",
+      "ref": "2dd4257364d39c38d79465c4ddc4b93137fe729b",
+      "upstreamPath": "PATENTS",
+      "excerpt": false,
+      "sha256": "4da84211f947c6f9f7dd8fbce513e1522e01833407ae732b8c9a2bbb75fed495"
+    },
+    {
+      "file": "crabbyavif-LICENSE.txt",
+      "project": "CrabbyAvif",
+      "upstream": "https://chromium.googlesource.com/external/github.com/webmproject/CrabbyAvif",
+      "revision": "3da6b895e3ed2084ad9d16c45cb6b4485d680ecb",
+      "ref": "3da6b895e3ed2084ad9d16c45cb6b4485d680ecb",
+      "upstreamPath": "LICENSE",
+      "excerpt": false,
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+    },
+    {
+      "file": "skia-LICENSE.txt",
+      "project": "Skia",
+      "upstream": "https://skia.googlesource.com/skia",
+      "ref": "29ed1e87a0a5",
+      "upstreamPath": "LICENSE",
+      "excerpt": false,
+      "sha256": "5f787c1dee3c56547f09ccc2906ab5f5293c4d8dd6c8654e573216c38e908dbd"
+    },
+    {
+      "file": "wuffs-LICENSE.txt",
+      "project": "Wuffs",
+      "upstream": "https://skia.googlesource.com/external/github.com/google/wuffs-mirror-release-c",
+      "revision": "e3f919ccfe3ef542cfc983a82146070258fb57f8",
+      "ref": "v0.3.3",
+      "upstreamPath": "LICENSE",
+      "excerpt": false,
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+    },
+    {
+      "file": "chromium-LICENSE.txt",
+      "project": "Chromium",
+      "upstream": "https://chromium.googlesource.com/chromium/src",
+      "ref": "155.0.8059.79",
+      "upstreamPath": "LICENSE",
+      "excerpt": false,
+      "sha256": "368cca1106be99d39ecd32a38d8305585d802a475effb66380b91ffc9bcf709b"
+    },
+    {
+      "file": "blink-image-frame-notice.txt",
+      "project": "Blink",
+      "upstream": "https://chromium.googlesource.com/chromium/src",
+      "ref": "155.0.8059.79",
+      "upstreamPath": "third_party/blink/renderer/platform/image-decoders/image_frame.cc",
+      "excerpt": true,
+      "sha256": "33bd0f0e4bbd433f967f8d162a25cf1ecc94b831f12124e46fa0066e105112c4"
+    },
+    {
+      "file": "image-LICENSE.txt",
+      "project": "The image crate",
+      "upstream": "https://chromium.googlesource.com/chromium/src",
+      "ref": "155.0.8059.79",
+      "upstreamPath": "third_party/rust/chromium_crates_io/vendor/image-v0_25/LICENSE-MIT",
+      "excerpt": false,
+      "sha256": "c77a4cf9da729987d0fe7ccd811e3bd27393914ddf3d23467c18cc22954513b3"
+    },
+    {
+      "file": "napi-rs-LICENSE.txt",
+      "project": "napi-rs",
+      "upstream": "https://github.com/napi-rs/napi-rs.git",
+      "revision": "9536901304ccc7bbaa9f5efb6dd68072edf8aeb0",
+      "upstreamPath": "LICENSE",
+      "excerpt": false,
+      "sha256": "3f1ce66533302df3a32edbfdfc0b78f0dd34659e4c1f5817162e5ea3c2297215"
+    },
+    {
+      "file": "rust-std-NOTICES.txt",
+      "project": "Rust standard library",
+      "upstream": "https://github.com/rust-lang/rust",
+      "revision": "20ddd01716a87c0fcf06ae4752d85a4abc15bcdf",
+      "ref": "1.100.1",
+      "excerpt": true,
+      "sha256": "6a2bcdbd26fa2854343bc701a97ca523965999b93cc193c3fa05c989cf39f1ce"
+    },
+    {
+      "file": "llvm-libcxx-LICENSE.txt",
+      "project": "LLVM libc++",
+      "upstream": "https://github.com/llvm/llvm-project",
+      "ref": "llvmorg-21.1.8",
+      "upstreamPath": "libcxx/LICENSE.TXT",
+      "excerpt": false,
+      "sha256": "539dd7aed86e8a4f12cbdd0e6c50c189c7d74847e4fecc64ce2c6ee3a01da38b"
+    },
+    {
+      "file": "llvm-libcxxabi-LICENSE.txt",
+      "project": "LLVM libc++abi",
+      "upstream": "https://github.com/llvm/llvm-project",
+      "ref": "llvmorg-21.1.8",
+      "upstreamPath": "libcxxabi/LICENSE.TXT",
+      "excerpt": false,
+      "sha256": "e2b35be49f7284a45b7baca8fc7b3ab7440e7902392b2528a457816b5bb2a15c"
+    },
+    {
+      "file": "llvm-libunwind-LICENSE.txt",
+      "project": "LLVM libunwind",
+      "upstream": "https://github.com/llvm/llvm-project",
+      "ref": "llvmorg-21.1.8",
+      "upstreamPath": "libunwind/LICENSE.TXT",
+      "excerpt": false,
+      "sha256": "b5efebcaca80879234098e52d1725e6d9eb8fb96a19fce625d39184b705f7b6d"
+    },
+    {
+      "file": "llvm-compiler-rt-LICENSE.txt",
+      "project": "LLVM compiler-rt",
+      "upstream": "https://github.com/llvm/llvm-project",
+      "ref": "llvmorg-21.1.8",
+      "upstreamPath": "compiler-rt/LICENSE.TXT",
+      "excerpt": false,
+      "sha256": "1a8f1058753f1ba890de984e48f0242a3a5c29a6a8f2ed9fd813f36985387e8d"
+    },
+    {
+      "file": "msvc-stl-NOTICE.txt",
+      "project": "Microsoft C++ Standard Library",
+      "upstream": "https://github.com/microsoft/STL",
+      "revision": "7581ffdf333eb8d85f5daf254687a0cc332f9336",
+      "upstreamPath": "NOTICE.txt",
+      "excerpt": false,
+      "sha256": "a1d49c2454690fecb4e64d214a36f51aac4f2e7209b9443ba450c611374dd681"
+    },
+    {
+      "file": "amd-win-libm-notices.txt",
+      "project": "AMD win-libm in the Universal C Runtime",
+      "upstream": "https://github.com/amd/win-libm",
+      "revision": "6121d02aef0c775947d5dc655d7fc4ccfe2144ab",
+      "upstreamPath": "sin.asm",
+      "excerpt": true,
+      "sha256": "b1adfbabfd53c57e2c3520262fe85ecb8cb3f7cd55bb48f29b96ca8115c5d310"
     }
   ]
 }

@@ -930,10 +930,8 @@ fn link_static_ffmpeg(lib_dir: &Path, target_os: &str, extra_lib_dir: Option<&Pa
     println!("cargo:rustc-link-arg=-Wl,--no-whole-archive");
   }
 
-  // x265 requires C++ runtime
-  // Note: FFmpeg static libs are built with zig (libc++) but final linking uses
-  // NAPI-RS GCC cross-toolchain which only has libstdc++. This works because
-  // the C++ symbols needed are ABI-compatible for static linking.
+  // x265 and libjxl need a C++ runtime. The archives for Linux are built with Zig, so it is libc++,
+  // except for armv7, whose archive is built with GCC
   if linked_x265 || linked_jxl {
     match target_os {
       "macos" => println!("cargo:rustc-link-lib=c++"),

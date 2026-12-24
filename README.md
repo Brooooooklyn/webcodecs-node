@@ -745,11 +745,10 @@ The build downloads a pinned FFmpeg 9.0 release. If you opt out of that download
 
 ## License
 
-The original project source is [MIT licensed](LICENSE). The prebuilt native
-addons statically link GPL-enabled FFmpeg, x264, x265, and other libraries;
-their distribution is subject to additional terms, including GPLv3.
+The source of this project is [MIT licensed](LICENSE). The native packages also contain FFmpeg, x264, x265 and other
+libraries, so each of them as a whole is under the GNU General Public License, version 3 or later. The MIT license alone
+does not cover them. If you redistribute them, also as a part of an application, read:
 
-Read [LICENSES.md](LICENSES.md), [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md),
-and the outstanding [Corresponding Source work](SOURCE_DISTRIBUTION.md) before
-redistributing the prebuilt packages. The MIT source license alone does not
-cover the bundled native binaries.
+- [LICENSES.md](LICENSES.md): which license applies to what
+- [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md): what the binaries contain, and its notices
+- [SOURCE_DISTRIBUTION.md](SOURCE_DISTRIBUTION.md): where the complete source of the binaries is

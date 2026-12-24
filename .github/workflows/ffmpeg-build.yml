@@ -3,17 +3,9 @@ name: Build FFmpeg Static
 on:
   workflow_dispatch:
     inputs:
-      ffmpeg_version:
-        description: 'FFmpeg version tag (e.g., n9.0.2)'
-        required: true
-        default: 'n9.0.2'
       release_tag:
-        description: 'New release tag for the generated static libraries'
-        required: true
-        default: 'ffmpeg-n9.0.2-webcodecs1'
-
-env:
-  FFMPEG_VERSION: ${{ github.event.inputs.ffmpeg_version || 'n9.0.2' }}
+        description: 'New release tag for the generated static libraries, or nothing to only build them'
+        required: false
 
 jobs:
   # Released versions of the addon refer to the archives of a release and their digests
@@ -23,6 +15,7 @@ jobs:
       contents: read
     steps:
       - name: Refuse an existing tag
+        if: inputs.release_tag
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.release_tag }}
@@ -77,7 +70,6 @@ jobs:
         run: |
           cargo build --release -p build-ffmpeg
           ./target/release/build-ffmpeg \
-            --ffmpeg-version "$FFMPEG_VERSION" \
             --target ${{ matrix.target }} \
             --output ./ffmpeg-${{ matrix.target }} \
             --verbose
@@ -91,6 +83,9 @@ jobs:
           # The runner does not have the dynamic loader of musl
           if [[ $TARGET == *-musl ]]; then CXX="$CXX -static"; fi
           ./tools/build-ffmpeg/tests/run.sh "./ffmpeg-$TARGET"
+
+      - name: Add the licenses
+        run: tools/build-ffmpeg/add-licenses.sh ./ffmpeg-${{ matrix.target }}
 
       - name: Create tarball
         run: |
@@ -137,11 +132,11 @@ jobs:
           "$OBJDUMP" --version
           cargo build --release -p build-ffmpeg
 
-      # The patches have LF line endings, so the files need them as well
+      # The patches have LF line endings, so the files need them as well. checkout.sh sees to that
       - name: Clone and patch x265
         shell: bash
         run: |
-          git clone -c core.autocrlf=false --depth 1 --branch Release_4.1 https://bitbucket.org/multicoreware/x265_git.git
+          tools/build-ffmpeg/checkout.sh https://bitbucket.org/multicoreware/x265_git.git Release_4.1 32e25ffcf810c5fe284901859b369270824c4596 x265_git
           cd x265_git
           git apply --verbose ../tools/build-ffmpeg/patches/x265/*.patch
           # Create a local tag for version detection
@@ -152,7 +147,7 @@ jobs:
       - name: Clone and patch FFmpeg
         shell: bash
         run: |
-          git clone -c core.autocrlf=false --depth=1 -b "$FFMPEG_VERSION" https://github.com/FFmpeg/FFmpeg.git ffmpeg-src
+          tools/build-ffmpeg/checkout.sh https://github.com/FFmpeg/FFmpeg.git n9.0.2 946fcce07b6dcd0331c8cc609192aeff5e1924f8 ffmpeg-src
           cd ffmpeg-src
           git apply --verbose ../tools/build-ffmpeg/patches/ffmpeg/*.patch
 
@@ -331,6 +326,7 @@ jobs:
           echo "=== Downloading gas-preprocessor.pl ==="
           curl -fL -o /usr/bin/gas-preprocessor.pl \
             "https://raw.githubusercontent.com/FFmpeg/gas-preprocessor/ac1836309c2e77023c228b7184485597286289d3/gas-preprocessor.pl"
+          echo "7124d70cdecba7c5612f9a71fbf3f28514dd9c2ca3022f58ad793f88bb925fcf  /usr/bin/gas-preprocessor.pl" | sha256sum --check
           chmod +x /usr/bin/gas-preprocessor.pl
           echo "gas-preprocessor.pl installed to $(which gas-preprocessor.pl)"
 
@@ -570,6 +566,10 @@ jobs:
           OBJDUMP: C:/Program Files/LLVM/bin/llvm-objdump.exe
         run: cargo run --release -p build-ffmpeg -- --check ./ffmpeg-aarch64-pc-windows-msvc
 
+      - name: Add the licenses
+        shell: bash
+        run: tools/build-ffmpeg/add-licenses.sh ./ffmpeg-aarch64-pc-windows-msvc
+
       - name: Create archive
         run: |
           Compress-Archive -Path "ffmpeg-aarch64-pc-windows-msvc/*" -DestinationPath "ffmpeg-aarch64-pc-windows-msvc.zip"
@@ -599,9 +599,6 @@ jobs:
 
     env:
       VCPKG_DEFAULT_TRIPLET: x64-windows-static
-      RAV1E_VERSION: '0.8.1'
-      NV_CODEC_HEADERS_VERSION: n13.0.19.0
-      AMF_VERSION: v1.5.2
 
     steps:
       - uses: actions/checkout@v7
@@ -617,11 +614,11 @@ jobs:
           "$OBJDUMP" --version
           cargo build --release -p build-ffmpeg
 
-      # The patches have LF line endings, so the files need them as well
+      # The patches have LF line endings, so the files need them as well. checkout.sh sees to that
       - name: Clone and patch x265
         shell: bash
         run: |
-          git clone -c core.autocrlf=false --depth 1 --branch Release_4.1 https://bitbucket.org/multicoreware/x265_git.git
+          tools/build-ffmpeg/checkout.sh https://bitbucket.org/multicoreware/x265_git.git Release_4.1 32e25ffcf810c5fe284901859b369270824c4596 x265_git
           cd x265_git
           git apply --verbose ../tools/build-ffmpeg/patches/x265/*.patch
           # Create a local tag for version detection
@@ -632,7 +629,7 @@ jobs:
       - name: Clone and patch FFmpeg
         shell: bash
         run: |
-          git clone -c core.autocrlf=false --depth=1 -b "$FFMPEG_VERSION" https://github.com/FFmpeg/FFmpeg.git ffmpeg-src
+          tools/build-ffmpeg/checkout.sh https://github.com/FFmpeg/FFmpeg.git n9.0.2 946fcce07b6dcd0331c8cc609192aeff5e1924f8 ffmpeg-src
           cd ffmpeg-src
           git apply --verbose ../tools/build-ffmpeg/patches/ffmpeg/*.patch
 
@@ -659,9 +656,11 @@ jobs:
       - name: Download rav1e prebuilt
         shell: pwsh
         run: |
-          $RAV1E_VERSION = "${{ env.RAV1E_VERSION }}"
-          $url = "https://github.com/xiph/rav1e/releases/download/v$RAV1E_VERSION/rav1e-$RAV1E_VERSION-windows-msvc-generic.zip"
-          Invoke-WebRequest -Uri $url -OutFile rav1e.zip
+          Invoke-WebRequest -OutFile rav1e.zip -Uri `
+            "https://github.com/xiph/rav1e/releases/download/v0.8.1/rav1e-0.8.1-windows-msvc-generic.zip"
+          if ((Get-FileHash rav1e.zip -Algorithm SHA256).Hash -ne "1cb0a501c36186e14b5ad8812f442a070222da8818d0ea761a2beabcac2453cf") {
+            throw "rav1e.zip is not the expected file"
+          }
           Expand-Archive -Path rav1e.zip -DestinationPath rav1e-extracted
           # rav1e extracts to rav1e-windows-msvc-sdk/
           Move-Item "rav1e-extracted/rav1e-windows-msvc-sdk" rav1e-dist
@@ -790,9 +789,9 @@ jobs:
         shell: bash
         run: |
           mkdir -p hw-headers/include
-          git clone --depth=1 -b "$NV_CODEC_HEADERS_VERSION" https://github.com/FFmpeg/nv-codec-headers.git
+          tools/build-ffmpeg/checkout.sh https://github.com/FFmpeg/nv-codec-headers.git n13.0.19.0 e844e5b26f46bb77479f063029595293aa8f812d nv-codec-headers
           cp -r nv-codec-headers/include/ffnvcodec hw-headers/include/
-          git clone --depth=1 --filter=blob:none --sparse -b "$AMF_VERSION" https://github.com/GPUOpen-LibrariesAndSDKs/AMF.git
+          tools/build-ffmpeg/checkout.sh https://github.com/GPUOpen-LibrariesAndSDKs/AMF.git v1.5.2 eadd00804d5f7e5cd8c85d540073198312870776 AMF --filter=blob:none --sparse
           git -C AMF sparse-checkout set amf/public/include
           cp -r AMF/amf/public/include hw-headers/include/AMF
 
@@ -905,7 +904,7 @@ jobs:
           create_pc "$PKGCONFIG_DIR_MSYS/libjxl_threads.pc" "$VCPKG_INSTALLED" "libjxl_threads" "JPEG XL threading" "0.11.1" '-I${includedir}' '-ljxl_threads'
 
           # NVIDIA codec headers
-          create_pc "$PKGCONFIG_DIR_MSYS/ffnvcodec.pc" "$HW_HEADERS" "ffnvcodec" "NVIDIA codec headers" "${NV_CODEC_HEADERS_VERSION#n}" '-I${includedir}' ''
+          create_pc "$PKGCONFIG_DIR_MSYS/ffnvcodec.pc" "$HW_HEADERS" "ffnvcodec" "NVIDIA codec headers" "13.0.19.0" '-I${includedir}' ''
 
           # Set up pkg-config path (use MSYS path for pkg-config tool)
           export PKG_CONFIG_PATH="$PKGCONFIG_DIR_MSYS"
@@ -1090,6 +1089,10 @@ jobs:
           OBJDUMP: C:/Program Files/LLVM/bin/llvm-objdump.exe
         run: cargo run --release -p build-ffmpeg -- --check ./ffmpeg-x86_64-pc-windows-msvc
 
+      - name: Add the licenses
+        shell: bash
+        run: tools/build-ffmpeg/add-licenses.sh ./ffmpeg-x86_64-pc-windows-msvc
+
       - name: Create archive
         run: |
           Compress-Archive -Path "ffmpeg-x86_64-pc-windows-msvc/*" -DestinationPath "ffmpeg-x86_64-pc-windows-msvc.zip"
@@ -1165,11 +1168,13 @@ jobs:
           export CXXFLAGS="-march=armv7-a -mfpu=neon -mfloat-abi=hard"
           cargo build --release -p build-ffmpeg
           ./target/release/build-ffmpeg \
-            --ffmpeg-version "$FFMPEG_VERSION" \
             --target armv7-unknown-linux-gnueabihf \
             --output ./ffmpeg-armv7-unknown-linux-gnueabihf \
             --use-system-cc \
             --verbose
+
+      - name: Add the licenses
+        run: tools/build-ffmpeg/add-licenses.sh ./ffmpeg-armv7-unknown-linux-gnueabihf
 
       - name: Create tarball
         run: |
@@ -1233,11 +1238,13 @@ jobs:
         run: |
           cargo build --release -p build-ffmpeg
           ./target/release/build-ffmpeg \
-            --ffmpeg-version "$FFMPEG_VERSION" \
             --target x86_64-apple-darwin \
             --output ./ffmpeg-x86_64-apple-darwin \
             --use-system-cc \
             --verbose
+
+      - name: Add the licenses
+        run: tools/build-ffmpeg/add-licenses.sh ./ffmpeg-x86_64-apple-darwin
 
       - name: Create tarball
         run: tar -czvf ffmpeg-x86_64-apple-darwin.tar.gz -C ./ffmpeg-x86_64-apple-darwin .
@@ -1292,11 +1299,13 @@ jobs:
         run: |
           cargo build --release -p build-ffmpeg
           ./target/release/build-ffmpeg \
-            --ffmpeg-version "$FFMPEG_VERSION" \
             --target aarch64-apple-darwin \
             --output ./ffmpeg-aarch64-apple-darwin \
             --use-system-cc \
             --verbose
+
+      - name: Add the licenses
+        run: tools/build-ffmpeg/add-licenses.sh ./ffmpeg-aarch64-apple-darwin
 
       - name: Create tarball
         run: tar -czvf ffmpeg-aarch64-apple-darwin.tar.gz -C ./ffmpeg-aarch64-apple-darwin .
@@ -1313,8 +1322,47 @@ jobs:
           path: ffmpeg-aarch64-apple-darwin.tar.gz
           if-no-files-found: error
 
+  # The GPL asks for the source of what is in the archives, at the same place
+  source-archive:
+    needs: check-release
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      attestations: write
+      contents: read
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup node
+        uses: actions/setup-node@v7
+        with:
+          node-version: 26
+
+      # Fails if a tag or a file of upstream is not what tools/build-ffmpeg/sources.json says
+      - name: Collect the sources
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag || 'ffmpeg-unreleased' }}
+        run: node tools/source-archive/ffmpeg.mjs "$RELEASE_TAG" "$GITHUB_SHA"
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: ${{ inputs.release_tag || 'ffmpeg-unreleased' }}-source.tar.gz
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ffmpeg-source
+          path: ${{ inputs.release_tag || 'ffmpeg-unreleased' }}-source.tar.gz
+          if-no-files-found: error
+
   create-release:
     needs:
+      - source-archive
       - build-ffmpeg
       - build-ffmpeg-armv7
       - build-ffmpeg-windows-arm64
@@ -1338,15 +1386,33 @@ jobs:
           find artifacts -name '*.zip' -exec mv {} release/ \;
           ls -la release/
 
+      - name: Check that every archive has the licenses
+        run: |
+          cd release
+          for archive in *; do
+            case $archive in
+              *-source.tar.gz) continue ;;
+              *.zip) unzip -Z1 "$archive" ;;
+              *) tar -tzf "$archive" ;;
+            esac > ../files
+            for file in LICENSES.md THIRD_PARTY_NOTICES.md licenses/ffmpeg-COPYING.GPLv3.txt licenses/x264-COPYING.txt; do
+              if ! grep -q "^\(\./\)\?$file\$" ../files; then
+                echo "::error::$archive has no $file"
+                exit 1
+              fi
+            done
+          done
+
       - name: Create GitHub Release
+        if: inputs.release_tag
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ inputs.release_tag }}
           overwrite_files: false
           target_commitish: ${{ github.sha }}
-          name: FFmpeg ${{ env.FFMPEG_VERSION }} Static Builds
+          name: FFmpeg n9.0.2 Static Builds
           body: |
-            Pre-built FFmpeg ${{ env.FFMPEG_VERSION }} static libraries.
+            Pre-built FFmpeg n9.0.2 static libraries.
 
             ## Included Libraries
             - FFmpeg: avcodec, avutil, swscale, swresample, avformat
@@ -1372,6 +1438,10 @@ jobs:
             ### macOS
             - x86_64-apple-darwin (libaom for AV1, VideoToolbox hardware acceleration)
             - aarch64-apple-darwin (libaom for AV1, VideoToolbox hardware acceleration)
+
+            ## Source and licenses
+
+            `${{ inputs.release_tag }}-source.tar.gz` has the source of everything in these archives, with our changes and the build scripts. Its README says how to build them. As a whole, each archive is under the GNU General Public License, version 3 or later. `LICENSES.md`, `THIRD_PARTY_NOTICES.md` and the directory `licenses` in each archive have the details and the texts.
 
             ## Verification
 
