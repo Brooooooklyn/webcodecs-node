@@ -10,10 +10,6 @@
 # that ASan watches, and what is freed gets filled, so that nobody finds valid data there. What we give
 # to Node.js is checked by asan-node-api.c.
 #
-# Node.js 22 to 26 has an error of its own: a report that ends in the lambda of
-# node_napi_env__::EnqueueFinalizer(), called by Environment::RunCleanup(), without a frame of ours. It
-# needs a garbage collection in the last moments of a worker, and is rare.
-#
 # Needs a nightly Rust and clang with its runtime (libclang-rt-dev).
 set -euo pipefail
 cd "$(dirname "$0")/.."

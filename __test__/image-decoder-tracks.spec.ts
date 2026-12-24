@@ -347,3 +347,52 @@ test('ImageDecoder: nothing of it keeps it from being collected', async (t) => {
   })
   t.is(stdout, '0 of 12\n')
 })
+
+test('ImageDecoder: a constructor that fails keeps neither its promises nor the error of its stream', async (t) => {
+  // It fails when it needs the catch() of its first or its second promise.
+  const script = `
+    const { ImageDecoder } = require('./index.js')
+    const { catch: original } = Promise.prototype
+    const refs = []
+    let failed = 0
+    const fail = (data, at) => {
+      let calls = 0
+      Promise.prototype.catch = function (...args) {
+        refs.push(new WeakRef(this))
+        if (++calls === at) throw new RangeError('no catch')
+        return original.apply(this, args)
+      }
+      try {
+        new ImageDecoder({ type: 'image/gif', data })
+      } catch (error) {
+        if (error instanceof RangeError) failed++
+      }
+      Promise.prototype.catch = original
+    }
+    const failStream = (at) => {
+      let controller
+      fail(new ReadableStream({ start: (it) => void (controller = it) }), at)
+      const error = new Error('late')
+      refs.push(new WeakRef(error))
+      controller.error(error)
+    }
+    ;(async () => {
+      for (const at of [1, 2]) {
+        fail(new Uint8Array(10), at)
+        failStream(at)
+      }
+      for (let i = 0; i < 50 && refs.some((ref) => ref.deref()); i++) {
+        await new Promise((resolve) => setTimeout(resolve, 10))
+        gc()
+      }
+      console.log(failed, 'failed,', refs.filter((ref) => ref.deref()).length, 'of', refs.length, 'left')
+    })()
+  `
+  const env = { ...process.env }
+  delete env.WEBCODECS_LOG
+  const { stdout } = await promisify(execFile)(process.execPath, ['--expose-gc', '-e', script], {
+    env,
+    timeout: 60_000,
+  })
+  t.is(stdout, '4 failed, 0 of 8 left\n')
+})

@@ -1,13 +1,12 @@
 //! Turns the packets of the encoder session into chunks and their metadata.
 
-use napi::bindgen_prelude::Uint8Array;
-
 use crate::codec::encoder::{ColorTags, EncodedPacket, VideoCodec};
 use crate::codec::{EncodedData, Frame};
 use crate::ffi::{AVCodecID, AVColorRange};
 use crate::webcodecs::bitstream;
 use crate::webcodecs::bitstream::h264::is_avcc;
 use crate::webcodecs::bitstream::nal::{annexb_nals, to_length_prefixed};
+use crate::webcodecs::buffer_source::NewUint8Array;
 use crate::webcodecs::video_frame::color_range;
 use crate::webcodecs::{
   EncodedVideoChunk, EncodedVideoChunkInner, EncodedVideoChunkType, VideoColorPrimaries,
@@ -145,7 +144,7 @@ impl OutputStream {
 
   /// The encoded alpha plane of VP8 and VP9. FFmpeg gives it as a Matroska BlockAdditional, whose
   /// data follows its 8-byte id. HEVC keeps alpha inside the bitstream.
-  fn alpha(&self, encoded: &EncodedPacket) -> Option<Uint8Array> {
+  fn alpha(&self, encoded: &EncodedPacket) -> Option<NewUint8Array> {
     if !self.format.alpha || self.format.codec == VideoCodec::Hevc {
       return None;
     }
@@ -153,7 +152,7 @@ impl OutputStream {
       .packet
       .get_matroska_blockadditional()?
       .split_first_chunk::<8>()?;
-    (!data.is_empty()).then(|| Uint8Array::from(data.to_vec()))
+    (!data.is_empty()).then(|| NewUint8Array::from(data))
   }
 }
 
@@ -165,7 +164,7 @@ impl DecoderConfig {
       codec: self.format.codec_string.clone(),
       coded_width: Some(self.format.width),
       coded_height: Some(self.format.height),
-      description: self.description.clone().map(Uint8Array::from),
+      description: self.description.clone().map(NewUint8Array::from),
       color_space: Some(color_space(&self.color)),
       display_aspect_width: display_width,
       display_aspect_height: display_height,

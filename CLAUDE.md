@@ -40,6 +40,7 @@ src/
 │   ├── codec_core.rs     # What the four codec classes share, see "Threads"
 │   ├── codec_object.rs, codec_queue.rs, env_workers.rs
 │   ├── callbacks.rs, wake.rs   # The callbacks of codecs and demuxers; what wakes the JS thread
+│   ├── closure.rs        # JS functions of closures
 │   ├── video_encoder/, video_decoder.rs + video_decoder/, audio_encoder.rs, audio_decoder.rs
 │   ├── video_frame.rs + video_frame/, audio_data.rs, encoded_video_chunk.rs, encoded_audio_chunk.rs
 │   ├── bitstream/        # Codec strings, avcC/hvcC/av1C, parameter sets, NAL units, key frames
@@ -82,7 +83,7 @@ A quick release build for tests: `CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RE
 
 Memory errors are looked for in two ways, both in CI:
 
-- `tools/asan.sh unit`, `tools/asan.sh build` and `tools/asan.sh test`: AddressSanitizer on the Rust unit tests and on all of ava, on Linux x64. The addon that it builds is only good for `tools/asan.sh test`. Node.js itself is not instrumented, so `tools/asan-node-api.c` checks every env and reference that goes to Node-API. FFmpeg's pools would hide that somebody reads an old frame, so there each decoded frame is copied out of them (`ffframe_leave_pool()`). Leaks are looked for in the unit tests and in `__test__/leaks.spec.ts`.
+- `tools/asan.sh unit`, `tools/asan.sh build` and `tools/asan.sh test`: AddressSanitizer on the Rust unit tests and on all of ava, on Linux x64. The addon that it builds is only good for `tools/asan.sh test`. Node.js itself is not instrumented, so `tools/asan-node-api.c` checks every env and reference that goes to Node-API. It also collects garbage while every second env ends. FFmpeg's pools would hide that somebody reads an old frame, so there each decoded frame is copied out of them (`ffframe_leave_pool()`). Leaks are looked for in the unit tests and in the child processes that get `leakCheckingEnv()`.
 - `tools/miri.sh`: Miri on `crates/pixel-simd`, with the scalar and the x86 paths. The unsafe code of the main crate calls FFmpeg or Node-API, which Miri cannot run.
 
 Known failures (`test.failing`) are listed in the output of ava: differences from the specification or Chrome that are deliberate or cannot be fixed here. A few depend on the FFmpeg archive.
@@ -114,7 +115,7 @@ Static linking only. `build.rs` takes, in this order: `FFMPEG_DIR`, `ffmpeg-<tar
 - Every argument and every dictionary goes through `webidl.rs`: `FromDictionary` for dictionaries, `Instance` for objects of our classes. Members are read once, in the order of WebIDL (alphabetical). `__test__/webidl-conversions.spec.ts` compares with Chrome.
 - JS code runs in getters, `valueOf()`, in `webidl::check_new()` (`Symbol.hasInstance`), and **whenever a promise is made or settled** (`then`, `constructor`). Hold no lock there, look up buffers after the last getter, and start work that others wait for before the promise is made. `__test__/reentrancy.spec.ts` calls every method from inside every other.
 - `worker.terminate()` can interrupt that code. A method that then returns an `Err` without a pending exception makes V8 forget it, and an endless loop in the worker never ends. So methods that make a promise go through `webidl::promise()` or `no_promise_when_env_ends()`, constructors that make a threadsafe function or call JS through `error::construct()`, and `error::error_value()` makes the errors (`error::unless_env_ends()` tells more). `Function::call()` of napi-rs takes the exception away, `apply()` leaves it.
-- Buffers of JS are only touched through `buffer_source.rs`: inputs are copied at once, outputs are written before control returns to JS.
+- Buffers of JS are only touched through `buffer_source.rs`: inputs are copied at once, outputs are written before control returns to JS. New ones are made by `NewUint8Array` and `new_array_buffer()`, in memory of V8. JS can move a buffer to another thread, which would then have memory that Node.js frees with our env.
 - Every `#[napi]` function has `catch_unwind` (a unit test in `lib.rs` checks it), because a panic that leaves one ends the process. Every constructor calls `webidl::check_new()`, or throws `illegal_constructor()`.
 - **A thread can have several envs, and an object can outlive the one that made it.** Every load of the `.node` file into a thread makes an env, and the classes of one load take the objects of another (they have the same type tags). So state per env is a map with the env as key, that a cleanup hook clears, and nothing keeps an env to use it after that. Values of the engine that are needed later go into `intrinsics.rs`. Every `napi_ref` has to be deleted, because Node.js does not do it at the end of an env. The package can also be there as two files, each with `static`s of its own, so an object keeps a function pointer to the file that has something to do for it later (`ExternalMemory`, `CloseObservers`). `__test__/constructors.spec.ts` loads the package twice, and a copy of the file.
 - **No `#[napi(async_iterator)]`**: the functions of its iterators have a raw pointer to the object, which nothing keeps alive. `class_shape.js` makes the iterators of the demuxers.
@@ -150,7 +151,8 @@ JS thread: Codec                                Worker thread: Worker<W: CodecWo
 - **The queue size does not change during a dequeue event**, whatever the worker does meanwhile.
 - **Lifetime**: callbacks are weak refs that a WeakMap entry of the codec keeps alive, so a callback that refers to its codec does not leak it. While `CodecQueue::is_busy()`, the codec and the event loop are kept alive; an idle codec keeps neither. `Drop` runs in the garbage collector and does not join the worker.
 - **Threads wake JS with `Wake`** (`wake.rs`), not with a `ThreadsafeFunction` of napi-rs: at the end of an env, Node.js 24 leaks one that is still there, Node.js 22 frees it while another thread may be releasing it, and calls that are still queued leak.
-- **`worker.terminate()` lets every Node-API call fail from then on**, also in the middle of a constructor. So whatever has to be freed gets an owner with `Drop` before the next call (`Callbacks`).
+- **`worker.terminate()` lets every Node-API call fail from then on**, also in the middle of a constructor. So whatever has to be freed gets an owner with `Drop` before the next call (`Callbacks`). `Env::create_function_from_closure()` of napi-rs leaks then, so use `closure::function()`.
+- **Node.js can free an env too early**, when V8 collects garbage while the env ends. `keep_env_for_late_finalizers()` in `module_load.rs` prevents it.
 
 `VideoFrame.copyTo()` writes every byte on the JS thread before it returns, like Chrome. Conversions of 512K pixels or more are split over up to 4 scoped threads, for which it waits.
 

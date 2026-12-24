@@ -4,6 +4,7 @@ use napi::bindgen_prelude::*;
 use napi_derive::napi;
 
 use crate::codec::encoder::VideoCodec;
+use crate::webcodecs::buffer_source::NewUint8Array;
 use crate::webcodecs::webidl::{
   Dictionary, FromDictionary, boolean, dictionary_arguments, unsigned_short,
 };
@@ -34,7 +35,7 @@ pub struct SvcOutputMetadata {
 }
 
 /// Output callback metadata per WebCodecs spec
-#[napi(object)]
+#[napi(object, object_from_js = false)]
 pub struct EncodedVideoChunkMetadata {
   /// Decoder configuration for this chunk (only present for keyframes)
   pub decoder_config: Option<VideoDecoderConfigOutput>,
@@ -42,11 +43,12 @@ pub struct EncodedVideoChunkMetadata {
   pub svc: Option<SvcOutputMetadata>,
   /// The alpha plane of a VP8 or VP9 chunk, as an encoded picture of the same codec (when the
   /// alpha option is "keep")
-  pub alpha_side_data: Option<Uint8Array>,
+  #[napi(ts_type = "Uint8Array")]
+  pub alpha_side_data: Option<NewUint8Array>,
 }
 
 /// Decoder configuration output (for passing to decoder)
-#[napi(object)]
+#[napi(object, object_from_js = false)]
 pub struct VideoDecoderConfigOutput {
   /// Codec string
   pub codec: String,
@@ -55,7 +57,8 @@ pub struct VideoDecoderConfigOutput {
   /// Coded height
   pub coded_height: Option<u32>,
   /// Codec description (e.g., avcC for H.264) - Uint8Array per spec
-  pub description: Option<Uint8Array>,
+  #[napi(ts_type = "Uint8Array")]
+  pub description: Option<NewUint8Array>,
   /// Color space information for the video content
   pub color_space: Option<VideoColorSpaceInit>,
   /// Display aspect width (for non-square pixels)

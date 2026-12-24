@@ -548,9 +548,9 @@ impl MuxerInner {
 
   /// Finalize the muxer and return the buffer data
   ///
-  /// For buffer mode: returns the complete muxed data as a Vec<u8>
+  /// For buffer mode: returns the complete muxed data, in blocks
   /// For streaming mode: signals EOF and returns an empty Vec (use read() to get remaining data)
-  pub fn finalize(&mut self) -> Result<Vec<u8>> {
+  pub fn finalize(&mut self) -> Result<Vec<Vec<u8>>> {
     self.check_alive()?;
     if self.state == MuxerState::Finalized {
       return Err(failed("Muxer already finalized"));
@@ -717,9 +717,10 @@ macro_rules! muxer_members {
       ///
       /// After calling this, no more chunks can be added.
       /// In streaming mode the result is empty, and `read()` returns the rest.
-      #[napi(catch_unwind)]
-      pub fn finalize(&self) -> Result<Uint8Array> {
-        with_muxer(&self.inner, MuxerInner::finalize).map(Uint8Array::new)
+      #[napi(catch_unwind, ts_return_type = "Uint8Array")]
+      pub fn finalize(&self) -> Result<$crate::webcodecs::buffer_source::NewUint8Array> {
+        with_muxer(&self.inner, MuxerInner::finalize)
+          .map($crate::webcodecs::buffer_source::NewUint8Array::from_blocks)
       }
 
       /// Read available data from streaming buffer (streaming mode only)
@@ -727,10 +728,10 @@ macro_rules! muxer_members {
       /// Returns available data, or null if no data is ready yet.
       /// Returns empty Uint8Array when streaming is finished. After a failure, returns what
       /// was written before it, then throws the error of the failure.
-      #[napi(catch_unwind)]
-      pub fn read(&self) -> Result<Option<Uint8Array>> {
+      #[napi(catch_unwind, ts_return_type = "Uint8Array | null")]
+      pub fn read(&self) -> Result<Option<$crate::webcodecs::buffer_source::NewUint8Array>> {
         let data = with_muxer(&self.inner, |muxer| muxer.read_streaming())?;
-        Ok(data.map(Uint8Array::new))
+        Ok(data.map(Into::into))
       }
 
       /// Check if muxer is in streaming mode

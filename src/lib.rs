@@ -260,11 +260,10 @@ mod tests {
     })
   }
 
-  /// Without `catch_unwind` a panic ends the process: it cannot unwind into JS.
-  #[test]
-  fn every_function_that_js_calls_catches_panics() {
+  /// The path and the text of each source file
+  fn sources() -> Vec<(std::path::PathBuf, String)> {
     let mut directories = vec![concat!(env!("CARGO_MANIFEST_DIR"), "/src").into()];
-    let mut missing = Vec::new();
+    let mut sources = Vec::new();
     while let Some(directory) = directories.pop() {
       for entry in std::fs::read_dir::<std::path::PathBuf>(directory).unwrap() {
         let path = entry.unwrap().path();
@@ -272,11 +271,46 @@ mod tests {
           directories.push(path);
         } else if path.extension().is_some_and(|extension| extension == "rs") {
           let source = std::fs::read_to_string(&path).unwrap();
-          let functions = functions_without_catch(&source);
-          missing.extend(functions.map(|function| format!("{}: {function}", path.display())));
+          sources.push((path, source));
         }
       }
     }
+    sources
+  }
+
+  /// Without `catch_unwind` a panic ends the process: it cannot unwind into JS.
+  #[test]
+  fn every_function_that_js_calls_catches_panics() {
+    let mut missing = Vec::new();
+    for (path, source) in &sources() {
+      let functions = functions_without_catch(source);
+      missing.extend(functions.map(|function| format!("{}: {function}", path.display())));
+    }
     assert!(missing.is_empty(), "add catch_unwind to {missing:#?}");
+  }
+
+  /// These functions of napi-rs leak what they get when a worker is terminated. The memory of the
+  /// buffers can also be freed too early (`new_array_buffer()`).
+  #[test]
+  fn unsafe_functions_of_napi_are_not_used() {
+    let instead = [
+      (
+        concat!(".create_function_from_", "closure"),
+        "closure::function()",
+      ),
+      (
+        concat!("Uint8Array", "::new("),
+        "buffer_source::NewUint8Array",
+      ),
+      (
+        concat!("ArrayBuffer", "::from_data("),
+        "buffer_source::new_array_buffer()",
+      ),
+    ];
+    for (path, source) in &sources() {
+      for (function, instead) in instead {
+        assert!(!source.contains(function), "use {instead} in {path:?}");
+      }
+    }
   }
 }

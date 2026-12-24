@@ -1,11 +1,11 @@
 /**
- * Child process of leaks.spec.ts: `node leaks-probe.cjs main|worker|terminate`. Uses one object of each
+ * Child process of leaks.spec.ts: `node leaks-probe.cjs main|worker|terminate|finalize|load`. Uses one object of each
  * class and leaves everything as it is, when the env ends: open, with callbacks and listeners, with
  * promises and streams that wait. The env has to free all of it.
  */
 const { Worker, isMainThread, parentPort, workerData } = require('node:worker_threads')
 
-const lib = require('../../index.js')
+const lib = workerData?.mode === 'load' ? undefined : require('../../index.js')
 
 const size = { width: 320, height: 240 }
 const kept = (globalThis.kept = [])
@@ -115,9 +115,8 @@ async function images() {
 
 /** A second copy of the package and objects that belong to both */
 function twice() {
-  const file = Object.keys(require.cache).find((name) => name.endsWith('.node'))
   const second = { exports: {} }
-  process.dlopen(second, file)
+  process.dlopen(second, addon())
   const init = { timestamp: 1 }
   for (const [mine, other] of [
     [lib, second.exports],
@@ -156,26 +155,68 @@ async function everything() {
 async function main() {
   const mode = process.argv[2]
   if (mode === 'main') await everything()
-  for (let i = 0; mode !== 'main' && i < 2; i++) {
+  if (mode === 'load') await terminatedLoads()
+  for (let i = 0; !['main', 'load'].includes(mode) && i < 2; i++) {
     const worker = new Worker(__filename, { workerData: { mode } })
     await new Promise((resolve, reject) => worker.once('message', resolve).once('error', reject))
     // One that is not terminated has nothing left to do
     const ended = new Promise((resolve) => worker.once('exit', resolve))
-    if (mode === 'terminate') void worker.terminate()
+    if (mode !== 'worker') void worker.terminate()
     await ended
   }
   console.log('ok')
 }
 
+const addon = () => Object.keys(require.cache).find((name) => name.endsWith('.node'))
+
+/** Workers that are terminated at different moments while they load the package */
+async function terminatedLoads() {
+  const time = performance.now()
+  process.dlopen({ exports: {} }, addon())
+  const duration = performance.now() - time
+  const count = 50
+  for (let i = 0; i < count; i++) {
+    const started = new Int32Array(new SharedArrayBuffer(4))
+    const worker = new Worker(__filename, { workerData: { mode: 'load', addon: addon(), started } })
+    const ended = new Promise((resolve, reject) => worker.once('exit', resolve).once('error', reject))
+    while (!Atomics.load(started, 0)) await new Promise(setImmediate)
+    const end = performance.now() + (duration * 1.5 * i) / count
+    while (performance.now() < end);
+    void worker.terminate()
+    await ended
+  }
+}
+
+function load() {
+  // V8 collects garbage while the env ends, if there is enough of it
+  globalThis.data = Array.from({ length: 5000 }, (_, i) => Array.from({ length: 127 }, () => i))
+  Atomics.store(workerData.started, 0, 1)
+  while (true) process.dlopen({ exports: {} }, workerData.addon)
+}
+
+/** Is terminated meanwhile, so nobody gets the file. */
+function finalize() {
+  const muxer = new lib.MkvMuxer()
+  muxer.addVideoTrack({ codec: 'vp8', ...size })
+  const data = new Uint8Array(32 << 20)
+  muxer.addVideoChunk(new lib.EncodedVideoChunk({ type: 'key', timestamp: 0, data }))
+  parentPort.postMessage('done')
+  muxer.finalize()
+}
+
 if (isMainThread) void main()
+else if (workerData.mode === 'finalize') finalize()
+else if (workerData.mode === 'load') load()
 else {
   void everything().then(() => {
     if (workerData.mode !== 'terminate') return parentPort.postMessage('done')
     outputs()
     setImmediate(() => {
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500)
+      const [encoder] = kept.filter((object) => object instanceof lib.VideoEncoder)
+      const event = new Event('dequeue')
       parentPort.postMessage('done')
-      while (true);
+      while (true) encoder.dispatchEvent(event)
     })
   })
 }

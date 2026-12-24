@@ -14,6 +14,8 @@
 //! - Shared memory is copied with the captured intrinsic TypedArray.set on
 //!   fresh Uint8Array views. The engine handles mixed-width worker accesses;
 //!   Rust never dereferences a shared-memory pointer.
+//!
+//! New buffers for JS come from here too, see [`new_array_buffer`].
 
 use std::ops::Range;
 use std::ptr;
@@ -21,7 +23,7 @@ use std::ptr;
 use napi::bindgen_prelude::*;
 use napi::{check_status, sys};
 
-use super::error::{throw_type_error, type_error};
+use super::error::{native_range_error, throw_type_error, type_error};
 use super::intrinsics::{self, Intrinsic};
 use super::webidl::sequence;
 use crate::codec::packet::MAX_DATA_SIZE;
@@ -611,8 +613,72 @@ impl FromNapiValue for Uint8ArrayCopy {
 
 impl ToNapiValue for Uint8ArrayCopy {
   unsafe fn to_napi_value(env: sys::napi_env, val: Self) -> Result<sys::napi_value> {
-    unsafe { Uint8Array::to_napi_value(env, Uint8Array::new(val.0)) }
+    unsafe { NewUint8Array::to_napi_value(env, NewUint8Array::from(val.0)) }
   }
+}
+
+/// Bytes that JS gets as a `Uint8Array` of its own (see [`new_array_buffer`]).
+#[derive(Debug, Clone, Default)]
+pub struct NewUint8Array(Vec<Vec<u8>>);
+
+impl NewUint8Array {
+  /// The bytes of all blocks, one after the other
+  pub(crate) fn from_blocks(blocks: Vec<Vec<u8>>) -> Self {
+    Self(blocks)
+  }
+}
+
+impl<T: Into<Vec<u8>>> From<T> for NewUint8Array {
+  fn from(bytes: T) -> Self {
+    Self(vec![bytes.into()])
+  }
+}
+
+impl ToNapiValue for NewUint8Array {
+  unsafe fn to_napi_value(env: sys::napi_env, Self(blocks): Self) -> Result<sys::napi_value> {
+    let length = blocks.iter().map(Vec::len).sum();
+    let buffer = new_array_buffer(env, blocks)?;
+    let mut array = ptr::null_mut();
+    let kind = sys::TypedarrayType::uint8_array;
+    check_status!(unsafe {
+      sys::napi_create_typedarray(env, kind, length, buffer, 0, &mut array)
+    })?;
+    Ok(array)
+  }
+}
+
+/// An `ArrayBuffer` with a copy of the bytes of all blocks, in memory of V8. Each block is freed as
+/// soon as it is copied.
+///
+/// It cannot be memory of ours, as in a `Uint8Array` or `ArrayBuffer` that napi-rs makes: Node.js
+/// frees that when the env ends, but `ArrayBuffer.prototype.transfer()` and byte streams can move it
+/// to a buffer of another thread before. napi-rs also loses it when Node-API does not take it, as
+/// after `worker.terminate()`.
+pub(crate) fn new_array_buffer(
+  env: sys::napi_env,
+  blocks: Vec<Vec<u8>>,
+) -> Result<sys::napi_value> {
+  let length = blocks.iter().map(Vec::len).sum();
+  // V8 ends the process when it does not get the memory, so ask for it first
+  let mut memory = Vec::<u8>::new();
+  if memory.try_reserve_exact(length).is_err() {
+    let message = format!("No memory for {length} bytes");
+    return Err(native_range_error(&Env::from_raw(env), &message));
+  }
+  // `black_box`, so that the compiler does not leave this out
+  drop(std::hint::black_box(memory));
+  let mut data = ptr::null_mut();
+  let mut buffer = ptr::null_mut();
+  check_status!(unsafe { sys::napi_create_arraybuffer(env, length, &mut data, &mut buffer) })?;
+  let mut data = data.cast::<u8>();
+  for block in blocks.into_iter().filter(|block| !block.is_empty()) {
+    // SAFETY: the new buffer has room for all blocks, and JS does not know it yet.
+    unsafe {
+      ptr::copy_nonoverlapping(block.as_ptr(), data, block.len());
+      data = data.add(block.len());
+    }
+  }
+  Ok(buffer)
 }
 
 #[cfg(test)]

@@ -11,7 +11,7 @@ use crate::ffi::avutil::av_rescale_q;
 use crate::ffi::{AV_NOPTS_VALUE, AVCodecID, AVRational};
 use crate::webcodecs::bitstream::change::LaterDescription;
 use crate::webcodecs::bitstream::reorder_depth;
-use crate::webcodecs::buffer_source;
+use crate::webcodecs::buffer_source::{self, NewUint8Array};
 use crate::webcodecs::container_codec::{codec_string, description, display_aspect};
 pub use crate::webcodecs::demuxer_object::DemuxerInit;
 use crate::webcodecs::demuxer_object::{Calls, DemuxerObject, PendingOutput, Working};
@@ -138,7 +138,7 @@ pub struct DemuxerTrackInfo {
 }
 
 /// Video decoder configuration exposed to JavaScript
-#[napi(object)]
+#[napi(object, object_from_js = false)]
 pub struct DemuxerVideoDecoderConfig {
   /// Codec string
   pub codec: String,
@@ -148,7 +148,8 @@ pub struct DemuxerVideoDecoderConfig {
   /// Coded height
   pub coded_height: Option<u32>,
   /// Codec-specific description data (avcC/hvcC)
-  pub description: Option<Uint8Array>,
+  #[napi(ts_type = "Uint8Array")]
+  pub description: Option<NewUint8Array>,
   /// Colour space, when the container or the bitstream says it
   pub color_space: Option<VideoColorSpaceInit>,
   /// With displayAspectHeight the ratio in which a picture is shown, before it is rotated. Only
@@ -163,7 +164,7 @@ pub struct DemuxerVideoDecoderConfig {
 }
 
 /// Audio decoder configuration exposed to JavaScript
-#[napi(object)]
+#[napi(object, object_from_js = false)]
 pub struct DemuxerAudioDecoderConfig {
   /// Codec string
   pub codec: String,
@@ -172,7 +173,8 @@ pub struct DemuxerAudioDecoderConfig {
   /// Number of channels
   pub number_of_channels: u32,
   /// Codec-specific description data
-  pub description: Option<Uint8Array>,
+  #[napi(ts_type = "Uint8Array")]
+  pub description: Option<NewUint8Array>,
 }
 
 /// A chunk from either selected track, the value that async iteration yields:
@@ -763,7 +765,7 @@ impl DemuxerInner {
       codec: codec_string(stream),
       coded_width: stream.width,
       coded_height: stream.height,
-      description: description(stream).map(Uint8Array::new),
+      description: description(stream).map(NewUint8Array::from),
       color_space: stream.color.to_webcodecs(),
       display_aspect_width,
       display_aspect_height,
@@ -780,7 +782,7 @@ impl DemuxerInner {
       codec: codec_string(stream),
       sample_rate: stream.sample_rate.unwrap_or(0),
       number_of_channels: stream.channels.unwrap_or(0),
-      description: description(stream).map(Uint8Array::new),
+      description: description(stream).map(NewUint8Array::from),
     })
   }
 

@@ -65,6 +65,19 @@ pub(super) fn create_promise(
   Ok(promise)
 }
 
+/// On the JS thread, when the constructor of a decoder fails: nobody would settle its promises.
+pub(super) fn give_up_promises(env: &Env, id: u64) {
+  // Node-API settles nothing while an exception is pending.
+  let thrown = take_pending_exception(env).ok().flatten();
+  for promised in [Promised::Completed, Promised::Ready] {
+    settle_promise(env, id, promised, Ok(()));
+  }
+  if let Some(thrown) = thrown {
+    // SAFETY: on the JS thread, with a value of its env
+    unsafe { napi::sys::napi_throw(env.raw(), thrown.raw()) };
+  }
+}
+
 /// On the JS thread: settle a promise of a decoder, unless it is settled
 pub(super) fn settle_promise(
   env: &Env,

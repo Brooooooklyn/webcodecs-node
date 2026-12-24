@@ -4,7 +4,7 @@
 //! See: https://developer.mozilla.org/en-US/docs/Web/API/EncodedVideoChunk
 
 use crate::codec::EncodedData;
-use crate::webcodecs::buffer_source::{self, BufferSource, TransferList};
+use crate::webcodecs::buffer_source::{self, BufferSource, TransferList, new_array_buffer};
 use crate::webcodecs::external_memory::{ExternalMemory, KeepsMemory};
 use crate::webcodecs::video_frame::VideoColorSpaceInit;
 use crate::webcodecs::webidl::{
@@ -459,10 +459,10 @@ impl ToNapiValue for VideoDecoderConfig {
     set_member(&mut obj, "optimizeForLatency", val.optimize_for_latency)?;
     if let Some(description) = val.description {
       // A copy, as an ArrayBuffer (like Chrome), never the caller's buffer.
-      obj.set(
-        "description",
-        ArrayBuffer::from_data(&env_wrapper, description)?,
-      )?;
+      let description = new_array_buffer(env, vec![description])?;
+      obj.set("description", unsafe {
+        Unknown::from_raw_unchecked(env, description)
+      })?;
     }
     obj.set("rotation", val.rotation)?;
     obj.set("flip", val.flip)?;

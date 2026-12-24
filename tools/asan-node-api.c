@@ -2,10 +2,14 @@
 // Node.js is not built with it. So this library checks them in each call of a Node-API function.
 //
 // tools/asan.sh preloads it. napi-rs looks the functions up with dlsym(), and gets these instead.
+//
+// It also collects garbage while an env ends, see collect_late().
 
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#include <link.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -41,6 +45,47 @@ static struct {
   int has_handle;
 } known[256];
 
+// V8 sometimes collects garbage while Node.js waits for the last handles of an env that ends. Then
+// Node.js frees the env and uses it again, unless the addon keeps it (keep_env_for_late_finalizers()
+// in module_load.rs). So every second env collects garbage at that time. Not where another addon has
+// been loaded, @napi-rs/canvas in our tests: nothing keeps its env, and the program would crash.
+static int is_other_addon(struct dl_phdr_info *library, size_t size, void *data) {
+  (void)size, (void)data;
+  const char *name = strrchr(library->dlpi_name, '/');
+  const char *end = strrchr(library->dlpi_name, '.');
+  return name && end && !strcmp(end, ".node") && strncmp(name, "/webcodecs.", 11);
+}
+
+static void collect(void *async) {
+  void *(*isolate)(void) = dlsym(RTLD_DEFAULT, "_ZN2v87Isolate10GetCurrentEv");
+  void (*collect_all)(void *) = dlsym(RTLD_DEFAULT, "_ZN2v87Isolate21LowMemoryNotificationEv");
+  void (*close)(void *, void (*)(void *)) = dlsym(RTLD_DEFAULT, "uv_close");
+  if (isolate() && !dl_iterate_phdr(is_other_addon, NULL)) collect_all(isolate());
+  close(async, free);
+}
+
+static void collect_late(void *async) {
+  int (*send)(void *) = dlsym(RTLD_DEFAULT, "uv_async_send");
+  send(async);
+}
+
+static void follow_env(void *env, int (*add_hook)(void *, void (*)(void *), void *)) {
+  static _Thread_local void *last;
+  static atomic_uint envs;
+  if (env == last) return;
+  last = env;
+  if (atomic_fetch_add(&envs, 1) % 2) return;
+  int (*get_loop)(void *, void **) = dlsym(RTLD_DEFAULT, "napi_get_uv_event_loop");
+  int (*init)(void *, void *, void (*)(void *)) = dlsym(RTLD_DEFAULT, "uv_async_init");
+  void (*unref)(void *) = dlsym(RTLD_DEFAULT, "uv_unref");
+  void *loop;
+  if (get_loop(env, &loop)) return;
+  void *async = calloc(1, 1024);
+  init(loop, async, collect);
+  unref(async);
+  add_hook(env, collect_late, async);
+}
+
 static void *call(int n, PARAMETERS) {
   // An env, or a threadsafe function
   const void *freed = __asan_address_is_poisoned(a) ? a : NULL;
@@ -49,6 +94,7 @@ static void *call(int n, PARAMETERS) {
     fprintf(stderr, "%s() with a freed %s\n", known[n].name, freed == a ? "env" : "handle");
     __asan_report_load1(freed);
   }
+  if (!strcmp(known[n].name, "napi_add_env_cleanup_hook")) follow_env(a, (void *)known[n].function);
   return known[n].function(ARGUMENTS);
 }
 

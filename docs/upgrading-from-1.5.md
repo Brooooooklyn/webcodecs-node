@@ -126,6 +126,7 @@ This version does what the WebCodecs specification and Chrome do in many places 
 - After an error in the middle of writing `state` is `'failed'`, and every method reports the same error until you call `close()`.
 - A streaming muxer does not wait longer than 10 seconds of media for a track that has nothing.
 - `finalize()` without any chunk throws for WebM, MKV and fragmented MP4.
+- The arrays of `finalize()` and `read()` can be sent to another thread: `postMessage(file, [file.buffer])`. 1.5 refused that, and a file that went there in another way was freed with the thread that made it.
 - Fragmented MP4 output has a fragment about every second, not only at key frames.
 - B-frames have the right times in WebM and MKV.
 - Opus starts earlier by the delay that its `description` names: chunks that you number from 0 are read back from -6500 µs.

@@ -3,7 +3,7 @@
  * each work when all its workers have ended. A worker that does not end is reported and ends the
  * process.
  *
- * Usage: node worker-terminate-probe.cjs
+ * Usage: node worker-terminate-probe.cjs [name]
  */
 
 const { writeSync } = require('node:fs')
@@ -20,6 +20,10 @@ const BLOCKING = {
     const demuxer = new webcodecs.MkvDemuxer({ error() {} })
     return demuxer.loadBuffer(file()).then(() => demuxer[Symbol.asyncIterator]().next())
   },
+  'ImageDecoder of a stream that fails': () => {
+    const data = new ReadableStream({ pull: (controller) => controller.error(new Error('no data')) })
+    return new webcodecs.ImageDecoder({ type: 'image/gif', data }).completed.catch(() => {})
+  },
 }
 
 /**
@@ -33,6 +37,7 @@ const CALLING_JS = {
   'AudioDecoder.isConfigSupported()': () => webcodecs.AudioDecoder.isConfigSupported(slow('codec', 'opus')),
   'configure()': () => objects.encoder.configure(slow('codec', 'vp8')),
   'dispatchEvent()': () => objects.encoder.dispatchEvent(new Event('slow')),
+  'stopImmediatePropagation() after dispatchEvent()': () => objects.stopLate(),
   'new VideoFrame()': () => new webcodecs.VideoFrame(new Uint8Array(6), slow('format', 'I420')),
   'copyTo()': () => objects.frame.copyTo(new Uint8Array(6), slow('format', 'RGBA')),
   'copyTo() of a closed frame': () => objects.closed.copyTo(new Uint8Array(6)),
@@ -80,6 +85,13 @@ function makeObjects() {
   const init = { format: 'I420', codedWidth: 2, codedHeight: 2, timestamp: 0 }
   const encoder = new webcodecs.VideoEncoder({ output() {}, error() {} })
   encoder.addEventListener('slow', () => spin())
+  // Only events in dispatch have the function of the package. After that it calls the one of the page.
+  let stopLate
+  encoder.addEventListener('stop', (event) => {
+    stopLate = event.stopImmediatePropagation.bind(event)
+  })
+  encoder.dispatchEvent(new Event('stop'))
+  Event.prototype.stopImmediatePropagation = () => spin()
   const frame = new webcodecs.VideoFrame(new Uint8Array(6), init)
   const closed = frame.clone()
   closed.close()
@@ -107,11 +119,16 @@ function makeObjects() {
       spin()
     }
   }
-  return { encoder, frame, closed, images, callbacks, reader, hooked }
+  return { encoder, stopLate, frame, closed, images, callbacks, reader, hooked }
 }
 
 const awaitForever = async (start) => {
-  for (;;) await start()
+  try {
+    for (;;) await start()
+  } catch (error) {
+    // The test wants no output there.
+    require('node:fs').writeSync(2, `${error}\n`)
+  }
 }
 
 const callForever = (start) => {
@@ -158,11 +175,14 @@ async function terminate(name, source, delay) {
 }
 
 async function main() {
+  const only = process.argv[2]
   for (const [name, start] of Object.entries(BLOCKING)) {
+    if (only && only !== name) continue
     for (let i = 0; i < 25; i++) await terminate(name, blocking(start), i % 5)
     console.log(`${name}: ok`)
   }
   for (const [name, start] of Object.entries(CALLING_JS)) {
+    if (only && only !== name) continue
     for (let i = 0; i < 3; i++) await terminate(name, callingJs(start), 5 + i)
     console.log(`${name}: ok`)
   }

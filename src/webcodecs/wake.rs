@@ -25,7 +25,7 @@ use parking_lot::Mutex;
 
 use super::codec_object::report;
 use super::demuxer_base::panic_payload_message;
-use super::error::{error_value, failed};
+use super::error::{error_value, failed, take_pending_exception};
 
 pub(crate) struct Wake(Arc<Function>);
 
@@ -165,7 +165,12 @@ unsafe extern "C" fn on_call<F: Fn(&Env)>(
   let env = Env::from_raw(env);
   // SAFETY: it is there until `finalize`
   let context = unsafe { &*context.cast::<Context<F>>() };
-  if let Err(panic) = catch_unwind(AssertUnwindSafe(|| (context.run)(&env))) {
+  let ran = catch_unwind(AssertUnwindSafe(|| (context.run)(&env)));
+  // Node.js would only print a warning and drop it.
+  if let Ok(Some(thrown)) = take_pending_exception(&env) {
+    report(&env, thrown.raw());
+  }
+  if let Err(panic) = ran {
     let error = failed(panic_payload_message(&*panic));
     report(&env, error_value(&env, error));
   }
@@ -176,4 +181,5 @@ unsafe extern "C" fn finalize<F>(_env: sys::napi_env, context: *mut c_void, _hin
   // SAFETY: from `Wake::new`, and Node.js calls this once
   let context = unsafe { Box::from_raw(context.cast::<Context<F>>()) };
   *context.function.0.lock() = None;
+  let _ = catch_unwind(AssertUnwindSafe(|| drop(context)));
 }

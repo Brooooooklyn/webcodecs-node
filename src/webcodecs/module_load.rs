@@ -1,7 +1,7 @@
 //! What this package does each time it is loaded into an env.
 
 use napi::bindgen_prelude::*;
-use napi_derive::napi;
+use napi_derive::{module_init, napi};
 
 use super::error::take_pending_exception;
 use super::video_frame::{
@@ -15,7 +15,8 @@ use super::video_frame::{
 #[napi(module_exports)]
 // Only napi's load-time registration calls this, and `cargo test` builds leave it out.
 #[cfg_attr(test, allow(dead_code))]
-pub fn on_module_load(exports: Object, env: Env) -> Result<()> {
+pub fn on_module_load(mut exports: Object, env: Env) -> Result<()> {
+  exports.delete_named_property(KEEP_ENV.trim_end_matches('\0'))?;
   super::intrinsics::follow_env(&env)?;
   super::external_memory::follow_env(&env)?;
   follow_env_of_close_observers(&env)?;
@@ -41,4 +42,29 @@ pub fn on_module_load(exports: Object, env: Env) -> Result<()> {
 fn shape_classes(env: &Env, exports: Object) -> Result<()> {
   let shape: Function<Object, ()> = env.run_script(include_str!("class_shape.js"))?;
   shape.call(exports)
+}
+
+/// Node.js 22 to 26 can free an env too early (the callback in `node_napi_env__::EnqueueFinalizer()`
+/// of node_api.cc gives up the last reference to the env and then uses it). It happens when V8
+/// collects an object of ours while Node.js waits for the last handles of an env that ends, for which
+/// V8 often has a task ready. An async cleanup hook has a reference as well. The first one runs before
+/// that wait and adds the second one, which runs after it, so that this reference is the last one.
+///
+/// napi-rs calls this before it makes the classes, also when the worker has been terminated by then.
+/// It does not call [`on_module_load`] in that case, but there are functions of ours in the env, which
+/// are objects too.
+unsafe fn keep_env_for_late_finalizers(env: napi::sys::napi_env) -> Result<napi::sys::napi_value> {
+  let env = Env::from_raw(env);
+  let _ = env.add_async_cleanup_hook(env.raw() as usize, |env| {
+    let _ = Env::from_raw(env as _).add_async_cleanup_hook((), |()| {});
+  });
+  Ok(super::error::undefined(&env))
+}
+
+/// The export that napi-rs makes of the result, until [`on_module_load`] deletes it
+const KEEP_ENV: &str = "keepEnv\0";
+
+#[module_init]
+fn register_keep_env() {
+  register_module_export(None, KEEP_ENV, keep_env_for_late_finalizers);
 }

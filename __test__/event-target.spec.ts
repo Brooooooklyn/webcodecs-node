@@ -1260,6 +1260,27 @@ test('VideoEncoder: throwing listener does not abort later listeners', (t) => {
   t.true(output.includes('UNCAUGHT:listener boom'), 'exception must be reported as uncaught')
 })
 
+test('VideoEncoder: an exception of a replaced Event is uncaught, and the outputs still come', (t) => {
+  const script = `
+    const { VideoEncoder, VideoFrame } = require('./index.js');
+    const log = [];
+    process.on('uncaughtException', (error) => log.push('uncaught:' + error.message));
+    process.on('warning', (warning) => log.push('warning:' + warning.code));
+    const enc = new VideoEncoder({ output: () => log.push('output'), error: () => {} });
+    enc.addEventListener('dequeue', () => log.push('dequeue'));
+    enc.configure({ codec: 'vp8', width: 64, height: 64 });
+    globalThis.Event = class {
+      constructor() {
+        throw new Error('no Event');
+      }
+    };
+    enc.encode(new VideoFrame(new Uint8Array(64 * 64 * 4), { format: 'RGBA', codedWidth: 64, codedHeight: 64, timestamp: 0 }));
+    enc.flush().then(() => setTimeout(() => console.log(log.sort().join(',')), 50));
+  `
+  const output = execFileSync(process.execPath, ['-e', script], { timeout: 15_000, encoding: 'utf8' })
+  t.is(output.trim(), 'output,uncaught:no Event')
+})
+
 test('VideoEncoder: once dequeue listener keeps the process alive until it fires', (t) => {
   const script = `
     const { VideoEncoder, VideoFrame } = require('./index.js');

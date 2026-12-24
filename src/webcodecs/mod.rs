@@ -18,6 +18,7 @@ mod buffer_source;
 mod callbacks;
 #[cfg(test)]
 mod chrome_cases;
+mod closure;
 mod codec_core;
 mod codec_object;
 mod codec_queue;

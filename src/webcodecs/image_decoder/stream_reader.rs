@@ -6,10 +6,11 @@ use super::state::{ImageDecoderInner, update_loop, work_done};
 use crate::ffi::AVCodecID;
 use crate::webcodecs::after_task::after_task;
 use crate::webcodecs::buffer_source::Uint8ArrayCopy;
+use crate::webcodecs::closure::{Call, function};
 use crate::webcodecs::error::{DOMExceptionName, dom_exception};
-use napi::UnknownRef;
 use napi::bindgen_prelude::*;
 use napi::tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use napi::{check_status, sys};
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Weak};
@@ -70,10 +71,38 @@ pub(super) struct ReaderRefs {
   /// ends that cycle. So while `read` is there, the JS thread keeps the stream, and with it these
   /// references, alive: the collector never holds the last of them.
   pub(super) reactions: Option<Reactions>,
-  /// What the stream failed with, for the collector's callback (`take_error`)
-  pub(super) error: Option<UnknownRef<false>>,
+  /// What the stream failed with, for the collector's callback (`take_error`). Set only while there
+  /// is `read`, so not after `release_streams`, which drops it while the env still lives.
+  pub(super) error: Option<ErrorRef>,
   /// The JS thread
   pub(super) thread: std::thread::ThreadId,
+}
+
+/// A reference to what a stream failed with. Like the other references of `ReaderRefs`, only the JS
+/// thread drops it.
+pub(super) struct ErrorRef {
+  env: sys::napi_env,
+  reference: sys::napi_ref,
+}
+
+// SAFETY: see `ReaderRefs`
+unsafe impl Send for ErrorRef {}
+
+impl ErrorRef {
+  fn new(env: &Env, error: Unknown) -> Result<Self> {
+    let env = env.raw();
+    let mut reference = std::ptr::null_mut();
+    // SAFETY: on the JS thread, with a value of its env
+    check_status!(unsafe { sys::napi_create_reference(env, error.raw(), 1, &mut reference) })?;
+    Ok(Self { env, reference })
+  }
+}
+
+impl Drop for ErrorRef {
+  fn drop(&mut self) {
+    // SAFETY: on the JS thread while the env lives, and nobody else has it
+    unsafe { sys::napi_delete_reference(self.env, self.reference) };
+  }
 }
 
 impl ReaderRefs {
@@ -86,9 +115,9 @@ impl ReaderRefs {
 impl Drop for ReaderRefs {
   fn drop(&mut self) {
     // Only the JS thread holds the last of these with references in it (see above). Should it
-    // ever be another thread, they leak rather than call napi there: the env frees them.
+    // ever be another thread, they leak rather than call napi there.
     if std::thread::current().id() != self.thread {
-      std::mem::forget(self.take());
+      std::mem::forget((self.take(), self.error.take()));
     }
   }
 }
@@ -112,10 +141,12 @@ pub(super) fn release_refs(refs: &Mutex<ReaderRefs>) {
 }
 
 /// On the JS thread, in the collector's callback: what the stream failed with, if it did
-pub(super) fn take_error(env: &Env, refs: &Mutex<ReaderRefs>) -> Option<napi::sys::napi_value> {
+pub(super) fn take_error(env: &Env, refs: &Mutex<ReaderRefs>) -> Option<sys::napi_value> {
   let error = refs.lock().error.take()?;
-  // SAFETY: on the JS thread, with its env. It deletes the reference.
-  unsafe { ToNapiValue::to_napi_value(env.raw(), error) }.ok()
+  let mut value = std::ptr::null_mut();
+  // SAFETY: on the JS thread, with its env
+  let status = unsafe { sys::napi_get_reference_value(env.raw(), error.reference, &mut value) };
+  (status == sys::Status::napi_ok && !value.is_null()).then_some(value)
 }
 
 /// On the JS thread: like Chrome, a decoder that closes cancels its stream. Runs the source's
@@ -156,9 +187,9 @@ pub(super) fn watch_refs(env: &Env, refs: &Arc<Mutex<ReaderRefs>>) {
     if !streams.contains_key(&key) {
       // SAFETY: on the env's JS thread; the hook's data is the env pointer, used only as the key
       let status = unsafe {
-        napi::sys::napi_add_env_cleanup_hook(env.raw(), Some(release_streams), env.raw().cast())
+        sys::napi_add_env_cleanup_hook(env.raw(), Some(release_streams), env.raw().cast())
       };
-      if status != napi::sys::Status::napi_ok {
+      if status != sys::Status::napi_ok {
         return;
       }
     }
@@ -194,6 +225,8 @@ pub(super) unsafe extern "C" fn release_streams(env: *mut std::ffi::c_void) {
     .flatten()
     .filter_map(|refs| refs.upgrade())
   {
+    let error = refs.lock().error.take();
+    drop(error);
     let (read, cancel, reactions) = refs.lock().take();
     let (on_value, on_error) = reactions.unzip();
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(read)));
@@ -378,7 +411,7 @@ impl JsReader {
     }
     if refs.reactions.is_none() {
       let js = self.clone();
-      let on_value = env.create_function_from_closure::<(), (), _>("onRead", move |ctx| {
+      let on_value = function(env, "onRead", move |ctx| {
         let Some(read) = js.take_waiting() else {
           return Ok(());
         };
@@ -412,15 +445,16 @@ impl JsReader {
         Ok(())
       })?;
       let js = self.clone();
-      let on_error = env.create_function_from_closure::<(), (), _>("onReadError", move |ctx| {
+      let on_error = function(env, "onReadError", move |ctx| {
         let Some(read) = js.take_waiting() else {
           return Ok(());
         };
         let reason = ctx.first_arg::<Unknown>();
         if let Ok(reason) = &reason {
-          // SAFETY: on the JS thread, with a value of its env
-          let error = unsafe { UnknownRef::from_napi_value(ctx.env.raw(), reason.raw()) };
-          js.refs.lock().error = error.ok();
+          let mut refs = js.refs.lock();
+          if refs.read.is_some() {
+            refs.error = ErrorRef::new(ctx.env, *reason).ok();
+          }
         }
         let message = reason.map_or_else(
           |_| "ReadableStream read error".to_owned(),
@@ -471,7 +505,7 @@ pub(super) fn start_read(
     Some((on_value, on_error)) => then_both(promise, on_value, on_error),
     // The collector is done: nothing takes the result, but a rejection is still handled.
     None => {
-      let ignore = env.create_function_from_closure::<(), (), _>("ignoreRead", |_| Ok(()))?;
+      let ignore = function(env, "ignoreRead", |_| Ok(()))?;
       then_both(promise, ignore, ignore)
     }
   });
@@ -514,18 +548,17 @@ pub(super) fn start_read(
     return;
   }
   let check = js.clone();
-  let scheduled = env
-    .create_function_from_closure::<(), (), _>("checkStreamIdle", move |_| {
-      check.check_idle();
-      Ok(())
-    })
-    .and_then(|check| {
-      let global = env.get_global()?;
-      let schedule = global
-        .get_named_property::<Function<Function<(), ()>, Unknown>>("setImmediate")
-        .or_else(|_| global.get_named_property("setTimeout"))?;
-      schedule.call(check).map(|_| ())
-    });
+  let scheduled = function(env, "checkStreamIdle", move |_| {
+    check.check_idle();
+    Ok(())
+  })
+  .and_then(|check| {
+    let global = env.get_global()?;
+    let schedule = global
+      .get_named_property::<Function<Function<(), ()>, Unknown>>("setImmediate")
+      .or_else(|_| global.get_named_property("setTimeout"))?;
+    schedule.call(check).map(|_| ())
+  });
   if scheduled.is_err() {
     clear_pending_exception(env);
     js.check_idle();
@@ -552,7 +585,7 @@ pub(super) type ThenFn<'env> =
 /// reaction comes before that of a decode() made after the close (see `queue_jpeg_post`).
 pub(super) fn watch_stream_close(env: &Env, reader: Object, inner: &Arc<Mutex<ImageDecoderInner>>) {
   let mark = |inner: Weak<Mutex<ImageDecoderInner>>| {
-    move |_: FunctionCallContext| {
+    move |_: Call| {
       if let Some(inner) = inner.upgrade() {
         inner.lock().stream_closed = true;
       }
@@ -562,10 +595,8 @@ pub(super) fn watch_stream_close(env: &Env, reader: Object, inner: &Arc<Mutex<Im
   let watched = reader
     .get_named_property::<Object>("closed")
     .and_then(|closed| {
-      let on_close = env
-        .create_function_from_closure::<(), (), _>("onStreamClose", mark(Arc::downgrade(inner)))?;
-      let on_error = env
-        .create_function_from_closure::<(), (), _>("onStreamError", mark(Arc::downgrade(inner)))?;
+      let on_close = function(env, "onStreamClose", mark(Arc::downgrade(inner)))?;
+      let on_error = function(env, "onStreamError", mark(Arc::downgrade(inner)))?;
       then_both(closed, on_close, on_error)
     });
   if watched.is_err() {

@@ -10,7 +10,7 @@ import { promisify } from 'node:util'
 
 import test from 'ava'
 
-import { underAsan } from './helpers/asan.js'
+import { leakCheckingEnv } from './helpers/asan.js'
 
 const root = join(import.meta.dirname, '..')
 
@@ -18,18 +18,15 @@ const programs = {
   'the main thread ends': ['__test__/helpers/leaks-probe.cjs', 'main'],
   'worker threads end': ['__test__/helpers/leaks-probe.cjs', 'worker'],
   'worker threads are terminated': ['__test__/helpers/leaks-probe.cjs', 'terminate'],
+  'a worker is terminated while a muxer finishes a large file': ['__test__/helpers/leaks-probe.cjs', 'finalize'],
+  'workers are terminated while they load the package': ['__test__/helpers/leaks-probe.cjs', 'load'],
   'everything was closed': ['__test__/smoke.mjs'],
 }
 
 for (const [name, args] of Object.entries(programs)) {
   test(`nothing is left when ${name}`, async (t) => {
-    // CI sets WEBCODECS_LOG, and execFile() ends a child whose log is above 1 MiB.
-    const { WEBCODECS_LOG: _, ...env } = process.env
-    if (underAsan) {
-      env.ASAN_OPTIONS += ':detect_leaks=1:fast_unwind_on_malloc=0'
-      env.LSAN_OPTIONS = `suppressions=${join(root, 'tools/asan-leaks.txt')}:print_suppressions=0`
-    }
-    const { stdout } = await promisify(execFile)(process.execPath, args, { cwd: root, env, timeout: 120_000 })
+    const options = { cwd: root, env: leakCheckingEnv(), timeout: 120_000 }
+    const { stdout } = await promisify(execFile)(process.execPath, args, options)
     t.regex(stdout, /^ok/)
   })
 }

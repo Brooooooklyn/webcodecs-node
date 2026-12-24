@@ -4,7 +4,7 @@
 //! already open file, output goes to a memory buffer or a streaming queue.
 
 use parking_lot::Mutex;
-use std::collections::VecDeque;
+use std::collections::{TryReserveError, VecDeque};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -181,14 +181,52 @@ impl InputStream for FileInput {
 // Memory output
 // ============================================================================
 
+/// The size of all blocks of a [`MemoryBuffer`] but the last one. glibc gives blocks back to the
+/// system at once from this size on, smaller ones it may keep.
+const BLOCK: usize = if cfg!(test) { 1 << 12 } else { 32 << 20 };
+
 /// The bytes a muxer has written, and a position in them.
+///
+/// They are in blocks, so that a large file never needs its size twice: not when it grows, and not
+/// when it goes to JS, which frees one block after the other.
 ///
 /// Clones share the bytes but not the position: a muxer that moves its own
 /// data (MP4 `faststart`) reads through a second one while it writes.
 #[derive(Clone, Default)]
 pub struct MemoryBuffer {
-  data: Arc<Mutex<Vec<u8>>>,
+  blocks: Arc<Mutex<Vec<Vec<u8>>>>,
   position: u64,
+}
+
+fn length_of(blocks: &[Vec<u8>]) -> usize {
+  let full = blocks.len().saturating_sub(1);
+  full * BLOCK + blocks.last().map_or(0, Vec::len)
+}
+
+/// Appends zeros until there are `length` bytes
+fn extend_to(blocks: &mut Vec<Vec<u8>>, length: usize) -> Result<(), TryReserveError> {
+  while length_of(blocks) < length {
+    if length_of(blocks).is_multiple_of(BLOCK) {
+      blocks.try_reserve(1)?;
+      blocks.push(Vec::new());
+    }
+    let missing = length - length_of(blocks);
+    let is_first = blocks.len() == 1;
+    if let Some(block) = blocks.last_mut() {
+      let filled = (block.len() + missing).min(BLOCK);
+      if filled > block.capacity() {
+        // A small file has a small block. It grows to powers of two, and `BLOCK` is one.
+        let capacity = if is_first {
+          filled.next_power_of_two()
+        } else {
+          BLOCK
+        };
+        block.try_reserve_exact(capacity - block.len())?;
+      }
+      block.resize(filled, 0);
+    }
+  }
+  Ok(())
 }
 
 impl MemoryBuffer {
@@ -199,33 +237,35 @@ impl MemoryBuffer {
   /// A second stream over the same bytes, at their start.
   pub fn reader(&self) -> Self {
     Self {
-      data: Arc::clone(&self.data),
+      blocks: Arc::clone(&self.blocks),
       position: 0,
     }
   }
 
-  /// Take the bytes and leave the buffer empty.
-  pub fn take_bytes(&mut self) -> Vec<u8> {
+  /// Take the bytes, in blocks, and leave the buffer empty.
+  pub fn take_blocks(&mut self) -> Vec<Vec<u8>> {
     self.position = 0;
-    std::mem::take(&mut self.data.lock())
+    std::mem::take(&mut self.blocks.lock())
   }
 }
 
+/// Writes up to the end of a block at once
 impl Write for MemoryBuffer {
   fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-    let mut data = self.data.lock();
+    if buf.is_empty() {
+      return Ok(0);
+    }
+    // An allocation failure must become an error, not abort the process.
     let too_large = || io::Error::from(io::ErrorKind::OutOfMemory);
     let start = usize::try_from(self.position).map_err(|_| too_large())?;
-    let end = start.checked_add(buf.len()).ok_or_else(too_large)?;
-    if end > data.len() {
-      // An allocation failure must become an error, not abort the process.
-      let additional = end - data.len();
-      data.try_reserve(additional).map_err(|_| too_large())?;
-      data.resize(end, 0);
-    }
-    data[start..end].copy_from_slice(buf);
+    let offset = start % BLOCK;
+    let count = buf.len().min(BLOCK - offset);
+    let end = start.checked_add(count).ok_or_else(too_large)?;
+    let mut blocks = self.blocks.lock();
+    extend_to(&mut blocks, end).map_err(|_| too_large())?;
+    blocks[start / BLOCK][offset..offset + count].copy_from_slice(&buf[..count]);
     self.position = end as u64;
-    Ok(buf.len())
+    Ok(count)
   }
 
   fn flush(&mut self) -> io::Result<()> {
@@ -233,9 +273,13 @@ impl Write for MemoryBuffer {
   }
 }
 
+/// Reads up to the end of a block at once
 impl Read for MemoryBuffer {
   fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-    let count = read_at(&self.data.lock(), self.position, buf);
+    let index = usize::try_from(self.position / BLOCK as u64).unwrap_or(usize::MAX);
+    let blocks = self.blocks.lock();
+    let block = blocks.get(index).map_or(&[][..], Vec::as_slice);
+    let count = read_at(block, self.position % BLOCK as u64, buf);
     self.position += count as u64;
     Ok(count)
   }
@@ -251,7 +295,7 @@ impl Seek for MemoryBuffer {
 
 impl InputStream for MemoryBuffer {
   fn size(&mut self) -> io::Result<u64> {
-    Ok(self.data.lock().len() as u64)
+    Ok(length_of(&self.blocks.lock()) as u64)
   }
 }
 
@@ -337,7 +381,7 @@ mod tests {
     buffer.write_all(b"BB").unwrap();
     buffer.seek(SeekFrom::End(2)).unwrap();
     buffer.write_all(b"C").unwrap();
-    assert_eq!(buffer.take_bytes(), b"AABB\0\0C");
+    assert_eq!(buffer.take_blocks().concat(), b"AABB\0\0C");
     assert_eq!(buffer.size().unwrap(), 0);
     assert_eq!(buffer.stream_position().unwrap(), 0);
   }
@@ -354,6 +398,35 @@ mod tests {
     let mut rest = Vec::new();
     reader.read_to_end(&mut rest).unwrap();
     assert_eq!(rest, b"2345");
+  }
+
+  #[test]
+  fn memory_buffer_is_the_same_as_a_vec_at_any_size() {
+    let bytes: Vec<u8> = (0..3 * BLOCK + 100).map(|i| (i % 251) as u8).collect();
+    for step in [1000, BLOCK / 2 + 1, BLOCK, bytes.len()] {
+      let mut buffer = MemoryBuffer::new();
+      for part in bytes.chunks(step) {
+        buffer.write_all(part).unwrap();
+      }
+      assert_eq!(buffer.size().unwrap(), bytes.len() as u64);
+      // Over the end of a block, and past the end of the file
+      for at in [BLOCK - 2, bytes.len() - 2, bytes.len() + 2 * BLOCK] {
+        buffer.seek(SeekFrom::Start(at as u64)).unwrap();
+        buffer.write_all(b"1234").unwrap();
+      }
+      let mut expected = bytes.clone();
+      expected[BLOCK - 2..BLOCK + 2].copy_from_slice(b"1234");
+      expected.truncate(bytes.len() - 2);
+      expected.extend(b"1234");
+      expected.resize(bytes.len() + 2 * BLOCK, 0);
+      expected.extend(b"1234");
+      let mut read = Vec::new();
+      buffer.reader().read_to_end(&mut read).unwrap();
+      assert!(read == expected, "step {step}");
+      let blocks = buffer.take_blocks();
+      assert!(blocks.iter().all(|block| block.capacity() <= BLOCK));
+      assert!(blocks.concat() == expected, "step {step}");
+    }
   }
 
   #[test]

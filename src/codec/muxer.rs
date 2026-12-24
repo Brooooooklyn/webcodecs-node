@@ -492,8 +492,8 @@ impl MuxerContext {
     self.call(|_| 0)
   }
 
-  /// Take the written bytes. `None` when the output is streamed.
-  pub fn take_buffer(&mut self) -> Option<Vec<u8>> {
+  /// Take the written bytes, in blocks. `None` when the output is streamed.
+  pub fn take_buffer(&mut self) -> Option<Vec<Vec<u8>>> {
     self.io.take_memory()
   }
 

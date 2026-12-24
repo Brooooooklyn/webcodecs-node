@@ -5,7 +5,7 @@
 
 use crate::codec::EncodedData;
 use crate::codec::audio::EncodedAudio;
-use crate::webcodecs::buffer_source::{self, BufferSource, TransferList};
+use crate::webcodecs::buffer_source::{self, BufferSource, TransferList, new_array_buffer};
 use crate::webcodecs::external_memory::{ExternalMemory, KeepsMemory};
 use crate::webcodecs::webidl::{
   Dictionary, FromDictionary, boolean, check_new, dictionary_arguments, enforced_long_long,
@@ -435,10 +435,10 @@ impl ToNapiValue for AudioDecoderConfig {
     obj.set("numberOfChannels", val.number_of_channels)?;
     if let Some(description) = val.description {
       // A copy, as an ArrayBuffer (like Chrome), never the caller's buffer.
-      obj.set(
-        "description",
-        ArrayBuffer::from_data(&env_wrapper, description)?,
-      )?;
+      let description = new_array_buffer(env, vec![description])?;
+      obj.set("description", unsafe {
+        Unknown::from_raw_unchecked(env, description)
+      })?;
     }
 
     unsafe { Object::to_napi_value(env, obj) }

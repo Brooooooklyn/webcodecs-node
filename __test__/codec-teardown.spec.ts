@@ -31,6 +31,7 @@ import {
   type AudioDecoderConfig,
   type VideoDecoderConfig,
 } from '../index.js'
+import { leakCheckingEnv, underAsan } from './helpers/asan.js'
 import { blockUntilQueueEmpty, delay, waitFor } from './helpers/index.js'
 
 interface TeardownCodec {
@@ -1787,11 +1788,12 @@ rssTest('VideoEncoder: an encoder an error closed frees its codec while it is st
   t.true(growth < 20, `peak RSS grows ${growth.toFixed(1)} MB per closed encoder (peaks ${result.peaks.join(', ')})`)
 })
 
-test('a worker that is terminated in the middle of endless loops ends, without panics in the log', async (t) => {
+test('a worker that is terminated in the middle of endless loops ends, without panics in the log or leaks', async (t) => {
   // The tests of this file go on meanwhile, so that a hang here does not become theirs.
   const args = ['__test__/helpers/worker-terminate-probe.cjs']
   const { error, stdout, stderr } = await new Promise<{ error: unknown; stdout: string; stderr: string }>((resolve) => {
-    const options = { env: childEnv(), timeout: 120_000 }
+    // Looking for leaks takes long
+    const options = { env: leakCheckingEnv(), timeout: underAsan ? 400_000 : 120_000 }
     execFile(process.execPath, args, options, (error, stdout, stderr) => resolve({ error, stdout, stderr }))
   })
   const works = stdout.trim().split('\n')
@@ -1799,7 +1801,7 @@ test('a worker that is terminated in the middle of endless loops ends, without p
     works.filter((work) => !work.endsWith(': ok')),
     [],
   )
-  t.is(works.length, 19)
+  t.is(works.length, 21)
   t.is(stderr, '')
   t.is(error, null)
 })

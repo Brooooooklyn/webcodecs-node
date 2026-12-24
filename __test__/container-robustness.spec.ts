@@ -27,6 +27,7 @@ import {
   replaceBox,
   uintElement,
 } from './helpers/containers.js'
+import { underAsan } from './helpers/asan.js'
 import { encodeAudio, encodeVideo, FRAME_DURATION, HEIGHT, WIDTH } from './helpers/media.js'
 
 const FIXTURES = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fixtures')
@@ -516,7 +517,8 @@ test('a closed demuxer leaves no memory behind', (t) => {
     return await rss() - before
   `)
   // The read buffers alone are 94 MiB, and what the callbacks hold 290 MiB
-  t.true((result as number) < 47, `${String(result)} MiB`)
+  // AddressSanitizer keeps freed blocks for some time, so there the process grows less evenly
+  t.true((result as number) < (underAsan ? 90 : 47), `${String(result)} MiB`)
 })
 
 test('a file of many tracks needs no decoder for each', async (t) => {

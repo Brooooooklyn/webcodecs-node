@@ -16,6 +16,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::after_task::after_task_with_napi;
+use super::closure::{Call, function};
 use super::codec_object::thrown_value;
 use super::error::{
   invalid_state_error, new_event, take_pending_exception, throw_as_native_error, type_error,
@@ -555,38 +556,35 @@ pub(crate) fn dispatch(
   // function itself, which keeps extracted accessors safe.
   for name in ["target", "currentTarget"] {
     let flag = in_dispatch.clone();
-    let Ok(getter_fn) = env.create_function_from_closure::<(), Unknown, _>(
-      name,
-      move |ctx: FunctionCallContext| -> Result<Unknown> {
-        let this = ctx.this::<Object>()?;
-        let ours = sym_prop(ctx.env, this.raw()).ok();
-        if flag.load(Ordering::SeqCst) {
-          return match ours {
-            Some(v) if !is_nullish(ctx.env.raw(), v.raw()) => Ok(as_static(v)),
-            _ => null_unknown(ctx.env),
-          };
-        }
-        let native = forward_event_getter(ctx.env, this, name).ok();
-        if let Some(v) = native
-          && !is_nullish(ctx.env.raw(), v.raw())
-        {
-          return Ok(as_static(v));
-        }
-        // Native slot empty (never natively dispatched or dispatch finished):
-        // target still resolves to the codec (event.target persists after
-        // dispatch); currentTarget correctly stays null.
-        if name == "target"
-          && let Some(v) = ours
-          && !is_nullish(ctx.env.raw(), v.raw())
-        {
-          return Ok(as_static(v));
-        }
-        match native {
-          Some(v) => Ok(as_static(v)),
-          None => null_unknown(ctx.env),
-        }
-      },
-    ) else {
+    let Ok(getter_fn) = function(env, name, move |ctx: Call| -> Result<Unknown> {
+      let this = ctx.this::<Object>()?;
+      let ours = sym_prop(ctx.env, this.raw()).ok();
+      if flag.load(Ordering::SeqCst) {
+        return match ours {
+          Some(v) if !is_nullish(ctx.env.raw(), v.raw()) => Ok(as_static(v)),
+          _ => null_unknown(ctx.env),
+        };
+      }
+      let native = forward_event_getter(ctx.env, this, name).ok();
+      if let Some(v) = native
+        && !is_nullish(ctx.env.raw(), v.raw())
+      {
+        return Ok(as_static(v));
+      }
+      // Native slot empty (never natively dispatched or dispatch finished):
+      // target still resolves to the codec (event.target persists after
+      // dispatch); currentTarget correctly stays null.
+      if name == "target"
+        && let Some(v) = ours
+        && !is_nullish(ctx.env.raw(), v.raw())
+      {
+        return Ok(as_static(v));
+      }
+      match native {
+        Some(v) => Ok(as_static(v)),
+        None => null_unknown(ctx.env),
+      }
+    }) else {
       continue;
     };
     define_getter(env, event_obj.raw(), name, getter_fn.raw());
@@ -594,18 +592,15 @@ pub(crate) fn dispatch(
 
   {
     let flag = in_dispatch.clone();
-    if let Ok(phase_fn) = env.create_function_from_closure::<(), u32, _>(
-      "eventPhase",
-      move |ctx: FunctionCallContext| -> Result<u32> {
-        if flag.load(Ordering::SeqCst) {
-          return Ok(2); // Event.AT_TARGET
-        }
-        let this = ctx.this::<Object>()?;
-        forward_event_getter(ctx.env, this, "eventPhase")
-          .and_then(|v| unsafe { u32::from_napi_value(ctx.env.raw(), v.raw()) })
-          .or(Ok(0))
-      },
-    ) {
+    if let Ok(phase_fn) = function(env, "eventPhase", move |ctx: Call| -> Result<u32> {
+      if flag.load(Ordering::SeqCst) {
+        return Ok(2); // Event.AT_TARGET
+      }
+      let this = ctx.this::<Object>()?;
+      forward_event_getter(ctx.env, this, "eventPhase")
+        .and_then(|v| unsafe { u32::from_napi_value(ctx.env.raw(), v.raw()) })
+        .or(Ok(0))
+    }) {
       define_getter(env, event_obj.raw(), "eventPhase", phase_fn.raw());
     }
   }
@@ -624,9 +619,10 @@ pub(crate) fn dispatch(
   {
     let flag = stop_immediate.clone();
     let dispatching = in_dispatch.clone();
-    if let Ok(wrapper) = env.create_function_from_closure::<(), Unknown, _>(
+    if let Ok(wrapper) = function(
+      env,
       "stopImmediatePropagation",
-      move |ctx: FunctionCallContext| -> Result<Unknown> {
+      move |ctx: Call| -> Result<Unknown> {
         if dispatching.load(Ordering::SeqCst) {
           flag.store(true, Ordering::SeqCst);
           let mut raw = ptr::null_mut();
@@ -647,19 +643,16 @@ pub(crate) fn dispatch(
   // the closure keeps would dangle once this function has returned.
   if codec_obj.is_some() {
     let dispatching = in_dispatch.clone();
-    if let Ok(wrapper) = env.create_function_from_closure::<(), Unknown, _>(
-      "composedPath",
-      move |ctx: FunctionCallContext| -> Result<Unknown> {
-        let this = ctx.this::<Unknown>()?;
-        if !dispatching.load(Ordering::SeqCst) {
-          return call_event_proto_method(ctx.env, this.raw(), "composedPath");
-        }
-        let codec = sym_prop(ctx.env, this.raw())?;
-        let mut path = ctx.env.create_array(1)?;
-        path.set_element(0, codec)?;
-        unsafe { Unknown::from_napi_value(ctx.env.raw(), path.raw()) }
-      },
-    ) {
+    if let Ok(wrapper) = function(env, "composedPath", move |ctx: Call| -> Result<Unknown> {
+      let this = ctx.this::<Unknown>()?;
+      if !dispatching.load(Ordering::SeqCst) {
+        return call_event_proto_method(ctx.env, this.raw(), "composedPath");
+      }
+      let codec = sym_prop(ctx.env, this.raw())?;
+      let mut path = ctx.env.create_array(1)?;
+      path.set_element(0, codec)?;
+      unsafe { Unknown::from_napi_value(ctx.env.raw(), path.raw()) }
+    }) {
       define_method("composedPath", wrapper.raw());
     }
   }
@@ -776,28 +769,27 @@ pub(crate) fn report_exception(env: &Env, exc: sys::napi_value) {
   let reporter_consumed = consumed.clone();
   let reported =
     unsafe { sys::napi_create_reference(env_raw, exc, 1, &mut exc_ref) == sys::Status::napi_ok }
-      && env
-        .create_function_from_closure::<(), (), _>("reportListenerException", move |_| {
-          if reporter_consumed.swap(true, Ordering::AcqRel) {
-            return Ok(());
+      && function(env, "reportListenerException", move |_| {
+        if reporter_consumed.swap(true, Ordering::AcqRel) {
+          return Ok(());
+        }
+        unsafe {
+          let mut v = ptr::null_mut();
+          sys::napi_get_reference_value(env_raw, exc_ref, &mut v);
+          sys::napi_delete_reference(env_raw, exc_ref);
+          if !v.is_null() {
+            sys::napi_throw(env_raw, v);
           }
-          unsafe {
-            let mut v = ptr::null_mut();
-            sys::napi_get_reference_value(env_raw, exc_ref, &mut v);
-            sys::napi_delete_reference(env_raw, exc_ref);
-            if !v.is_null() {
-              sys::napi_throw(env_raw, v);
-            }
-          }
-          Ok(())
-        })
-        .and_then(|reporter| {
-          let global = env.get_global()?;
-          let qm =
-            global.get_named_property::<Function<Function<(), ()>, Unknown>>("queueMicrotask")?;
-          qm.call(reporter).map(|_| ())
-        })
-        .is_ok();
+        }
+        Ok(())
+      })
+      .and_then(|reporter| {
+        let global = env.get_global()?;
+        let qm =
+          global.get_named_property::<Function<Function<(), ()>, Unknown>>("queueMicrotask")?;
+        qm.call(reporter).map(|_| ())
+      })
+      .is_ok();
   let backstop_consumed = consumed.clone();
   let backstop_scheduled = reported
     && !exc_ref.is_null()

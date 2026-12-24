@@ -640,7 +640,7 @@ mod tests {
       muxer.write_packet(&mut packet).unwrap();
     }
     muxer.write_trailer().unwrap();
-    let file = BufferInput::new(muxer.take_buffer().unwrap());
+    let file = BufferInput::new(muxer.take_buffer().unwrap().concat());
     let mut demuxer = DemuxerContext::open(file, InputContainer::Matroska).unwrap();
     for missing in [1, 1000, -2, i32::MIN, i32::MAX] {
       assert!(demuxer.seek(missing, 0).is_err(), "{missing}");

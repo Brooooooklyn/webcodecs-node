@@ -377,6 +377,7 @@ mod tsfn {
   use napi::bindgen_prelude::*;
   use napi::sys;
 
+  use super::super::closure::function;
   use super::Work;
 
   /// One env's pending batch. Only its JS thread accesses this state. The threadsafe function's
@@ -450,9 +451,7 @@ mod tsfn {
       detach_on_call: bool,
     ) -> Option<(*mut Tasks, sys::napi_threadsafe_function)> {
       // The custom call_js callback does not call this function; it is only the queue's target.
-      let callback = env
-        .create_function_from_closure::<(), (), _>("afterTask", |_| Ok(()))
-        .ok()?;
+      let callback = function(env, "afterTask", |_| Ok(())).ok()?;
       let name = env.create_string("webcodecs_after_task").ok()?;
       let tasks = Box::into_raw(Box::new(Tasks {
         env: env.raw() as usize,

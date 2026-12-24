@@ -7,8 +7,8 @@ use super::jpeg_tries::{JpegPost, queue_jpeg_post};
 use super::js_thread::{JsThread, spawn_work};
 use super::promises::{
   ABORTED_BY_CLOSE, Promised, abort_value, clear_pending_exception, create_call_promise,
-  create_promise, decode_rejection, has_call, has_calls, push_call, reject_calls, rejection_value,
-  settle_call, settle_listed_call, settle_promise,
+  create_promise, decode_rejection, give_up_promises, has_call, has_calls, push_call, reject_calls,
+  rejection_value, settle_call, settle_listed_call, settle_promise,
 };
 use super::read::{FrameCall, read_data};
 use super::state::{Closed, ImageDecoderInner, close_decoder, signal_tracks_ready, update_loop};
@@ -67,12 +67,15 @@ fn define_promises(env: &Env, this: &This, inner: &Arc<Mutex<ImageDecoderInner>>
     let guard = inner.lock();
     (guard.id, guard.tracks.clone())
   };
-  let completed = create_promise(env, id, Promised::Completed)?;
-  let ready = create_promise(env, id, Promised::Ready)?;
-  let list = new_list(env, &tracks, ready)?;
-  let hidden = PropertyAttributes::Default;
-  define(env, &this.object, COMPLETED, completed, hidden)?;
-  define(env, &this.object, TRACKS, list.raw(), hidden)
+  let define_both = || {
+    let completed = create_promise(env, id, Promised::Completed)?;
+    let ready = create_promise(env, id, Promised::Ready)?;
+    let list = new_list(env, &tracks, ready)?;
+    let hidden = PropertyAttributes::Default;
+    define(env, &this.object, COMPLETED, completed, hidden)?;
+    define(env, &this.object, TRACKS, list.raw(), hidden)
+  };
+  define_both().inspect_err(|_| give_up_promises(env, id))
 }
 
 /// The error of a stream that failed, with what it failed with as its cause

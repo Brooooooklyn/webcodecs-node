@@ -8,6 +8,7 @@ use crate::codec::audio::{
 };
 use crate::codec::{Frame, Sink};
 use crate::webcodecs::audio_config::{ConfigError, fill_encoder_defaults, resolve_encoder};
+use crate::webcodecs::buffer_source::NewUint8Array;
 use crate::webcodecs::codec_core::{Codec, CodecWork, unsupported};
 use crate::webcodecs::codec_object::CodecInit;
 use crate::webcodecs::codec_queue::Output;
@@ -25,14 +26,14 @@ use napi_derive::napi;
 use std::sync::Arc;
 
 /// Output callback metadata for audio
-#[napi(object)]
+#[napi(object, object_from_js = false)]
 pub struct EncodedAudioChunkMetadata {
   /// Decoder configuration for this chunk
   pub decoder_config: Option<AudioDecoderConfigOutput>,
 }
 
 /// Decoder configuration output (for passing to decoder)
-#[napi(object)]
+#[napi(object, object_from_js = false)]
 pub struct AudioDecoderConfigOutput {
   /// Codec string
   pub codec: String,
@@ -41,7 +42,8 @@ pub struct AudioDecoderConfigOutput {
   /// Number of channels
   pub number_of_channels: u32,
   /// Codec description (e.g., AudioSpecificConfig for AAC) - Uint8Array per spec
-  pub description: Option<Uint8Array>,
+  #[napi(ts_type = "Uint8Array")]
+  pub description: Option<NewUint8Array>,
 }
 
 /// Encode options for audio
@@ -100,9 +102,7 @@ impl CodecWork for EncoderWork {
       codec,
       sample_rate: f64::from(sample_rate),
       number_of_channels: channels,
-      description: session
-        .description()
-        .map(|description| Uint8Array::from(description.to_vec())),
+      description: session.description().map(NewUint8Array::from),
     });
     self.session = Some(session);
     Ok(())

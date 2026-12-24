@@ -801,3 +801,49 @@ test('load and loadBuffer take one load at a time, and a failed load lets a late
     await t.throwsAsync(demuxer.load(path), rejected)
   }
 })
+
+test('the bytes of a muxer can go to another thread and outlive the one that made them', (t) => {
+  const result = runChild(`
+    const { Worker } = require('node:worker_threads')
+    const work = async () => {
+      const { MkvMuxer, EncodedVideoChunk } = require('./index.js')
+      const { parentPort } = require('node:worker_threads')
+      const muxer = (options) => {
+        const muxer = new MkvMuxer(options)
+        muxer.addVideoTrack({ codec: 'vp8', width: 320, height: 240 })
+        for (let i = 0; i < 20; i++) {
+          const data = new Uint8Array(100_000).fill(i + 1)
+          muxer.addVideoChunk(new EncodedVideoChunk({ type: 'key', timestamp: i * 40_000, data }))
+        }
+        return muxer
+      }
+      // What the main thread gets, and a copy of it
+      const send = (way, bytes) => parentPort.postMessage([way, bytes, structuredClone(bytes)], [bytes.buffer])
+      send('finalize()', muxer().finalize())
+      send('read()', muxer({ streaming: {} }).read())
+      send('transfer()', new Uint8Array(muxer().finalize().buffer.transfer()))
+      const file = muxer().finalize()
+      const start = (controller) => {
+        controller.enqueue(file)
+        controller.close()
+      }
+      for await (const chunk of new ReadableStream({ type: 'bytes', start })) send('byte stream', chunk)
+    }
+    const worker = new Worker('(' + work + ')()', { eval: true })
+    const got = []
+    worker.on('message', (message) => got.push(message))
+    worker.on('exit', () => {
+      // Not at once: memory that was freed with the worker is used again by then
+      setTimeout(() => {
+        for (let i = 0; i < 100; i++) new Uint8Array(1 << 20).fill(255)
+        console.log(JSON.stringify(got.map(([way, bytes, copy]) => [way, bytes.length > 0, Buffer.compare(bytes, copy)])))
+      }, 20)
+    })
+  `)
+  t.deepEqual(result, [
+    ['finalize()', true, 0],
+    ['read()', true, 0],
+    ['transfer()', true, 0],
+    ['byte stream', true, 0],
+  ])
+})
