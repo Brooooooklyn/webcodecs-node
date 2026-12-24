@@ -18,47 +18,51 @@ use sha2::{Digest, Sha256};
 /// The Rust FFI constants and C accessors are validated against this FFmpeg
 /// release. `FFMPEG_RELEASE_TAG` remains an explicit escape hatch for
 /// maintainers testing a deliberate upgrade.
-const DEFAULT_FFMPEG_RELEASE_TAG: &str = "ffmpeg-n9.0.2-webcodecs1";
+const DEFAULT_FFMPEG_RELEASE_TAG: &str = "ffmpeg-n9.0.2-webcodecs2";
 const DEFAULT_FFMPEG_GITHUB_REPO: &str = "Brooooooklyn/webcodecs-node";
 
-/// SHA-256 digests published by GitHub for the pinned ffmpeg-n9.0.2-webcodecs1 assets.
+/// SHA-256 digests published by GitHub for the pinned ffmpeg-n9.0.2-webcodecs2 assets.
 /// A release/tag upgrade must update these values in the same change.
 const DEFAULT_FFMPEG_ARCHIVE_SHA256: &[(&str, &str)] = &[
   (
     "ffmpeg-aarch64-apple-darwin.tar.gz",
-    "67b609d3f7b4ee3613e08d8e8921b95e82717153a4dec6c3211baa9bd0535b2f",
+    "dcc6c3c7b478dc6042fd5a3995563b5578ba2235e4e8bfaa004930235d96697d",
   ),
   (
     "ffmpeg-aarch64-pc-windows-msvc.zip",
-    "8d41c379d2d0ea6da2c776809f4d46bc9647f8087c5b5e4189bdbfa9bfaab337",
+    "a95910292159ce678060e8c69e339ff4cd7f4f2a182b50057f804d9b65b1f961",
   ),
   (
     "ffmpeg-aarch64-unknown-linux-gnu.tar.gz",
-    "f48c84b82ec831aa50994ec573e64438df3c9124fe75c212a0cd484151e1bf3d",
+    "e305d5cd75726ac648fb0edf293af5195f8d2ac94000fbbcb038fd8b50102468",
   ),
   (
     "ffmpeg-aarch64-unknown-linux-musl.tar.gz",
-    "2f245545687c428c350a91b18638e80074b15559ffe75ba1d7df592c7dcbb47d",
+    "e15e928db9580d8ec04cd93529ab502238b55750827a356211b542058d67ad5a",
   ),
   (
     "ffmpeg-armv7-unknown-linux-gnueabihf.tar.gz",
-    "f777c885bbff09b147e520e3f656b21fd176b55db2ef1563f1f3697b0d964731",
+    "1e920a39dbafbf61bacd87430aeeef30100a54001eef9fc5944fc6118c29fd70",
+  ),
+  (
+    "ffmpeg-n9.0.2-webcodecs2-source.tar.gz",
+    "bccee2c5691f875a4fe0b0d25ddd63a38b72ed0f58709d0bc00885a123c15f53",
   ),
   (
     "ffmpeg-x86_64-apple-darwin.tar.gz",
-    "1562798f34c607d8b40c4c95b050601f4c4dc5666669fb42af74a762b26f47c8",
+    "848d2d925538c3159ec336e0704f4338b691133a133fbaa689ef9a86c553d0f7",
   ),
   (
     "ffmpeg-x86_64-pc-windows-msvc.zip",
-    "b117f3564c058516540acebac797c4c63420ddb33f53408a5cde2df5d213c902",
+    "eab703c32cd0262afc2d7cb5133feb04756bbede5ca1fe49050e467f2bfca8b9",
   ),
   (
     "ffmpeg-x86_64-unknown-linux-gnu.tar.gz",
-    "ea2097879542419b8584f10b714699ad194b8e597c49d657326d1bbe6d03eac7",
+    "18d0e29a7aac032135777d107f2877a581b2fea0c649191b469452c514323d33",
   ),
   (
     "ffmpeg-x86_64-unknown-linux-musl.tar.gz",
-    "f57e5a772e59e7b57f1834ecda71a4603d3a770a6b0523db9cf8d3ad95836ed6",
+    "7a54944b47735aa60d15eaaa53ac9be3bb6bee3e76b7ec3c55c7326fe327b49d",
   ),
 ];
 
