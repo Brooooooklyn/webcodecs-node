@@ -84,7 +84,7 @@ Static linking only. `build.rs` takes, in this order: `FFMPEG_DIR`, `ffmpeg-<tar
 
 - **Patches**: `tools/build-ffmpeg/patches/{ffmpeg,x265}`. They add private options to the encoder wrappers (temporal layers, a quantizer per frame, live rate changes) and fix hangs and crashes on broken files.
 - **The code has to work with archives with and without the patches.** So capabilities are asked at run time (`codec/encoder/backend.rs`, `av_opt_find()`), never assumed. Tests ask `__test__/helpers/ffmpeg-archive.ts` what to expect, so that a feature that goes missing fails a test.
-- The archives up to `ffmpeg-n9.0.2-brotli111` have none of the patches, decode AV1 with libaom instead of dav1d, and have slow (unoptimized) libjxl, zlib, libogg and libvorbis on Linux and macOS. Hangs on truncated JPEG XL and on self-referencing HEVC are kept away from FFmpeg in Rust; a few slow MP4 files are only fixed in FFmpeg.
+- The pinned archives have all patches. Those up to `ffmpeg-n9.0.2-brotli111` have none, decode AV1 with libaom instead of dav1d, and have slow (unoptimized) libjxl, zlib, libogg and libvorbis on Linux and macOS. Hangs on truncated JPEG XL and on self-referencing HEVC are kept away from FFmpeg in Rust; a few slow MP4 files are only fixed in FFmpeg.
 
 | Target             | AV1 encoder | HEVC, H.264, VP8/9, audio, JPEG XL |
 | ------------------ | ----------- | ---------------------------------- |
@@ -176,7 +176,7 @@ The modules `ffi`, `codec` and `webcodecs` are private, so rustc finds unused co
 
 ## Known limitations
 
-1. Temporal layers for H.264 and AV1, quantizer mode for AV1, quantizers together with alpha for VP9 and HEVC, and rate changes without a key frame for VP9 and AV1 need the patched archives. Spatial layers are refused.
+1. Temporal layers for H.264 and AV1, quantizer mode for AV1, quantizers together with alpha for VP9 and HEVC, and rate changes without a key frame for VP9 and AV1 need the patches, which the pinned archives have. Spatial layers are refused.
 2. Windows x64 encodes AV1 with rav1e: 13 frames of delay, no layers, no quantizers.
 3. HEVC alpha is software only (x265), 4:2:0 with 8 or 10 bits.
 4. HEVC screen content coding is refused.

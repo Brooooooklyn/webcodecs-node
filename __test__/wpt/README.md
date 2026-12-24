@@ -169,8 +169,8 @@ Tests dynamic encoder reconfiguration with:
 | `temporal-svc-encoding.spec.ts` | 9 passing | **Complete** | The base layer is decoded on its own |
 
 - `metadata.svc.temporalLayerId` names real layers: L1T2 is [0, 1, 0, 1, ...], L1T3 is [0, 2, 1, 2, ...]
-- VP8 and VP9 have layers in every FFmpeg build, AV1 and H.264 only with the encoder patches. Without them the
-  test expects `isConfigSupported()` to say no (see `helpers/ffmpeg-archive.ts`); the same goes for the per-frame
+- VP8 and VP9 have layers in every FFmpeg build, AV1 and H.264 only with the encoder patches, and AV1 not on Windows x64.
+  Without them the test expects `isConfigSupported()` to say no (see `helpers/ffmpeg-archive.ts`); the same goes for the per-frame
   quantizer of AV1
 - Modes with spatial layers (L2T*, S2T*, etc.) are not supported
 

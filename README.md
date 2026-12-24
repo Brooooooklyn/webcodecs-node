@@ -431,7 +431,7 @@ All of them can be decoded, with alpha where it exists.
 
 ¹ `scalabilityMode` `L1T2` and `L1T3`. `metadata.svc.temporalLayerId` names the layer of each chunk, and the chunks of the higher layers can be left out. Modes with spatial layers are not supported.
 
-² Needs the patches of [tools/build-ffmpeg](tools/build-ffmpeg/README.md) in the FFmpeg archive. Without them AV1 and H.264 have no temporal layers, AV1 has no quantizer mode, and VP9 quantizers above 220 count as 220, and VP9 and H.265 cannot combine quantizers with `alpha: 'keep'`. On Windows x64, AV1 has neither layers nor quantizers in any case.
+² On Windows x64, AV1 has neither layers nor quantizers. A build with an FFmpeg of your own needs the patches of [tools/build-ffmpeg](tools/build-ffmpeg/README.md): without them AV1 and H.264 have no temporal layers, AV1 has no quantizer mode, VP9 quantizers above 220 count as 220, and VP9 and H.265 cannot combine quantizers with `alpha: 'keep'`.
 
 ³ In software only, Main and Main 10. `hardwareAcceleration: 'prefer-hardware'` is not supported together with it.
 
@@ -537,7 +537,7 @@ encoder.close()
 
 ### Changes While Encoding
 
-`configure()` can be called again at any time; the frames before it are encoded with the old config first. When only `bitrate` or `framerate` change, H.264 goes on without a key frame. VP9, AV1 and VP8 with `bitrateMode: 'constant'` do so with a [patched FFmpeg](tools/build-ffmpeg/README.md). Every other change starts with a key frame.
+`configure()` can be called again at any time; the frames before it are encoded with the old config first. When only `bitrate` or `framerate` change, H.264, VP9, AV1 (not on Windows x64) and VP8 with `bitrateMode: 'constant'` go on without a key frame. Every other change starts with a key frame.
 
 ### Codec Strings and Levels
 

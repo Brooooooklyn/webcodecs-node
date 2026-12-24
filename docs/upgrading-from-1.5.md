@@ -17,19 +17,18 @@ This version does what the WebCodecs specification and Chrome do in many places 
 
 `isConfigSupported()` answers `supported: false`, and `configure()` reports `NotSupportedError`, for what the encoder cannot do. 1.5 accepted these and did something else, or failed later.
 
-| Configuration                                                                 | Use instead                                                                                       |
-| ----------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
-| H.264 or H.265 with a size above the level, e.g. `avc1.42001E` at 1080p       | A higher level, e.g. `avc1.420028` or `avc1.640028`                                               |
-| Odd width or height for H.264 and H.265                                       | Even sizes                                                                                        |
-| `scalabilityMode` with spatial layers (`L2T1`, `S2T2`, ...)                   | `L1T2` or `L1T3`. 1.5 only labelled the chunks; now the layers are real                           |
-| `L1T2` and `L1T3` for H.264 and AV1, without the patched FFmpeg               | VP8 or VP9, or a build with the archives of [tools/build-ffmpeg](../tools/build-ffmpeg/README.md) |
-| `bitrateMode: 'quantizer'` for VP8, and for AV1 without the patched FFmpeg    | VP9, H.264 or H.265                                                                               |
-| `alpha: 'keep'` for H.264 and AV1                                             | VP8, VP9 or H.265                                                                                 |
-| `alpha: 'keep'` with quantizers for VP9 and H.265, without the patched FFmpeg | `bitrateMode: 'variable'` or `'constant'`                                                         |
-| Audio: HE-AAC encoding (`mp4a.40.5`, `mp4a.40.29`)                            | `mp4a.40.2`. 1.5 made AAC-LC and called it HE-AAC                                                 |
-| Audio: `bitrateMode: 'constant'` for AAC, FLAC and ALAC                       | `'variable'`. It was ignored                                                                      |
-| Malformed or impossible codec strings, e.g. with reserved values              |                                                                                                   |
-| `new Mp4Muxer({ streaming })` without `fragmented: true`                      | Set both. The constructor throws                                                                  |
+| Configuration                                                           | Use instead                                                             |
+| ----------------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| H.264 or H.265 with a size above the level, e.g. `avc1.42001E` at 1080p | A higher level, e.g. `avc1.420028` or `avc1.640028`                     |
+| Odd width or height for H.264 and H.265                                 | Even sizes                                                              |
+| `scalabilityMode` with spatial layers (`L2T1`, `S2T2`, ...)             | `L1T2` or `L1T3`. 1.5 only labelled the chunks; now the layers are real |
+| `L1T2` and `L1T3` for AV1 on Windows x64                                | VP8, VP9 or H.264                                                       |
+| `bitrateMode: 'quantizer'` for VP8, and for AV1 on Windows x64          | VP9, H.264 or H.265                                                     |
+| `alpha: 'keep'` for H.264 and AV1                                       | VP8, VP9 or H.265                                                       |
+| Audio: HE-AAC encoding (`mp4a.40.5`, `mp4a.40.29`)                      | `mp4a.40.2`. 1.5 made AAC-LC and called it HE-AAC                       |
+| Audio: `bitrateMode: 'constant'` for AAC, FLAC and ALAC                 | `'variable'`. It was ignored                                            |
+| Malformed or impossible codec strings, e.g. with reserved values        |                                                                         |
+| `new Mp4Muxer({ streaming })` without `fragmented: true`                | Set both. The constructor throws                                        |
 
 ## Video encoding
 
@@ -39,7 +38,7 @@ This version does what the WebCodecs specification and Chrome do in many places 
 - **Default mode**: `bitrateMode` is `'variable'`. `'constant'` is a real constant bitrate now.
 - **Key frames**: `latencyMode: 'realtime'` no longer makes every tenth frame a key frame. Ask for the ones you need with `encode(frame, { keyFrame: true })`. In quality mode VP9 has one after 250 frames at the latest, not 128. H.265 adds one when the frames come at another rate than `framerate` says.
 - **`metadata.decoderConfig`** comes with the first key frame, and again when a new config changes it. The level in the `description` is the one that the stream needs at its start.
-- **`configure()` on a running encoder** encodes the frames before it first. 1.5 dropped some. Changing only the bitrate or frame rate causes no key frame for H.264, and with the patched FFmpeg also not for most other codecs.
+- **`configure()` on a running encoder** encodes the frames before it first. 1.5 dropped some. Changing only the bitrate or frame rate causes no key frame, except for H.265, for VP8 with a variable bitrate and for AV1 on Windows x64.
 - **`latencyMode: 'quality'`**, the default, spends more time than `'realtime'` on better pictures. Compared with 1.5 that is 2.5 to 3.5 times the CPU time for VP9 and about 1.5 times for H.264 in Main and High profile; VP8 takes less. `'realtime'` is at least as fast as 1.5 was.
 - **Delay**: with `latencyMode: 'realtime'` each chunk comes right after its frame. AV1 no longer keeps 35 frames, and VP9 no longer looks ahead in either mode.
 - **Rate**: the software encoders follow the timestamps of the frames, not the configured `framerate`. Low bitrates for H.265 are met, with a lower quality; 1.5 stopped at a certain quality and went over the rate.
