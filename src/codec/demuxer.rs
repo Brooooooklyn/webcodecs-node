@@ -12,8 +12,8 @@ use crate::ffi::accessors::{
   ffcodecpar_get_extradata_size, ffcodecpar_get_format, ffcodecpar_get_height,
   ffcodecpar_get_initial_padding, ffcodecpar_get_level, ffcodecpar_get_profile,
   ffcodecpar_get_sample_aspect_ratio, ffcodecpar_get_sample_rate, ffcodecpar_get_width,
-  fffmt_get_duration, fffmt_get_nb_streams, fffmt_get_stream, fffmt_set_pb,
-  ffstream_get_avg_frame_rate, ffstream_get_codecpar, ffstream_get_disposition,
+  fffmt_get_duration, fffmt_get_key_frame_after, fffmt_get_nb_streams, fffmt_get_stream,
+  fffmt_set_pb, ffstream_get_avg_frame_rate, ffstream_get_codecpar, ffstream_get_disposition,
   ffstream_get_duration, ffstream_get_index, ffstream_get_time_base,
 };
 use crate::ffi::avformat::{
@@ -517,6 +517,17 @@ impl DemuxerContext {
       )),
       _ => Err(FFmpegError::from_code(ret).into()),
     }
+  }
+
+  /// The decode time of the first key frame after `timestamp`, as far as FFmpeg has an index. Both are
+  /// in the time base of the stream.
+  pub fn key_frame_after(&mut self, stream_index: i32, timestamp: i64) -> Option<i64> {
+    let index = u32::try_from(stream_index).ok()?;
+    let mut found = 0;
+    // SAFETY: the context is valid, and the function checks the index of the stream
+    let is_found =
+      unsafe { fffmt_get_key_frame_after(self.ptr.as_ptr(), index, timestamp, &mut found) != 0 };
+    is_found.then_some(found)
   }
 
   /// Get the container duration in AV_TIME_BASE units (microseconds)

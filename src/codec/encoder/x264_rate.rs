@@ -21,8 +21,9 @@ const FILL_AFTER_CHANGE: f64 = 0.3;
 
 /// The most bits for a frame during a change, relative to what is in the buffer. x264 keeps the frame
 /// below that, less up to a quarter of the frame's own bits. With four times as many or more nothing is
-/// left, and the picture gets the coarsest quantizer.
-const MOST_OF_BUFFER: f64 = 2.0;
+/// left, and the picture gets the coarsest quantizer. With two times as many, the first picture of a
+/// doubled rate takes 200 ms to send, with three times 80 ms.
+const MOST_OF_BUFFER: f64 = 3.0;
 
 /// The bit rate and the buffer size to set for one frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -172,7 +173,7 @@ mod tests {
   }
 
   #[test]
-  fn a_change_takes_no_more_than_two_buffers_at_once() {
+  fn a_change_takes_no_more_than_three_buffers_at_once() {
     let slide = 1_000_000;
     for (new, duration) in [(3_000_000, FRAME), (300_000, slide), (3_000_000, slide)] {
       let mut rate = X264Rate::new(30.0, 300_000);
@@ -181,7 +182,7 @@ mod tests {
       let frames = [&before[199..], &after].concat();
       for pair in frames.windows(2) {
         let bits = pair[1].bit_rate as f64 / 30.0;
-        assert!(bits <= 2.01 * f64::from(pair[0].buffer_size), "{pair:?}");
+        assert!(bits <= 3.01 * f64::from(pair[0].buffer_size), "{pair:?}");
       }
       let wanted = rate.wanted_bits / rate.seconds;
       assert!((wanted / f64::from(new) - 1.0).abs() < 0.05, "{wanted}");

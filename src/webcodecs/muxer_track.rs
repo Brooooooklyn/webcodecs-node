@@ -83,7 +83,6 @@ impl Target {
         min_step: 1,
         // FFmpeg's MP4 muxer makes up another time when it is longer
         limit: i64::from(i32::MAX) - 1,
-        lasts_until_latest_end: false,
       };
       let mut times = TrackTimes::new(time_base, rules, usual_duration);
       // FFmpeg cuts an earlier start to 32 bits in the edit list
@@ -93,7 +92,6 @@ impl Target {
       let rules = TimelineRules {
         min_step: 0,
         limit: i64::MAX / 2,
-        lasts_until_latest_end: true,
       };
       TrackTimes::new(AVRational::new(1, 1000), rules, usual_duration)
     }

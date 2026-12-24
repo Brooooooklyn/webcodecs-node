@@ -353,6 +353,10 @@ impl MuxerInner {
       },
       ContainerFormat::Mp4 => Layout::Mp4 {
         fast_start: self.options.fast_start,
+        before_zero: self
+          .waiting
+          .iter()
+          .any(|ready| ready.kind == TrackKind::Video && ready.packet.pts() < 0),
       },
       ContainerFormat::WebM | ContainerFormat::Mkv => Layout::Matroska {
         live: self.options.live,

@@ -67,7 +67,7 @@ async function samples(): Promise<Sample[]> {
   const av1 = await demuxAll(Mp4Demuxer, fixture('wpt/av1.mp4'))
   const aac = await demuxAll(Mp4Demuxer, fixture('wpt/sfx-aac.mp4'))
   const matroska = { Demuxer: MkvDemuxer, Muxer: Mp4Muxer }
-  const files = ['hevc-trimmed-head', 'wpt/h264', 'wpt/av1', 'wpt/sfx-aac']
+  const files = ['hevc-trimmed-head', 'seek/cut', 'seek/global-sidx', 'wpt/h264', 'wpt/av1', 'wpt/sfx-aac']
   return [
     ...files.map((name) => ({ name, ...mp4, data: fixture(`${name}.mp4`) })),
     {

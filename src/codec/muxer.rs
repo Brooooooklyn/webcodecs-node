@@ -125,7 +125,11 @@ pub struct AudioStreamConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Layout {
   /// MP4 with one `moov`, after the media data or (fast start) before it
-  Mp4 { fast_start: bool },
+  Mp4 {
+    fast_start: bool,
+    /// Whether pictures are shown before zero
+    before_zero: bool,
+  },
   /// MP4 whose media data comes in fragments. Key frames start them.
   FragmentedMp4 {
     /// Whether they also end after a second. Without that, a file without key frames is one
@@ -142,10 +146,22 @@ impl Layout {
   /// The muxer options in FFmpeg's names.
   fn options(self) -> Vec<(&'static CStr, &'static CStr)> {
     match self {
-      // Signed composition offsets keep the presentation time of reordered
-      // pictures without a shift of the whole track
-      Self::Mp4 { fast_start: false } => vec![(c"movflags", c"negative_cts_offsets")],
-      Self::Mp4 { fast_start: true } => vec![(c"movflags", c"faststart+negative_cts_offsets")],
+      Self::Mp4 {
+        fast_start,
+        before_zero,
+      } => {
+        let mut options = Vec::new();
+        if fast_start {
+          options.push((c"movflags", c"+faststart"));
+        }
+        // Signed composition offsets keep the presentation time of reordered pictures without an
+        // edit list. A track that starts before zero has one anyway, and FFmpeg's demuxer shows it
+        // some pictures too early with them when its decode times start only a little too soon.
+        if !before_zero {
+          options.push((c"movflags", c"+negative_cts_offsets"));
+        }
+        options
+      }
       Self::FragmentedMp4 { timed, skip_index } => {
         // Not signed composition offsets: FFmpeg's own demuxer reads them
         // wrong in fragments
@@ -499,11 +515,20 @@ mod tests {
   use super::*;
   use crate::codec::decode_order::from_microseconds;
 
+  fn mp4(fast_start: bool, before_zero: bool) -> Layout {
+    Layout::Mp4 {
+      fast_start,
+      before_zero,
+    }
+  }
+
   #[test]
   fn every_layout_has_options_that_ffmpeg_knows() {
     let mp4 = [
-      Layout::Mp4 { fast_start: false },
-      Layout::Mp4 { fast_start: true },
+      mp4(false, false),
+      mp4(true, false),
+      mp4(false, true),
+      mp4(true, true),
       Layout::FragmentedMp4 {
         timed: true,
         skip_index: true,
@@ -559,11 +584,7 @@ mod tests {
   fn a_wrong_option_is_an_error() {
     // Matroska has no movflags
     let mut muxer = MuxerContext::new(ContainerFormat::Mkv, MuxerOutput::Buffer).unwrap();
-    assert!(
-      muxer
-        .write_header(Layout::Mp4 { fast_start: true }, &[])
-        .is_err()
-    );
+    assert!(muxer.write_header(mp4(true, false), &[]).is_err());
   }
 
   #[test]

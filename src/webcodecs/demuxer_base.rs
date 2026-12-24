@@ -212,6 +212,13 @@ const READ_AHEAD_BYTES: usize = 1 << 20;
 const SEEK_AHEAD_PACKETS: usize = 512;
 const SEEK_AHEAD_BYTES: usize = 16 << 20;
 
+/// How far from the target seek() looks first for a request that leads to the right key frame of an MP4
+/// file, in microseconds. Longer if pictures wait longer to be shown.
+const SEEK_MARGIN: i64 = 500_000;
+
+/// How often seek() tries at most. A search in the margin takes about 20 tries.
+const SEEK_ROUNDS: usize = 100;
+
 /// The longest that seek() lets the JS thread wait for one read of the input. A file without an
 /// index has to be read up to the target, however long that takes.
 const SEEK_LIMIT: Duration = Duration::from_secs(1);
@@ -441,28 +448,77 @@ impl Source {
     // FFmpeg takes a time in the stream's time base, or in microseconds when no
     // stream is named
     let time_base = self.demuxer.get_stream(stream_index).map(|s| s.time_base);
-    let target = time_base.map_or(timestamp, |time_base| to_units(timestamp, time_base));
+    let units = |time| time_base.map_or(time, |time_base| to_units(time, time_base));
+    let target = units(timestamp);
+    if video_track.is_some() && self.container == InputContainer::IsoBmff && self.can_read_ahead {
+      return self.seek_mp4(stream_index, target, units(SEEK_MARGIN));
+    }
     self.demuxer.seek(stream_index, target)?;
     self.forget_ahead();
-
-    // FFmpeg's MP4 demuxer finds the key frame by its decode time. One that others overtake (an open
-    // GOP) is found although it is shown after the target.
-    if video_track.is_some() && self.container == InputContainer::IsoBmff && self.can_read_ahead {
-      let is_video = |_: &Packet, stream| stream == stream_index;
-      self.read_ahead_until(SEEK_AHEAD_PACKETS, SEEK_AHEAD_BYTES, is_video);
-      if let Some(Ok(Some((key, stream)))) = self.ahead.back()
-        && *stream == stream_index
-        && key.pts() > target
-        && key.dts() != AV_NOPTS_VALUE
-      {
-        let delay = key.pts().saturating_sub(key.dts()).max(0);
-        self
-          .demuxer
-          .seek(stream_index, target.saturating_sub(delay))?;
-        self.forget_ahead();
-      }
-    }
     Ok(())
+  }
+
+  /// Seek to the last key frame that is shown at or before `target`.
+  ///
+  /// FFmpeg's MP4 demuxer finds a key frame by its decode time, earlier than asked by a time that it
+  /// does not tell. So it can find one that is shown after the target, or miss the right one. Then
+  /// look for the latest request that leads to one that is not shown too late.
+  fn seek_mp4(&mut self, stream_index: i32, target: i64, margin: i64) -> CodecResult<()> {
+    let first = self.demuxer.key_frame_after(stream_index, i64::MIN);
+    let (mut low, mut high) = (None, None);
+    // Key frames that are decoded from here on are shown after the target
+    let mut late = target.saturating_add(1);
+    let mut request = target;
+    for _ in 0..SEEK_ROUNDS {
+      let Some((pts, dts)) = self.key_frame_at(stream_index, request)? else {
+        // FFmpeg is not called again after an error
+        if request == target || self.ahead.back().is_some_and(|read| read.is_err()) {
+          return Ok(());
+        }
+        break;
+      };
+      let margin = margin.max(pts.saturating_sub(dts).saturating_mul(4));
+      if pts > target {
+        if first == Some(dts) {
+          return Ok(());
+        }
+        high = Some(request);
+        late = late.min(dts);
+        // The same request can lead to a later one than before, when FFmpeg has read more of the file
+        low = low.filter(|low| *low < request);
+      } else {
+        low = Some(request);
+        let next = self.demuxer.key_frame_after(stream_index, dts);
+        if next.is_none_or(|next| next >= late)
+          || high.is_some_and(|high| high.saturating_sub(request) <= 1)
+        {
+          return Ok(());
+        }
+      }
+      request = match (low, high) {
+        (Some(low), Some(high)) => low + high.saturating_sub(low) / 2,
+        (Some(low), None) => low.saturating_add(margin),
+        (None, _) => request.saturating_sub(margin),
+      };
+    }
+    self.demuxer.seek(stream_index, low.unwrap_or(request))?;
+    self.forget_ahead();
+    Ok(())
+  }
+
+  /// Seek, and read up to the first packet of the stream. Returns its presentation and decode
+  /// timestamp.
+  fn key_frame_at(&mut self, stream_index: i32, request: i64) -> CodecResult<Option<(i64, i64)>> {
+    self.demuxer.seek(stream_index, request)?;
+    self.forget_ahead();
+    let is_video = |_: &Packet, stream| stream == stream_index;
+    self.read_ahead_until(SEEK_AHEAD_PACKETS, SEEK_AHEAD_BYTES, is_video);
+    Ok(match self.ahead.back() {
+      Some(Ok(Some((key, stream)))) if *stream == stream_index => {
+        Some((key.pts(), key.dts())).filter(|(_, dts)| *dts != AV_NOPTS_VALUE)
+      }
+      _ => None,
+    })
   }
 }
 

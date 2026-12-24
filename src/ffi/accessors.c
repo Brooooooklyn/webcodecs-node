@@ -461,6 +461,22 @@ int64_t fffmt_get_duration(const AVFormatContext* ctx) {
     return ctx->duration;
 }
 
+/* The decode time of the first key frame after `timestamp` in the index of the demuxer. Returns 0
+ * if there is none. */
+int fffmt_get_key_frame_after(AVFormatContext* ctx, unsigned int index, int64_t timestamp,
+                              int64_t* found) {
+    const AVIndexEntry* entry;
+    if (index >= ctx->nb_streams || timestamp == INT64_MAX) {
+        return 0;
+    }
+    entry = avformat_index_get_entry_from_timestamp(ctx->streams[index], timestamp + 1, 0);
+    if (!entry) {
+        return 0;
+    }
+    *found = entry->timestamp;
+    return 1;
+}
+
 void fffmt_set_io_callbacks(AVFormatContext* ctx,
                             int (*io_open)(AVFormatContext*, AVIOContext**, const char*, int,
                                            AVDictionary**),

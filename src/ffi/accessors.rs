@@ -249,6 +249,12 @@ unsafe extern "C" {
   pub fn fffmt_get_nb_streams(ctx: *const AVFormatContext) -> c_uint;
   pub fn fffmt_get_stream(ctx: *mut AVFormatContext, index: c_uint) -> *mut AVStream;
   pub fn fffmt_get_duration(ctx: *const AVFormatContext) -> i64;
+  pub fn fffmt_get_key_frame_after(
+    ctx: *mut AVFormatContext,
+    index: c_uint,
+    timestamp: i64,
+    found: *mut i64,
+  ) -> c_int;
   pub fn fffmt_set_io_callbacks(ctx: *mut AVFormatContext, io_open: IoOpenFn, io_close2: IoCloseFn);
 
   // ========================================================================
