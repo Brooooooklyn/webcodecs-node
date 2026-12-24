@@ -191,7 +191,8 @@ function load() {
   // V8 collects garbage while the env ends, if there is enough of it
   globalThis.data = Array.from({ length: 5000 }, (_, i) => Array.from({ length: 127 }, () => i))
   Atomics.store(workerData.started, 0, 1)
-  while (true) process.dlopen({ exports: {} }, workerData.addon)
+  // Not for ever: napi-rs can lose the termination, see `unless_env_ends()` in error.rs
+  for (let i = 0; i < 20; i++) process.dlopen({ exports: {} }, workerData.addon)
 }
 
 /** Is terminated meanwhile, so nobody gets the file. */

@@ -3,7 +3,7 @@
 use napi::bindgen_prelude::*;
 use napi_derive::{module_init, napi};
 
-use super::error::take_pending_exception;
+use super::error::{take_pending_exception, unless_env_ends};
 use super::video_frame::{
   capture_buffer_flag_getters, follow_env_of_close_observers, install_dom_rect_read_only_shape,
 };
@@ -15,7 +15,13 @@ use super::video_frame::{
 #[napi(module_exports)]
 // Only napi's load-time registration calls this, and `cargo test` builds leave it out.
 #[cfg_attr(test, allow(dead_code))]
-pub fn on_module_load(mut exports: Object, env: Env) -> Result<()> {
+pub fn on_module_load(exports: Object, env: Env) -> Result<()> {
+  unless_env_ends(&env, prepare_env(exports, env), || ())
+}
+
+// `on_module_load()` is its only caller.
+#[cfg_attr(test, allow(dead_code))]
+fn prepare_env(mut exports: Object, env: Env) -> Result<()> {
   exports.delete_named_property(KEEP_ENV.trim_end_matches('\0'))?;
   super::intrinsics::follow_env(&env)?;
   super::external_memory::follow_env(&env)?;
