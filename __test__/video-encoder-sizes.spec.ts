@@ -9,6 +9,7 @@ import { execFile } from 'node:child_process'
 import test from 'ava'
 
 import type { VideoEncoderConfig } from '../index.js'
+import { av1Encoder, hasAv1LayersAndQuantizer } from './helpers/ffmpeg-archive.js'
 
 const FRAMES = 30
 
@@ -163,20 +164,26 @@ const CASES: Record<string, VideoEncoderConfig[]> = {
   ],
 }
 
+/** rav1e, the AV1 encoder of Windows x64, takes no side below 16 samples. */
+const encodesAv1 = ({ width, height, bitrateMode }: VideoEncoderConfig) =>
+  (av1Encoder() === 'libaom' || Math.min(width, height) >= 16) &&
+  (bitrateMode !== 'quantizer' || hasAv1LayersAndQuantizer())
+
 for (const [name, wanted] of Object.entries(CASES)) {
   test(`${name}: isConfigSupported() tells the truth and nothing damages the heap`, async (t) => {
     const { lines, exit } = await run(wanted)
     t.is(exit, 'ok', `crashed with ${JSON.stringify(lines.at(-1))}`)
     t.is(lines.length, 2 * wanted.length)
     const wrong: Line[] = []
-    let encoded = 0
+    const encoded: VideoEncoderConfig[] = []
     for (let i = 0; i < lines.length; i += 2) {
       const { supported, chunks, error } = lines[i + 1]
       const right = supported ? chunks === FRAMES && !error : chunks === 0 && !!error
       if (!right) wrong.push(lines[i], lines[i + 1])
-      if (supported) encoded++
+      if (supported) encoded.push(wanted[i / 2])
     }
     t.deepEqual(wrong, [])
-    t.true(encoded > wanted.length / 2, `${encoded} of ${wanted.length} encoded`)
+    if (name === 'AV1') t.deepEqual(encoded, wanted.filter(encodesAv1))
+    else t.true(encoded.length > wanted.length / 2, `${encoded.length} of ${wanted.length} encoded`)
   })
 }

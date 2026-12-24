@@ -22,7 +22,7 @@ import {
 } from '../index.js'
 import { demuxAll } from './helpers/containers.js'
 import { type DecodedPicture, encodeMovingFrames, type Output, planarSamples, samplePsnr } from './helpers/encode.js'
-import { hasPatchedEncoders } from './helpers/ffmpeg-archive.js'
+import { hasAv1LayersAndQuantizer, hasPatchedEncoders } from './helpers/ffmpeg-archive.js'
 import { hasHevcAlphaSupport } from './helpers/index.js'
 
 const WIDTH = 160
@@ -188,7 +188,7 @@ const FORMATS: Record<string, Format> = {
     demuxed: /^av01\.0\.\d\dM\.08$/,
     config: { scalabilityMode: 'L1T3', latencyMode: 'realtime' },
     containers: AV1_CONTAINERS,
-    available: hasPatchedEncoders,
+    available: hasAv1LayersAndQuantizer,
   },
 }
 

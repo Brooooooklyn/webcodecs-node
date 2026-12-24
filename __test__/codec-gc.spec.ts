@@ -9,6 +9,8 @@ import { promisify } from 'node:util'
 
 import test from 'ava'
 
+import { RAV1E_DELAY, av1Encoder } from './helpers/ffmpeg-archive.js'
+
 const execFileAsync = promisify(execFile)
 
 // CI sets WEBCODECS_LOG. The child runs without it: execFile() ends a child whose log is above 1 MiB.
@@ -43,13 +45,15 @@ for (const name of ['VideoEncoder', 'VideoDecoder', 'AudioEncoder', 'AudioDecode
 }
 
 test('garbage collection does not wait for a codec that still works', async (t) => {
+  // rav1e returns a frame only when it has so many later ones, and nothing here flushes.
+  const frames = 8 + (av1Encoder() === 'rav1e' ? RAV1E_DELAY : 0)
   const script = `
     const { VideoEncoder, VideoFrame } = require('./index.js')
     let outputs = 0
     ;(() => {
       const encoder = new VideoEncoder({ output: () => outputs++, error: console.error })
       encoder.configure({ codec: 'av01.0.05M.08', width: 1280, height: 720, latencyMode: 'realtime' })
-      for (let i = 0; i < 8; i++) {
+      for (let i = 0; i < ${frames}; i++) {
         const data = new Uint8Array(1280 * 720 * 1.5).map((_, n) => (n * (i + 3)) >> 4)
         const frame = new VideoFrame(data, { format: 'I420', codedWidth: 1280, codedHeight: 720, timestamp: i * 33333 })
         encoder.encode(frame)

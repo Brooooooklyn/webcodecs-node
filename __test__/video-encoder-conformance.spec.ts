@@ -175,13 +175,18 @@ test('quality mode reorders frames in HEVC only, and has no early periodic key f
 // Rate control
 // ---------------------------------------------------------------------------------------------
 
+/**
+ * For tests that compare the bytes of two encodes. Those of x264 depend on the timing of its threads
+ * when it has a rate to keep: each codes a slice, and looks at how large the others are so far.
+ * Pictures this low get one thread.
+ */
+const REPEATABLE = { width: 160, height: 96, bitrate: 200_000 }
+
 test('bitrateMode defaults to variable, and constant is a different, constrained mode', async (t) => {
-  // The bytes of x264 depend on the timing of its threads when it has a rate to keep: each codes a
-  // slice, and looks at how large the others are so far. Pictures this low get one thread.
-  const size = { width: 160, height: 96, bitrate: 200_000 }
   for (const name of CODEC_NAMES) {
     const run = async (bitrateMode?: 'constant' | 'variable') => {
-      const handle = await encodeMovingFrames(configOf(name, { ...size, bitrateMode, latencyMode: 'realtime' }), 24)
+      const config = configOf(name, { ...REPEATABLE, bitrateMode, latencyMode: 'realtime' })
+      const handle = await encodeMovingFrames(config, 24)
       assertNoErrors(t, handle)
       return handle.outputs.map((output) => Buffer.from(output.data).toString('base64'))
     }
@@ -353,7 +358,8 @@ test('VP9: a larger quantizer never takes more bytes', async (t) => {
 test('a per-frame quantizer has no effect outside bitrateMode quantizer', async (t) => {
   for (const [name, { member }] of Object.entries(QUANTIZER) as [CodecName, { member: string }][]) {
     const run = async (options?: VideoEncoderEncodeOptions) => {
-      const handle = await encodeMovingFrames(configOf(name, { latencyMode: 'realtime' }), 8, () => options)
+      const config = configOf(name, { ...REPEATABLE, latencyMode: 'realtime' })
+      const handle = await encodeMovingFrames(config, 8, () => options)
       assertNoErrors(t, handle)
       return handle.outputs.map((output) => Buffer.from(output.data).toString('base64'))
     }
