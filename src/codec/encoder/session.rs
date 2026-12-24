@@ -16,8 +16,9 @@ pub type HardwarePermit = Box<dyn Send>;
 
 /// Decides about the use of hardware encoders and learns how they do.
 pub trait HardwareGate: Send + Sync {
-  /// `None` when `encoder` must not be used now.
-  fn admit(&self, encoder: &EncoderCandidate) -> Option<HardwarePermit>;
+  /// `None` when `encoder` must not be used now. A stream that `continues` was on it before, and gets
+  /// no other description for want of a slot.
+  fn admit(&self, encoder: &EncoderCandidate, continues: bool) -> Option<HardwarePermit>;
   /// It did not open, which often is about the configuration and not about the hardware.
   fn refused(&self, encoder: &EncoderCandidate, error: &CodecError);
   /// It returned its first packet.
@@ -43,6 +44,8 @@ pub struct EncoderPlan {
   pub software: EncoderCandidate,
   /// Tried before `software`, which is always the last resort.
   pub hardware: Option<HardwarePlan>,
+  /// The application asks for hardware, also when there is none for these settings.
+  pub prefers_hardware: bool,
 }
 
 impl EncoderPlan {
@@ -58,6 +61,20 @@ impl EncoderPlan {
       (Some(old), Some(new)) => old.encoders == new.encoders && old.replay == new.replay,
       (old, new) => old.is_none() && new.is_none(),
     }
+  }
+
+  /// How many hardware encoders are out for a stream that goes on after `before`: it stays with that
+  /// one, or in software.
+  fn hardware_out_after(&self, before: &ClosedEncoder) -> usize {
+    let Some(hardware) = &self.hardware else {
+      return 0;
+    };
+    let mut encoders = hardware.encoders.iter();
+    let position = encoders.position(|encoder| *encoder == before.encoder);
+    position.unwrap_or(match before.encoder.backend.is_hardware() {
+      true => 0,
+      false => hardware.encoders.len(),
+    })
   }
 }
 
@@ -169,7 +186,12 @@ impl EncoderSession {
   /// that, and starts with a key frame otherwise.
   pub fn flush(&mut self, out: &mut dyn Sink<EncodedPacket>) -> Result<(), SessionError> {
     let result = self.drain(out);
-    self.recover(result, out)
+    self.recover(result, out)?;
+    // The next frame can be far away, and others can use the slot until then.
+    if let Some(before) = &mut self.before {
+      before.permit = None;
+    }
+    Ok(())
   }
 
   /// Switch to another plan. Packets of all earlier frames go to `out`, except where the
@@ -199,10 +221,14 @@ impl EncoderSession {
       self.before = None;
     }
     if is_new_stream || !self.plan.has_same_hardware(&plan) {
+      let asks_for_hardware = plan.prefers_hardware && !self.plan.prefers_hardware;
+      self.hardware_out = match &self.before {
+        Some(before) if !asks_for_hardware => plan.hardware_out_after(before),
+        _ => 0,
+      };
       if let Some(before) = &mut self.before {
         before.permit = None;
       }
-      self.hardware_out = 0;
     }
     self.plan = plan;
     Ok(())
@@ -341,12 +367,13 @@ impl EncoderSession {
         if position < self.hardware_out {
           continue;
         }
-        let kept = self
+        let before = self
           .before
           .as_mut()
-          .filter(|before| before.encoder == *encoder)
-          .and_then(|before| before.permit.take());
-        let Some(permit) = kept.or_else(|| hardware.gate.admit(encoder)) else {
+          .filter(|before| before.encoder == *encoder);
+        let continues = before.is_some();
+        let kept = before.and_then(|before| before.permit.take());
+        let Some(permit) = kept.or_else(|| hardware.gate.admit(encoder, continues)) else {
           continue;
         };
         match OpenEncoder::try_open(*encoder, &settings, declared, format, color) {
@@ -411,6 +438,7 @@ mod tests {
       software: EncoderCandidate::software(&settings).unwrap(),
       settings,
       hardware: None,
+      prefers_hardware: false,
     }
   }
 
@@ -697,9 +725,9 @@ mod tests {
   }
 
   impl HardwareGate for CountingGate {
-    fn admit(&self, encoder: &EncoderCandidate) -> Option<HardwarePermit> {
+    fn admit(&self, encoder: &EncoderCandidate, continues: bool) -> Option<HardwarePermit> {
       if self.closed.load(Ordering::SeqCst) {
-        return None;
+        return continues.then(|| Box::new(()) as HardwarePermit);
       }
       self.admitted.lock().unwrap().push(encoder.name);
       // One at a time: a slot has to be free again before the next encoder is tried.
@@ -894,8 +922,9 @@ mod tests {
       // The frames come at another pace, a flush closes the encoder, the bit rate changes.
       session.finish(&mut out).unwrap();
       out.extend(encode_all(&mut session, 4..8));
+      assert_eq!(count(&gate.permits), slots);
       session.flush(&mut out).unwrap();
-      assert_eq!(count(&gate.permits), slots, "after a flush");
+      assert_eq!(count(&gate.permits), 0, "after a flush");
       out.extend(encode_all(&mut session, 8..12));
       plan.settings.rate_control = RateControl::Variable(3_000_000);
       session.reconfigure(plan.clone(), &mut out).unwrap();
@@ -914,11 +943,39 @@ mod tests {
             .all(|p| p.stream.extradata == out[0].stream.extradata)
         );
       }
+    }
+  }
+
+  /// Hardware takes no quantizers, so a stream can come to it late. That it has got a description by
+  /// then counts more, unless the application changes its mind about hardware.
+  #[test]
+  fn a_plan_with_hardware_does_not_move_a_stream_that_is_in_software() {
+    let (with_hardware, gate) = hevc_hardware(false);
+    for asks in [false, true] {
+      gate.admitted.lock().unwrap().clear();
+      let mut plan = with_hardware.clone();
+      plan.hardware = None;
+      let mut session = EncoderSession::new(plan);
+      let mut out = encode_all(&mut session, 0..4);
+      let mut plan = with_hardware.clone();
+      plan.prefers_hardware = asks;
+      session.reconfigure(plan.clone(), &mut out).unwrap();
+      out.extend(encode_all(&mut session, 4..8));
+      assert_eq!(gate.admitted.lock().unwrap().len(), usize::from(asks));
+      assert_eq!(count(&gate.permits), usize::from(asks));
 
       // Nothing holds the slot when the application wants software.
       plan.hardware = None;
-      session.reconfigure(plan, &mut out).unwrap();
+      session.reconfigure(plan.clone(), &mut out).unwrap();
       assert_eq!(count(&gate.permits), 0);
+
+      // Another size needs another description anyway.
+      plan.hardware = with_hardware.hardware.clone();
+      plan.settings.width = 160;
+      session.reconfigure(plan, &mut out).unwrap();
+      out.extend(encode_all(&mut session, 8..12));
+      assert_eq!(count(&gate.permits), 1);
+      assert_eq!(timestamps(&out), (0..8).collect::<Vec<_>>());
     }
   }
 

@@ -124,6 +124,7 @@ pub(super) fn resolve(config: &VideoEncoderConfig) -> Result<ResolvedConfig, Str
     plan: EncoderPlan {
       software: EncoderCandidate::software(&settings)?,
       hardware: hardware::plan(&settings, preference),
+      prefers_hardware: preference == HardwareAcceleration::PreferHardware,
       settings,
     },
     format,

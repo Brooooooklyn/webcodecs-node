@@ -98,7 +98,7 @@ pub(super) struct ClosedEncoder {
   pub(super) encoder: EncoderCandidate,
   settings: VideoEncoderSettings,
   stream: Arc<StreamInfo>,
-  /// Its slot stays taken. If another stream got it, this one would go on with another encoder.
+  /// Its slot, which is kept when the next frame follows at once.
   pub(super) permit: Option<HardwarePermit>,
 }
 

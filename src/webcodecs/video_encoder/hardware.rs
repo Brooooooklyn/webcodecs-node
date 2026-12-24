@@ -90,21 +90,27 @@ struct ProcessGate {
 }
 
 impl HardwareGate for ProcessGate {
-  fn admit(&self, encoder: &EncoderCandidate) -> Option<HardwarePermit> {
+  fn admit(&self, encoder: &EncoderCandidate, continues: bool) -> Option<HardwarePermit> {
     let backend = encoder.backend;
     let present = backend.device().is_none_or(HwDeviceContext::is_present);
     let state = hw_fallback::state(encoder.name);
-    if !present || state == HardwareState::Missing || (self.replay && state == HardwareState::Off) {
+    let is_off = self.replay && state == HardwareState::Off;
+    if !continues && (!present || state == HardwareState::Missing || is_off) {
       tracing::debug!(target: "webcodecs", ?state, present, "Not using {}", encoder.name);
       return None;
     }
     if let Some(slot) = HardwareSlot::acquire() {
       return Some(Box::new(slot));
     }
-    if self.preferred {
+    if self.preferred || continues {
+      let reason = if self.preferred {
+        "prefer-hardware"
+      } else {
+        "the stream started there"
+      };
       tracing::warn!(
         target: "webcodecs",
-        "Hardware encoder slots exhausted, attempting hardware anyway (prefer-hardware)"
+        "Hardware encoder slots exhausted, attempting hardware anyway ({reason})"
       );
       return Some(Box::new(()));
     }
@@ -251,32 +257,36 @@ mod tests {
 
     // Without a preference, no slot means no hardware. A dropped permit frees its slot.
     let optional = gate(false, true);
-    let mut permits: Vec<_> = std::iter::from_fn(|| optional.admit(&encoder)).collect();
+    let mut permits: Vec<_> = std::iter::from_fn(|| optional.admit(&encoder, false)).collect();
     assert_eq!(permits.len(), HARDWARE_SLOTS as usize);
-    let preferred = gate(true, true).admit(&encoder);
+    let preferred = gate(true, true).admit(&encoder, false);
     assert!(preferred.is_some());
     // That one had no slot, so dropping it frees none.
     drop(preferred);
-    assert!(optional.admit(&encoder).is_none());
+    assert!(optional.admit(&encoder, false).is_none());
+    assert!(optional.admit(&encoder, true).is_some());
+    assert!(optional.admit(&encoder, false).is_none());
     permits.pop();
-    assert!(optional.admit(&encoder).is_some());
-    assert!(optional.admit(&encoder).is_some());
+    assert!(optional.admit(&encoder, false).is_some());
+    assert!(optional.admit(&encoder, false).is_some());
     drop(permits);
 
     // Three failures turn it off, except for those with nothing else to use.
     for _ in 0..3 {
       optional.failed(&encoder);
     }
-    assert!(optional.admit(&encoder).is_none());
-    assert!(gate(true, true).admit(&encoder).is_none());
-    assert!(gate(true, false).admit(&encoder).is_some());
+    assert!(optional.admit(&encoder, false).is_none());
+    assert!(gate(true, true).admit(&encoder, false).is_none());
+    assert!(gate(true, false).admit(&encoder, false).is_some());
+    // A stream that was on it goes on there.
+    assert!(optional.admit(&encoder, true).is_some());
 
     // A refused configuration is not remembered, a missing encoder is.
     encoder.name = "test_mf_refused";
     optional.refused(&encoder, &CodecError::Ffmpeg(FFmpegError::from_code(-22)));
-    assert!(optional.admit(&encoder).is_some());
+    assert!(optional.admit(&encoder, false).is_some());
     let missing = CodecError::Ffmpeg(FFmpegError::from_code(AVERROR_ENOSYS));
     optional.refused(&encoder, &missing);
-    assert!(optional.admit(&encoder).is_none());
+    assert!(optional.admit(&encoder, false).is_none());
   }
 }

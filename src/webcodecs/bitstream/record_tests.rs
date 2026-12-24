@@ -81,6 +81,7 @@ fn encode(settings: VideoEncoderSettings) -> (Vec<u8>, Option<Vec<u8>>) {
   let mut session = EncoderSession::new(EncoderPlan {
     software: EncoderCandidate::software(&settings).unwrap(),
     hardware: None,
+    prefers_hardware: false,
     settings,
   });
   let mut packets = Vec::new();

@@ -145,6 +145,8 @@ for (const name of Object.keys(STREAMS)) {
 // its description that depends on this.
 const quantizers = { bitrateMode: 'quantizer' } as const
 STREAMS['from a bitrate to quantizers'] = {
+  // Hardware takes no quantizers, so a stream that started there has to leave it.
+  config: { hardwareAcceleration: 'prefer-software' },
   frames: [[30, 40]],
   change: (encoder, config) => encoder.configure({ ...config, ...quantizers }),
 }
