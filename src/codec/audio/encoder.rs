@@ -836,7 +836,7 @@ mod tests {
     let mut frame = Frame::new_audio(samples, channels, sample_rate, format).unwrap();
     for channel in 0..channels as usize {
       let data = frame.audio_channel_data_mut(channel).unwrap();
-      for (i, bytes) in data.chunks_exact_mut(4).enumerate() {
+      for (i, bytes) in data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         let phase = (start + i) as f32 * 440.0 / sample_rate as f32;
         let value = (phase * std::f32::consts::TAU).sin() / (channel + 2) as f32;
         bytes.copy_from_slice(&value.to_ne_bytes());

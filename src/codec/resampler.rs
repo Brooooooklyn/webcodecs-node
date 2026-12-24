@@ -262,7 +262,12 @@ mod tests {
       let target = spec(1, to, AVSampleFormat::Flt);
       for received in (1..400).chain([1_000, 10_000]) {
         let mut input = frame(source, received);
-        for bytes in input.audio_channel_data_mut(0).unwrap().chunks_exact_mut(4) {
+        for bytes in input
+          .audio_channel_data_mut(0)
+          .unwrap()
+          .as_chunks_mut::<4>()
+          .0
+        {
           bytes.copy_from_slice(&0.5f32.to_ne_bytes());
         }
         let mut resampler = Resampler::new(source, target, None).unwrap();
@@ -293,7 +298,12 @@ mod tests {
         let source = spec(from, 48_000, AVSampleFormat::Flt);
         let target = spec(to, 48_000, format);
         let mut input = frame(source, 64);
-        for bytes in input.audio_channel_data_mut(0).unwrap().chunks_exact_mut(4) {
+        for bytes in input
+          .audio_channel_data_mut(0)
+          .unwrap()
+          .as_chunks_mut::<4>()
+          .0
+        {
           bytes.copy_from_slice(&0.75f32.to_ne_bytes());
         }
         let mut resampler = Resampler::new(source, target, None).unwrap();
@@ -328,8 +338,10 @@ mod tests {
     let mut resampler = Resampler::new(source, target, Some(QUAD)).unwrap();
     let output = convert_all(&mut resampler, &input).unwrap();
     let samples: Vec<f32> = output.audio_channel_data(0).unwrap()[..16]
-      .chunks_exact(4)
-      .map(|bytes| f32::from_ne_bytes(bytes.try_into().unwrap()))
+      .as_chunks::<4>()
+      .0
+      .iter()
+      .map(|bytes| f32::from_ne_bytes(*bytes))
       .collect();
     assert_eq!(samples, [0.0, 0.125, 0.25, 0.375]);
   }

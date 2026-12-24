@@ -635,7 +635,7 @@ mod tests {
       let size = frame.linesize(plane) as usize * if plane == 0 { 48 } else { 24 };
       // SAFETY: the plane has that many bytes, and nothing else uses them now.
       let bytes = unsafe { std::slice::from_raw_parts_mut(frame.data(plane).cast_mut(), size) };
-      for (i, sample) in bytes.chunks_exact_mut(2).enumerate() {
+      for (i, sample) in bytes.as_chunks_mut::<2>().0.iter_mut().enumerate() {
         // P010 keeps its ten bits at the top.
         sample.copy_from_slice(&(samples[i % 2] << 6).to_le_bytes());
       }
@@ -647,8 +647,10 @@ mod tests {
       let row = &converted.plane_data(plane).unwrap()[..64];
       assert!(
         row
-          .chunks_exact(2)
-          .all(|sample| u16::from_le_bytes([sample[0], sample[1]]) == expected),
+          .as_chunks::<2>()
+          .0
+          .iter()
+          .all(|sample| u16::from_le_bytes(*sample) == expected),
         "plane {plane}"
       );
     }

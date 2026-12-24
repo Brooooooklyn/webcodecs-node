@@ -148,7 +148,7 @@ impl HardwareSlot {
   fn acquire() -> Option<Self> {
     let next = |in_use| (in_use < HARDWARE_SLOTS).then_some(in_use + 1);
     let in_use = SLOTS_IN_USE
-      .fetch_update(Ordering::SeqCst, Ordering::SeqCst, next)
+      .try_update(Ordering::SeqCst, Ordering::SeqCst, next)
       .ok()?;
     tracing::debug!(
       target: "webcodecs",
