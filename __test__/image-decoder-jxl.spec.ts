@@ -146,6 +146,8 @@ for (const [name, expected] of Object.entries(chrome)) {
         if (seen !== 'EncodingError') {
           t.deepEqual(seen, expected.frames[0], `cut at ${length}`)
         }
+        // Before the end of a stream, a frame that has not come is a RangeError
+        await decoder.completed.catch(() => {})
         // the last frame is never whole, but for the boxes after it
         const last = await decode(decoder, expected.frames.length - 1)
         t.true(['EncodingError', 'InvalidStateError'].includes(last as string), `cut at ${length}: ${String(last)}`)
