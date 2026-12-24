@@ -93,8 +93,8 @@ Before another release using this configuration:
    of Chromium's tree; Chromium's changes are listed in its `README.chromium`,
    `CHROMIUM_PIN` records the Chromium revision, and `build.rs` holds the
    compile flags (symbol prefix, 12/16-bit objects, SIMD defines, NASM flags).
-4. For Windows, retain the pinned vcpkg ports, resolved source archives and
-   patches, triplets, feature selections, installed copyright files, and the
+4. For Windows, retain the pinned vcpkg ports, those in `tools/vcpkg-overlays`
+   that replace some of them, resolved source archives and patches, triplets, feature selections, installed copyright files, and the
    source/build dependencies for the separately downloaded rav1e staticlib.
    The x64 build also uses the headers of NVIDIA and AMD named in
    `THIRD_PARTY_NOTICES.md`; the drivers provide their libraries.

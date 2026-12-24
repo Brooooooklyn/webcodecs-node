@@ -17,7 +17,8 @@ binaries. Original project source remains under [MIT](LICENSE); see
 The Unix versions come from `tools/build-ffmpeg/src`. Windows uses
 vcpkg commit `74e6536215718009aae747d86d84b78376bf9e09` plus separately built
 x265 and, on x64, a downloaded rav1e static library. The vcpkg baseline is pinned;
-its port patches and actual resolved build inputs must also be retained.
+its port patches, the ports in `tools/vcpkg-overlays` that replace some of them,
+and actual resolved build inputs must also be retained.
 
 | Component                  | Build reference                                                                                                                     | Reference terms and files in `licenses/`                                                                               |
 | -------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |

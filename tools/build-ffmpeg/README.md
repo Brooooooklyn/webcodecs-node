@@ -11,7 +11,8 @@ pkg-config, and Zig unless `--use-system-cc` is given. With Zig, Meson has to be
 have: `pipx install meson`. `--help` lists all options.
 
 The workflow [`ffmpeg-build.yml`](../../.github/workflows/ffmpeg-build.yml) runs the tool for Linux and macOS. For Windows
-it builds FFmpeg with MSVC and takes the codecs from vcpkg.
+it builds FFmpeg with MSVC and takes the codecs from vcpkg. The ports in [`tools/vcpkg-overlays`](../vcpkg-overlays) replace
+those of vcpkg: a newer Brotli, and a dav1d that MSVC 14.52 (Visual Studio 2026) compiles.
 
 ## Optimized libraries
 
