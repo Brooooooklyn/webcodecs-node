@@ -10,11 +10,13 @@ import {
   Mp4Demuxer,
   Mp4Muxer,
   VideoDecoder,
+  type HardwareAcceleration,
   type VideoDecoderConfig,
   type VideoEncoderConfig,
 } from '../index.js'
 import { chunkData, demuxAll } from './helpers/containers.js'
 import { encodeMovingFrames, FRAME_US, planarSamples, samplePsnr } from './helpers/encode.js'
+import { silentAvcc } from './helpers/h264-stream.js'
 
 const FRAME = 40_000
 const FRAMES = 5
@@ -30,10 +32,14 @@ interface Part {
   chunks: { type: 'key' | 'delta'; timestamp: number; data: Uint8Array }[]
 }
 
-async function encodeParts(config: Omit<VideoEncoderConfig, 'width' | 'height'>): Promise<Part[]> {
+async function encodeParts(
+  config: Omit<VideoEncoderConfig, 'width' | 'height'>,
+  hardware: HardwareAcceleration[] = [],
+): Promise<Part[]> {
   const parts: Part[] = []
   for (const [index, size] of PARTS.entries()) {
     const encoderConfig: VideoEncoderConfig = { bitrate: 2_000_000, ...config, ...size }
+    encoderConfig.hardwareAcceleration = hardware[index]
     const { outputs } = await encodeMovingFrames(encoderConfig, FRAMES, (i) => ({ keyFrame: i % 3 === 0 }))
     const chunks = outputs.map(({ type, data, timestamp }) => {
       const frame = index * FRAMES + Math.round(timestamp / FRAME_US)
@@ -166,6 +172,58 @@ for (const [name, { lengthSizeAt, ...encoderConfig }] of Object.entries(CODECS))
     })
   }
 }
+
+// VideoToolbox reorders pictures, and nothing promises that its description says how far. x264 does not
+// reorder any and says so. Elsewhere all of this is x264.
+for (const hardware of [
+  ['prefer-software', 'prefer-hardware', 'prefer-software'],
+  ['prefer-hardware', 'prefer-software', 'prefer-hardware'],
+] as const) {
+  test(`H.264: parts from ${hardware.join(', ')} encoders fit into one track`, async (t) => {
+    const parts = await encodeParts({ codec: 'avc1.64001E' }, [...hardware])
+    const { videoConfig, video } = await demuxAll(Mp4Demuxer, mux(parts))
+    const pictures = await decode(videoConfig!, video.map(copyOf))
+    t.deepEqual(
+      pictures.map(({ timestamp }) => timestamp),
+      Array.from({ length: PARTS.length * FRAMES }, (_, i) => i * FRAME),
+    )
+    for (const [index, { data, width, height }] of pictures.entries()) {
+      t.deepEqual({ width, height }, PARTS[Math.floor(index / FRAMES)])
+      t.true(samplePsnr(data, planarSamples('I420', width, height, index % FRAMES), 8) > 28)
+    }
+  })
+}
+
+test('a part whose description does not say that it reorders pictures', async (t) => {
+  const [plain] = await encodeParts({ codec: 'avc1.64001E' })
+  const reorder = (order: number[]): Part => ({
+    config: { ...plain.config, description: silentAvcc() },
+    chunks: order.map((picture, i) => ({
+      type: i === 0 ? 'key' : 'delta',
+      timestamp: (FRAMES + picture) * FRAME,
+      data: Uint8Array.of(0, 0, 0, 2, i === 0 ? 0x65 : 0x41, 0x88),
+    })),
+  })
+  // More chunks than H.264 can reorder, and so few that the next description or the end comes first
+  const long = [0, 4, 2, 1, 3, 8, 6, 5, 7, 12, 10, 9, 11, 16, 14, 13, 15, 20, 18, 17, 19, 24, 22, 21, 23]
+  for (const order of [[0, 2, 1], [0, 4, 2, 1, 3], long, [0, 1, 2]]) {
+    const part = reorder(order)
+    const last: Part = {
+      config: plain.config,
+      chunks: plain.chunks.map((chunk) => ({ ...chunk, timestamp: chunk.timestamp + (FRAMES + 25) * FRAME })),
+    }
+    for (const parts of [
+      [plain, part],
+      [plain, part, last],
+    ]) {
+      const { video } = await demuxAll(Mp4Demuxer, mux(parts))
+      t.deepEqual(
+        video.map(({ timestamp }) => timestamp),
+        parts.flatMap(({ chunks }) => chunks.map(({ timestamp }) => timestamp)),
+      )
+    }
+  }
+})
 
 test('the description of a part that was read ahead is not lost by a seek', async (t) => {
   const parts = await encodeParts({ codec: 'avc1.64001E' })

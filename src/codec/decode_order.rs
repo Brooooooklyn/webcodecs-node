@@ -56,14 +56,36 @@ enum Source {
   Unknown,
   /// The chunks bring their decode timestamps. The latest, and the duration of its chunk.
   Chunks(i64, i64),
-  /// The first chunks, held until the picture that is shown first is among them
-  Held(Vec<ChunkTimes>),
-  /// Presentation timestamps in order. As many wait as pictures are reordered.
-  Sorted {
-    waiting: BinaryHeap<Reverse<i64>>,
-    /// The latest presentation timestamp so far
-    latest: i64,
-  },
+  /// The first chunks of the track or of a new description, held until the picture that is shown
+  /// first is among them. With what came before them, if anything did
+  Held(Vec<ChunkTimes>, Option<Sorted>),
+  Sorted(Sorted),
+}
+
+/// Presentation timestamps in order. As many wait as pictures are reordered.
+#[derive(Clone, Default)]
+struct Sorted {
+  waiting: BinaryHeap<Reverse<i64>>,
+  /// The latest presentation timestamp so far
+  latest: i64,
+}
+
+impl Sorted {
+  /// Let `depth` pictures overtake others from now on. Their decode times fit in after the last
+  /// picture.
+  fn make_room(&mut self, depth: usize) {
+    let more = depth.saturating_sub(self.waiting.len());
+    let latest = self.latest;
+    let times = (1..=more as i64).map(|i| Reverse(latest.saturating_add(i)));
+    self.waiting.extend(times);
+  }
+
+  /// The next decode timestamp: the earliest presentation timestamp that is not used yet.
+  fn next(&mut self, pts: i64) -> i64 {
+    self.latest = self.latest.max(pts);
+    self.waiting.push(Reverse(pts));
+    self.waiting.pop().map_or(pts, |Reverse(dts)| dts)
+  }
 }
 
 /// Gives every chunk of a video track a decode timestamp, in microseconds.
@@ -82,16 +104,18 @@ impl DecodeOrder {
   /// Tell what the stream says of its reordering, before the first chunk that it is about.
   fn declare_depth(&mut self, depth: Option<u8>) {
     let depth = depth.map(|depth| usize::from(depth).min(MAX_REORDER));
-    if let Source::Sorted { waiting, latest } = &mut self.source {
-      // More pictures overtake than so far. Their decode times fit in after the last picture.
-      let more = depth.unwrap_or(0).saturating_sub(waiting.len());
-      waiting.extend((1..=more as i64).map(|i| Reverse(latest.saturating_add(i))));
+    if let Source::Sorted(sorted) = &mut self.source {
+      match depth {
+        Some(depth) => sorted.make_room(depth),
+        // The next chunks have to show it
+        None => self.source = Source::Held(Vec::new(), Some(std::mem::take(sorted))),
+      }
     }
     self.depth = depth;
   }
 
   fn is_holding(&self) -> bool {
-    matches!(self.source, Source::Held(_))
+    matches!(self.source, Source::Held(..))
   }
 
   /// Take the next chunk in decode order and return the times of those that are ready.
@@ -99,11 +123,11 @@ impl DecodeOrder {
     if let Source::Unknown = self.source {
       self.source = match chunk.dts {
         Some(dts) => Source::Chunks(dts, 0),
-        None => Source::Held(Vec::new()),
+        None => Source::Held(Vec::new(), None),
       };
     }
     let dts = match &mut self.source {
-      Source::Held(held) => {
+      Source::Held(held, _) => {
         held.push(chunk);
         // No more than that many come before the one that is shown first
         if held.len() > self.depth.unwrap_or(MAX_REORDER) {
@@ -111,10 +135,7 @@ impl DecodeOrder {
         }
         return Vec::new();
       }
-      Source::Sorted { waiting, latest } => {
-        *latest = chunk.pts.max(*latest);
-        next_dts(waiting, chunk.pts)
-      }
+      Source::Sorted(sorted) => sorted.next(chunk.pts),
       Source::Chunks(last, duration) => {
         let next = last.saturating_add((*duration).clamp(1, MAX_SPACING));
         let dts = chunk.dts.unwrap_or(next.min(chunk.pts));
@@ -129,45 +150,47 @@ impl DecodeOrder {
   /// Return the times of the chunks that are held back, if any. When more are to come, these may
   /// still show any reordering.
   fn release(&mut self, more: bool) -> Vec<Times> {
-    let Source::Held(held) = &mut self.source else {
+    let Source::Held(held, before) = &mut self.source else {
       return Vec::new();
     };
-    let held = std::mem::take(held);
+    let (held, before) = (std::mem::take(held), before.take());
     let unknown = if more { MAX_REORDER } else { self.declared };
-    let least_depth = self.depth.unwrap_or(unknown);
-    let spacing = self.spacing.unwrap_or_else(|| likely_spacing(&held));
-    let mut waiting = lead_in(&held, least_depth, spacing);
-    let times = held
-      .iter()
-      .map(|chunk| chunk.at(next_dts(&mut waiting, chunk.pts)))
-      .collect();
-    self.source = Source::Sorted {
-      waiting,
-      latest: held.iter().map(|chunk| chunk.pts).max().unwrap_or(0),
+    let depth = self.depth.unwrap_or(unknown).max(overtaking(&held));
+    let mut sorted = match before {
+      Some(mut sorted) => {
+        sorted.make_room(depth);
+        sorted
+      }
+      None => {
+        let spacing = self.spacing.unwrap_or_else(|| likely_spacing(&held));
+        lead_in(&held, depth, spacing)
+      }
     };
+    let times = held.iter().map(|chunk| chunk.at(sorted.next(chunk.pts)));
+    let times = times.collect();
+    self.source = Source::Sorted(sorted);
     times
   }
 }
 
-/// The next decode timestamp: the earliest presentation timestamp that is not
-/// used yet.
-fn next_dts(waiting: &mut BinaryHeap<Reverse<i64>>, pts: i64) -> i64 {
-  waiting.push(Reverse(pts));
-  waiting.pop().map_or(pts, |Reverse(dts)| dts)
+/// The most pictures that come before one that is shown earlier
+fn overtaking(chunks: &[ChunkTimes]) -> usize {
+  let overtaken = |(i, chunk): (usize, &ChunkTimes)| {
+    let before = chunks[..i].iter();
+    before.filter(|other| other.pts > chunk.pts).count()
+  };
+  chunks.iter().enumerate().map(overtaken).max().unwrap_or(0)
 }
 
-/// Timestamps from before the first picture, one for each picture that others
-/// overtake, so that no decode timestamp is later than its presentation. At least
-/// `least_depth` pictures overtake.
-fn lead_in(chunks: &[ChunkTimes], least_depth: usize, spacing: i64) -> BinaryHeap<Reverse<i64>> {
-  let times: Vec<i64> = chunks.iter().map(|chunk| chunk.pts).collect();
-  let overtaken = |(i, time): (usize, &i64)| times[..i].iter().filter(|&t| t > time).count();
-  let depth = times.iter().enumerate().map(overtaken).max().unwrap_or(0);
-  let depth = depth.max(least_depth) as i64;
-  let first = times.iter().min().copied().unwrap_or(0);
-  (1..=depth)
-    .map(|k| Reverse(first.saturating_sub(k * spacing)))
-    .collect()
+/// Timestamps from before the first picture, one for each of the `depth` pictures that overtake
+/// others, so that no decode timestamp is later than its presentation.
+fn lead_in(chunks: &[ChunkTimes], depth: usize, spacing: i64) -> Sorted {
+  let first = chunks.iter().map(|chunk| chunk.pts).min().unwrap_or(0);
+  let times = (1..=depth as i64).map(|k| Reverse(first.saturating_sub(k * spacing)));
+  Sorted {
+    waiting: times.collect(),
+    latest: first,
+  }
 }
 
 /// How long a picture lasts, as far as the first few chunks tell. Those that come in between are not
@@ -668,6 +691,40 @@ mod tests {
     check(&result, &[plain, pts].concat());
   }
 
+  /// The SPS of some hardware encoders does not tell.
+  #[test]
+  fn a_new_description_may_leave_it_to_the_chunks_how_far_they_reorder() {
+    let plain: Vec<i64> = (0..20).map(|i| i * 10 - 200).collect();
+    for (declared, spacing) in [(0, 10), (1, 10), (3, 10), (0, 1)] {
+      // Few chunks are all held until the end, or until the next description
+      for gops in [1, 2, 12] {
+        for next in [None, Some(None), Some(Some(0)), Some(Some(2))] {
+          let mut order = order(Some(declared));
+          let mut result: Vec<_> = plain
+            .iter()
+            .flat_map(|&pts| order.push(chunk(pts, None)))
+            .collect();
+          order.declare_depth(None);
+          let first: Vec<i64> = pyramid(gops).iter().map(|pts| pts * spacing / 10).collect();
+          result.extend(first.iter().flat_map(|&pts| order.push(chunk(pts, None))));
+          let mut pts = [&plain[..], &first].concat();
+          if let Some(depth) = next {
+            order.declare_depth(depth);
+            let start = pts.iter().max().unwrap() + 10;
+            let last: Vec<i64> = match depth {
+              Some(0) => (0..30).map(|i| start + i * 10).collect(),
+              _ => pyramid(6).iter().map(|pts| start + pts).collect(),
+            };
+            result.extend(last.iter().flat_map(|&pts| order.push(chunk(pts, None))));
+            pts.extend(last);
+          }
+          result.extend(order.release(false));
+          check(&times(&result), &pts);
+        }
+      }
+    }
+  }
+
   #[test]
   fn only_as_many_packets_wait_as_are_reordered() {
     for (depth, held) in [(Some(0), 0), (Some(2), 2), (None, MAX_REORDER)] {
@@ -1015,6 +1072,37 @@ mod tests {
     }
     let error = track(None).push(at(0, 30_001_000)).err();
     assert_eq!(error, Some(TimeError::Duration));
+  }
+
+  #[test]
+  fn a_chunk_that_does_not_fit_after_a_new_description_is_refused_at_once() {
+    for push in [TrackTimes::push, TrackTimes::push_picture] {
+      for held in [0, 1, 5] {
+        let mut times = track(Some(0));
+        let mut packets = Vec::new();
+        for i in 0..20 + held {
+          if i == 20 {
+            times.declare_depth(None);
+          }
+          let (next, ready) = push(times, at(i * 40, 0)).unwrap();
+          times = next;
+          packets.extend(ready);
+        }
+        assert_eq!(packets.len(), 20);
+        if held == 0 {
+          times.declare_depth(None);
+        }
+        let refused = push(times.clone(), at(400, 0)).err();
+        assert_eq!(refused, Some(TimeError::GoesBack), "{held}");
+        let refused = push(times.clone(), at(60_000, 0)).err();
+        assert_eq!(refused, Some(TimeError::Gap), "{held}");
+        let (mut times, ready) = push(times, at((20 + held) * 40, 0)).unwrap();
+        packets.extend(ready);
+        packets.extend(times.release(true).unwrap());
+        let pts: Vec<i64> = packets.iter().map(|packet| packet.pts).collect();
+        assert_eq!(pts, (0..=20 + held).map(|i| i * 40).collect::<Vec<_>>());
+      }
+    }
   }
 
   #[test]

@@ -170,7 +170,7 @@ The modules `ffi`, `codec` and `webcodecs` are private, so rustc finds unused co
 
 ## Containers: what is not obvious
 
-- Chunks go in with their timestamps in microseconds, in decode order. `decode_order.rs` makes up the decode times and refuses what the file cannot hold, before it changes anything.
+- Chunks go in with their timestamps in microseconds, in decode order. `decode_order.rs` makes up the decode times and refuses what the file cannot hold, before it changes anything. Where the description does not say how far pictures are reordered, at the start or in the middle of a track, up to 16 chunks wait to show it.
 - The time scale of MP4 video is 1/90000 without a framerate, microseconds with `framerate: 0`, else a multiple of the rate above 100000.
 - FFmpeg's MP4 demuxer shows a track that starts before zero early, unless the picture that is on screen at zero starts there. So the first 8 chunks of such a video wait for each other (`push_picture()` in `decode_order.rs`). It is also early with signed composition offsets when the decode times start only 1 ms too soon, so such a file does without them (`Layout::Mp4`).
 - FFmpeg's MP4 demuxer seeks by decode times, less an offset that it does not tell. `Source::seek_mp4()` in `demuxer_base.rs` looks at the key frame that it found and at the index, and tries other times when that one is shown after the target or the next one could be right too. The index of a file with a global fragment index (`sidx`) is loaded in parts, so there the same time can lead elsewhere later, and a first read right after a load can have a wrong time: seek again when `index_size()` changed.
