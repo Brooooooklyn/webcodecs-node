@@ -8,8 +8,9 @@ use crate::codec::demuxer::{DemuxerContext, InputContainer, MediaType, StreamInf
 use crate::codec::io_buffer::{BufferInput, Cancellable, FileInput, InputStream};
 use crate::codec::{CodecError, CodecResult, EncodedData, Packet};
 use crate::ffi::avutil::av_rescale_q;
-use crate::ffi::{AV_NOPTS_VALUE, AVRational};
+use crate::ffi::{AV_NOPTS_VALUE, AVCodecID, AVRational};
 use crate::webcodecs::bitstream::change::LaterDescription;
+use crate::webcodecs::bitstream::reorder_depth;
 use crate::webcodecs::buffer_source;
 use crate::webcodecs::container_codec::{codec_string, description, display_aspect};
 pub use crate::webcodecs::demuxer_object::DemuxerInit;
@@ -333,6 +334,8 @@ struct Source {
   /// The last descriptions that packets brought, by stream. A stream without one has
   /// had only the description of its decoder config. An error says why its packets do not fit that.
   new_descriptions: HashMap<i32, std::result::Result<LaterDescription, String>>,
+  /// Whether the decode times of the video chunks are right, see `leaves_room`
+  keeps_dts: bool,
   /// Not for a pipe, which can take long for the next packet while JS could have the first.
   can_read_ahead: bool,
   /// What `read_ahead` found: packets with their streams, then maybe the end or an error
@@ -346,6 +349,7 @@ impl Source {
       demuxer: DemuxerContext::open(input, container)?,
       container,
       new_descriptions: HashMap::new(),
+      keeps_dts: false,
       ahead: VecDeque::new(),
     })
   }
@@ -426,13 +430,21 @@ impl Source {
       };
       let [video, audio] = status.lock().selected_tracks();
       if Some(stream_index) == video {
-        if let Some(change) = self.new_descriptions.get(&stream_index) {
-          let change = change.as_ref().map_err(failed)?;
+        let change = self.new_descriptions.get(&stream_index);
+        let change = change.map(|change| change.as_ref().map_err(failed));
+        let change = change.transpose()?;
+        if packet.is_key() {
+          let record = change.map(LaterDescription::record);
+          let record = record.or(stream.extradata.as_deref());
+          self.keeps_dts = leaves_room(&packet, stream.codec_id, record);
+        }
+        if let Some(change) = change {
           fit_decoder_config(&mut packet, change)?;
         }
         return Ok(Some(DemuxerChunk::Video(video_chunk(
           packet,
           stream.time_base,
+          self.keeps_dts,
         ))));
       }
       if Some(stream_index) == audio {
@@ -1369,14 +1381,24 @@ fn fit_decoder_config(packet: &mut Packet, change: &LaterDescription) -> Result<
   Ok(())
 }
 
-fn video_chunk(packet: Packet, time_base: (i32, i32)) -> EncodedVideoChunk {
+/// Whether the decode time of a key picture leaves room for all pictures that the stream may show
+/// before others that come first.
+///
+/// FFmpeg's MP4 demuxer ignores the last two composition offsets when it looks how far decode times
+/// have to be moved for the negative ones. If a single picture is reordered, its decode time is then
+/// later than its presentation. A muxer finds better times without these.
+fn leaves_room(key: &Packet, codec_id: AVCodecID, description: Option<&[u8]>) -> bool {
+  key.dts() < key.pts() || description.and_then(|record| reorder_depth(codec_id, record)) == Some(0)
+}
+
+fn video_chunk(packet: Packet, time_base: (i32, i32), keeps_dts: bool) -> EncodedVideoChunk {
   let chunk_type = if packet.is_key() {
     EncodedVideoChunkType::Key
   } else {
     EncodedVideoChunkType::Delta
   };
   let dts = packet.dts();
-  let dts_us = (dts != AV_NOPTS_VALUE).then(|| to_microseconds(dts, time_base));
+  let dts_us = (keeps_dts && dts != AV_NOPTS_VALUE).then(|| to_microseconds(dts, time_base));
   EncodedVideoChunk::from(EncodedVideoChunkInner {
     chunk_type,
     timestamp_us: packet_timestamp(&packet, time_base),

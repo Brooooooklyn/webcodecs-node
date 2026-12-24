@@ -225,6 +225,43 @@ test('a part whose description does not say that it reorders pictures', async (t
   }
 })
 
+// FFmpeg's demuxer does not count the last two composition offsets, and with a single reordered
+// picture there are no others that tell how far its decode times are off
+test('a track with one reordered picture has the same times after a remux', async (t) => {
+  const config = { codec: 'avc1.64001F', ...PARTS[0], description: silentAvcc() }
+  const orders = [
+    [0, 1, 2, 3, 4],
+    [0, 2, 1, 3, 4],
+    [0, 1, 2, 4, 3],
+    [0, 2, 1, 4, 3],
+  ]
+  for (const order of orders) {
+    const muxer = new Mp4Muxer()
+    muxer.addVideoTrack({ ...config, framerate: 25 })
+    for (const [i, picture] of order.entries()) {
+      const data = Uint8Array.of(0, 0, 0, 2, i === 0 ? 0x65 : 0x41, 0x88)
+      muxer.addVideoChunk(new EncodedVideoChunk({ type: i === 0 ? 'key' : 'delta', timestamp: picture * FRAME, data }))
+    }
+    const { videoConfig, video } = await demuxAll(Mp4Demuxer, muxer.finalize())
+    const expected = order.map((picture) => picture * FRAME)
+    t.deepEqual(
+      video.map(({ timestamp }) => timestamp),
+      expected,
+    )
+    for (const fragmented of [false, true]) {
+      const again = new Mp4Muxer({ fragmented })
+      again.addVideoTrack({ ...PARTS[0], ...videoConfig!, framerate: 25 })
+      for (const chunk of video) again.addVideoChunk(chunk)
+      const remuxed = await demuxAll(Mp4Demuxer, again.finalize())
+      t.deepEqual(
+        remuxed.video.map(({ timestamp }) => timestamp),
+        expected,
+        `${order.join()}, ${fragmented ? '' : 'not '}fragmented`,
+      )
+    }
+  }
+})
+
 test('the description of a part that was read ahead is not lost by a seek', async (t) => {
   const parts = await encodeParts({ codec: 'avc1.64001E' })
   const demuxer = new Mp4Demuxer({ error: (error) => t.fail(error.message) })
