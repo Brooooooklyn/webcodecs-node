@@ -353,10 +353,15 @@ impl MuxerInner {
       },
       ContainerFormat::Mp4 => Layout::Mp4 {
         fast_start: self.options.fast_start,
+        // A track that has no chunk so far can still start there
         before_zero: self
-          .waiting
-          .iter()
-          .any(|ready| ready.kind == TrackKind::Video && ready.packet.pts() < 0),
+          .video
+          .as_ref()
+          .is_some_and(|video| !video.track.has_chunks)
+          || self
+            .waiting
+            .iter()
+            .any(|ready| ready.kind == TrackKind::Video && ready.packet.pts() < 0),
       },
       ContainerFormat::WebM | ContainerFormat::Mkv => Layout::Matroska {
         live: self.options.live,

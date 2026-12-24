@@ -71,6 +71,10 @@ enum Source {
 struct DecodeOrder {
   /// How many pictures can come before one that is shown earlier. `None`: the stream does not say.
   depth: Option<usize>,
+  /// The most that a description has said, also while chunks waited that came before it
+  declared: usize,
+  /// How long the first pictures last, if that is known
+  spacing: Option<i64>,
   source: Source,
 }
 
@@ -129,8 +133,10 @@ impl DecodeOrder {
       return Vec::new();
     };
     let held = std::mem::take(held);
-    let least_depth = self.depth.unwrap_or(if more { MAX_REORDER } else { 0 });
-    let mut waiting = lead_in(&held, least_depth);
+    let unknown = if more { MAX_REORDER } else { self.declared };
+    let least_depth = self.depth.unwrap_or(unknown);
+    let spacing = self.spacing.unwrap_or_else(|| likely_spacing(&held));
+    let mut waiting = lead_in(&held, least_depth, spacing);
     let times = held
       .iter()
       .map(|chunk| chunk.at(next_dts(&mut waiting, chunk.pts)))
@@ -153,13 +159,12 @@ fn next_dts(waiting: &mut BinaryHeap<Reverse<i64>>, pts: i64) -> i64 {
 /// Timestamps from before the first picture, one for each picture that others
 /// overtake, so that no decode timestamp is later than its presentation. At least
 /// `least_depth` pictures overtake.
-fn lead_in(chunks: &[ChunkTimes], least_depth: usize) -> BinaryHeap<Reverse<i64>> {
+fn lead_in(chunks: &[ChunkTimes], least_depth: usize, spacing: i64) -> BinaryHeap<Reverse<i64>> {
   let times: Vec<i64> = chunks.iter().map(|chunk| chunk.pts).collect();
   let overtaken = |(i, time): (usize, &i64)| times[..i].iter().filter(|&t| t > time).count();
   let depth = times.iter().enumerate().map(overtaken).max().unwrap_or(0);
   let depth = depth.max(least_depth) as i64;
   let first = times.iter().min().copied().unwrap_or(0);
-  let spacing = likely_spacing(chunks);
   (1..=depth)
     .map(|k| Reverse(first.saturating_sub(k * spacing)))
     .collect()
@@ -329,6 +334,8 @@ impl TrackTimes {
     // The chunks that wait to open the track came with the depth so far. `None` allows any
     let waits = self.opening.as_ref().is_some_and(|held| !held.is_empty());
     let least = if waits { self.order.depth } else { Some(0) };
+    let declared = usize::from(depth.unwrap_or(0)).min(MAX_REORDER);
+    self.order.declared = self.order.declared.max(declared);
     let depth = least
       .zip(depth)
       .map(|(least, depth)| depth.max(least as u8));
@@ -387,8 +394,8 @@ impl TrackTimes {
   }
 
   /// The same for a picture in a file with an edit list. FFmpeg's demuxer shows such a track early
-  /// that starts before zero, unless the picture that is on screen at zero starts there. A chunk
-  /// without a duration has to wait until others tell how long the pictures last.
+  /// that starts before zero, unless the picture that is on screen at zero starts there. The first
+  /// chunks wait until others tell how long their pictures last.
   pub fn push_picture(mut self, chunk: ChunkTimes) -> Result<(Self, Vec<Times>), TimeError> {
     self.check_duration(chunk)?;
     let ready = if let Some(held) = &mut self.opening {
@@ -430,11 +437,12 @@ impl TrackTimes {
       && held.iter().any(|chunk| chunk.pts < 0)
       && let Some(gap) = usual_gap(&held)
     {
+      self.order.spacing = Some(gap);
       self.step = self.units(gap);
       self.step_before = self.step;
     }
-    // A picture lasts until the next one, also when that comes after a pause. With B-frames, others
-    // can still come before the last one.
+    // A picture lasts until the next one, also when that comes after a pause that its duration does
+    // not tell. With B-frames, others can still come before the last one.
     let mut starts: Vec<i64> = held.iter().map(|chunk| chunk.pts).collect();
     starts.sort_unstable();
     if self.order.depth != Some(0) {
@@ -442,10 +450,9 @@ impl TrackTimes {
     }
     let lasts = |chunk: &ChunkTimes| {
       let next = starts.iter().find(|&&start| start > chunk.pts);
-      match (chunk.duration, next) {
-        (0, Some(next)) => next.saturating_sub(chunk.pts),
-        (duration, _) => duration,
-      }
+      next.map_or(chunk.duration, |next| {
+        next.saturating_sub(chunk.pts).max(chunk.duration)
+      })
     };
     held
       .into_iter()
@@ -549,9 +556,7 @@ impl TrackTimes {
 /// How many chunks have to be there to tell when the pictures of a track start, with these at hand.
 fn chunks_to_open(held: &[ChunkTimes], depth: Option<usize>) -> usize {
   let is_reordered = depth != Some(0) && held.iter().all(|chunk| chunk.dts.is_none());
-  if held.first().is_none_or(|chunk| chunk.duration > 0) {
-    1
-  } else if held.iter().any(|chunk| chunk.pts < 0) {
+  if held.iter().any(|chunk| chunk.pts < 0) {
     CHUNKS_FOR_SPACING
   } else if is_reordered {
     // Another one may come that is shown before zero
@@ -846,10 +851,13 @@ mod tests {
     }
     let pts: Vec<i64> = packets.iter().map(|packet| packet.pts).collect();
     assert_eq!(pts, [-250, 150, 0, -150, 50, 550, 350, 250, 450, 950]);
+    // The decode times start as long before it as pictures last, not later: the length of the file
+    // counts from there.
+    assert_eq!((packets[0].dts, packets[1].dts), (-450, -350));
 
     // Nothing waits when it is known, or does not matter.
     for (pts, duration, dts) in [
-      (-250_000, 40_000, None),
+      (250_000, 40_000, None),
       (0, 0, None),
       (0, 0, Some(-100_000)),
     ] {
@@ -860,11 +868,11 @@ mod tests {
     }
   }
 
-  /// The start of each picture after they all came without a duration, in milliseconds
-  fn opened(mut times: TrackTimes, pts: &[i64]) -> Vec<i64> {
+  /// The start of each picture in the file, in milliseconds
+  fn opened(mut times: TrackTimes, pts: &[i64], duration: i64) -> Vec<i64> {
     let mut packets = Vec::new();
     for &pts in pts {
-      let (next, ready) = times.push_picture(at(pts, 0)).unwrap();
+      let (next, ready) = times.push_picture(at(pts, duration)).unwrap();
       times = next;
       packets.extend(ready);
     }
@@ -875,14 +883,21 @@ mod tests {
   #[test]
   fn a_picture_lasts_through_a_pause() {
     let steady = |start: i64| (0..12).map(move |i| start + i * 20);
-    // The first one is on screen for 500 ms
-    let pts: Vec<i64> = std::iter::once(-30).chain(steady(470)).collect();
-    let shown = opened(track(Some(0)), &pts);
-    assert_eq!((shown[0], &shown[1..]), (0, &pts[1..]));
-    // The third one of I P B B is. The last one that came so far does not tell.
-    let pts = [-50, -10, -40, -30, 550, 510, 530, 610, 570, 590];
-    let shown = opened(track(Some(2)), &pts);
-    assert_eq!(shown[..5], [-50, 0, -40, -30, 550]);
+    // Encoders give every picture the usual duration, also before a pause
+    for duration in [0, 10_000] {
+      // The first one is on screen for 500 ms
+      let pts: Vec<i64> = std::iter::once(-30).chain(steady(470)).collect();
+      let shown = opened(track(Some(0)), &pts, duration);
+      assert_eq!((shown[0], &shown[1..]), (0, &pts[1..]));
+      // The third one of I P B B is. The last one that came so far does not tell.
+      let pts = [-50, -10, -40, -30, 550, 510, 530, 610, 570, 590];
+      let shown = opened(track(Some(2)), &pts, duration);
+      assert_eq!(shown[..5], [-50, 0, -40, -30, 550]);
+      // The first one is shown after two others
+      let pts = [500, -30, 480, 560, 520, 540, 620, 580, 600];
+      let shown = opened(track(Some(2)), &pts, duration);
+      assert_eq!(shown[..4], [500, 0, 480, 560]);
+    }
   }
 
   #[test]
@@ -903,6 +918,28 @@ mod tests {
     assert_eq!(packets.len(), 10);
     assert!(packets.windows(2).all(|pair| pair[0].dts < pair[1].dts));
     assert!(packets.iter().all(|packet| packet.dts <= packet.pts));
+  }
+
+  #[test]
+  fn reordering_that_is_declared_while_chunks_wait_counts() {
+    for waiting in 1..=20 {
+      let mut times = track(None);
+      let mut count = 0;
+      let mut push = |times: TrackTimes, picture: i64| {
+        let (next, ready) = times.push_picture(at(picture * 40, 0)).unwrap();
+        count += ready.len();
+        next
+      };
+      for picture in 0..waiting {
+        times = push(times, picture);
+      }
+      times.declare_depth(Some(1));
+      for picture in [0, 2, 1, 4, 3, 6, 5, 8, 7] {
+        times = push(times, waiting + picture);
+      }
+      count += times.release(false).unwrap().len();
+      assert_eq!(count as i64, waiting + 9);
+    }
   }
 
   #[test]

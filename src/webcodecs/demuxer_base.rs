@@ -213,11 +213,14 @@ const SEEK_AHEAD_PACKETS: usize = 512;
 const SEEK_AHEAD_BYTES: usize = 16 << 20;
 
 /// How far from the target seek() looks first for a request that leads to the right key frame of an MP4
-/// file, in microseconds. Longer if pictures wait longer to be shown.
+/// file, in microseconds
 const SEEK_MARGIN: i64 = 500_000;
 
 /// How often seek() tries at most. A search in the margin takes about 20 tries.
 const SEEK_ROUNDS: usize = 100;
+
+/// How often FFmpeg seeks to the same place at most, because it read more of the index of an MP4 file.
+const SEEK_REPEATS: usize = 8;
 
 /// The longest that seek() lets the JS thread wait for one read of the input. A file without an
 /// index has to be read up to the target, however long that takes.
@@ -469,6 +472,9 @@ impl Source {
     // Key frames that are decoded from here on are shown after the target
     let mut late = target.saturating_add(1);
     let mut request = target;
+    // The same request can lead elsewhere later, when FFmpeg has read more of the index. So the
+    // latest one is made twice before the search ends.
+    let mut is_sure = false;
     for _ in 0..SEEK_ROUNDS {
       let Some((pts, dts)) = self.key_frame_at(stream_index, request)? else {
         // FFmpeg is not called again after an error
@@ -477,42 +483,66 @@ impl Source {
         }
         break;
       };
+      let index_is_whole = !self.demuxer.index_grows();
+      // Longer if pictures wait longer to be shown
       let margin = margin.max(pts.saturating_sub(dts).saturating_mul(4));
       if pts > target {
         if first == Some(dts) {
           return Ok(());
         }
+        is_sure = high == Some(request);
         high = Some(request);
-        late = late.min(dts);
-        // The same request can lead to a later one than before, when FFmpeg has read more of the file
         low = low.filter(|low| *low < request);
-      } else {
-        low = Some(request);
-        let next = self.demuxer.key_frame_after(stream_index, dts);
-        if next.is_none_or(|next| next >= late)
-          || high.is_some_and(|high| high.saturating_sub(request) <= 1)
-        {
-          return Ok(());
-        }
+        late = late.min(dts);
+        request = match low {
+          Some(low) => low + request.saturating_sub(low) / 2,
+          // The key frame right before that one is most likely it. A small step does not make FFmpeg
+          // read a part of the index that is missing.
+          None if request == target && index_is_whole => dts.min(request).saturating_sub(1),
+          None => request.saturating_sub(margin),
+        };
+        continue;
       }
-      request = match (low, high) {
-        (Some(low), Some(high)) => low + high.saturating_sub(low) / 2,
-        (Some(low), None) => low.saturating_add(margin),
-        (None, _) => request.saturating_sub(margin),
+      low = Some(request);
+      high = high.filter(|high| *high > request);
+      // FFmpeg went back by this at most. So as much after the target, it finds every key frame that
+      // is decoded before the target.
+      let reach = target.saturating_add(request.saturating_sub(dts));
+      let next = self.demuxer.key_frame_after(stream_index, dts);
+      let is_last = next.is_none_or(|next| next >= late);
+      request = match high {
+        _ if is_last && index_is_whole => return Ok(()),
+        None if is_last && request >= reach => return Ok(()),
+        None if index_is_whole || request >= reach => request.saturating_add(margin),
+        None => reach,
+        Some(high) if high.saturating_sub(request) > 1 => {
+          request + high.saturating_sub(request) / 2
+        }
+        Some(_) if index_is_whole || is_sure => return Ok(()),
+        Some(high) => high,
       };
     }
-    self.demuxer.seek(stream_index, low.unwrap_or(request))?;
-    self.forget_ahead();
+    self.key_frame_at(stream_index, low.unwrap_or(request))?;
     Ok(())
   }
 
   /// Seek, and read up to the first packet of the stream. Returns its presentation and decode
   /// timestamp.
   fn key_frame_at(&mut self, stream_index: i32, request: i64) -> CodecResult<Option<(i64, i64)>> {
-    self.demuxer.seek(stream_index, request)?;
-    self.forget_ahead();
     let is_video = |_: &Packet, stream| stream == stream_index;
-    self.read_ahead_until(SEEK_AHEAD_PACKETS, SEEK_AHEAD_BYTES, is_video);
+    for _ in 0..SEEK_REPEATS {
+      let index_size = self.demuxer.index_size();
+      self.demuxer.seek(stream_index, request)?;
+      self.forget_ahead();
+      self.read_ahead_until(SEEK_AHEAD_PACKETS, SEEK_AHEAD_BYTES, is_video);
+      // When FFmpeg reads more of the index, the position that it had found can be wrong, and the
+      // packet can have the time of another one
+      if self.demuxer.index_size() == index_size
+        || self.ahead.back().is_some_and(|read| read.is_err())
+      {
+        break;
+      }
+    }
     Ok(match self.ahead.back() {
       Some(Ok(Some((key, stream)))) if *stream == stream_index => {
         Some((key.pts(), key.dts())).filter(|(_, dts)| *dts != AV_NOPTS_VALUE)

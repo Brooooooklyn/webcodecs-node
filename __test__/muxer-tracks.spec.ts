@@ -391,6 +391,64 @@ test('Mp4Muxer: a video that starts before zero is not early without durations',
   }
 })
 
+test('Mp4Muxer: a pause at zero, or audio long before the video, does not make it early', async (t) => {
+  const reordered = await demuxAll(Mp4Demuxer, fixture('wpt/h264_sei.mp4'))
+  const { description } = reordered.videoConfig!
+  const [key, delta] = reordered.video.map(chunkData)
+  const [{ chunk: sound, metadata }] = await encodeAudio({ codec: AAC })
+  // 11 seconds
+  const audioTimes = Array.from({ length: 516 }, (_, i) => Math.round((i * 1024e6) / stereo.sampleRate))
+  const count = 25
+  for (const [name, orderOf] of Object.entries(DECODE_ORDERS)) {
+    for (const [pause, withAudio, framesPerSecond, start] of [
+      [460_000, false, 30, -40_000],
+      [2_000_000, false, 60, -20_000],
+      [0, true, 60, -100_000],
+      [0, true, 10, -250_000],
+      [0, false, 5, -200_000],
+    ] as const) {
+      // Encoders give every picture the usual duration, also before a pause
+      for (const [duration, framerate] of [
+        [undefined, undefined],
+        [Math.round(1e6 / framesPerSecond), undefined],
+        [undefined, framesPerSecond],
+      ]) {
+        const onScreen = Math.floor((-start * framesPerSecond) / 1e6)
+        const timeOf = (picture: number) =>
+          Math.round(start + (picture * 1e6) / framesPerSecond) + (picture > onScreen ? pause : 0)
+        const muxer = new Mp4Muxer()
+        muxer.addVideoTrack({ codec: H264, ...size, description, framerate })
+        if (withAudio) {
+          muxer.addAudioTrack({ codec: AAC, ...stereo })
+          for (const timestamp of audioTimes) {
+            muxer.addAudioChunk(new EncodedAudioChunk({ type: 'key', timestamp, data: chunkData(sound) }), metadata)
+          }
+        }
+        for (const [i, picture] of orderOf(count).entries()) {
+          const [type, data] = i === 0 ? (['key', key] as const) : (['delta', delta] as const)
+          muxer.addVideoChunk(new EncodedVideoChunk({ type, timestamp: timeOf(picture), duration, data }))
+        }
+        const file = muxer.finalize()
+        muxer.close()
+        const { video } = await demuxAll(Mp4Demuxer, file)
+        const message = `${name}, ${framesPerSecond} fps, pause ${pause}, duration ${duration}, framerate ${framerate}`
+        const expected = sorted(orderOf(count).map(timeOf)).filter((time) => time > 1000)
+        const starts = sorted(timestamps(video)).slice(-expected.length)
+        t.true(
+          starts.every((time, i) => Math.abs(time - expected[i]) <= 1000),
+          `${message}: ${starts.join()}, not ${expected.join()}`,
+        )
+        if (withAudio) continue
+        const demuxer = new Mp4Demuxer({ error: (error) => t.fail(error.message) })
+        await demuxer.loadBuffer(file)
+        const end = expected.at(-1)! + 1e6 / framesPerSecond
+        t.true(Math.abs(demuxer.duration! - end) <= 2000, `${message}: ends at ${demuxer.duration}, not ${end}`)
+        demuxer.close()
+      }
+    }
+  }
+})
+
 test('Mp4Muxer: the chunks of an encoder with B-frames stay in time before zero, without durations', async (t) => {
   for (const framesPerSecond of [10, 50, 120]) {
     const times = Array.from({ length: 80 }, (_, i) => Math.round(-503_000 + (i * 1e6) / framesPerSecond))
@@ -494,12 +552,35 @@ test('Mp4Demuxer: seek() goes to the last key frame at or before the time', asyn
   }
 })
 
-// Made with FFmpeg: a file that was cut without encoding, and one whose fragments a global index names
-for (const name of ['cut.mp4', 'global-sidx.mp4']) {
+// Made with FFmpeg: a file that was cut without encoding, and two whose fragments a global index names. In
+// the last one key frames are closer together than pictures are reordered.
+for (const name of ['cut.mp4', 'global-sidx.mp4', 'short-fragments.mp4']) {
   test(`Mp4Demuxer: seek() finds the right key frame in ${name}`, async (t) => {
     for (const fresh of [false, true]) await checkSeeks(t, fixture(`seek/${name}`), fresh, `fresh: ${fresh}`)
   })
 }
+
+test('Mp4Demuxer: a key frame has the same time after any seeks before', async (t) => {
+  // FFmpeg reads the parts of the index in another order each time
+  for (const times of [
+    [2_926_948, 1_721_339, 2_960_000],
+    [2_893_112, 1_705_171, 2_960_000],
+    [2_888_873, 2_596_378, 2_960_000],
+  ]) {
+    const demuxer = new Mp4Demuxer({ error: (error) => t.fail(error.message) })
+    await demuxer.loadBuffer(fixture('seek/short-fragments.mp4'))
+    const found: (number | undefined)[] = []
+    for (const time of times) {
+      demuxer.seek(time)
+      for await (const { videoChunk } of demuxer) {
+        found.push(videoChunk?.timestamp)
+        break
+      }
+    }
+    demuxer.close()
+    t.is(found.at(-1), 2_960_000, times.join())
+  }
+})
 
 for (const { name, Muxer, Demuxer, options } of LAYOUTS) {
   test(`${name}: a chunk that comes too late for its timestamp is an error, not another time`, async (t) => {

@@ -111,7 +111,7 @@ This version does what the WebCodecs specification and Chrome do in many places 
 - After an error `state` is `'failed'`, and every method reports the same error until you call `close()`. `loadBuffer()`, `seek()`, `demux()` and the track selection throw `TypeError` for arguments of a wrong type or range, for example `demux(-1)`.
 - `demux()` keeps the process alive until it ends, and an output callback may return a promise to slow it down. When that promise rejects, demuxing ends with the error; 1.5 went on.
 - `Mp4Demuxer` refuses AVIF and HEIF pictures. Use `ImageDecoder` for AVIF.
-- `seek()` starts at the last key frame that is shown at or before the time, also in MP4. 1.5 could go one too far back, for example with the exact `timestamp` of a key frame in a file that was cut without encoding, and one too far ahead in H.265 files with open GOPs, as FFmpeg makes them.
+- `seek()` starts at the last key frame that is shown at or before the time, also in MP4. 1.5 could go one too far back, for example with the exact `timestamp` of a key frame in a file that was cut without encoding, and one too far ahead in H.265 files with open GOPs, as FFmpeg makes them. Only fragmented files that were cut without encoding and have a global index (`sidx`) can still start at an earlier key frame than needed.
 - `seek()` throws when a read of the input takes longer than a second. In a file without an index it reads up to the target, as in 1.5, and your program waits for that time.
 - Video configs have `rotation`, `flip`, `displayAspectWidth` and `displayAspectHeight` when the file has them, so the frames of an upright phone video have `displayWidth` and `displayHeight` swapped. Draw them with their `rotation`, or leave these members out of the decoder's config for the result of 1.5.
 - `codedWidth` and `codedHeight` are missing when the size of a track is not known, and optional in the types. They were 0.
@@ -133,7 +133,7 @@ This version does what the WebCodecs specification and Chrome do in many places 
 - `flush()` of a streaming muxer ends the current fragment, so `read()` then has everything.
 - H.265 in MP4 has the sample entry `hvc1`, which Apple's players need, instead of `hev1`. Fragmented files have no index (`mfra`) at the end.
 - A chunk without `duration` lasts as long as the shorter of the two before it, so a pause does not count twice. The duration of a WebM or MKV file includes its last chunk now.
-- An MP4 video that starts before 0 stays in sync with the audio, also when its chunks have no `duration`. Give them one if the frame rate is uneven: without it the muxer has to guess how long the picture at 0 is shown.
+- An MP4 video that starts before 0 stays in sync with the audio, also when its chunks have no `duration`. If the frame rate is uneven, give each chunk its real `duration`: the muxer has to know how long the picture at 0 is shown.
 - The rotation, flip and display aspect ratio of the first `decoderConfig` are written into the file, so players turn it or stretch it. They were lost. A later chunk with others throws.
 - `MkvMuxer` takes `ulaw` and `alaw`.
 - MP4 video tracks without a `framerate` count in 1/90000 s, not 1/15360 s, so timestamps are at most 6 µs off. `framerate: 0` keeps every microsecond.

@@ -477,6 +477,11 @@ int fffmt_get_key_frame_after(AVFormatContext* ctx, unsigned int index, int64_t 
     return 1;
 }
 
+/* How many packets of a stream the index of the demuxer has */
+int fffmt_get_index_size(const AVFormatContext* ctx, unsigned int index) {
+    return index < ctx->nb_streams ? avformat_index_get_entries_count(ctx->streams[index]) : 0;
+}
+
 void fffmt_set_io_callbacks(AVFormatContext* ctx,
                             int (*io_open)(AVFormatContext*, AVIOContext**, const char*, int,
                                            AVDictionary**),

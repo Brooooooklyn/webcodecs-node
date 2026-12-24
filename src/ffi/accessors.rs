@@ -255,6 +255,7 @@ unsafe extern "C" {
     timestamp: i64,
     found: *mut i64,
   ) -> c_int;
+  pub fn fffmt_get_index_size(ctx: *const AVFormatContext, index: c_uint) -> c_int;
   pub fn fffmt_set_io_callbacks(ctx: *mut AVFormatContext, io_open: IoOpenFn, io_close2: IoCloseFn);
 
   // ========================================================================

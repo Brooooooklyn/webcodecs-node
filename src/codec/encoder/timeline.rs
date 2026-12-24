@@ -241,15 +241,17 @@ impl Timeline {
   /// The application's time at an encoder position, relative to the frame at or before it.
   fn timestamp_at(&self, position: i64) -> i64 {
     // An encoder that reorders starts to decode before its first frame, by as many frames. They
-    // last as long as those after it, which it had all seen before the first packet: the position
-    // of the second one is a guess.
+    // last as long as those after it usually do, but never longer than the first ones really last.
+    // It had seen them all before the first packet: the position of the second one is a guess.
     if let Some(first) = self.entries.front()
       && first.position == 0
       && position < 0
     {
       let is_before = |entry: &&Entry| entry.position < position.saturating_neg();
       let frames = self.entries.iter().take_while(is_before).count() as i64;
-      let lead = self.usual_gap().saturating_mul(frames).max(1);
+      let ahead = self.timestamp_at(position.saturating_neg());
+      let ahead = ahead.saturating_sub(first.timestamp);
+      let lead = self.usual_gap().saturating_mul(frames).min(ahead).max(1);
       return first.timestamp.saturating_sub(lead);
     }
     let base = self
@@ -457,6 +459,11 @@ mod tests {
       let second = timeline.take(positions[3], -positions[1]).unwrap();
       assert_eq!(second.decode_timestamp, -step);
     }
+    // Two frames, of which only the first one is short
+    let mut timeline = Timeline::default();
+    let positions = [0, step, 8_000_000].map(|time| timeline.push(time, None, FPS_30).position);
+    let first = timeline.take(0, -positions[1]).unwrap();
+    assert_eq!(first.decode_timestamp, -step);
   }
 
   #[test]

@@ -12,9 +12,9 @@ use crate::ffi::accessors::{
   ffcodecpar_get_extradata_size, ffcodecpar_get_format, ffcodecpar_get_height,
   ffcodecpar_get_initial_padding, ffcodecpar_get_level, ffcodecpar_get_profile,
   ffcodecpar_get_sample_aspect_ratio, ffcodecpar_get_sample_rate, ffcodecpar_get_width,
-  fffmt_get_duration, fffmt_get_key_frame_after, fffmt_get_nb_streams, fffmt_get_stream,
-  fffmt_set_pb, ffstream_get_avg_frame_rate, ffstream_get_codecpar, ffstream_get_disposition,
-  ffstream_get_duration, ffstream_get_index, ffstream_get_time_base,
+  fffmt_get_duration, fffmt_get_index_size, fffmt_get_key_frame_after, fffmt_get_nb_streams,
+  fffmt_get_stream, fffmt_set_pb, ffstream_get_avg_frame_rate, ffstream_get_codecpar,
+  ffstream_get_disposition, ffstream_get_duration, ffstream_get_index, ffstream_get_time_base,
 };
 use crate::ffi::avformat::{
   AVFormatContext, av_find_input_format, av_guess_sample_aspect_ratio, av_read_frame,
@@ -244,6 +244,8 @@ pub struct DemuxerContext {
   io: CustomIOContext,
   /// Cached stream information
   streams: Vec<StreamInfo>,
+  /// What `index_size()` was after opening
+  first_index_size: i64,
 }
 
 impl DemuxerContext {
@@ -315,6 +317,7 @@ impl DemuxerContext {
       ptr: unsafe { NonNull::new_unchecked(ctx) },
       io,
       streams: Vec::new(),
+      first_index_size: 0,
     };
     demuxer.parse_streams();
     let is_media = |s: &&StreamInfo| matches!(s.media_type, MediaType::Video | MediaType::Audio);
@@ -332,6 +335,7 @@ impl DemuxerContext {
     for (stream, declared) in demuxer.streams.iter_mut().zip(declared) {
       stream.display_aspect = declared.display_aspect.or(stream.display_aspect);
     }
+    demuxer.first_index_size = demuxer.index_size();
     Ok(demuxer)
   }
 
@@ -528,6 +532,20 @@ impl DemuxerContext {
     let is_found =
       unsafe { fffmt_get_key_frame_after(self.ptr.as_ptr(), index, timestamp, &mut found) != 0 };
     is_found.then_some(found)
+  }
+
+  /// How many packets of all streams FFmpeg has in its index
+  pub fn index_size(&self) -> i64 {
+    let size_of = |index| i64::from(unsafe { fffmt_get_index_size(self.ptr.as_ptr(), index) });
+    (0..unsafe { fffmt_get_nb_streams(self.ptr.as_ptr()) })
+      .map(size_of)
+      .sum()
+  }
+
+  /// Whether FFmpeg reads the index bit by bit, as in an MP4 file of many fragments. It goes to the
+  /// fragment that it needs, so what lies between two parts of the index can be missing.
+  pub fn index_grows(&self) -> bool {
+    self.index_size() != self.first_index_size
   }
 
   /// Get the container duration in AV_TIME_BASE units (microseconds)
