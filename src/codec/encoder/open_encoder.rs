@@ -95,9 +95,11 @@ pub(super) struct Trial {
 
 /// An encoder that was closed, for the next one of the same stream.
 pub(super) struct ClosedEncoder {
-  encoder: EncoderCandidate,
+  pub(super) encoder: EncoderCandidate,
   settings: VideoEncoderSettings,
   stream: Arc<StreamInfo>,
+  /// Its slot stays taken. If another stream got it, this one would go on with another encoder.
+  pub(super) permit: Option<HardwarePermit>,
 }
 
 pub(super) struct OpenEncoder {
@@ -131,6 +133,7 @@ impl OpenEncoder {
       encoder: self.encoder,
       settings: self.settings,
       stream: self.stream,
+      permit: self.permit,
     }
   }
 

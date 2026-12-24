@@ -48,13 +48,16 @@ pub struct EncoderPlan {
 impl EncoderPlan {
   /// Whether an encoder opened for `self` only needs new rates to serve `next`.
   fn differs_only_in_rate(&self, next: &Self) -> bool {
-    let same_hardware = match (&self.hardware, &next.hardware) {
-      (Some(old), Some(new)) => old.encoders == new.encoders && old.replay == new.replay,
-      (old, new) => old.is_none() && new.is_none(),
-    };
     self.settings.differs_only_in_rate(&next.settings)
       && self.software == next.software
-      && same_hardware
+      && self.has_same_hardware(next)
+  }
+
+  fn has_same_hardware(&self, next: &Self) -> bool {
+    match (&self.hardware, &next.hardware) {
+      (Some(old), Some(new)) => old.encoders == new.encoders && old.replay == new.replay,
+      (old, new) => old.is_none() && new.is_none(),
+    }
   }
 }
 
@@ -107,7 +110,9 @@ pub struct EncoderSession {
   before: Option<ClosedEncoder>,
   timeline: Timeline,
   converter: PictureConverter,
-  /// How many of the plan's hardware encoders are out: they refused its settings or failed.
+  /// How many of the plan's hardware encoders are out for this stream: they had no slot for it,
+  /// refused its settings or failed. The stream stays with the encoder that it got, also when a slot
+  /// gets free later, because each encoder has a description of its own.
   hardware_out: usize,
 }
 
@@ -188,12 +193,18 @@ impl EncoderSession {
       return Ok(());
     }
     self.finish(out)?;
-    if !self.plan.settings.describes_same_stream(&plan.settings) {
+    let is_new_stream = !self.plan.settings.describes_same_stream(&plan.settings);
+    if is_new_stream {
       self.declared = None;
       self.before = None;
     }
+    if is_new_stream || !self.plan.has_same_hardware(&plan) {
+      if let Some(before) = &mut self.before {
+        before.permit = None;
+      }
+      self.hardware_out = 0;
+    }
     self.plan = plan;
-    self.hardware_out = 0;
     Ok(())
   }
 
@@ -330,7 +341,12 @@ impl EncoderSession {
         if position < self.hardware_out {
           continue;
         }
-        let Some(permit) = hardware.gate.admit(encoder) else {
+        let kept = self
+          .before
+          .as_mut()
+          .filter(|before| before.encoder == *encoder)
+          .and_then(|before| before.permit.take());
+        let Some(permit) = kept.or_else(|| hardware.gate.admit(encoder)) else {
           continue;
         };
         match OpenEncoder::try_open(*encoder, &settings, declared, format, color) {
@@ -342,17 +358,17 @@ impl EncoderSession {
               draining: false,
             });
             open.permit = Some(permit);
+            self.hardware_out = position;
             return Ok(open);
           }
-          // Hardware is a preference, not a demand, and nothing is lost yet. The settings are the
-          // same the next time, so it is not asked again.
+          // Hardware is a preference, not a demand, and nothing is lost yet.
           Err(error) => {
             tracing::info!(target: "webcodecs", "{} does not open: {error}", encoder.name);
             hardware.gate.refused(encoder, &error);
-            self.hardware_out = position + 1;
           }
         }
       }
+      self.hardware_out = hardware.encoders.len();
     }
     let software = self.plan.software;
     let mut open =
@@ -372,7 +388,7 @@ impl EncoderSession {
 #[cfg(test)]
 mod tests {
   use std::sync::Mutex;
-  use std::sync::atomic::{AtomicUsize, Ordering};
+  use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
   use super::*;
   use crate::codec::encoder::backend::EncoderBackend;
@@ -667,7 +683,7 @@ mod tests {
     succeeded: AtomicUsize,
     refused: AtomicUsize,
     failed: AtomicUsize,
-    closed: bool,
+    closed: AtomicBool,
     /// The names of the encoders that were admitted.
     admitted: Mutex<Vec<&'static str>>,
   }
@@ -682,7 +698,7 @@ mod tests {
 
   impl HardwareGate for CountingGate {
     fn admit(&self, encoder: &EncoderCandidate) -> Option<HardwarePermit> {
-      if self.closed {
+      if self.closed.load(Ordering::SeqCst) {
         return None;
       }
       self.admitted.lock().unwrap().push(encoder.name);
@@ -780,7 +796,7 @@ mod tests {
     for closed in [false, true] {
       let (mut plan, _) = silent_hardware(true, true);
       let gate = Arc::new(CountingGate {
-        closed,
+        closed: closed.into(),
         ..Default::default()
       });
       let hardware = plan.hardware.as_mut().unwrap();
@@ -828,20 +844,82 @@ mod tests {
     );
     assert_eq!(count(&gate.refused), 1);
     assert_eq!((count(&gate.failed), count(&gate.succeeded)), (1, 1));
-    // The third one still is hardware and keeps its slot until it is closed.
+    // The third one still is hardware and keeps its slot, also when it starts over.
     assert_eq!(count(&gate.permits), 1);
     session.finish(&mut out).unwrap();
-    assert_eq!(count(&gate.permits), 0);
-
-    // What failed is not tried again, until the configuration changes.
     encode_all(&mut session, 6..7);
-    assert_eq!(gate.admitted.lock().unwrap().len(), 4);
+    assert_eq!(count(&gate.permits), 1);
+    assert_eq!(gate.admitted.lock().unwrap().len(), 3);
+
+    // What failed is not tried again, until a new stream starts.
     let (mut plan, _) = three_encoders();
     plan.hardware.as_mut().unwrap().gate = gate.clone();
     plan.settings.width = 160;
     session.reconfigure(plan, &mut out).unwrap();
+    assert_eq!(count(&gate.permits), 0);
     encode_all(&mut session, 7..8);
-    assert_eq!(gate.admitted.lock().unwrap().len(), 6);
+    assert_eq!(gate.admitted.lock().unwrap().len(), 5);
+  }
+
+  /// "Hardware" that is really x265, but gets other options and has parameter sets of its own.
+  fn hevc_hardware(closed: bool) -> (EncoderPlan, Arc<CountingGate>) {
+    let mut settings = test_settings(VideoCodec::Hevc);
+    settings.global_header = true;
+    let mut plan = plan(settings);
+    let gate = Arc::new(CountingGate {
+      closed: closed.into(),
+      ..Default::default()
+    });
+    let mut encoder = plan.software;
+    encoder.backend = EncoderBackend::V4l2m2m;
+    encoder.capabilities.resumes_after_flush = false;
+    plan.hardware = Some(HardwarePlan {
+      encoders: vec![encoder],
+      gate: gate.clone(),
+      replay: true,
+    });
+    (plan, gate)
+  }
+
+  /// With `VideoToolbox` there are two slots for the whole process, so one can get free or be taken
+  /// at any time.
+  #[test]
+  fn a_stream_stays_with_the_kind_of_encoder_that_it_started_with() {
+    for starts_in_software in [true, false] {
+      let (mut plan, gate) = hevc_hardware(starts_in_software);
+      let slots = usize::from(!starts_in_software);
+      let mut session = EncoderSession::new(plan.clone());
+      let mut out = encode_all(&mut session, 0..4);
+      gate.closed.store(!starts_in_software, Ordering::SeqCst);
+      // The frames come at another pace, a flush closes the encoder, the bit rate changes.
+      session.finish(&mut out).unwrap();
+      out.extend(encode_all(&mut session, 4..8));
+      session.flush(&mut out).unwrap();
+      assert_eq!(count(&gate.permits), slots, "after a flush");
+      out.extend(encode_all(&mut session, 8..12));
+      plan.settings.rate_control = RateControl::Variable(3_000_000);
+      session.reconfigure(plan.clone(), &mut out).unwrap();
+      out.extend(encode_all(&mut session, 12..16));
+      session.flush(&mut out).unwrap();
+      assert_eq!(timestamps(&out), (0..16).collect::<Vec<_>>());
+      assert_eq!(gate.admitted.lock().unwrap().len(), slots);
+      assert_eq!(
+        count(&gate.succeeded),
+        if starts_in_software { 0 } else { 4 }
+      );
+      if starts_in_software {
+        assert!(
+          out
+            .iter()
+            .all(|p| p.stream.extradata == out[0].stream.extradata)
+        );
+      }
+
+      // Nothing holds the slot when the application wants software.
+      plan.hardware = None;
+      session.reconfigure(plan, &mut out).unwrap();
+      assert_eq!(count(&gate.permits), 0);
+    }
   }
 
   #[test]

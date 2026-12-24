@@ -62,8 +62,11 @@ const keepsItsDescription = test.macro({
     t.deepEqual(errors, [])
     t.is(outputs.length, index)
 
+    // A failure shows the parameter sets.
     const descriptions = outputs.flatMap(({ metadata }) => metadata?.decoderConfig?.description ?? [])
-    t.is(new Set(descriptions.map((data) => Buffer.from(data as Uint8Array).toString('hex'))).size, 1)
+    const texts = descriptions.map((data) => Buffer.from(data as Uint8Array).toString('hex'))
+    t.deepEqual([...new Set(texts)], texts.slice(0, 1))
+    t.true(texts.length > 0)
 
     for (const { name, Demuxer, open } of FILES) {
       const muxer = open()
@@ -155,3 +158,35 @@ for (const name of ['from a bitrate to quantizers', 'from quantizers to a bitrat
 }
 // Here x265 would come to another level without a number in the codec string.
 for (const name of ['60 fps', '10 fps', 'a new bitrate']) test(keepsItsDescription, 'hevc', 1280, 720, name)
+
+// No hardware encoder promises the same parameter sets when it is opened again. If they change, a new
+// decoder config has to tell.
+for (const codec of ['hvc1.1.6.L93.B0', 'avc1.64001F']) {
+  test(`${codec} on hardware, if there is any: the decoder config fits every chunk after a new bitrate`, async (t) => {
+    const [width, height, half] = [640, 480, 20]
+    const config: VideoEncoderConfig = {
+      codec,
+      width,
+      height,
+      bitrate: 1_000_000,
+      latencyMode: 'realtime',
+      hardwareAcceleration: 'prefer-hardware',
+    }
+    const { encoder, outputs, errors, encode } = openEncoder(config)
+    for (let i = 0; i < 2 * half; i++) {
+      if (i === half) newBitrate(encoder, config)
+      const init = { format: 'I420', codedWidth: width, codedHeight: height, timestamp: i * 33_333 } as const
+      encode(new VideoFrame(picture(width, height, i), init))
+    }
+    await encoder.flush()
+    encoder.close()
+    t.deepEqual(errors, [])
+    t.log(`${outputs.filter(({ metadata }) => metadata?.decoderConfig?.description).length} descriptions`)
+    const decoded = await decodeOutputs(outputs)
+    t.is(decoded.length, 2 * half)
+    for (const index of [half - 1, half, 2 * half - 1]) {
+      const psnr = samplePsnr(decoded[index].data, picture(width, height, index), 8)
+      t.true(psnr > 25, `picture ${index} has ${psnr} dB`)
+    }
+  })
+}

@@ -155,7 +155,7 @@ The modules `ffi`, `codec` and `webcodecs` are private, so rustc finds unused co
 - **x264 with several threads is not deterministic** when it keeps a rate. Tests that compare bytes use pictures below 128 rows, or quantizers.
 - **RGB frames in the size of the encoder** are converted to 8-bit 4:2:0 by `crates/pixel-simd/src/yuv420` (called from `picture.rs`), chroma from the mean of 2x2 pixels as in libyuv. swscale does the other sizes and formats.
 - **Narrow HEVC**: pictures up to 32 samples wide use coding tree units of 16 and stay below level 5, where x265 crashes with them. A width of 16 needs the x265 patch.
-- **One description per stream**: an encoder that is opened again for another pace or bitrate keeps the level and the frame rate of the first one (`declared` in `session.rs`). x265 has to know the real rates, so its new parameter sets are dropped (`continue_stream()`).
+- **One description per stream**: an encoder that is opened again for another pace or bitrate keeps the level and the frame rate of the first one (`declared` in `session.rs`). x265 has to know the real rates, so its new parameter sets are dropped (`continue_stream()`). A stream also stays with the encoder that it started with: hardware keeps its slot while it is opened again, and software does not change to hardware when a slot gets free (`hardware_out` in `session.rs`).
 - **Fallback**: an encoder that fails before its first packet is replaced by the next candidate, and its frames are encoded again (`session.rs`).
 - **Hardware**: frames live in system memory and are uploaded. `no-preference` uses hardware on macOS only. The paths for Linux and Windows are tested with substitutes, not with GPUs.
 
