@@ -8,7 +8,7 @@
 //! A rate that changes would still take long to arrive. x264 finds its quantizer from the bits
 //! it wanted to spend, faded out over four times its buffer. When the target changes, that sum
 //! is lifted to what it would be if the new target had always been there, and the buffer starts
-//! over partly filled. One frame cannot always lift it all the way: see `MOST_OF_BUFFER`.
+//! over partly filled. One frame cannot always lift it all the way: see `most_of_buffer()`.
 
 use super::timeline::{Slot, is_close};
 
@@ -19,11 +19,8 @@ pub const MOST_BITS: f64 = 2e9;
 /// where that saving and the bits in the buffer cancel out over the next second.
 const FILL_AFTER_CHANGE: f64 = 0.3;
 
-/// The most bits for a frame during a change, relative to what is in the buffer. x264 keeps the frame
-/// below that, less up to a quarter of the frame's own bits. With four times as many or more nothing is
-/// left, and the picture gets the coarsest quantizer. With two times as many, the first picture of a
-/// doubled rate takes 200 ms to send, with three times 80 ms.
-const MOST_OF_BUFFER: f64 = 3.0;
+/// How long the first picture after a change may take to send, in seconds, if that does not spoil it.
+const FIRST_PICTURE: f64 = 0.125;
 
 /// The bit rate and the buffer size to set for one frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,7 +81,7 @@ impl X264Rate {
       let missing = bit_rate * self.seconds - self.wanted_bits;
       if missing > bits / 10.0 {
         // What does not fit is still missing at the next frame.
-        bits = (bits + missing).min(MOST_OF_BUFFER * self.buffered);
+        bits = (bits + missing).min(self.most_of_buffer(bit_rate) * self.buffered);
       } else {
         buffer_size *= FILL_AFTER_CHANGE;
         self.changing = false;
@@ -104,6 +101,18 @@ impl X264Rate {
       bit_rate: kbps as i64 * 1000,
       buffer_size: buffer_size.max(1000.0) as i32,
     }
+  }
+
+  /// The most bits for a frame during a change, relative to what is in the buffer. x264 keeps the
+  /// frame below that, less up to a quarter of the frame's own bits. With four times as many or more
+  /// nothing is left, and the picture gets the coarsest quantizer.
+  ///
+  /// With three times as many this can still happen to single slices, because the threads that code
+  /// them do not know in time how much the others take. After a small rise that is all the new rate
+  /// has time for. After a large one, twice as many are soon sent as well.
+  fn most_of_buffer(&self, bit_rate: f64) -> f64 {
+    let left = FIRST_PICTURE * bit_rate / self.buffered;
+    (4.0 * (1.0 - left)).clamp(2.0, 3.0)
   }
 }
 
@@ -186,6 +195,17 @@ mod tests {
       }
       let wanted = rate.wanted_bits / rate.seconds;
       assert!((wanted / f64::from(new) - 1.0).abs() < 0.05, "{wanted}");
+    }
+  }
+
+  #[test]
+  fn a_larger_rise_leaves_more_of_the_buffer_to_its_first_picture() {
+    for (new, most) in [(600_000, 3.0), (3_000_000, 2.0), (9_000_000, 2.0)] {
+      let mut rate = X264Rate::new(30.0, 300_000);
+      let before = run(&mut rate, 300_000, FRAME, 200)[199];
+      let first = run(&mut rate, new, FRAME, 1)[0];
+      let bits = first.bit_rate as f64 / 30.0 / f64::from(before.buffer_size);
+      assert!((bits - most).abs() < 0.01, "{new}: {bits}");
     }
   }
 
