@@ -2,7 +2,7 @@
 
 use std::os::raw::{c_int, c_void};
 
-use super::types::AVFrame;
+use super::types::{AVCodecContext, AVFrame};
 
 pub type TakeBlock = unsafe extern "C" fn(size: usize) -> *mut u8;
 /// `size` is a number, not a pointer.
@@ -19,6 +19,18 @@ unsafe extern "C" {
     take: TakeBlock,
     release: ReleaseBlock,
   ) -> c_int;
+
+  /// `avcodec_default_get_buffer2()`: allocates the memory of a decoded picture. FFmpeg uses that of
+  /// earlier pictures again, but not with AddressSanitizer, which would not notice then that somebody
+  /// still reads the earlier one.
+  pub fn ffpicture_get_decoder_buffer(
+    context: *mut AVCodecContext,
+    frame: *mut AVFrame,
+    flags: c_int,
+  ) -> c_int;
+
+  /// With AddressSanitizer, makes a decoder allocate its pictures with that function.
+  pub fn ffpicture_avoid_pools(context: *mut AVCodecContext);
 
   /// A block for a picture, aligned as by `av_malloc()`, or null
   pub fn ffpicture_map(size: usize) -> *mut u8;

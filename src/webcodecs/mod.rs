@@ -51,6 +51,7 @@ mod orientation;
 mod video_decoder;
 mod video_encoder;
 mod video_frame;
+mod wake;
 mod webidl;
 mod webm_demuxer;
 mod webm_muxer;

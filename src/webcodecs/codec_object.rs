@@ -12,9 +12,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Weak};
 
 use napi::bindgen_prelude::*;
-use napi::threadsafe_function::{
-  ThreadsafeFunction, ThreadsafeFunctionCallMode, UnknownReturnValue,
-};
+use napi::threadsafe_function::UnknownReturnValue;
 use napi::{check_status, sys};
 
 use super::CodecState;
@@ -25,6 +23,7 @@ use super::event_target::{
   release_callback, upgrade_ref,
 };
 use super::external_memory::{ExternalMemory, Keeper};
+use super::wake::Wake;
 use super::webidl::{Dictionary, FromDictionary, dictionary_arguments};
 
 type Callback = FunctionRef<Unknown<'static>, UnknownReturnValue>;
@@ -63,9 +62,6 @@ struct Callbacks {
 
 const OUTPUT: u64 = 0;
 const ERROR: u64 = 1;
-
-/// Wakes the JS thread, from any thread. It keeps the env alive only while `CodecObject` says so.
-pub(crate) type Wake = ThreadsafeFunction<(), UnknownReturnValue, (), Status, false, true>;
 
 /// Only the JS thread uses it.
 pub(crate) struct CodecObject {
@@ -241,16 +237,15 @@ impl CodecObject {
     if self.busy.replace(busy) == busy {
       return;
     }
-    let wake = self.wake.get().and_then(Weak::upgrade);
     unsafe {
-      let env = env.raw();
       if busy {
-        sys::napi_reference_ref(env, self.codec, ptr::null_mut());
-        wake.map(|wake| sys::napi_ref_threadsafe_function(env, wake.handle.get_raw()));
+        sys::napi_reference_ref(env.raw(), self.codec, ptr::null_mut());
       } else {
-        sys::napi_reference_unref(env, self.codec, ptr::null_mut());
-        wake.map(|wake| sys::napi_unref_threadsafe_function(env, wake.handle.get_raw()));
+        sys::napi_reference_unref(env.raw(), self.codec, ptr::null_mut());
       }
+    }
+    if let Some(wake) = self.wake.get().and_then(Weak::upgrade) {
+      wake.keep_loop_alive(env, busy);
     }
   }
 }
@@ -298,7 +293,7 @@ pub(crate) fn reject(
 /// Any thread
 pub(crate) fn wake_js(wake: &Wake, Wakeups(count): Wakeups) {
   for _ in 0..count {
-    wake.call((), ThreadsafeFunctionCallMode::NonBlocking);
+    wake.call();
   }
 }
 

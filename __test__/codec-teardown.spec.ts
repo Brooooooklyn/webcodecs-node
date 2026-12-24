@@ -1790,9 +1790,9 @@ rssTest('VideoEncoder: an encoder an error closed frees its codec while it is st
 test('a worker that is terminated in the middle of endless loops ends, without panics in the log', async (t) => {
   // The tests of this file go on meanwhile, so that a hang here does not become theirs.
   const args = ['__test__/helpers/worker-terminate-probe.cjs']
-  const { stdout, stderr } = await new Promise<{ stdout: string; stderr: string }>((resolve) => {
+  const { error, stdout, stderr } = await new Promise<{ error: unknown; stdout: string; stderr: string }>((resolve) => {
     const options = { env: childEnv(), timeout: 120_000 }
-    execFile(process.execPath, args, options, (_, stdout, stderr) => resolve({ stdout, stderr }))
+    execFile(process.execPath, args, options, (error, stdout, stderr) => resolve({ error, stdout, stderr }))
   })
   const works = stdout.trim().split('\n')
   t.deepEqual(
@@ -1801,4 +1801,5 @@ test('a worker that is terminated in the middle of endless loops ends, without p
   )
   t.is(works.length, 19)
   t.is(stderr, '')
+  t.is(error, null)
 })

@@ -6,11 +6,9 @@
 
 use super::state::{ImageDecoderInner, update_loop};
 use super::tracks::update_list;
-use crate::webcodecs::codec_object::Wake;
+use crate::webcodecs::wake::Wake;
 use futures::future::FutureExt;
 use napi::bindgen_prelude::*;
-use napi::sys;
-use napi::threadsafe_function::{ThreadsafeFunctionCallMode, UnknownReturnValue};
 use parking_lot::Mutex;
 use std::collections::VecDeque;
 use std::future::Future;
@@ -43,19 +41,12 @@ impl JsThread {
   pub(super) fn new(env: &Env) -> Result<Arc<Self>> {
     let jobs = Arc::new(Jobs::new(Some(VecDeque::new())));
     let runner = Runner(jobs.clone());
-    let run = env.create_function_from_closure::<(), (), _>("imageDecoderWork", move |ctx| {
+    let wake = Wake::new(env, "imageDecoderWork", move |env| {
       let job = runner.0.lock().as_mut().and_then(VecDeque::pop_front);
       if let Some(job) = job {
-        job(ctx.env);
+        job(env);
       }
-      Ok(())
     })?;
-    let wake =
-      unsafe { Function::<(), UnknownReturnValue>::from_napi_value(env.raw(), run.raw()) }?
-        .build_threadsafe_function()
-        .callee_handled::<false>()
-        .weak::<true>()
-        .build()?;
     Ok(Arc::new(Self { jobs, wake }))
   }
 
@@ -66,19 +57,12 @@ impl JsThread {
     } else {
       return;
     }
-    self.wake.call((), ThreadsafeFunctionCallMode::NonBlocking);
+    self.wake.call();
   }
 
   /// On the JS thread
   pub(super) fn keep_loop_alive(&self, env: &Env, alive: bool) {
-    let wake = self.wake.handle.get_raw();
-    unsafe {
-      if alive {
-        sys::napi_ref_threadsafe_function(env.raw(), wake);
-      } else {
-        sys::napi_unref_threadsafe_function(env.raw(), wake);
-      }
-    }
+    self.wake.keep_loop_alive(env, alive);
   }
 }
 

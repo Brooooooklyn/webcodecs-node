@@ -11,13 +11,13 @@ use crate::ffi::{
     ffctx_set_thread_type, ffctx_set_width, ffframe_get_opaque,
   },
   avcodec::{
-    avcodec_alloc_context3, avcodec_default_get_buffer2, avcodec_find_decoder,
-    avcodec_find_decoder_by_name, avcodec_find_encoder_by_name, avcodec_flush_buffers,
-    avcodec_free_context, avcodec_open2, avcodec_receive_frame, avcodec_receive_packet,
-    avcodec_send_frame, avcodec_send_packet,
+    avcodec_alloc_context3, avcodec_find_decoder, avcodec_find_decoder_by_name,
+    avcodec_find_encoder_by_name, avcodec_flush_buffers, avcodec_free_context, avcodec_open2,
+    avcodec_receive_frame, avcodec_receive_packet, avcodec_send_frame, avcodec_send_packet,
   },
   avutil::{av_opt_set_int, opt_flag},
   error::{AVERROR_EAGAIN, AVERROR_EOF, AVERROR_OPTION_NOT_FOUND},
+  picture_buffer::{ffpicture_avoid_pools, ffpicture_get_decoder_buffer},
 };
 use std::ffi::{CString, c_char, c_int};
 use std::ptr::NonNull;
@@ -42,7 +42,7 @@ enum Received {
 /// The opaque values of the packets that a decoder allocated a picture for.
 type StartedPictures = Mutex<Vec<u64>>;
 
-/// avcodec_default_get_buffer2 that writes them down. FFmpeg calls it on its frame threads too.
+/// Allocates a picture and writes them down. FFmpeg calls it on its frame threads too.
 unsafe extern "C" fn get_buffer(
   ctx: *mut AVCodecContext,
   frame: *mut AVFrame,
@@ -51,7 +51,7 @@ unsafe extern "C" fn get_buffer(
   unsafe {
     let started = &*ffctx_get_opaque(ctx).cast::<StartedPictures>();
     started.lock().push(ffframe_get_opaque(frame) as u64);
-    avcodec_default_get_buffer2(ctx, frame, flags)
+    ffpicture_get_decoder_buffer(ctx, frame, flags)
   }
 }
 
@@ -131,14 +131,14 @@ impl CodecContext {
   }
 
   fn from_codec(codec: *const AVCodec) -> CodecResult<Self> {
-    let ptr = unsafe { avcodec_alloc_context3(codec) };
-    NonNull::new(ptr)
-      .map(|ptr| Self {
-        ptr,
-        started_pictures: None,
-        codec,
-      })
-      .ok_or(CodecError::AllocationFailed("AVCodecContext"))
+    let ptr = NonNull::new(unsafe { avcodec_alloc_context3(codec) })
+      .ok_or(CodecError::AllocationFailed("AVCodecContext"))?;
+    unsafe { ffpicture_avoid_pools(ptr.as_ptr()) };
+    Ok(Self {
+      ptr,
+      started_pictures: None,
+      codec,
+    })
   }
 
   // ========================================================================

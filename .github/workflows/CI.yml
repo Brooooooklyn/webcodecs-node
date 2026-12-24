@@ -172,7 +172,7 @@ jobs:
       - name: Install clang, libc++ and NASM
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang llvm libclang-rt-18-dev libc++-dev libc++abi-dev nasm
+          sudo apt-get install -y clang llvm libclang-rt-dev libc++-dev libc++abi-dev nasm
       - name: Rust unit tests
         if: ${{ !matrix.part }}
         run: tools/asan.sh unit

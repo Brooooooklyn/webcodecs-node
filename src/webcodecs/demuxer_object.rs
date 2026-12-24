@@ -11,16 +11,17 @@ use std::rc::Rc;
 use std::sync::{Arc, Weak};
 
 use napi::bindgen_prelude::*;
-use napi::threadsafe_function::{ThreadsafeFunctionCallMode, UnknownReturnValue};
+use napi::threadsafe_function::UnknownReturnValue;
 use napi::{check_status, sys};
 use parking_lot::Mutex;
 use tokio::sync::oneshot;
 
-use super::codec_object::{Wake, call, report, thrown_value};
+use super::codec_object::{call, report, thrown_value};
 use super::demuxer_base::{DemuxerChunk, DemuxerInner};
 use super::error::{error_value, failed, type_error};
 use super::event_target::{HolderRef, anchor_callback, link_holder, release_callback, upgrade_ref};
 use super::external_memory::{ExternalMemory, Reporting};
+use super::wake::Wake;
 use super::webidl::{Dictionary, FromDictionary, dictionary_arguments, nullable};
 
 type Callback = FunctionRef<Unknown<'static>, UnknownReturnValue>;
@@ -114,7 +115,7 @@ impl Calls {
   fn add(&self, task: Task) {
     if let Some(tasks) = &mut *self.tasks.lock() {
       tasks.push_back(task);
-      self.wake.call((), ThreadsafeFunctionCallMode::NonBlocking);
+      self.wake.call();
     }
   }
 
@@ -196,16 +197,7 @@ impl DemuxerObject {
     }
 
     let side = object.clone();
-    let run = env.create_function_from_closure::<(), (), _>("demuxerCallback", move |context| {
-      side.run_task(context.env);
-      Ok(())
-    })?;
-    let wake =
-      unsafe { Function::<(), UnknownReturnValue>::from_napi_value(env.raw(), run.raw()) }?
-        .build_threadsafe_function()
-        .callee_handled::<false>()
-        .weak::<true>()
-        .build()?;
+    let wake = Wake::new(env, "demuxerCallback", move |env| side.run_task(env))?;
     Ok((object, Calls { tasks, wake }))
   }
 

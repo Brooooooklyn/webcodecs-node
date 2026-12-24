@@ -39,6 +39,7 @@ src/
 │   │                     # Codecs count with an estimate (CodecWork::memory()) and have a limit of their own
 │   ├── codec_core.rs     # What the four codec classes share, see "Threads"
 │   ├── codec_object.rs, codec_queue.rs, env_workers.rs
+│   ├── wake.rs           # Threadsafe functions: make them only here
 │   ├── video_encoder/, video_decoder.rs + video_decoder/, audio_encoder.rs, audio_decoder.rs
 │   ├── video_frame.rs + video_frame/, audio_data.rs, encoded_video_chunk.rs, encoded_audio_chunk.rs
 │   ├── bitstream/        # Codec strings, avcC/hvcC/av1C, parameter sets, NAL units, key frames
@@ -81,7 +82,7 @@ A quick release build for tests: `CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RE
 
 Memory errors are looked for in two ways, both in CI:
 
-- `tools/asan.sh unit`, `tools/asan.sh build` and `tools/asan.sh test`: AddressSanitizer on the Rust unit tests and on all of ava, on Linux x64. The addon that it builds is only good for `tools/asan.sh test`. Leaks are looked for in the unit tests and in `__test__/leaks.spec.ts`.
+- `tools/asan.sh unit`, `tools/asan.sh build` and `tools/asan.sh test`: AddressSanitizer on the Rust unit tests and on all of ava, on Linux x64. The addon that it builds is only good for `tools/asan.sh test`. Node.js itself is not instrumented, so `tools/asan-node-api.c` checks every env and reference that goes to Node-API. FFmpeg's pools would hide that somebody reads an old picture, so decoders do without them there (`picture_buffer.c`). Leaks are looked for in the unit tests and in `__test__/leaks.spec.ts`.
 - `tools/miri.sh`: Miri on `crates/pixel-simd`, with the scalar and the x86 paths. The unsafe code of the main crate calls FFmpeg or Node-API, which Miri cannot run.
 
 Known failures (`test.failing`) are listed in the output of ava: differences from the specification or Chrome that are deliberate or cannot be fixed here. A few depend on the FFmpeg archive.
@@ -148,6 +149,7 @@ JS thread: Codec                                Worker thread: Worker<W: CodecWo
 - **Backpressure**: the worker waits while 32 MiB or more in at least 4 outputs have not reached JS.
 - **The queue size does not change during a dequeue event**, whatever the worker does meanwhile.
 - **Lifetime**: callbacks are weak refs that a WeakMap entry of the codec keeps alive, so a callback that refers to its codec does not leak it. While `CodecQueue::is_busy()`, the codec and the event loop are kept alive; an idle codec keeps neither. `Drop` runs in the garbage collector and does not join the worker.
+- **Threads wake JS with `Wake`** (`wake.rs`), not with a `ThreadsafeFunction` of napi-rs: at the end of an env, Node.js 24 leaks one that is still there, and Node.js 22 frees it while another thread may be releasing it.
 
 `VideoFrame.copyTo()` writes every byte on the JS thread before it returns, like Chrome. Conversions of 512K pixels or more are split over up to 4 scoped threads, for which it waits.
 

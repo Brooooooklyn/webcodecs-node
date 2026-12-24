@@ -106,13 +106,6 @@ unsafe extern "C" {
   /// Should be called when seeking or switching to a different stream
   pub fn avcodec_flush_buffers(avctx: *mut AVCodecContext);
 
-  /// Allocates the memory of a decoded picture
-  pub fn avcodec_default_get_buffer2(
-    avctx: *mut AVCodecContext,
-    frame: *mut AVFrame,
-    flags: c_int,
-  ) -> c_int;
-
   // ========================================================================
   // Packet Management
   // ========================================================================

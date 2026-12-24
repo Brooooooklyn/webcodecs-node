@@ -1,3 +1,5 @@
 # What Node.js leaks, for __test__/leaks.spec.ts.
 # A promise that is still pending when its env ends: Node-API only frees one that it settles.
 leak:napi_create_promise
+# One list of its OpenSSL
+leak:ossl_load_builtin_compressions

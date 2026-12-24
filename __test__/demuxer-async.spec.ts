@@ -515,12 +515,15 @@ test('an output callback that rejects ends demuxing with an error', async (t) =>
   // Also when the file ends first
   await demuxer.demuxAsync(5)
   demuxer.close()
+  let reject: (reason: Error) => void
+  const promise = new Promise<void>((_, rejects) => (reject = rejects))
   const last = new Mp4Demuxer({
-    videoOutput: () => new Promise((_, reject) => setTimeout(() => reject(new Error('too late')), 50)),
+    videoOutput: () => promise,
     error: (error) => void errors.push(error.message),
   })
   await last.load(BUNNY)
   await last.demuxAsync(1)
+  reject!(new Error('too late'))
   while (errors.length < 2) await new Promise((resolve) => setTimeout(resolve, 5))
   t.is(errors[1], 'Video output callback failed: too late')
   last.close()

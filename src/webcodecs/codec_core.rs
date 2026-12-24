@@ -12,11 +12,10 @@ use std::sync::Arc;
 use std::thread::ThreadId;
 
 use napi::bindgen_prelude::*;
-use napi::threadsafe_function::UnknownReturnValue;
 
 use super::CodecState;
 use super::codec_object::{
-  CodecInit, CodecObject, Wake, call, new_promise, reject, report, thrown_value, wake_js,
+  CodecInit, CodecObject, call, new_promise, reject, report, thrown_value, wake_js,
 };
 use super::codec_queue::{CodecQueue, Item, Output, Wakeups};
 use super::demuxer_base::panic_payload_message;
@@ -28,6 +27,7 @@ use super::error::{
 use super::event_target::{
   AddEventListenerOptions, DispatchedEvent, EventHandler, EventListener, EventListenerOptions,
 };
+use super::wake::Wake;
 use super::webidl::no_promise_when_env_ends;
 use crate::codec::Sink;
 
@@ -99,17 +99,7 @@ impl<W: CodecWork> Codec<W> {
       object: CodecObject::new(env, this.object, init)?,
     };
     let side = js.clone();
-    let deliver =
-      env.create_function_from_closure::<(), (), _>("codecCallback", move |context| {
-        side.deliver(context.env);
-        Ok(())
-      })?;
-    let wake =
-      unsafe { Function::<(), UnknownReturnValue>::from_napi_value(env.raw(), deliver.raw()) }?
-        .build_threadsafe_function()
-        .callee_handled::<false>()
-        .weak::<true>()
-        .build()?;
+    let wake = Wake::new(env, "codecCallback", move |env| side.deliver(env))?;
     let wake = Arc::new(wake);
     js.object.set_wake(&wake);
     Ok(Self {

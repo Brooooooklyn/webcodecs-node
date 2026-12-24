@@ -1,5 +1,6 @@
 // The memory of pictures, see src/codec/picture_buffer.rs.
 
+#include <libavcodec/avcodec.h>
 #include <libavutil/buffer.h>
 #include <libavutil/error.h>
 #include <libavutil/frame.h>
@@ -9,6 +10,13 @@
 
 #ifdef __GLIBC__
 #include <sys/mman.h>
+#endif
+
+// AddressSanitizer only watches over what comes from the allocator and goes back to it.
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define NO_POOLS 1
+#endif
 #endif
 
 // Room after each plane for SIMD code, the most that libavutil leaves
@@ -40,11 +48,8 @@ int ffframe_get_picture_buffer(AVFrame *frame, int align, size_t least, uint8_t 
     if (sizes[i] > SIZE_MAX - total) return AVERROR(EINVAL);
     total += sizes[i];
   }
-#if defined(__has_feature)
-#if __has_feature(address_sanitizer)
-  // It only watches over what comes from the allocator
+#ifdef NO_POOLS
   if (least > 0) return av_frame_get_buffer(frame, align);
-#endif
 #endif
   if (total < least) return av_frame_get_buffer(frame, align);
 
@@ -62,6 +67,27 @@ int ffframe_get_picture_buffer(AVFrame *frame, int align, size_t least, uint8_t 
     frame->data[i] = (uint8_t *)FFALIGN((uintptr_t)frame->data[i], align);
   }
   return 0;
+}
+
+// avcodec_default_get_buffer2()
+int ffpicture_get_decoder_buffer(AVCodecContext *context, AVFrame *frame, int flags) {
+#ifdef NO_POOLS
+  if (context->codec_type == AVMEDIA_TYPE_VIDEO && !context->hw_frames_ctx) {
+    int width = frame->width, height = frame->height, align[AV_NUM_DATA_POINTERS];
+    avcodec_align_dimensions2(context, &frame->width, &frame->height, align);
+    int ret = av_frame_get_buffer(frame, 64);
+    frame->width = width;
+    frame->height = height;
+    return ret;
+  }
+#endif
+  return avcodec_default_get_buffer2(context, frame, flags);
+}
+
+void ffpicture_avoid_pools(AVCodecContext *context) {
+#ifdef NO_POOLS
+  context->get_buffer2 = ffpicture_get_decoder_buffer;
+#endif
 }
 
 // A block of its own from the system. The allocators of the other systems do that by themselves with
