@@ -16,7 +16,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::async_scope::{AsyncScope, call_in};
+use super::async_scope::{AsyncScope, call_in, run_in};
 use super::closure::{Call, function};
 use super::codec_object::{report, thrown_value};
 use super::error::{
@@ -207,8 +207,12 @@ struct EventListenerEntry {
 /// neither the calls of the listeners nor linking a new holder from the codec (the
 /// `WeakMap.prototype.set` captured at load, which is user JS if `WeakMap` was replaced before the
 /// module loaded).
-#[derive(Default)]
-pub(crate) struct EventListeners(RefCell<Registry>);
+pub(crate) struct EventListeners {
+  /// Of the codec, which all references belong to. `ondequeue` of another load of this module takes
+  /// the codec too, but has an env that can end earlier.
+  env: Env,
+  registry: RefCell<Registry>,
+}
 
 #[derive(Default)]
 struct Registry {
@@ -225,9 +229,16 @@ struct Registry {
 }
 
 impl EventListeners {
+  pub(crate) fn new(env: &Env) -> Self {
+    Self {
+      env: *env,
+      registry: RefCell::default(),
+    }
+  }
+
   /// Whether anything runs for a dequeue event
   pub(crate) fn hears_dequeue(&self) -> bool {
-    let registry = self.0.borrow();
+    let registry = self.registry.borrow();
     registry.ondequeue.is_some() || registry.listeners.contains_key(DEQUEUE)
   }
 
@@ -239,15 +250,18 @@ impl EventListeners {
     codec: Object,
   ) -> Result<(RefMut<'_, Registry>, Option<sys::napi_value>)> {
     // A call that runs while the holder is linked finds it recorded and does not link it again.
-    let anchor = self.0.borrow_mut().holder.prepare(env)?;
+    let anchor = self.registry.borrow_mut().holder.prepare(env, &self.env)?;
     if let Some(anchor) = &anchor
       && let Err(error) = link_holder(env, codec.raw(), anchor)
     {
       // It would not keep callbacks alive: the next registration makes a new one.
-      self.0.borrow_mut().holder.clear();
+      self.registry.borrow_mut().holder.clear();
       return Err(error);
     }
-    Ok((self.0.borrow_mut(), anchor.map(|anchor| anchor.holder)))
+    Ok((
+      self.registry.borrow_mut(),
+      anchor.map(|anchor| anchor.holder),
+    ))
   }
 
   /// DOM addEventListener. Re-registering the identical callback with the same capture flag for
@@ -281,7 +295,7 @@ impl EventListeners {
     }
     let mut anchor = |value| {
       let id = registry.new_id();
-      Ok::<_, Error>((id, anchor_callback(env, holder, id, value)?))
+      Ok::<_, Error>((id, anchor_callback(env, &self.env, holder, id, value)?))
     };
     let signal = signal.map(|signal| anchor(signal.raw())).transpose()?;
     let (id, callback) = anchor(callback.raw())?;
@@ -303,7 +317,7 @@ impl EventListeners {
   fn forget_aborted(&self, env: &Env) {
     // Asking a signal can run page code, which can remove any of them.
     let mut signals = Vec::new();
-    for (event_type, listeners) in &self.0.borrow().listeners {
+    for (event_type, listeners) in &self.registry.borrow().listeners {
       for listener in listeners {
         if let Some(signal) = listener.signal(env) {
           signals.push((event_type.clone(), listener.id, signal));
@@ -312,7 +326,7 @@ impl EventListeners {
     }
     for (event_type, id, signal) in signals {
       match is_aborted(&signal) {
-        Ok(true) => self.0.borrow_mut().remove_id(env, &event_type, id),
+        Ok(true) => self.registry.borrow_mut().remove_id(env, &event_type, id),
         Ok(false) => {}
         Err(error) => report_exception(env, thrown_value(env, error)),
       }
@@ -329,7 +343,7 @@ impl EventListeners {
     options: EventListenerOptions,
   ) {
     let Some(callback) = callback else { return };
-    let mut registry = self.0.borrow_mut();
+    let mut registry = self.registry.borrow_mut();
     if let Some(index) = registry.position(env, event_type, callback, options.capture) {
       registry.remove(env, event_type, index);
     }
@@ -344,7 +358,7 @@ impl EventListeners {
     EventHandler(handler): EventHandler,
   ) -> Result<()> {
     let Some(handler) = handler else {
-      let mut registry = self.0.borrow_mut();
+      let mut registry = self.registry.borrow_mut();
       let holder = registry.holder.get();
       if let Some(old) = registry.ondequeue.take() {
         release_callback(env, holder, registry.ondequeue_id, old);
@@ -358,6 +372,7 @@ impl EventListeners {
     }
     registry.ondequeue = Some(anchor_callback(
       env,
+      &self.env,
       holder,
       registry.ondequeue_id,
       handler.raw(),
@@ -367,7 +382,7 @@ impl EventListeners {
 
   /// The codec's `ondequeue` getter
   pub(crate) fn ondequeue(&self, env: &Env) -> Option<Unknown<'static>> {
-    let handler = self.0.borrow().ondequeue.as_ref()?.get()?;
+    let handler = self.registry.borrow().ondequeue.as_ref()?.get()?;
     Some(unsafe { Unknown::from_raw_unchecked(env.raw(), handler) })
   }
 }
@@ -489,7 +504,7 @@ pub(crate) fn dispatch(
 ) {
   let event_type = dispatched.event_type.as_str();
   let snapshot = {
-    let registry = listeners.0.borrow();
+    let registry = listeners.registry.borrow();
     let entries = registry.listeners.get(event_type).into_iter().flatten();
     let mut snapshot: Vec<DispatchItem> = entries
       .map(|entry| DispatchItem {
@@ -645,10 +660,13 @@ pub(crate) fn dispatch(
   let mut thrown: Vec<sys::napi_value> = Vec::new();
   for item in &snapshot {
     // DOM: aborting a signal removes its listeners.
-    let signal = listeners.0.borrow().signal(env, event_type, item);
+    let signal = listeners.registry.borrow().signal(env, event_type, item);
     match signal.as_ref().map(is_aborted) {
       Some(Ok(true)) => {
-        listeners.0.borrow_mut().forget(env, event_type, item);
+        listeners
+          .registry
+          .borrow_mut()
+          .forget(env, event_type, item);
         continue;
       }
       // Page code has replaced its getter.
@@ -656,7 +674,7 @@ pub(crate) fn dispatch(
       Some(Ok(false)) | None => {}
     }
     // DOM: skip listeners removed between snapshot and invocation.
-    let registry = listeners.0.borrow();
+    let registry = listeners.registry.borrow();
     let Some(callback) = registry.current(event_type, item) else {
       continue;
     };
@@ -668,7 +686,10 @@ pub(crate) fn dispatch(
     // empty only if code that ran before this module loaded intercepted the
     // anchor store (see [`anchor_store`]): drop that dead entry as well.
     if item.once || func.is_none() {
-      listeners.0.borrow_mut().forget(env, event_type, item);
+      listeners
+        .registry
+        .borrow_mut()
+        .forget(env, event_type, item);
     }
     if let Some(func) = func {
       // A throwing listener leaves a pending exception on the env that
@@ -698,8 +719,12 @@ pub(crate) fn dispatch(
   // DOM: every listener exception is reported (not propagated from
   // dispatchEvent). Schedule a rethrow on the microtask queue so each
   // surfaces as an uncaught error while the caller still sees a normal return.
-  for exc in thrown {
-    report_exception(env, exc);
+  if !thrown.is_empty() {
+    run_in(scope, env, move |env| {
+      for exception in thrown {
+        report_exception(env, exception);
+      }
+    });
   }
 }
 
@@ -837,18 +862,20 @@ fn is_same(env: &Env, a: sys::napi_value, b: sys::napi_value) -> bool {
 /// Keep `fn_raw` alive through `holder` (see [`anchor_store`]) and return a
 /// weak reference for invoking it. Without a holder (no store), falls back to a
 /// strong one so the callback stays callable, trading collectability for
-/// correctness on that path. JS thread; runs no JS.
+/// correctness on that path. `owner`: the env of the object that keeps the
+/// reference. JS thread; runs no JS.
 pub(crate) fn anchor_callback(
   env: &Env,
+  owner: &Env,
   holder: Option<sys::napi_value>,
   id: u64,
   fn_raw: sys::napi_value,
 ) -> Result<JsRef> {
   let Some(holder) = holder else {
-    return JsRef::strong(env, fn_raw);
+    return JsRef::strong(owner, fn_raw);
   };
   define_value(env, holder, anchor_key(env, id)?, fn_raw)?;
-  JsRef::weak(env, fn_raw)
+  JsRef::weak(owner, fn_raw)
 }
 
 /// Release one registered callback: delete its reference and drop its
@@ -976,17 +1003,18 @@ impl HolderRef {
   }
 
   /// The holder to anchor in, made and recorded first if there is none. Runs
-  /// no JS. None when the module runs without a store.
-  pub(crate) fn prepare(&mut self, env: &Env) -> Result<Option<Anchor>> {
-    self.prepare_in(env, Intrinsic::ListenerAnchors)
+  /// no JS. None when the module runs without a store. `owner`: the env of the
+  /// object that has this reference
+  pub(crate) fn prepare(&mut self, env: &Env, owner: &Env) -> Result<Option<Anchor>> {
+    self.prepare_in(env, owner, Intrinsic::ListenerAnchors)
   }
 
   /// [`Self::prepare`] for the output and error callbacks of a codec.
   pub(crate) fn prepare_codec_callbacks(&mut self, env: &Env) -> Result<Option<Anchor>> {
-    self.prepare_in(env, Intrinsic::CallbackAnchors)
+    self.prepare_in(env, env, Intrinsic::CallbackAnchors)
   }
 
-  fn prepare_in(&mut self, env: &Env, map: Intrinsic) -> Result<Option<Anchor>> {
+  fn prepare_in(&mut self, env: &Env, owner: &Env, map: Intrinsic) -> Result<Option<Anchor>> {
     let Some(store) = anchor_store(env, map) else {
       return Ok(None);
     };
@@ -997,7 +1025,7 @@ impl HolderRef {
     self.0 = None;
     let mut holder = ptr::null_mut();
     check_status!(unsafe { sys::napi_create_object(env.raw(), &mut holder) })?;
-    self.0 = Some(JsRef::weak(env, holder)?);
+    self.0 = Some(JsRef::weak(owner, holder)?);
     Ok(Some(Anchor {
       holder,
       link: Some(store),

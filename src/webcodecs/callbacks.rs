@@ -8,7 +8,7 @@ use napi::bindgen_prelude::*;
 use napi::sys;
 use napi::threadsafe_function::UnknownReturnValue;
 
-use super::async_scope::{AsyncScope, call_in};
+use super::async_scope::{AsyncScope, call_in, run_in};
 use super::codec_object::{report, thrown_value};
 use super::error::undefined;
 use super::event_target::{HolderRef, anchor_callback, link_holder, release_callback};
@@ -42,7 +42,7 @@ impl Callbacks {
     let mut refs = Vec::new();
     for (id, callback) in callbacks {
       let callback = callback.borrow_back(env)?.raw();
-      refs.push((id, anchor_callback(env, anchored_in, id, callback)?));
+      refs.push((id, anchor_callback(env, env, anchored_in, id, callback)?));
     }
     let mut scope = None;
     if let Some(anchor) = &anchor {
@@ -72,8 +72,14 @@ impl Callbacks {
   ) -> Option<sys::napi_value> {
     let result = call_in(self.scope(), env, undefined(env), callback, args);
     result
-      .map_err(|error| report(env, thrown_value(env, error)))
+      .map_err(|error| self.report(env, thrown_value(env, error)))
       .ok()
+  }
+
+  /// An uncaught exception in the context of the callbacks, so that it gets to the `domain` of the
+  /// owner, and the handlers of 'uncaughtException' see its `AsyncLocalStorage` stores.
+  pub(crate) fn report(&self, env: &Env, exception: sys::napi_value) {
+    run_in(self.scope(), env, move |env| report(env, exception));
   }
 
   pub(crate) fn scope(&self) -> Option<&AsyncScope> {

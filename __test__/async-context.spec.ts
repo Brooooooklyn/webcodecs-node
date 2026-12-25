@@ -34,7 +34,7 @@ test('the callbacks and listeners of a codec run in the context of its construct
     return new VideoEncoder({
       output: async () => {
         note('output')
-        await null
+        await Promise.resolve()
         note('after its await')
       },
       error: () => (note('error'), fail()),
@@ -72,7 +72,7 @@ test('the callbacks of a demuxer run in the context of its constructor', async (
     return new Mp4Demuxer({
       videoOutput: async () => {
         note('videoOutput')
-        await null
+        await Promise.resolve()
         note('after its await')
         throw new Error('expected')
       },
@@ -87,6 +87,48 @@ test('the callbacks of a demuxer run in the context of its constructor', async (
   })
   demuxer.close()
   t.deepEqual(log, ['videoOutput: constructor', 'after its await: constructor', 'error: constructor'])
+})
+
+test('what callbacks throw is an uncaught exception in their context, or an error of their domain', async (t) => {
+  // In a process of its own, because loading node:domain changes how Node.js reports exceptions
+  const script = `
+    const { AsyncLocalStorage } = require('node:async_hooks')
+    const domain = require('node:domain')
+    const { AudioDecoder, EncodedAudioChunk } = require('./index.js')
+    const storage = new AsyncLocalStorage()
+    const seen = []
+    const note = (where) => ({ message }) => seen.push(where + ' ' + message + ': ' + storage.getStore())
+    process.on('uncaughtException', note('uncaught'))
+    const callbacks = {
+      output(data) { data.close(); throw new Error('output') },
+      error() { throw new Error('error') },
+    }
+    const pause = () => new Promise((resolve) => setTimeout(resolve, 10))
+    const until = async (count) => { while (seen.length < count) await pause() }
+    async function use(decoder) {
+      const config = { codec: 'pcm-s16', sampleRate: 48000, numberOfChannels: 1 }
+      decoder.configure(config)
+      decoder.decode(new EncodedAudioChunk({ type: 'key', timestamp: 0, data: new Uint8Array(960) }))
+      await decoder.flush()
+      decoder.configure({ ...config, codec: 'none' })
+    }
+    async function main() {
+      await use(storage.run('store', () => new AudioDecoder(callbacks)))
+      await until(2)
+      const ofDecoder = domain.create().on('error', note('domain'))
+      await use(storage.run('store', () => ofDecoder.run(() => new AudioDecoder(callbacks))))
+      await until(4)
+      console.log(JSON.stringify(seen))
+    }
+    main()
+  `
+  const { stdout } = await execFileAsync(process.execPath, ['-e', script], { cwd: ROOT, timeout: 60_000 })
+  t.deepEqual(JSON.parse(stdout), [
+    'uncaught output: store',
+    'uncaught error: store',
+    'domain output: store',
+    'domain error: store',
+  ])
 })
 
 test('async_hooks see a resource with the name of the class', (t) => {

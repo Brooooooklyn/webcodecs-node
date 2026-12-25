@@ -4,6 +4,7 @@
  */
 
 import { execFile } from 'node:child_process'
+import { join } from 'node:path'
 import { promisify } from 'node:util'
 
 import test from 'ava'
@@ -14,12 +15,14 @@ import {
   AudioEncoder,
   EncodedAudioChunk,
   EncodedVideoChunk,
+  Mp4Demuxer,
   VideoDecoder,
   VideoEncoder,
 } from '../index.js'
 import { blockUntilQueueEmpty, generateSolidColorI420Frame, TestColors, waitFor } from './helpers/index.js'
 import { chunkData } from './helpers/video-chunks.js'
 
+const BUNNY = join(import.meta.dirname, 'fixtures', 'small_buck_bunny.mp4')
 const WIDTH = 1920
 const HEIGHT = 1080
 const FRAMES = 60
@@ -282,7 +285,44 @@ test('timers and I/O go on while outputs keep coming', async (t) => {
 
 const linuxTest = process.platform === 'linux' ? test : test.skip
 
-linuxTest('a codec that is reset again and again has one encoder at a time', async (t) => {
+test('a codec with many outputs does not hold up other codecs and demuxers', async (t) => {
+  const count = 5000
+  let outputs = 0
+  const data = new Uint8Array(960)
+  const chunk = (timestamp: number) => new EncodedAudioChunk({ type: 'key', timestamp, data })
+  const decoder = (output: () => void) => {
+    const made = new AudioDecoder({
+      output: (audio) => (audio.close(), output()),
+      error: (error) => t.fail(error.message),
+    })
+    made.configure({ codec: 'pcm-s16', sampleRate: 48000, numberOfChannels: 1 })
+    return made
+  }
+  const demuxer = new Mp4Demuxer({ videoOutput() {}, error: (error) => t.fail(error.message) })
+  await demuxer.load(BUNNY)
+
+  const busy = decoder(() => {
+    outputs++
+    block(0.2)
+  })
+  for (let i = 0; i < count; i++) busy.decode(chunk(i * 10_000))
+  await Promise.resolve()
+  // All of its outputs wait now.
+  blockUntilQueueEmpty(busy)
+  const other = decoder(() => {})
+  other.decode(chunk(0))
+  await other.flush()
+  const afterFlush = outputs
+  await demuxer.demuxAsync(100)
+  const afterDemuxing = outputs
+  await busy.flush()
+  t.is(outputs, count)
+  t.true(afterFlush < count / 2, `${afterFlush} outputs before the other codec was done`)
+  t.true(afterDemuxing < count, 'the demuxer was done last')
+  for (const codec of [busy, other, demuxer]) codec.close()
+})
+
+linuxTest('a codec that is reset again and again has two encoders at most', async (t) => {
   const stdout = await runNode(`
     const fs = require('node:fs')
     const { VideoEncoder, VideoFrame } = require('./index.js')
@@ -314,8 +354,9 @@ linuxTest('a codec that is reset again and again has one encoder at a time', asy
   `)
   const { more, outputs } = JSON.parse(stdout) as { more: number; outputs: number }
   t.is(outputs, 1)
-  // Workers that wait or are just ending. With an encoder for each reset it would be over 100.
-  t.true(more < 20, `${more} more threads`)
+  // Those of the second encoder, and workers that wait or are just ending. With an encoder for each
+  // reset it would be over 100.
+  t.true(more < 30, `${more} more threads`)
 })
 
 linuxTest('the worker thread of a codec ends after an error, while JS still holds the codec', async (t) => {

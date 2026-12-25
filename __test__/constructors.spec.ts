@@ -211,6 +211,33 @@ for (const maker of ['first', 'second']) {
   })
 }
 
+for (const maker of [0, 1]) {
+  test(`copy ${maker + 1} of the package made codecs whose ondequeue the other copy sets`, async (t) => {
+    // The handler was a reference of the env that set it, which can end before the codec. Only
+    // AddressSanitizer is sure to notice that.
+    const script = `
+      const first = require('./index.js')
+      const second = { exports: {} }
+      process.dlopen(second, Object.keys(require.cache).find((name) => name.endsWith('.node')))
+      const loaded = [first, second.exports]
+      const maker = loaded[${maker}]
+      const other = loaded[${1 - maker}]
+      const { set } = Object.getOwnPropertyDescriptor(other.VideoEncoder.prototype, 'ondequeue')
+      let calls = 0
+      globalThis.kept = Array.from({ length: 20 }, () => {
+        const encoder = new maker.VideoEncoder({ output() {}, error() {} })
+        set.call(encoder, () => calls++)
+        set.call(encoder, () => calls++)
+        encoder.dispatchEvent(new Event('dequeue'))
+        return encoder
+      })
+      console.log(calls)
+    `
+    const { stdout } = await runScript(script)
+    t.is(stdout.trim(), '20')
+  })
+}
+
 test('observers of one copy of the package on a frame of the other', async (t) => {
   // A frame has observers from all, and is collected or closed after the env of either one ended. The
   // third copy is another file, as in the node_modules of another package, with variables of its own.

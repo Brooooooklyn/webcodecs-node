@@ -8,6 +8,9 @@
 //! - Node.js calls each up to 1000 times before the event loop goes on. Timers and I/O would stand
 //!   still as long as the threads keep up with JS. Here others get their turn after [`TURN`].
 //!
+//! Those who have something to do take turns, one step each. Else a decoder with thousands of small
+//! outputs would hold up all others.
+//!
 //! Those of napi-rs do not see to the end of the env, when Node.js closes them: Node.js 24 frees one
 //! only after every owner released it, which napi-rs does not do any more then. Node.js 22 frees it
 //! at once, and napi-rs does not notice that another thread is just using it.
@@ -20,7 +23,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use napi::bindgen_prelude::*;
@@ -35,8 +38,18 @@ const TURN: Duration = Duration::from_millis(10);
 
 pub(crate) struct Wake {
   env: usize,
-  id: u64,
+  work: Arc<Work>,
   steps: Arc<Steps>,
+}
+
+/// What is left to do for a [`Wake`]. Only changes under the lock of the queue, which it is in while
+/// there is anything.
+struct Work {
+  id: u64,
+  /// How often to run the closure
+  runs: AtomicUsize,
+  /// And whether to drop it then
+  forget: AtomicBool,
 }
 
 enum Step {
@@ -50,7 +63,8 @@ enum Step {
 struct Steps(Mutex<StepQueue>);
 
 struct StepQueue {
-  steps: VecDeque<Step>,
+  /// In the order of their turns
+  ready: VecDeque<Arc<Work>>,
   /// None once the env ends, when Node.js frees them
   functions: [Option<sys::napi_threadsafe_function>; 2],
   /// [`RUN`] was called and has not taken its step yet
@@ -96,7 +110,7 @@ thread_local! {
 pub(crate) fn follow_env(env: &Env) -> Result<()> {
   let key = env.raw() as usize;
   let steps = Arc::new(Steps(Mutex::new(StepQueue {
-    steps: VecDeque::new(),
+    ready: VecDeque::new(),
     functions: [None; 2],
     called: false,
   })));
@@ -131,7 +145,7 @@ fn end(key: usize) {
   });
   if let Some(this) = &this {
     let mut queue = this.steps.0.lock();
-    queue.steps.clear();
+    queue.ready.clear();
     for function in queue.functions.iter_mut().filter_map(Option::take) {
       let mode = sys::ThreadsafeFunctionReleaseMode::release;
       unsafe { sys::napi_release_threadsafe_function(function, mode) };
@@ -178,21 +192,28 @@ impl Wake {
       let this = loops.get_mut(&env);
       let this = this.ok_or_else(|| failed("The environment ends"))?;
       this.targets.insert(id, Target { run, busy: false });
+      let work = Arc::new(Work {
+        id,
+        runs: AtomicUsize::new(0),
+        forget: AtomicBool::new(false),
+      });
       let steps = this.steps.clone();
-      Ok(Self { env, id, steps })
+      Ok(Self { env, work, steps })
     })
   }
 
   /// Any thread
   pub(crate) fn call(&self) {
-    self.steps.add(Step::Run(self.id));
+    self.steps.add(&self.work, |work| {
+      work.runs.fetch_add(1, Relaxed);
+    });
   }
 
   /// Whether it keeps the event loop alive. It does not in the beginning. JS thread
   pub(crate) fn keep_loop_alive(&self, busy: bool) {
     with_loops(|loops| {
       if let Some(this) = loops.get_mut(&self.env)
-        && let Some(target) = this.targets.get_mut(&self.id)
+        && let Some(target) = this.targets.get_mut(&self.work.id)
         && target.busy != busy
       {
         target.busy = busy;
@@ -220,17 +241,41 @@ pub(crate) fn after_task(env: &Env, work: impl FnOnce(&Env) + 'static) -> Result
 /// Any thread. The closure is dropped on the JS thread, and not in a finalizer.
 impl Drop for Wake {
   fn drop(&mut self) {
-    self.steps.add(Step::Forget(self.id));
+    self
+      .steps
+      .add(&self.work, |work| work.forget.store(true, Relaxed));
   }
 }
 
 impl Steps {
-  fn add(&self, step: Step) {
+  fn add(&self, work: &Arc<Work>, more: impl FnOnce(&Work)) {
     let mut queue = self.0.lock();
     if queue.functions[RUN].is_some() {
-      queue.steps.push_back(step);
+      if !work.is_left() {
+        queue.ready.push_back(work.clone());
+      }
+      more(work);
       if !queue.called {
         queue.call(RUN);
+      }
+    }
+  }
+}
+
+impl Work {
+  fn is_left(&self) -> bool {
+    self.runs.load(Relaxed) > 0 || self.forget.load(Relaxed)
+  }
+
+  fn take(&self) -> Step {
+    match self.runs.load(Relaxed) {
+      0 => {
+        self.forget.store(false, Relaxed);
+        Step::Forget(self.id)
+      }
+      runs => {
+        self.runs.store(runs - 1, Relaxed);
+        Step::Run(self.id)
       }
     }
   }
@@ -252,12 +297,16 @@ impl StepQueue {
 
   fn next(&mut self) -> Option<Step> {
     self.called = false;
-    let step = self.steps.pop_front();
-    // Already now, because JS can run the event loop in this step
-    if !self.steps.is_empty() {
+    let work = self.ready.pop_front()?;
+    let step = work.take();
+    if work.is_left() {
+      self.ready.push_back(work);
+    }
+    // Already now, because this call of the function does one step, and JS can run the event loop in it
+    if !self.ready.is_empty() {
       self.call(RUN);
     }
-    step
+    Some(step)
   }
 
   fn keep_alive(&self, env: usize, index: usize, alive: bool) {

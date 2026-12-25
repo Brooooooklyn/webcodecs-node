@@ -4,11 +4,16 @@
 //! An `AsyncResource` holds it, and the anchor store that. No reference of ours does, because a store
 //! can refer to the object.
 
+use std::cell::Cell;
 use std::ptr;
+use std::rc::Rc;
 
 use napi::bindgen_prelude::*;
 use napi::{check_status, sys};
 
+use super::closure;
+use super::codec_object::{report, thrown_value};
+use super::error::undefined;
 use super::event_target::anchor_callback;
 use super::intrinsics::{self, Intrinsic};
 use super::js_ref::JsRef;
@@ -44,7 +49,7 @@ impl AsyncScope {
     check_status!(unsafe {
       sys::napi_new_instance(env.raw(), resource, 1, &class.raw(), &mut instance)
     })?;
-    anchor_callback(env, Some(holder), id, instance).map(|scope| Some(Self(scope)))
+    anchor_callback(env, env, Some(holder), id, instance).map(|scope| Some(Self(scope)))
   }
 
   /// Call `function` in it.
@@ -57,8 +62,11 @@ impl AsyncScope {
   ) -> Option<Result<sys::napi_value>> {
     let scope = self.0.get()?;
     let run = intrinsics::get(env.raw(), Intrinsic::RunInAsyncScope)?;
-    let args = [&[function, this], args].concat();
-    Some(call_function(env, scope, run, &args))
+    // Callbacks have two arguments at most.
+    let mut all = [function, this, ptr::null_mut(), ptr::null_mut()];
+    let count = 2 + args.len();
+    all[2..count].copy_from_slice(args);
+    Some(call_function(env, scope, run, &all[..count]))
   }
 }
 
@@ -73,6 +81,27 @@ pub(crate) fn call_in(
   scope
     .and_then(|scope| scope.call(env, this, function, args))
     .unwrap_or_else(|| call_function(env, this, function, args))
+}
+
+/// Do `work` in `scope`, if there is one: also native code asks Node.js in which context it runs.
+pub(crate) fn run_in(scope: Option<&AsyncScope>, env: &Env, work: impl FnOnce(&Env) + 'static) {
+  let work = Rc::new(Cell::new(Some(work)));
+  if scope.is_some() {
+    let work = work.clone();
+    let run = closure::function(env, "", move |call| {
+      if let Some(work) = work.take() {
+        work(call.env);
+      }
+      Ok(())
+    });
+    let ran = run.and_then(|run| call_in(scope, env, undefined(env), run.raw(), &[]));
+    if let Err(error) = ran {
+      report(env, thrown_value(env, error));
+    }
+  }
+  if let Some(work) = work.take() {
+    work(env);
+  }
 }
 
 fn call_function(

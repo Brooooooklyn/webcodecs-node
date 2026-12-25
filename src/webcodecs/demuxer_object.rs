@@ -16,7 +16,7 @@ use parking_lot::Mutex;
 use tokio::sync::oneshot;
 
 use super::callbacks::{Callback, Callbacks};
-use super::codec_object::{report, thrown_value};
+use super::codec_object::thrown_value;
 use super::demuxer_base::{DemuxerChunk, DemuxerInner};
 use super::error::{error_value, failed, type_error};
 use super::external_memory::{ExternalMemory, Reporting};
@@ -332,7 +332,7 @@ impl DemuxerObject {
     match watched {
       Ok(_) => Ok(Some(pending)),
       Err(error) => {
-        report(env, thrown_value(env, error));
+        self.callbacks.report(env, thrown_value(env, error));
         Err(output_error("the then() of its promise threw an exception"))
       }
     }

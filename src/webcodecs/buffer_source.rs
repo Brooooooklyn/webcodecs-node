@@ -634,21 +634,25 @@ impl<T: Into<Vec<u8>>> From<T> for NewUint8Array {
 impl ToNapiValue for NewUint8Array {
   unsafe fn to_napi_value(env: sys::napi_env, Self(bytes): Self) -> Result<sys::napi_value> {
     let env = Env::from_raw(env);
-    uint8_array_of(&env, bytes.len(), |array| array.copy_from_slice(&bytes))
-      .map(|array| array.raw())
+    let array = uint8_array_of(&env, bytes.len(), |array| {
+      array.copy_from_slice(&bytes);
+      Ok(())
+    });
+    array.map(|array| array.raw())
   }
 }
 
-/// A `Uint8Array` of `length` bytes that `write` fills. `write` must not run JS.
+/// A `Uint8Array` of `length` bytes that `write` fills. `write` must not run JS. Code of the page can
+/// run before that, so the caller holds no lock.
 pub(crate) fn uint8_array_of(
   env: &Env,
   length: usize,
-  write: impl FnOnce(&mut [u8]),
+  write: impl FnOnce(&mut [u8]) -> Result<()>,
 ) -> Result<Unknown<'_>> {
   let array = new_uint8_array(env.raw(), length)?;
   if length > 0 {
     // SAFETY: the new array has `length` zeroed bytes, and JS does not know it.
-    write(unsafe { std::slice::from_raw_parts_mut(array.data, length) });
+    write(unsafe { std::slice::from_raw_parts_mut(array.data, length) })?;
   }
   // SAFETY: a value of the current handle scope
   Ok(unsafe { Unknown::from_raw_unchecked(env.raw(), array.value) })

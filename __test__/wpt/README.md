@@ -6,10 +6,10 @@ This directory contains tests ported from the [W3C Web Platform Tests](https://g
 
 | Status      | Count |
 | ----------- | ----- |
-| **Passing** | 1374  |
+| **Passing** | 1373  |
 | **Skipped** | 6     |
 | **Failing** | 18    |
-| **Total**   | 1398  |
+| **Total**   | 1397  |
 
 ## Test Files Overview
 
@@ -132,7 +132,7 @@ Every assertion of the first two is ported, for AV1, VP8, VP9, H.264 and H.265 (
 
 | File                        | Tests      | Status       | Notes               |
 | --------------------------- | ---------- | ------------ | ------------------- |
-| `video-color-space.spec.ts` | 58 passing | **Complete** | Constructor, toJSON |
+| `video-color-space.spec.ts` | 57 passing | **Complete** | Constructor, toJSON |
 
 ### Full Cycle Tests (Encode/Decode Roundtrip)
 

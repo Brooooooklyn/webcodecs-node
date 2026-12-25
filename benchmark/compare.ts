@@ -15,6 +15,8 @@ interface Results {
   decodeFps: number
   encodeFps: number
   encodeBytesPerFrame: number
+  /** Of the clip. Only from our benchmark */
+  framesPerSecond: number
   totalFrames: number
   resolution: string
 }
@@ -83,8 +85,10 @@ console.log(
   `  Encoded size    │ ${(napiResults.encodeBytesPerFrame / 1024).toFixed(1).padStart(7)} KB/fr │ ${(polyResults.encodeBytesPerFrame / 1024).toFixed(1).padStart(7)} KB/fr │ ${chalk.gray(`${(napiResults.encodeBytesPerFrame / polyResults.encodeBytesPerFrame).toFixed(1)}x of the polyfill`)}`,
 )
 console.log()
-// 2 Mbit/s at 30 frames per second, see the configs of both
-console.log(chalk.gray(`  Encoded size: the bitrate allows ${(2_000_000 / 8 / 30 / 1024).toFixed(1)} KB per frame`))
+// 2 Mbit/s, see the configs of both. We follow the timestamps of the clip, not the framerate.
+const allowed = 2_000_000 / 8 / napiResults.framesPerSecond / 1024
+console.log(chalk.gray(`  Encoded size: the bitrate allows ${allowed.toFixed(1)} KB per frame`))
+console.log(chalk.gray(`  In realtime mode, the polyfill uses the preset ultrafast of x264 with one thread`))
 
 console.log(chalk.bold.white('\n' + '='.repeat(70)))
 console.log(chalk.bold.white(' Benchmark Complete'))

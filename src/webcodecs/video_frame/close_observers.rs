@@ -209,7 +209,7 @@ pub fn register_video_frame_close_observer(
   let (id, anchor) = with_observers(&env, key, |observers| {
     let id = observers.next_id;
     observers.next_id += 1;
-    (id, observers.holder.prepare(&env))
+    (id, observers.holder.prepare(&env, &env))
   });
   let anchor = anchor?;
   if let Some(ref anchor) = anchor
@@ -223,7 +223,7 @@ pub fn register_video_frame_close_observer(
     return Err(error);
   }
   let holder = anchor.map(|anchor| anchor.holder);
-  let reference = event_target::anchor_callback(&env, holder, id, callback.raw())?;
+  let reference = event_target::anchor_callback(&env, &env, holder, id, callback.raw())?;
   // JS that ran while linking may have closed the frame.
   if frame.closed() {
     event_target::release_callback(&env, holder, id, reference);

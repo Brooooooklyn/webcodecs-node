@@ -603,19 +603,22 @@ jobs:
       id-token: write
     needs: packages
     steps:
+      # With the parents, see "Look for a release"
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
       - uses: ./.github/actions/packages
       - name: Attest build provenance
         uses: actions/attest-build-provenance@v4
         with:
           subject-path: npm/*/*.node
-      # The commit of `npm version`, also when it was merged as a pull request. Other commits can have
-      # a version number at the start of a line too.
+      # The commit of `npm version`, also when it was merged as a pull request: a merge commit has it as
+      # the second parent. Other commits can have a version number at the start of a line too.
       - name: Look for a release
         id: release
         run: |
           version=$(node -p 'require("./package.json").version')
-          subject=$(git log -1 --pretty=%s)
+          subject=$(git log -1 --pretty=%s "$(git rev-parse --quiet --verify HEAD^2 || echo HEAD)")
           if [[ ! $subject =~ ^v?([0-9]+\.[0-9]+\.[0-9]+[^ ]*)(\ \(#[0-9]+\))?$ ]]; then
             echo "Not a release, skipping publish"
           elif [[ ${BASH_REMATCH[1]} != "$version" ]]; then

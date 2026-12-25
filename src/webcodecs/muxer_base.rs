@@ -579,27 +579,14 @@ impl MuxerInner {
     flushed.map_err(|error| self.fail(format!("Failed to flush: {error}")))
   }
 
-  /// Write the end of the file and return it, or an empty array in streaming mode: read() has the rest.
-  pub fn finalize<'env>(&mut self, env: &'env Env) -> Result<Unknown<'env>> {
-    self.finish()?;
-    let length = self.muxer.buffer_len();
-    // The blocks are only taken once there is an array, so that finalize() can try it again
-    uint8_array_of(env, length, |mut file| {
-      for block in self.muxer.take_buffer().into_iter().flatten() {
-        let (now, later) = file.split_at_mut(block.len());
-        now.copy_from_slice(&block);
-        file = later;
-      }
-    })
-  }
-
-  fn finish(&mut self) -> Result<()> {
+  /// Write the end of the file. Returns the length for `take_file`.
+  fn finish(&mut self) -> Result<usize> {
     self.check_alive()?;
     if self.state == MuxerState::Finalized {
       return match self.muxer.buffer_len() {
         0 => Err(failed("Muxer already finalized")),
         // There was no memory for the array
-        _ => Ok(()),
+        length => Ok(length),
       };
     }
     if self.video.is_none() && self.audio.is_none() {
@@ -621,6 +608,19 @@ impl MuxerInner {
     if let Some(streaming) = &self.streaming {
       streaming.finish();
     }
+    Ok(self.muxer.buffer_len())
+  }
+
+  /// Move the file into `file`, which has the length that `finish` returned.
+  fn take_file(&mut self, mut file: &mut [u8]) -> Result<()> {
+    if self.muxer.buffer_len() != file.len() {
+      return Err(failed("Muxer already finalized"));
+    }
+    for block in self.muxer.take_buffer().into_iter().flatten() {
+      let (now, later) = file.split_at_mut(block.len());
+      now.copy_from_slice(&block);
+      file = later;
+    }
     Ok(())
   }
 
@@ -635,15 +635,24 @@ impl MuxerInner {
     self.streaming.is_some()
   }
 
-  /// Read available data from streaming buffer (for streaming mode)
-  pub fn read_streaming<'env>(&self, env: &'env Env) -> Result<Option<Unknown<'env>>> {
-    let streaming = self.streaming()?;
-    let Some(length) = streaming.next_chunk() else {
+  /// How many bytes `take_chunk` gives. None if there are none yet
+  fn next_chunk(&self) -> Result<Option<usize>> {
+    let length = self.streaming()?.next_chunk();
+    if length.is_none() {
       // Nothing comes after a failure, which must not look like the end of the file
       self.check_alive()?;
-      return Ok(None);
-    };
-    uint8_array_of(env, length, |chunk| streaming.read_exact(chunk)).map(Some)
+    }
+    Ok(length)
+  }
+
+  /// Move bytes into `chunk`, which has the length that `next_chunk` returned.
+  fn take_chunk(&self, chunk: &mut [u8]) -> Result<()> {
+    let streaming = self.streaming()?;
+    if streaming.len() < chunk.len() {
+      return Err(failed("The data was read already"));
+    }
+    streaming.read_exact(chunk);
+    Ok(())
   }
 
   /// Tell V8 what a muxer keeps that nobody closes.
@@ -693,6 +702,26 @@ pub fn with_muxer<T>(
   let result = f(muxer);
   muxer.report_memory();
   result
+}
+
+/// Write the end of the file and return it, or an empty array in streaming mode: read() has the rest.
+/// The file is only taken once there is an array, so that finalize() can try it again.
+pub fn finalize<'env>(muxer: &SharedMuxer, env: &'env Env) -> Result<Unknown<'env>> {
+  let length = with_muxer(muxer, MuxerInner::finish)?;
+  uint8_array_of(env, length, |file| {
+    with_muxer(muxer, |muxer| muxer.take_file(file))
+  })
+}
+
+/// Read what there is in streaming mode.
+pub fn read<'env>(muxer: &SharedMuxer, env: &'env Env) -> Result<Option<Unknown<'env>>> {
+  let Some(length) = with_muxer(muxer, |muxer| muxer.next_chunk())? else {
+    return Ok(None);
+  };
+  uint8_array_of(env, length, |chunk| {
+    with_muxer(muxer, |muxer| muxer.take_chunk(chunk))
+  })
+  .map(Some)
 }
 
 /// The members of a muxer class. The class itself is `struct $class { inner:
@@ -775,7 +804,7 @@ macro_rules! muxer_members {
       /// In streaming mode the result is empty, and `read()` returns the rest.
       #[napi(catch_unwind, ts_return_type = "Uint8Array")]
       pub fn finalize<'env>(&self, env: &'env Env) -> Result<Unknown<'env>> {
-        with_muxer(&self.inner, |muxer| muxer.finalize(env))
+        $crate::webcodecs::muxer_base::finalize(&self.inner, env)
       }
 
       /// Read available data from streaming buffer (streaming mode only)
@@ -785,7 +814,7 @@ macro_rules! muxer_members {
       /// was written before it, then throws the error of the failure.
       #[napi(catch_unwind, ts_return_type = "Uint8Array | null")]
       pub fn read<'env>(&self, env: &'env Env) -> Result<Option<Unknown<'env>>> {
-        with_muxer(&self.inner, |muxer| muxer.read_streaming(env))
+        $crate::webcodecs::muxer_base::read(&self.inner, env)
       }
 
       /// Check if muxer is in streaming mode

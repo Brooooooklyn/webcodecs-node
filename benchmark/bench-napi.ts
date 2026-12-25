@@ -12,6 +12,7 @@ interface Results {
   decodeFps: number
   encodeFps: number
   encodeBytesPerFrame: number
+  framesPerSecond: number
   totalFrames: number
   resolution: string
 }
@@ -20,6 +21,7 @@ const results: Results = {
   decodeFps: 0,
   encodeFps: 0,
   encodeBytesPerFrame: 0,
+  framesPerSecond: 0,
   totalFrames: 0,
   resolution: '',
 }
@@ -51,6 +53,8 @@ await demuxer.demuxAsync()
 demuxer.close()
 
 results.totalFrames = chunks.length
+const times = chunks.map((chunk) => chunk.timestamp)
+results.framesPerSecond = ((chunks.length - 1) * 1e6) / (Math.max(...times) - Math.min(...times))
 
 // Decode all frames
 const frames: NapiWebCodecs.VideoFrame[] = []

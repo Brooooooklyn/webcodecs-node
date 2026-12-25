@@ -2,7 +2,8 @@
 //!
 //! Node.js does not delete references at the end of an env that a package made itself, and one that
 //! is deleted twice is a use of freed memory. So nobody else in this package keeps a `napi_ref`,
-//! except `intrinsics`, whose references no destructor of the thread may delete.
+//! except `intrinsics`, whose references no destructor of the thread may delete, and the
+//! `FunctionRef`s of napi-rs.
 
 use std::ptr;
 

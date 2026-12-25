@@ -83,7 +83,7 @@ impl CodecObject {
       codec: JsRef::weak(env, codec.raw())?,
       state: Cell::new(CodecState::Unconfigured),
       callbacks: Callbacks::new(env, &codec, class, callbacks)?,
-      listeners: EventListeners::default(),
+      listeners: EventListeners::new(env),
       size_during_event: Cell::default(),
       flushes: RefCell::default(),
       wake: OnceCell::new(),
@@ -135,7 +135,7 @@ impl CodecObject {
       Ok(args) => {
         self.callbacks.call(env, callback, &args);
       }
-      Err(error) => report(env, thrown_value(env, error)),
+      Err(error) => self.callbacks.report(env, thrown_value(env, error)),
     }
   }
 
