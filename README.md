@@ -662,7 +662,7 @@ ImageDecoder supports all W3C spec options:
 | `preferAnimation`      | ✅     | For AVIF only: whether its animation or its still picture is selected at first                                                                    |
 | `colorSpaceConversion` | ✅     | `"default"`: frames have the colour space that the file names, or sRGB. `"none"`: YUV frames have only their matrix and range, RGB frames nothing |
 
-**Note:** The pixels are never converted to another colour space. An ICC profile gives the frame its `primaries` and `transfer` if they have a name, as with sRGB, Display P3 or BT.2020, and `null` for what has none, as with Adobe RGB. A profile that has only tables for whole colours gives `null` for both. Profiles that are damaged or for CMYK are not used, and the frame is sRGB, or for a PNG what its other chunks say.
+**Note:** The pixels are never converted to another colour space. An ICC profile gives the frame its `primaries` and `transfer` if they have a name, as with sRGB, Display P3 or BT.2020, and `null` for what has none, as with Adobe RGB. A profile that has only tables for whole colours gives `null` for both. A damaged profile is not used: the frame is sRGB, or for a PNG what its other chunks say. With a profile for CMYK, or one for gray in a picture with colours, the frame is sRGB, except for a BMP, where such a profile counts as well.
 
 **Note:** `desiredWidth` and `desiredHeight` follow Chrome, not the spec. A missing one, or a 0, is no error: the desired size is then ignored. Chrome decodes a JPEG at M/8 of its size (rounded up), where M = ⌊8 × √(desired area / image area)⌋, at least 1 and at most 8. A JPEG scaled this way is BGRX. Like Chrome, libjpeg-turbo scales the JPEG while it decodes it.
 

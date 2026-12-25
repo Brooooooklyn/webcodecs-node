@@ -77,7 +77,8 @@ fn append(inner: &Arc<Mutex<ImageDecoderInner>>, chunk: &[u8]) {
 }
 
 /// Decodes the data so far of a JPEG for a decode() made when `cache_epoch` was `epoch`
-/// (`FrameCall::Arrival`)
+/// (`FrameCall::Arrival`). A reset() while it waits for a core drops the try, so with many decoders at
+/// work the frame can later be YUV planes where it is else BGRX. Chrome does the same.
 async fn try_frame(
   inner: &Arc<Mutex<ImageDecoderInner>>,
   epoch: u64,
@@ -399,9 +400,12 @@ mod tests {
     let mut later = std::pin::pin!(all_frames());
     assert!(poll(&mut later).is_pending());
     drop(all);
-    let _ = poll_until(&mut collected, |_| inner.lock().data.len() > 650);
+    // The decode can be over at once
+    let mut end = poll_until(&mut collected, |_| inner.lock().data.len() > 650);
     let _all = poll_until(&mut later, Poll::is_ready);
-    let end = poll_until(&mut collected, Poll::is_ready);
+    if end.is_pending() {
+      end = poll_until(&mut collected, Poll::is_ready);
+    }
     assert!(matches!(end, Poll::Ready(Ok(StreamEnd::Aborted(false)))));
     // The frame of a try that did not know of the end
     let frame = inner.lock().frames.get(0).unwrap();

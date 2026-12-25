@@ -221,9 +221,23 @@ impl<'a> Profile<'a> {
 
   /// SkColorSpace::Make, and the names of gfx::ColorSpace
   fn colors(&self) -> Colors {
-    if let Some(colors) = self.codes.and_then(cicp) {
-      return colors;
-    }
+    let measured = self.measured();
+    let Some([primaries, transfer, matrix, range]) = self.codes else {
+      return measured;
+    };
+    // The code 2 leaves it to the rest of the profile
+    let known = |code| if code == 2 { 1 } else { code };
+    let Some(named) = cicp([known(primaries), known(transfer), matrix, range]) else {
+      return measured;
+    };
+    (
+      if primaries == 2 { measured.0 } else { named.0 },
+      if transfer == 2 { measured.1 } else { named.1 },
+    )
+  }
+
+  /// What the matrix and the curves say
+  fn measured(&self) -> Colors {
     let (Some(curves), Some(matrix)) = (&self.curves, &self.matrix) else {
       // Only tables for whole colours
       return UNNAMED;

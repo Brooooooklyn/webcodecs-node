@@ -224,6 +224,9 @@ test('ImageDecoder: the ICC profile of an image names its colours like in Chrome
     ['linear sRGB as gamma 1', { primaries: bt709, curves: CURVES.gamma(1) }, 'bt709 linear'],
     ['Adobe RGB', { primaries: adobeRgb, curves: CURVES.gamma(2.2) }, ' '],
     ['codes', { primaries: bt709, cicp: [9, 16, 0, 1] }, 'bt2020 pq'],
+    ['a code only for the curve', { primaries: smpte432, cicp: [2, 16, 0, 1] }, 'smpte432 pq'],
+    ['a code only for the primaries', { primaries: smpte432, cicp: [9, 2, 0, 1] }, 'bt2020 iec61966-2-1'],
+    ['codes that say nothing', { primaries: smpte432, cicp: [2, 2, 0, 1] }, 'smpte432 iec61966-2-1'],
   ] as const) {
     for (const [type, data, rest] of withProfile(iccProfile(options as ProfileOptions))) {
       t.is(label(await decode(data, type)), `${expected} ${rest}`, `${type} with ${name}`)
