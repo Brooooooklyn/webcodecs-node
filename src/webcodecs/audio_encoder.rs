@@ -132,7 +132,7 @@ impl CodecWork for EncoderWork {
     let decoder_config = &mut self.decoder_config;
     let reopened = session
       .fit_depth(&frame)
-      .map_err(|error| format!("Encode failed: {error}"))?;
+      .map_err(|error| not_opened(error, |error| format!("Failed to open encoder: {error}")))?;
     if reopened && let Some(config) = decoder_config {
       config.description = session.description().map(NewUint8Array::from);
     }
