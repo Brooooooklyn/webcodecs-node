@@ -1,7 +1,8 @@
 /*
  * Checks the changes of ../patches that are about broken input, odd timestamps,
- * decoders that start in the middle of a stream and a lack of threads. Without
- * them, most of these tests hang, which ends them after a minute, or abort.
+ * decoders that start in the middle of a stream, reads past the end of a buffer
+ * and a lack of threads. Without them, many of these tests hang, which ends
+ * them after a minute, or abort.
  */
 
 #define _GNU_SOURCE /* RTLD_NEXT */
@@ -22,6 +23,7 @@
 
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
+#include <libavutil/adler32.h>
 #include <libavutil/channel_layout.h>
 #include <libavutil/hdr_dynamic_metadata.h>
 #include <libavutil/intreadwrite.h>
@@ -105,6 +107,34 @@ int pthread_create(pthread_t *thread, const pthread_attr_t *attributes,
     free(start);
   }
   return error;
+}
+
+/* ---- Memory ---------------------------------------------------------------
+ */
+
+#define BEHIND 64
+
+static atomic_int behind = -1; /* the value of the bytes after each new block */
+
+/* Stands in for the allocators of the system. What depends on the bytes behind
+ * a block was read past its end. */
+static void *allocate(size_t alignment, size_t size) {
+  int value = behind;
+  uint8_t *block;
+
+  if (size > SIZE_MAX / 2)
+    return NULL;
+  block = aligned_alloc(alignment, FFALIGN(size + BEHIND, alignment));
+  if (block && value >= 0)
+    memset(block + size, value, BEHIND);
+  return block;
+}
+
+void *malloc(size_t size) { return allocate(16, size); }
+
+int posix_memalign(void **block, size_t alignment, size_t size) {
+  *block = allocate(alignment, size);
+  return *block ? 0 : ENOMEM;
 }
 
 /* ---- Codecs ---------------------------------------------------------------
@@ -530,18 +560,23 @@ static void insert_obu(AVPacket **pkt, const uint8_t *message, int size) {
   insert(pkt, at, obu, 5 + size);
 }
 
-/* Decodes 3 pictures, each with a message. Counts those that have HDR10+
- * metadata afterwards in hdr. */
-static int decode_message(const char *encoder, const char *decoder,
-                          Message message, int *hdr) {
+typedef struct Decoded {
+  int pictures;
+  int with_metadata;
+  unsigned checksum; /* of the metadata */
+} Decoded;
+
+/* Decodes 3 pictures, each with a message that becomes metadata of a type */
+static Decoded decode_message(const char *encoder, const char *decoder,
+                              const uint8_t *message, int size,
+                              enum AVFrameSideDataType type) {
   int av1 = !!strcmp(encoder, "libx265");
   AVCodecContext *enc =
       av1 ? new_picture_encoder(encoder, 0) : new_hevc_encoder(64, 64);
   AVCodecContext *dec =
       avcodec_alloc_context3(avcodec_find_decoder_by_name(decoder));
   AVFrame *frame = av_frame_alloc();
-  uint8_t data[1024];
-  int size = write_message(data, message), pictures = 0;
+  Decoded decoded = {0};
 
   if (av1) {
     av_opt_set(enc->priv_data, "usage", "realtime", 0);
@@ -549,18 +584,23 @@ static int decode_message(const char *encoder, const char *decoder,
     ENSURE(avcodec_open2(enc, NULL, NULL) >= 0);
   }
   ENSURE(frame && avcodec_open2(dec, NULL, NULL) >= 0);
-  *hdr = 0;
   for (int i = 0; i <= 3; i++) {
     AVFrame *picture = new_picture(enc, i);
     AVPacket *pkt = i < 3 ? encode_one(enc, picture) : NULL;
 
     ENSURE(pkt || i == 3);
     if (pkt)
-      (av1 ? insert_obu : insert_sei)(&pkt, data, size);
+      (av1 ? insert_obu : insert_sei)(&pkt, message, size);
     avcodec_send_packet(dec, pkt);
     while (avcodec_receive_frame(dec, frame) >= 0) {
-      pictures++;
-      *hdr += !!av_frame_get_side_data(frame, AV_FRAME_DATA_DYNAMIC_HDR_PLUS);
+      const AVFrameSideData *metadata = av_frame_get_side_data(frame, type);
+
+      decoded.pictures++;
+      if (metadata) {
+        decoded.with_metadata++;
+        decoded.checksum =
+            av_adler32_update(decoded.checksum, metadata->data, metadata->size);
+      }
     }
     av_packet_free(&pkt);
     av_frame_free(&picture);
@@ -568,7 +608,7 @@ static int decode_message(const char *encoder, const char *decoder,
   av_frame_free(&frame);
   avcodec_free_context(&dec);
   avcodec_free_context(&enc);
-  return pictures;
+  return decoded;
 }
 
 /* A picture was lost with the metadata next to it */
@@ -580,15 +620,43 @@ static void test_broken_metadata(void) {
   for (int i = 0; i < FF_ARRAY_ELEMS(codecs); i++) {
     current = codecs[i][1];
     for (int message = 0; message < MESSAGES; message++) {
-      int hdr;
-      int pictures = decode_message(codecs[i][0], codecs[i][1], message, &hdr);
+      uint8_t data[1024];
+      int size = write_message(data, message);
+      Decoded decoded = decode_message(codecs[i][0], codecs[i][1], data, size,
+                                       AV_FRAME_DATA_DYNAMIC_HDR_PLUS);
       char what[128];
 
       snprintf(what, sizeof(what), "%d of 3 pictures, %d with metadata: %s",
-               pictures, hdr, message_names[message]);
-      report(pictures == 3 && hdr == (message == HDR10_PLUS_PADDED ? 3 : 0),
+               decoded.pictures, decoded.with_metadata, message_names[message]);
+      report(decoded.pictures == 3 &&
+                 decoded.with_metadata ==
+                     (message == HDR10_PLUS_PADDED ? 3 : 0),
              what);
     }
+  }
+}
+
+/* The AV1 decoders return the message in a buffer without padding */
+static void test_metadata_end(void) {
+  /* Film grain that ends in the middle of the points of its curve */
+  static const uint8_t film_grain[] = {0xb5, 0x58, 0x90, 1, 0x80, 0x7f, 0x88,
+                                       0,    4,    1,    0, 0x10, 0x27, 0x0c};
+  static const char *const decoders[] = {"libdav1d", "libaom-av1"};
+
+  for (int i = 0; i < FF_ARRAY_ELEMS(decoders); i++) {
+    Decoded decoded[2];
+
+    current = decoders[i];
+    for (int run = 0; run < 2; run++) {
+      behind = run ? 0xff : 0;
+      decoded[run] =
+          decode_message("libaom-av1", decoders[i], film_grain,
+                         sizeof(film_grain), AV_FRAME_DATA_FILM_GRAIN_PARAMS);
+      behind = -1;
+      ENSURE(decoded[run].with_metadata == 3);
+    }
+    report(decoded[0].checksum == decoded[1].checksum,
+           "metadata that is cut off does not go on with other memory");
   }
 }
 
@@ -1286,6 +1354,7 @@ int main(void) {
       test_hevc_current_picture,
       test_hevc_narrow,
       test_broken_metadata,
+      test_metadata_end,
       test_jxl_truncated,
       test_jxl_exif,
       test_opus_prediction,

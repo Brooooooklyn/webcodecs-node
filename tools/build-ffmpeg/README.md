@@ -80,6 +80,7 @@ Other changes to FFmpeg:
   for timestamps that it cannot write instead of ending the process.
 - Metadata that cannot be parsed does not cost the HEVC or AV1 picture next to it, nor the rest of a cluster in a Matroska or
   WebM file. HDR10+ metadata with zeros after it, which some phones write, is read.
+- The metadata of AV1 pictures is parsed in a buffer with padding, because the parsers read past its end.
 - The Matroska muxer writes `MaxBlockAdditionID` into the header of a live file with alpha.
 - The libvpx encoders do not read past the chroma that belongs to the alpha of a picture with one row and an odd width.
 
@@ -125,7 +126,8 @@ cargo run --release -p build-ffmpeg -- --target x86_64-unknown-linux-gnu --outpu
 
 [`tests/run.sh`](tests/run.sh) checks the changes with the real libraries. `wrapper_options.c` reads the quantizers from the
 bitstream, measures the rates, and decodes streams whose upper layers are dropped. `robustness.c` has the broken files, the
-odd timestamps and the lack of threads. The workflow runs both for x86_64 Linux. To run them with Zig:
+odd timestamps, the reads past the end of a buffer and the lack of threads. The workflow runs both for x86_64 Linux. To run
+them with Zig:
 
 ```bash
 CC="zig cc -target x86_64-linux-gnu" CXX="zig c++ -target x86_64-linux-gnu" \

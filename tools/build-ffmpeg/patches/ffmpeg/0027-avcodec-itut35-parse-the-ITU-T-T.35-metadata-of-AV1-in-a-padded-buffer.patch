@@ -1,0 +1,63 @@
+Date: Fri, 25 Dec 2026 05:04:29 +0000
+Subject: avcodec/itut35: parse the ITU-T T.35 metadata of AV1 in a
+ padded buffer
+
+dav1d and libaom return the payload in a buffer that ends right behind it. The
+readers of Dolby Vision, HDR Vivid and film grain metadata load up to 8 bytes at
+once, and so read past the end of it. Give them a copy with padding, as
+av_dynamic_hdr_plus_from_t35() makes one for itself.
+---
+ libavcodec/itut35.c | 14 +++++++++++++-
+ libavcodec/itut35.h |  5 +++--
+ 2 files changed, 16 insertions(+), 3 deletions(-)
+
+diff --git a/libavcodec/itut35.c b/libavcodec/itut35.c
+index b41d414..241188a 100644
+--- a/libavcodec/itut35.c
++++ b/libavcodec/itut35.c
+@@ -323,9 +323,21 @@ int ff_itut_t35_parse_payload_to_frame(FFITUTT35 *const itut_t35, FFITUTT35Aux *
+                                        AVCodecContext *const avctx, AVFrame *const frame)
+ {
+     FFITUTT35Meta metadata = { 0 };
++    FFITUTT35 padded = *itut_t35;
++    uint8_t *payload;
+     int ret;
+ 
+-    ret = ff_itut_t35_parse_payload_to_struct(itut_t35, aux, &metadata, avctx->err_recognition);
++    /* The bit readers look past the end of the payload, where the buffers of
++     * dav1d and libaom end */
++    payload = av_malloc(itut_t35->payload_size + AV_INPUT_BUFFER_PADDING_SIZE);
++    if (!payload)
++        return AVERROR(ENOMEM);
++    memcpy(payload, itut_t35->payload, itut_t35->payload_size);
++    memset(payload + itut_t35->payload_size, 0, AV_INPUT_BUFFER_PADDING_SIZE);
++    padded.payload = payload;
++
++    ret = ff_itut_t35_parse_payload_to_struct(&padded, aux, &metadata, avctx->err_recognition);
++    av_free(payload);
+     if (ret < 0)
+         return ret;
+ 
+diff --git a/libavcodec/itut35.h b/libavcodec/itut35.h
+index 374433a..199b2ad 100644
+--- a/libavcodec/itut35.h
++++ b/libavcodec/itut35.h
+@@ -104,7 +104,8 @@ int ff_itut_t35_parse_buffer(FFITUTT35 *itut_t35, const uint8_t *buf,
+ /**
+  * Parse a pre-processed ITU-T T35 payload to fill the metadata struct.
+  *
+- * @param  itut_t35        The pre-filled struct
++ * @param  itut_t35        The pre-filled struct. AV_INPUT_BUFFER_PADDING_SIZE
++ *                         bytes must be readable after its payload.
+  * @param  aux             A struct containing extra contexts required by certain
+  *                         payload types. Any pointer present is owned by the caller.
+  *                         May be NULL, in which case the relevant payloads will not
+@@ -120,7 +121,7 @@ int ff_itut_t35_parse_payload_to_struct(FFITUTT35 *itut_t35, FFITUTT35Aux *aux,
+ /**
+  * Parse a pre-processed ITU-T T35 payload to fill a frame's side data.
+  *
+- * @param  itut_t35        The pre-filled struct
++ * @param  itut_t35        The pre-filled struct. Its payload needs no padding.
+  * @param  aux             A struct containing extra contexts required by certain
+  *                         payload types. Any pointer present is owned by the caller.
+  *                         May be NULL, in which case the relevant payloads will not
