@@ -1039,8 +1039,9 @@ typedef struct Contents {
   int with_metadata; /* packets with HDR10+ metadata */
 } Contents;
 
-/* Reads a file to its end. Frees the data. */
-static Contents demux(const char *format, uint8_t *data, int size) {
+/* Reads a file to its end. Frees the data. The size of a pipe is not known. */
+static Contents demux_input(const char *format, uint8_t *data, int size,
+                            int is_pipe) {
   Input input = {data, size, 0};
   AVFormatContext *ctx = avformat_alloc_context();
   AVPacket *pkt = av_packet_alloc();
@@ -1048,7 +1049,7 @@ static Contents demux(const char *format, uint8_t *data, int size) {
 
   ENSURE(ctx && pkt);
   ctx->pb = avio_alloc_context(av_malloc(32768), 32768, 0, &input, read_input,
-                               NULL, seek_input);
+                               NULL, is_pipe ? NULL : seek_input);
   ENSURE(ctx->pb);
   ctx->flags |= AVFMT_FLAG_CUSTOM_IO;
   AVIOContext *pb = ctx->pb;
@@ -1068,6 +1069,10 @@ static Contents demux(const char *format, uint8_t *data, int size) {
   avio_context_free(&pb);
   av_free(data);
   return contents;
+}
+
+static Contents demux(const char *format, uint8_t *data, int size) {
+  return demux_input(format, data, size, 0);
 }
 
 typedef struct Boxes {
@@ -1163,7 +1168,9 @@ typedef struct Fragments {
   unsigned second_id; /* of a track, 0 for 2 */
   int indexes;        /* sidx boxes, whose entries come between each other */
   int truns;
-  int samples; /* in each trun box, with a composition offset that falls */
+  int samples;      /* in each trun box, with a composition offset that falls */
+  int bare_samples; /* in each trun box, which says nothing else of them */
+  int is_pipe;
 } Fragments;
 
 /* Reads a file with a fragment that costs much to read */
@@ -1236,14 +1243,15 @@ static int demux_fragments(Fragments file) {
   write_box(&boxes, "mfhd", 1, 2);
   open_box(&boxes, "traf");
   open_box(&boxes, "tfhd");
-  write_words(&boxes, 2, 0x20000, 1);
+  /* Each of them has one byte */
+  write_words(&boxes, 3, 0x20010, 1, 1);
   close_box(&boxes);
   for (int i = 0; i < file.truns; i++) {
     open_box(&boxes, "trun");
     if (file.samples)
       write_words(&boxes, 4, 0x01000a00, 1, 1, -1 - i);
     else
-      write_words(&boxes, 2, 0, 0);
+      write_words(&boxes, 2, 0, file.bare_samples);
     close_box(&boxes);
   }
   close_box(&boxes);
@@ -1251,7 +1259,7 @@ static int demux_fragments(Fragments file) {
   write_box(&boxes, "mdat", 0, 1 + file.truns * file.samples);
 
   size = avio_close_dyn_buf(boxes.pb, &data);
-  return demux("mov", data, size).streams;
+  return demux_input("mov", data, size, file.is_pipe).streams;
 }
 
 static long peak_memory(void) {
@@ -1291,6 +1299,13 @@ static void test_fragment_index(void) {
   alarm(TIMEOUT);
   demux_fragments((Fragments){.tracks = 1, .truns = 600000, .samples = 1});
   report(1, "composition offsets that fall do not take minutes");
+
+  before = peak_memory();
+  alarm(TIMEOUT);
+  demux_fragments((Fragments){
+      .tracks = 1, .truns = 100, .bare_samples = 1000000, .is_pipe = 1});
+  report(peak_memory() - before < 500,
+         "samples that a pipe need not have do not take 4 GB");
 }
 
 static void test_images(void) {
