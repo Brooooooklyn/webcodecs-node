@@ -562,6 +562,37 @@ for (const name of ['cut.mp4', 'global-sidx.mp4', 'short-fragments.mp4']) {
   })
 }
 
+for (const { name, Muxer, Demuxer, options } of LAYOUTS) {
+  test(`${name}: seek() goes back to a picture that decoding can start from`, async (t) => {
+    // Containers call more pictures key frames, for example each refresh of an intra refresh stream. Here
+    // only every tenth is an IDR picture, and every second is said to be a key frame.
+    const clip = h264Stream([0, 1, 2, 3, 4, 5, 6, 7, 8, 9], { refs: 1 }).map(chunkData)
+    const muxer = new Muxer(options)
+    muxer.addVideoTrack({ codec: 'avc1.4d001e', width: 16, height: 16 })
+    for (let i = 0; i < 40; i++) {
+      const type = i % 2 === 0 ? 'key' : 'delta'
+      muxer.addVideoChunk(new EncodedVideoChunk({ type, timestamp: i * 40_000, data: clip[i % 10] }))
+    }
+    const demuxer = new Demuxer({ error: (error) => t.fail(error.message) })
+    await demuxer.loadBuffer(muxer.finalize())
+    muxer.close()
+    for (const [target, expected] of [
+      [360_000, 0],
+      [0, 0],
+      [400_000, 400_000],
+      [799_000, 400_000],
+      [1_590_000, 1_200_000],
+      [60_000_000, 1_200_000],
+      [100_000, 0],
+    ]) {
+      demuxer.seek(target)
+      const { value } = await demuxer[Symbol.asyncIterator]().next()
+      t.deepEqual([value?.videoChunk?.timestamp, value?.videoChunk?.type], [expected, 'key'], `${target}`)
+    }
+    demuxer.close()
+  })
+}
+
 test('Mp4Demuxer: a key frame has the same time after any seeks before', async (t) => {
   // FFmpeg reads the parts of the index in another order each time
   for (const times of [

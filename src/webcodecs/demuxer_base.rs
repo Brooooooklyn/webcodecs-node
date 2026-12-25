@@ -339,7 +339,7 @@ struct Source {
   container: InputContainer,
   /// The last descriptions that packets brought, by stream. A stream without one has
   /// had only the description of its decoder config. An error says why its packets do not fit that.
-  new_descriptions: HashMap<i32, std::result::Result<LaterDescription, String>>,
+  new_descriptions: HashMap<i32, NewDescription>,
   /// Whether the decode times of the video chunks are right, see `leaves_room`
   keeps_dts: bool,
   /// Not for a pipe, which can take long for the next packet while JS could have the first.
@@ -409,11 +409,9 @@ impl Source {
 
   /// Remember the description that a packet brings, if any.
   fn note_description(&mut self, packet: &Packet, stream_index: i32) {
-    if let Some(current) = packet.new_extradata()
-      && let Some(stream) = self.demuxer.get_stream(stream_index)
-      && let Some(first) = description(stream)
+    if let Some(stream) = self.demuxer.get_stream(stream_index)
+      && let Some(change) = new_description(packet, stream)
     {
-      let change = LaterDescription::new(stream.codec_id, &first, current);
       self.new_descriptions.insert(stream_index, change);
     }
   }
@@ -483,15 +481,51 @@ impl Source {
     };
     // FFmpeg takes a time in the stream's time base, or in microseconds when no
     // stream is named
-    let time_base = self.demuxer.get_stream(stream_index).map(|s| s.time_base);
+    let stream = self.demuxer.get_stream(stream_index);
+    let time_base = stream.map(|s| s.time_base);
+    let is_h264 = stream.is_some_and(|s| s.codec_id == AVCodecID::H264);
     let units = |time| time_base.map_or(time, |time_base| to_units(time, time_base));
-    let target = units(timestamp);
-    if video_track.is_some() && self.container == InputContainer::IsoBmff && self.can_read_ahead {
-      return self.seek_mp4(stream_index, target, units(SEEK_MARGIN));
+    let mut target = units(timestamp);
+    for _ in 0..SEEK_ROUNDS {
+      if video_track.is_some() && self.container == InputContainer::IsoBmff && self.can_read_ahead {
+        self.seek_mp4(stream_index, target, units(SEEK_MARGIN))?;
+      } else {
+        self.demuxer.seek(stream_index, target)?;
+        self.forget_ahead();
+        if is_h264 && self.can_read_ahead {
+          self.read_ahead_until(SEEK_AHEAD_PACKETS, SEEK_AHEAD_BYTES, |_, stream| {
+            stream == stream_index
+          });
+        }
+      }
+      // The container can call pictures key frames that decoding cannot start from, for example every
+      // refresh of a stream with intra refresh
+      match self.delta_at(stream_index) {
+        Some(time) if is_h264 && time <= target => target = time.saturating_sub(1),
+        _ => return Ok(()),
+      }
     }
-    self.demuxer.seek(stream_index, target)?;
+    // Do not try all of a long file one by one. Decoding can start at the first one.
+    let first = self.demuxer.key_frame_after(stream_index, i64::MIN);
+    self.demuxer.seek(stream_index, first.unwrap_or(0))?;
     self.forget_ahead();
     Ok(())
+  }
+
+  /// The time of the last packet that was read ahead, if it is of this video and decoding cannot
+  /// start there.
+  fn delta_at(&self, stream_index: i32) -> Option<i64> {
+    let Some(Ok(Some((packet, index)))) = self.ahead.back() else {
+      return None;
+    };
+    let stream = self.demuxer.get_stream(stream_index)?;
+    let brought = new_description(packet, stream);
+    let change = brought
+      .as_ref()
+      .or_else(|| self.new_descriptions.get(&stream_index));
+    let change = change.and_then(|change| change.as_ref().ok());
+    let is_key = packet.is_key() && is_key_frame(packet, stream, change);
+    (*index == stream_index && !is_key).then(|| packet_time(packet))
   }
 
   /// By how many microseconds the timestamps of FFmpeg are later than those of the chunks of a file
@@ -1448,6 +1482,16 @@ fn fit_decoder_config(packet: &mut Packet, change: &LaterDescription) -> Result<
 /// later than its presentation. A muxer finds better times without these.
 fn leaves_room(key: &Packet, codec_id: AVCodecID, description: Option<&[u8]>) -> bool {
   key.dts() < key.pts() || description.and_then(|record| reorder_depth(codec_id, record)) == Some(0)
+}
+
+/// A description that a packet brings, or why it cannot be used
+type NewDescription = std::result::Result<LaterDescription, String>;
+
+/// The description that a packet brings, if any
+fn new_description(packet: &Packet, stream: &StreamInfo) -> Option<NewDescription> {
+  let current = packet.new_extradata()?;
+  let first = description(stream)?;
+  Some(LaterDescription::new(stream.codec_id, &first, current))
 }
 
 /// Whether decoding can start at a packet that FFmpeg marks as a key frame.
