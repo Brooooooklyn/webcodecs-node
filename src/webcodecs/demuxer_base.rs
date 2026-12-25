@@ -350,14 +350,19 @@ struct Source {
 
 impl Source {
   fn open(input: impl InputStream + 'static, container: InputContainer) -> CodecResult<Self> {
-    Ok(Self {
+    let mut source = Self {
       can_read_ahead: input.is_seekable(),
       demuxer: DemuxerContext::open(input, container)?,
       container,
       new_descriptions: HashMap::new(),
       keeps_dts: false,
       ahead: VecDeque::new(),
-    })
+    };
+    // The first chunks too should not have made up durations
+    if source.demuxer.has_coded_rates() {
+      source.read_ahead(READ_AHEAD_PACKETS);
+    }
+    Ok(source)
   }
 
   /// Read up to `count` packets for the calls of `next_chunk` to come. For JS nothing changes: the
@@ -449,6 +454,9 @@ impl Source {
         }
         if let Some(change) = change {
           fit_decoder_config(&mut packet, change)?;
+        }
+        if self.demuxer.makes_up_durations(stream_index) {
+          packet.set_duration(0);
         }
         return Ok(Some(DemuxerChunk::Video(video_chunk(
           packet,

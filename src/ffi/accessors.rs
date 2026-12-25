@@ -277,6 +277,7 @@ unsafe extern "C" {
   pub fn ffstream_get_duration(stream: *const AVStream) -> i64;
   pub fn ffstream_get_nb_frames(stream: *const AVStream) -> i64;
   pub fn ffstream_get_first_timestamp(stream: *mut AVStream, found: *mut i64) -> c_int;
+  pub fn ffstream_get_time_to_next(stream: *mut AVStream, timestamp: i64, end: i64) -> i64;
 
   // ========================================================================
   // AVCodecParameters Accessors
@@ -288,6 +289,7 @@ unsafe extern "C" {
   pub fn ffcodecpar_set_codec_id(par: *mut AVCodecParameters, codec_id: c_int);
   pub fn ffcodecpar_get_codec_tag(par: *const AVCodecParameters) -> c_uint;
   pub fn ffcodecpar_set_codec_tag(par: *mut AVCodecParameters, codec_tag: c_uint);
+  pub fn ffcodecpar_get_framerate(par: *const AVCodecParameters, num: *mut c_int, den: *mut c_int);
   pub fn ffcodecpar_get_format(par: *const AVCodecParameters) -> c_int;
   pub fn ffcodecpar_set_format(par: *mut AVCodecParameters, format: c_int);
   pub fn ffcodecpar_get_width(par: *const AVCodecParameters) -> c_int;

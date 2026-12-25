@@ -535,7 +535,8 @@ void ffstream_set_avg_frame_rate(AVStream* stream, int num, int den) {
 
 /* FFmpeg gives each packet that has no duration that of one picture at its "real" frame rate. When
  * pictures come at uneven times, that is the lowest rate whose grid has all these times, down to one unit
- * of the time base, 1 ms in Matroska. Packets have no duration then without that rate. */
+ * of the time base, 1 ms in Matroska. Packets have no duration then without that rate, unless the
+ * bitstream names another one: see CodedRate in demuxer.rs. */
 void ffstream_drop_uneven_frame_rate(AVStream* stream) {
     double average = av_q2d(stream->avg_frame_rate);
     int is_even = av_q2d(stream->r_frame_rate) <= 1.5 * average;
@@ -581,6 +582,21 @@ int ffstream_get_first_timestamp(AVStream* stream, int64_t* found) {
     return 1;
 }
 
+/* How long after the packet with this decode time the next one comes in the index of the demuxer. For
+ * the last one that is `end`, unless this is AV_NOPTS_VALUE. Returns 0 if it is not known. */
+int64_t ffstream_get_time_to_next(AVStream* stream, int64_t timestamp, int64_t end) {
+    int index = av_index_search_timestamp(stream, timestamp, AVSEEK_FLAG_ANY | AVSEEK_FLAG_BACKWARD);
+    const AVIndexEntry* entry = avformat_index_get_entry(stream, index);
+    if (!entry || entry->timestamp != timestamp) {
+        return 0;
+    }
+    entry = avformat_index_get_entry(stream, index + 1);
+    if (entry) {
+        end = entry->timestamp;
+    }
+    return end == AV_NOPTS_VALUE ? 0 : av_sat_sub64(end, timestamp);
+}
+
 /* ============================================================================
  * AVCodecParameters Accessors
  * ============================================================================ */
@@ -607,6 +623,12 @@ unsigned int ffcodecpar_get_codec_tag(const AVCodecParameters* par) {
 
 void ffcodecpar_set_codec_tag(AVCodecParameters* par, unsigned int codec_tag) {
     par->codec_tag = codec_tag;
+}
+
+/* The frame rate that the bitstream names, 0/1 if it does not */
+void ffcodecpar_get_framerate(const AVCodecParameters* par, int* num, int* den) {
+    *num = par->framerate.num;
+    *den = par->framerate.den;
 }
 
 int ffcodecpar_get_format(const AVCodecParameters* par) {

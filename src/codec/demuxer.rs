@@ -11,16 +11,17 @@ use crate::ffi::accessors::{
   ffcodecpar_get_codec_type, ffcodecpar_get_color_primaries, ffcodecpar_get_color_range,
   ffcodecpar_get_color_space, ffcodecpar_get_color_trc, ffcodecpar_get_display_matrix,
   ffcodecpar_get_extradata, ffcodecpar_get_extradata_size, ffcodecpar_get_format,
-  ffcodecpar_get_height, ffcodecpar_get_initial_padding, ffcodecpar_get_level,
-  ffcodecpar_get_profile, ffcodecpar_get_sample_aspect_ratio, ffcodecpar_get_sample_rate,
-  ffcodecpar_get_width, fffmt_get_duration, fffmt_get_index_size, fffmt_get_key_frame_after,
-  fffmt_get_nb_streams, fffmt_get_stream, fffmt_set_pb, ffstream_drop_uneven_frame_rate,
-  ffstream_get_avg_frame_rate, ffstream_get_codecpar, ffstream_get_disposition,
-  ffstream_get_duration, ffstream_get_first_timestamp, ffstream_get_id, ffstream_get_index,
-  ffstream_get_nb_frames, ffstream_get_start_time, ffstream_get_time_base,
+  ffcodecpar_get_framerate, ffcodecpar_get_height, ffcodecpar_get_initial_padding,
+  ffcodecpar_get_level, ffcodecpar_get_profile, ffcodecpar_get_sample_aspect_ratio,
+  ffcodecpar_get_sample_rate, ffcodecpar_get_width, fffmt_get_duration, fffmt_get_index_size,
+  fffmt_get_key_frame_after, fffmt_get_nb_streams, fffmt_get_stream, fffmt_set_pb,
+  ffstream_drop_uneven_frame_rate, ffstream_get_avg_frame_rate, ffstream_get_codecpar,
+  ffstream_get_disposition, ffstream_get_duration, ffstream_get_first_timestamp, ffstream_get_id,
+  ffstream_get_index, ffstream_get_nb_frames, ffstream_get_start_time, ffstream_get_time_base,
+  ffstream_get_time_to_next,
 };
 use crate::ffi::avformat::{
-  AVFormatContext, av_find_input_format, av_guess_sample_aspect_ratio, av_read_frame,
+  AVFormatContext, AVStream, av_find_input_format, av_guess_sample_aspect_ratio, av_read_frame,
   av_seek_frame, avformat_alloc_context, avformat_close_input, avformat_find_stream_info,
   avformat_free_context, avformat_open_input, disposition, media_type, seek_flag,
 };
@@ -30,6 +31,7 @@ use crate::ffi::{
   AV_NOPTS_VALUE, AVCodecID, AVColorPrimaries, AVColorRange, AVColorSpace,
   AVColorTransferCharacteristic, AVPixelFormat, AVRational, FFmpegError, pkt_flag,
 };
+use std::collections::HashMap;
 use std::ffi::CStr;
 use std::os::raw::c_int;
 use std::ptr::{self, NonNull};
@@ -210,12 +212,30 @@ pub struct DemuxerContext {
   ptr: NonNull<AVFormatContext>,
   /// The input. Dropped after the context that reads it.
   io: CustomIOContext,
+  container: InputContainer,
   /// Cached stream information
   streams: Vec<StreamInfo>,
   /// When the media end, in microseconds from zero
   duration: Option<i64>,
+  /// Whether FFmpeg reads the fragments of an MP4 file only when it gets there
+  reads_fragments_late: bool,
+  /// The videos for which FFmpeg makes up durations, by stream
+  coded_rates: HashMap<i32, CodedRate>,
   /// What `index_size()` was after opening
   first_index_size: i64,
+}
+
+/// The frame rate in the bitstream of a Matroska video for which the file has none.
+///
+/// FFmpeg gives a packet that has no duration that of a picture at this rate. But often it is only
+/// what an encoder was told once, and says nothing about when the pictures come.
+struct CodedRate {
+  /// How long a picture takes at this rate, in units of the stream, as FFmpeg rounds it
+  picture: i64,
+  /// The decode time of the packet before. FFmpeg makes it from the times of the pictures in order.
+  last: Option<i64>,
+  /// Whether a picture came sooner or later than the rate says
+  is_wrong: bool,
 }
 
 impl DemuxerContext {
@@ -290,8 +310,11 @@ impl DemuxerContext {
       // SAFETY: avformat_open_input leaves the context in place when it succeeds
       ptr: unsafe { NonNull::new_unchecked(ctx) },
       io,
+      container,
       streams: Vec::new(),
       duration: None,
+      reads_fragments_late: movie.as_ref().is_some_and(|movie| movie.has_whole_index),
+      coded_rates: HashMap::new(),
       first_index_size: 0,
     };
     demuxer.parse_streams();
@@ -332,6 +355,13 @@ impl DemuxerContext {
             ends.push((stream.media_type, end.map(microseconds)));
           }
           stream.duration = end.filter(|end| *end > 0);
+        }
+        InputContainer::Matroska if declared.frame_rate.0 == 0 => {
+          // SAFETY: the stream belongs to the context
+          let rate = unsafe { CodedRate::of(stream_at(stream.index as u32), stream) };
+          if let Some(rate) = rate {
+            demuxer.coded_rates.insert(stream.index, rate);
+          }
         }
         InputContainer::Matroska => {}
       }
@@ -588,7 +618,50 @@ impl DemuxerContext {
     }
 
     let stream_index = packet.stream_index();
+    if let Some(rate) = self.coded_rates.get_mut(&stream_index)
+      && !rate.note(&packet)
+    {
+      self.coded_rates.remove(&stream_index);
+    }
+    self.restore_duration(&mut packet);
     Ok(Some((packet, stream_index)))
+  }
+
+  /// Give a packet of VP8 or VP9 in MP4 the duration that it has in the file. FFmpeg makes one up from
+  /// the average of the frame rate for these codecs.
+  fn restore_duration(&self, packet: &mut super::Packet) {
+    let Some(info) = self.get_stream(packet.stream_index()) else {
+      return;
+    };
+    if self.container != InputContainer::IsoBmff
+      || !matches!(info.codec_id, AVCodecID::Vp8 | AVCodecID::Vp9)
+    {
+      return;
+    }
+    // The last one lasts until the end of the track. If FFmpeg reads the fragments one after the
+    // other, the last one that it knows is only that of a fragment.
+    let end = info.duration.filter(|_| !self.reads_fragments_late);
+    // SAFETY: the stream belongs to the context. These codecs do not reorder pictures, so the time in
+    // the index is that of the packet.
+    let duration = unsafe {
+      let stream = fffmt_get_stream(self.ptr.as_ptr(), info.index as u32);
+      ffstream_get_time_to_next(stream, packet.dts(), end.unwrap_or(AV_NOPTS_VALUE))
+    };
+    if duration > 0 {
+      packet.set_duration(duration);
+    }
+  }
+
+  /// Whether FFmpeg makes up the durations of a stream from a frame rate that is not that of the
+  /// pictures. This can turn out later than with the first packet.
+  pub fn makes_up_durations(&self, stream_index: i32) -> bool {
+    let rate = self.coded_rates.get(&stream_index);
+    rate.is_some_and(|rate| rate.is_wrong)
+  }
+
+  /// Whether the first packets can change what `makes_up_durations` says
+  pub fn has_coded_rates(&self) -> bool {
+    !self.coded_rates.is_empty()
   }
 
   /// Seek to the last keyframe at or before `timestamp`, which is in the time base of the stream, or
@@ -598,6 +671,9 @@ impl DemuxerContext {
     let exists = |index| unsafe { !fffmt_get_stream(self.ptr.as_ptr(), index).is_null() };
     if stream_index != -1 && !u32::try_from(stream_index).is_ok_and(exists) {
       return Err(CodecError::InvalidState("No such stream".to_string()));
+    }
+    for rate in self.coded_rates.values_mut() {
+      rate.last = None;
     }
     let ret = unsafe {
       av_seek_frame(
@@ -651,6 +727,40 @@ impl DemuxerContext {
   /// Get stream info by index
   pub fn get_stream(&self, index: i32) -> Option<&StreamInfo> {
     self.streams.iter().find(|s| s.index == index)
+  }
+}
+
+impl CodedRate {
+  /// `None` when the bitstream of the stream names no rate
+  ///
+  /// # Safety
+  /// `stream` must be valid.
+  unsafe fn of(stream: *mut AVStream, info: &StreamInfo) -> Option<Self> {
+    let (mut num, mut den) = (0, 0);
+    unsafe { ffcodecpar_get_framerate(ffstream_get_codecpar(stream), &mut num, &mut den) };
+    if info.media_type != MediaType::Video || num < 1 || den < 1 {
+      return None;
+    }
+    let units = i64::from(info.time_base.0) * i64::from(num);
+    let picture = (i64::from(info.time_base.1) * i64::from(den)).checked_div(units)?;
+    (picture > 0).then_some(Self {
+      picture,
+      last: None,
+      is_wrong: false,
+    })
+  }
+
+  /// Compare the rate with the next packet. `false` when the file has durations after all.
+  fn note(&mut self, packet: &super::Packet) -> bool {
+    if packet.dts() != AV_NOPTS_VALUE
+      && let Some(last) = self.last.replace(packet.dts())
+    {
+      // Timestamps are rounded
+      let most = (self.picture / 8).max(1);
+      let distance = packet.dts().saturating_sub(last);
+      self.is_wrong |= !(self.picture - most..=self.picture + most).contains(&distance);
+    }
+    packet.duration() <= 0 || packet.duration() == self.picture
   }
 }
 

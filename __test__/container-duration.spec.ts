@@ -216,6 +216,24 @@ test('MP4: subtitles and chapters that go on after the media do not count', asyn
   t.is(duration, 1_000_000)
 })
 
+test('MP4: chunks of VP9 have the durations of the file', async (t) => {
+  // Made with FFmpeg from uneven pictures. It has only the average of their rate for this codec.
+  const file = fixture('duration/vp9-uneven.mp4')
+  const { body } = findBox(file, 'moov/trak/mdia/minf/stbl/stts')!
+  const expected: number[] = []
+  for (let i = 0; i < file.readUInt32BE(body + 4); i++) {
+    const [count, duration] = [8, 12].map((at) => file.readUInt32BE(body + at + 8 * i))
+    // In milliseconds
+    expected.push(...Array.from({ length: count }, () => duration * 1000))
+  }
+  t.true(new Set(expected).size > 3)
+  const { video } = await demuxAll(Mp4Demuxer, file)
+  t.deepEqual(
+    video.map(({ duration }) => duration),
+    expected,
+  )
+})
+
 test('Matroska: the file has a duration, and a track none', async (t) => {
   const video = await encodeVideo({ codec: H264 }, { timestamps: [0, 40_000], keyFrames: [0, 1] })
   const audio = await encodeAudio({ codec: 'opus' })
@@ -236,3 +254,25 @@ test('Matroska: the file has a duration, and a track none', async (t) => {
     t.true(isClose(result.duration, longest, 7600), `${result.duration}, not ${longest}`)
   }
 })
+
+for (const codec of [H264, 'hvc1.1.6.L93.B0']) {
+  test(`Matroska: chunks of ${codec} without durations do not get them from the bitstream`, async (t) => {
+    // It names 25 pictures per second. The pictures come at that rate, and then at any.
+    const even = Array.from({ length: 30 }, (_, i) => i * 40_000)
+    const uneven = even.map((time, i) => time + Math.floor(i / 3) * 160_000)
+    const video = await encodeVideo({ codec, framerate: 25, latencyMode: 'realtime' }, { timestamps: even })
+    for (const [times, expected] of [
+      [even, 40_000],
+      [uneven, null],
+    ] as const) {
+      const file = mux(new MkvMuxer(), { video: retimed(video, [...times]) })
+      const { video: found } = await demuxAll(MkvDemuxer, file)
+      t.deepEqual(
+        found.map(({ timestamp }) => timestamp),
+        times,
+      )
+      const durations = new Set(found.map(({ duration }) => duration))
+      t.deepEqual([...durations], [expected])
+    }
+  })
+}
