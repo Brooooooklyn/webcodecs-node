@@ -472,11 +472,6 @@ test('ImageDecoder: two PNG or WebP decode() calls made before or with the data 
   }
 })
 
-// A VP8X still WebP cut at its image chunk header, or a few bytes after it, before the frame header
-// is whole: libwebp's demuxer has the frame there with frame number 0, so Blink finds no frame 1
-// (WebPDemuxGetFrame). Chrome fails a decode() made then, and the decoder with it; with no decode()
-// then, the frame decodes once the rest comes. The results of Chrome 155 (3 runs) are the frame of
-// the whole file, and for the decode() at the cut, the error below.
 test('ImageDecoder: a PNG or WebP in very many chunks decodes', async (t) => {
   // It is read after each of them
   for (const [name, type] of [
@@ -500,6 +495,11 @@ test('ImageDecoder: a PNG or WebP in very many chunks decodes', async (t) => {
   }
 })
 
+// A VP8X still WebP cut at its image chunk header, or a few bytes after it, before the frame header
+// is whole: libwebp's demuxer has the frame there with frame number 0, so Blink finds no frame 1
+// (WebPDemuxGetFrame). Chrome fails a decode() made then, and the decoder with it; with no decode()
+// then, the frame decodes once the rest comes. The results of Chrome 155 (3 runs) are the frame of
+// the whole file, and for the decode() at the cut, the error below.
 test('ImageDecoder: a VP8X still WebP split at its image chunk header decodes once the rest comes, and fails a decode() made at the cut, like Chrome', async (t) => {
   const cases: [string, number[]][] = [
     // VP8X, then a VP8 chunk at 30: its frame header is whole at 48 bytes
