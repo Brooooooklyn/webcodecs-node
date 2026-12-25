@@ -11,7 +11,6 @@ import { download, exportRepository, output, pack, repository, run } from './com
 const [tag, revision, destination = '.'] = process.argv.slice(2)
 assert(tag && revision, 'Usage: node tools/source-archive/ffmpeg.mjs <release tag> <commit that is built> [directory]')
 const commit = (await output('git', ['-C', repository, 'rev-parse', '--verify', `${revision}^{commit}`])).trim()
-const pins = JSON.parse(await readFile(join(repository, 'tools/build-ffmpeg/sources.json'), 'utf8'))
 
 const name = `${tag}-source`
 const work = await mkdtemp(join(tmpdir(), 'source-archive-'))
@@ -36,6 +35,8 @@ async function checkout({ repository: url, ref, commit, paths }, directory) {
 
 try {
   await exportRepository(commit, join(root, 'webcodecs-node'))
+  const manifest = join(root, 'webcodecs-node/tools/build-ffmpeg/sources.json')
+  const pins = JSON.parse(await readFile(manifest, 'utf8'))
   // As they are now: the ones of an older commit can be incomplete
   const texts = ['LICENSE', 'LICENSES.md', 'SOURCE_DISTRIBUTION.md', 'THIRD_PARTY_NOTICES.md', 'licenses']
   await exportRepository('HEAD', join(root, 'notices'), texts)
@@ -113,7 +114,7 @@ try {
 
   const readme = await readFile(join(repository, 'tools/source-archive/ffmpeg-README.md'), 'utf8')
   await writeFile(join(root, 'README.md'), readme.replaceAll('{{tag}}', tag).replaceAll('{{commit}}', commit))
-  await copyFile(join(repository, 'tools/build-ffmpeg/sources.json'), join(root, 'sources.json'))
+  await copyFile(manifest, join(root, 'sources.json'))
   await mkdir(destination, { recursive: true })
   await pack(work, name, commit, resolve(destination, `${name}.tar.gz`))
 } finally {

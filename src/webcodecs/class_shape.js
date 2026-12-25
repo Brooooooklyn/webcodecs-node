@@ -45,21 +45,33 @@
   /**
    * An iterator over the chunks of a demuxer. Each of its functions refers to the demuxer, so none
    * outlives it. It is not an async generator: that would let a next() wait for the one before, so
-   * a seek() after both came between them.
+   * a seek() after both came between them. But like one, it reads no more after it has ended.
    */
-  const iterateChunks = (demuxer, nextChunk) => ({
-    __proto__: asyncIteratorPrototype,
-    async next() {
-      const value = await apply(nextChunk, demuxer, none)
-      return value ? { value, done: false } : { value: undefined, done: true }
-    },
-    async return() {
-      return { value: undefined, done: true }
-    },
-    async throw(reason) {
-      throw reason
-    },
-  })
+  const iterateChunks = (demuxer, nextChunk) => {
+    let hasEnded = false
+    return {
+      __proto__: asyncIteratorPrototype,
+      async next() {
+        if (hasEnded) return { value: undefined, done: true }
+        let value
+        try {
+          value = await apply(nextChunk, demuxer, none)
+        } finally {
+          // Also when it threw
+          if (!value) hasEnded = true
+        }
+        return value ? { value, done: false } : { value: undefined, done: true }
+      },
+      async return(value) {
+        hasEnded = true
+        return { value: await value, done: true }
+      },
+      async throw(reason) {
+        hasEnded = true
+        throw reason
+      },
+    }
+  }
 
   for (const { prototype } of [exports.Mp4Demuxer, exports.WebMDemuxer, exports.MkvDemuxer]) {
     const { nextChunk } = prototype

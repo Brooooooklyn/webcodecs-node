@@ -287,6 +287,38 @@ test('next() calls get their chunks in the order in which they were made', async
   }
 })
 
+test('an iterator that has ended takes no more chunks', async (t) => {
+  const demuxer = new Mp4Demuxer({ error: () => {} })
+  await demuxer.load(BUNNY)
+  const chunks = () => demuxer[Symbol.asyncIterator]()
+  const time = async () => (await chunks().next()).value?.videoChunk?.timestamp
+  const end = { value: undefined, done: true }
+
+  const returned = chunks()
+  t.false((await returned.next()).done)
+  t.deepEqual(await returned.return(), end)
+  t.deepEqual(await returned.next(), end)
+  const thrown = chunks()
+  await t.throwsAsync(thrown.throw(new Error('no more')), { message: 'no more' })
+  t.deepEqual(await thrown.next(), end)
+  // Only the one before return() is gone
+  const second = await time()
+  demuxer.seek(0)
+  await chunks().next()
+  t.is(await time(), second)
+
+  const finished = chunks()
+  for await (const chunk of finished) t.truthy(chunk)
+  demuxer.seek(0)
+  t.deepEqual(await finished.next(), end)
+  t.is(typeof (await time()), 'number')
+
+  const failed = chunks()
+  demuxer.close()
+  await t.throwsAsync(failed.next())
+  t.deepEqual(await failed.next(), end)
+})
+
 test('every chunk comes once, however a demuxer is asked for them', async (t) => {
   const { video } = await demuxAll(Mp4Demuxer, BUNNY)
   const expected = video.map((chunk) => chunk.timestamp)
