@@ -2,7 +2,7 @@
 
 use std::ops::RangeInclusive;
 
-use super::bits::{BitReader, Bytes};
+use super::bits::{BitReader, Bytes, unescape};
 use super::h264::{length_size, push_units};
 use super::nal::annexb_nals;
 use crate::ffi::avutil::is_patched_ffmpeg;
@@ -11,6 +11,8 @@ pub const NAL_VPS: u8 = 32;
 pub const NAL_SPS: u8 = 33;
 pub const NAL_PPS: u8 = 34;
 pub const NAL_AUD: u8 = 35;
+const NAL_FILLER: u8 = 38;
+const NAL_PREFIX_SEI: u8 = 39;
 
 /// nal_unit_type of a NAL unit, which is not empty.
 pub fn nal_type(nal: &[u8]) -> u8 {
@@ -281,6 +283,59 @@ pub(super) fn has_several_frames(nals: &[&[u8]]) -> bool {
   slices.filter(starts_picture).count() > 1
 }
 
+/// The chunk with filler data in place of HDR10+ messages that FFmpeg cannot take, or `None` when it
+/// has none. Whatever else is in the same NAL unit goes with them.
+///
+/// Some phones pad every such message to 1024 bytes. FFmpeg 9.0.2 has an error for these that costs the
+/// picture, and WebCodecs shows nothing of the message.
+pub fn without_long_hdr10_plus(data: &[u8], nals: &[&[u8]]) -> Option<Vec<u8>> {
+  let mut changed = None;
+  for nal in nals.iter().filter(|nal| has_long_hdr10_plus(nal)) {
+    let start = data.subslice_range(nal)?.start;
+    let data = changed.get_or_insert_with(|| data.to_vec());
+    data[start] = data[start] & 0x81 | NAL_FILLER << 1;
+  }
+  changed
+}
+
+fn has_long_hdr10_plus(nal: &[u8]) -> bool {
+  /// user_data_registered_itu_t_t35
+  const REGISTERED_USER_DATA: usize = 4;
+  /// The country, its provider, the provider's code and the application (SMPTE ST 2094-40)
+  const HDR10_PLUS: [u8; 6] = [0xb5, 0, 0x3c, 0, 1, 4];
+  /// FFmpeg's AV_HDR_PLUS_MAX_PAYLOAD_SIZE
+  const MAX_SIZE: usize = 907;
+  // Hardly a chunk gets further
+  if nal_type(nal) != NAL_PREFIX_SEI || nal.len() <= MAX_SIZE {
+    return false;
+  }
+  let messages = unescape(&nal[2..]);
+  let mut bytes = Bytes(&messages);
+  std::iter::from_fn(|| sei_message(&mut bytes)).any(|(kind, payload)| {
+    kind == REGISTERED_USER_DATA
+      && payload
+        .strip_prefix(&HDR10_PLUS)
+        .is_some_and(|metadata| metadata.len() > MAX_SIZE)
+  })
+}
+
+/// The type and payload of an SEI message (ITU-T H.265, 7.3.5).
+fn sei_message<'a>(bytes: &mut Bytes<'a>) -> Option<(usize, &'a [u8])> {
+  // The sum of all bytes up to the first that is not 255
+  let mut number = || {
+    let mut sum = 0;
+    loop {
+      let byte = bytes.u8()?;
+      sum += usize::from(byte);
+      if byte != 255 {
+        return Some(sum);
+      }
+    }
+  };
+  let (kind, size) = (number()?, number()?);
+  Some((kind, bytes.take(size)?))
+}
+
 /// Fails when a picture parameter set lets pictures refer to themselves, or may do so.
 ///
 /// This is a tool of screen content coding, which FFmpeg's decoder does not have. Without our patches
@@ -391,6 +446,7 @@ fn skip_scaling_list(r: &mut BitReader, ue: impl Fn(&mut BitReader) -> Option<u3
 #[cfg(test)]
 mod tests {
   use super::super::bits::Bits;
+  use super::super::nal::to_annexb;
   use super::*;
 
   fn record() -> Vec<u8> {
@@ -488,6 +544,55 @@ mod tests {
     assert!(several(&[idr, trail]));
     assert!(several(&[trail, more, trail]));
     assert!(!several(&[&[1 << 1, 1], trail]));
+  }
+
+  #[test]
+  fn long_hdr10_plus_becomes_filler() {
+    let message = |kind: u8, prefix: &[u8], size: usize| {
+      let mut message = vec![kind];
+      message.extend(vec![255; size / 255]);
+      message.push((size % 255) as u8);
+      message.extend(prefix);
+      message.resize(message.len() + size - prefix.len(), 1);
+      message
+    };
+    let sei = |kind: u8, messages: &[Vec<u8>]| {
+      let mut nal = vec![kind << 1, 1];
+      nal.extend(messages.concat());
+      nal.push(0x80);
+      nal
+    };
+    const HDR10_PLUS: [u8; 6] = [0xb5, 0, 0x3c, 0, 1, 4];
+    let long = message(4, &HDR10_PLUS, 914);
+    let other = message(5, &[], 1500);
+    let picture = [1 << 1, 1, 0x80];
+    let filtered = |nal: &[u8]| {
+      let nals = [&[0x46, 1, 0x50][..], nal, &picture];
+      let data = to_annexb(&nals);
+      let units = annexb_nals(&data);
+      without_long_hdr10_plus(&data, &units).map(|changed| {
+        assert_eq!(changed.len(), data.len());
+        let units: Vec<_> = annexb_nals(&changed)
+          .iter()
+          .map(|nal| nal_type(nal))
+          .collect();
+        assert_eq!(units, [NAL_AUD, NAL_FILLER, 1]);
+      })
+    };
+    assert!(filtered(&sei(39, std::slice::from_ref(&long))).is_some());
+    assert!(filtered(&sei(39, &[other.clone(), long.clone(), other.clone()])).is_some());
+    // The most that FFmpeg takes, another provider, another message, and one that is cut off
+    let cut = &sei(39, std::slice::from_ref(&long))[..915];
+    for nal in [
+      &sei(39, &[message(4, &HDR10_PLUS, 913)]),
+      &sei(39, &[message(4, &[0xb5, 0, 0x3b, 0, 1, 4], 914)]),
+      &sei(39, &[message(5, &HDR10_PLUS, 914), other]),
+      &sei(40, &[long]),
+      cut,
+      &[&[39 << 1, 1][..], &[255; 2000]].concat(),
+    ] {
+      assert!(filtered(nal).is_none());
+    }
   }
 
   /// A PPS up to pps_extension_present_flag, with every optional part or with none.

@@ -433,6 +433,7 @@ mod tests {
         channels: 2,
         bitrate: 128_000,
         constant_bitrate: false,
+        high_depth: false,
       })
       .unwrap();
       let mut input = Frame::new_audio(9_600, 2, 48_000, AVSampleFormat::Fltp).unwrap();

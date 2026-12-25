@@ -35,7 +35,7 @@ import {
 import { boxes, chunkData, demuxAll, element, findBox, matroska, uintElement } from './helpers/containers.js'
 import { hasPatchedEncoders } from './helpers/ffmpeg-archive.js'
 import { h264Stream } from './helpers/h264-stream.js'
-import { decodeAudio, decodeVideo, encodeAudio, encodeVideo, HEIGHT, WIDTH } from './helpers/media.js'
+import { decodeAudio, decodeVideo, encodeAudio, encodeVideo, FRAME_DURATION, HEIGHT, WIDTH } from './helpers/media.js'
 
 const fixture = (name: string) => readFileSync(join(import.meta.dirname, 'fixtures', name))
 
@@ -767,6 +767,47 @@ test('Mp4Muxer: a pause among reordered pictures stays in reach of older version
   }
 })
 
+test('chunks of a video in Matroska without a frame rate have no duration', async (t) => {
+  const [{ chunk }] = await encodeVideo({ codec: 'vp8' }, { timestamps: [0] })
+  const data = chunkData(chunk)
+  const mux = (Muxer: typeof WebMMuxer | typeof MkvMuxer, times: number[], duration?: number) => {
+    const muxer = new Muxer()
+    muxer.addVideoTrack({ codec: 'vp8', ...size })
+    for (const timestamp of times) {
+      muxer.addVideoChunk(new EncodedVideoChunk({ type: 'key', timestamp, duration, data }))
+    }
+    const file = muxer.finalize()
+    muxer.close()
+    return file
+  }
+  const even = Array.from({ length: 60 }, (_, i) => i * FRAME_DURATION)
+  const durations = (chunks: EncodedVideoChunk[]) => [...new Set(chunks.map(({ duration }) => duration))]
+  for (const { Muxer, Demuxer } of [webm, mkv]) {
+    // FFmpeg finds no frame rate for the first ones, and 200 pictures per second for the second ones
+    for (const step of [3_000, 5_000]) {
+      const times = even.map((time, i) => time + (i % 7) * step)
+      const file = mux(Muxer, times)
+      const { video } = await demuxAll(Demuxer, file)
+      t.deepEqual(timestamps(video), times)
+      t.deepEqual(durations(video), [null])
+
+      const after: EncodedVideoChunk[] = []
+      const demuxer = new Demuxer({
+        videoOutput: (chunk) => void after.push(chunk),
+        error: (error) => t.fail(error.message),
+      })
+      await demuxer.loadBuffer(file)
+      demuxer.seek(times[30])
+      await demuxer.demuxAsync()
+      demuxer.close()
+      t.deepEqual(timestamps(after), times.slice(30))
+      t.deepEqual(durations(after), [null])
+    }
+    const stated = await demuxAll(Demuxer, mux(Muxer, even, FRAME_DURATION))
+    t.deepEqual(durations(stated.video), [FRAME_DURATION])
+  }
+})
+
 // ============================================================================
 // Descriptions
 // ============================================================================
@@ -796,6 +837,23 @@ test('The sample size of FLAC is in the sample entry and in Matroska', async (t)
     t.is(file.readUInt16BE(findBox(file, 'moov/trak/mdia/minf/stbl/stsd/fLaC')!.body + 18), bits)
   }
   t.is(bitDepth(mux(new MkvMuxer())), bits)
+})
+
+test('MkvMuxer: FLAC keeps its own order of channels', async (t) => {
+  // The order that a file names replaces that of FLAC, which has left and right first in front of the
+  // center or the back
+  for (let numberOfChannels = 1; numberOfChannels <= 8; numberOfChannels++) {
+    const muxer = new MkvMuxer()
+    muxer.addAudioTrack({ codec: 'flac', sampleRate: 48_000, numberOfChannels })
+    for (const { chunk, metadata } of await encodeAudio({ codec: 'flac', numberOfChannels })) {
+      muxer.addAudioChunk(chunk, metadata)
+    }
+    const file = Buffer.from(muxer.finalize())
+    muxer.close()
+    t.false(file.includes('WAVEFORMATEXTENSIBLE_CHANNEL_MASK'), `${numberOfChannels} channels`)
+    const { audioConfig } = await demuxAll(MkvDemuxer, file)
+    t.is(audioConfig!.numberOfChannels, numberOfChannels)
+  }
 })
 
 test('MkvMuxer: the sample size of ALAC is that of its description', async (t) => {
@@ -911,6 +969,34 @@ for (const { Muxer, Demuxer } of [mp4, mkv]) {
     muxer.close()
   })
 }
+
+test('The codec string of H.265 and H.264 has the name of the sample entry', async (t) => {
+  // It says whether parameter sets can be in the chunks. Matroska does not say, so they may be there.
+  const video = await encodeVideo({ codec: HEVC })
+  const mux = (muxer: Mp4Muxer | MkvMuxer, sampleEntry?: 'hev1' | 'hvc1') => {
+    muxer.addVideoTrack({ codec: HEVC, ...size, sampleEntry })
+    for (const { chunk, metadata } of video) muxer.addVideoChunk(chunk, metadata)
+    const file = muxer.finalize()
+    muxer.close()
+    return Buffer.from(file)
+  }
+  const codec = async (Demuxer: typeof Mp4Demuxer | typeof MkvDemuxer, file: Uint8Array) => {
+    const { tracks, videoConfig } = await demuxAll(Demuxer, file)
+    t.is(tracks[0].codec, videoConfig!.codec)
+    return videoConfig!.codec
+  }
+  const named = (sampleEntry: string) => `${sampleEntry}.1.6.L93.90`
+  for (const options of [{}, { fragmented: true }]) {
+    t.is(await codec(Mp4Demuxer, mux(new Mp4Muxer(options))), named('hvc1'))
+    t.is(await codec(Mp4Demuxer, mux(new Mp4Muxer(options), 'hev1')), named('hev1'))
+  }
+  t.is(await codec(MkvDemuxer, mux(new MkvMuxer())), named('hev1'))
+
+  const avc = Buffer.from(fixture('wpt/h264_sei.mp4'))
+  const before = await codec(Mp4Demuxer, avc)
+  avc.write('avc3', findBox(avc, 'moov/trak/mdia/minf/stbl/stsd/avc1')!.start + 4, 'latin1')
+  t.is(await codec(Mp4Demuxer, avc), before.replace('avc1', 'avc3'))
+})
 
 test('Annex B chunks do not fit a track with length-prefixed NAL units', async (t) => {
   const [{ metadata }] = await encodeVideo({ codec: H264, avc: { format: 'avc' } }, { timestamps: [0] })

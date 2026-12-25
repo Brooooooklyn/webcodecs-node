@@ -285,6 +285,7 @@ pub fn resolve_encoder(config: &AudioEncoderConfig) -> Result<AudioEncoderSettin
     channels: format.channels,
     bitrate: bitrate.unwrap_or(default_bitrate),
     constant_bitrate,
+    high_depth: false,
   })
 }
 

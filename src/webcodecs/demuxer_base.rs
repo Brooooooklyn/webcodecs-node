@@ -468,6 +468,10 @@ impl Source {
       error?;
     }
     let stream_index = video_track.unwrap_or(-1);
+    let timestamp = match video_track {
+      Some(_) => timestamp,
+      None => timestamp.saturating_add(self.audio_is_late()),
+    };
     // FFmpeg takes a time in the stream's time base, or in microseconds when no
     // stream is named
     let time_base = self.demuxer.get_stream(stream_index).map(|s| s.time_base);
@@ -479,6 +483,14 @@ impl Source {
     self.demuxer.seek(stream_index, target)?;
     self.forget_ahead();
     Ok(())
+  }
+
+  /// By how many microseconds the timestamps of FFmpeg are later than those of the chunks of a file
+  /// with only audio.
+  fn audio_is_late(&self) -> i64 {
+    let streams = self.demuxer.streams().iter();
+    let late = streams.map(|stream| to_microseconds(stream.late, stream.time_base));
+    late.max().unwrap_or(0)
   }
 
   /// Seek to the last key frame that is shown at or before `target`.
@@ -1456,7 +1468,7 @@ fn video_chunk(packet: Packet, time_base: (i32, i32), keeps_dts: bool) -> Encode
   let dts_us = (keeps_dts && dts != AV_NOPTS_VALUE).then(|| to_microseconds(dts, time_base));
   EncodedVideoChunk::from(EncodedVideoChunkInner {
     chunk_type,
-    timestamp_us: packet_timestamp(&packet, time_base),
+    timestamp_us: to_microseconds(packet_time(&packet), time_base),
     duration_us: packet_duration(&packet, time_base),
     dts_us,
     data: EncodedData::Packet(packet),
@@ -1464,12 +1476,13 @@ fn video_chunk(packet: Packet, time_base: (i32, i32), keeps_dts: bool) -> Encode
 }
 
 fn audio_chunk(packet: Packet, stream: &StreamInfo) -> EncodedAudioChunk {
-  let timestamp = packet_timestamp(&packet, stream.time_base);
+  let timestamp = packet_time(&packet).saturating_sub(stream.late);
+  let timestamp = to_microseconds(timestamp, stream.time_base);
   EncodedAudioChunk::from(EncodedAudioChunkInner {
     chunk_type: EncodedAudioChunkType::Key,
     timestamp_us: timestamp.saturating_add(priming_rounding(stream)),
     duration_us: packet_duration(&packet, stream.time_base),
-    // Containers take the delay off.
+    // The timestamp counts it already.
     delay_us: Some(0),
     data: EncodedData::Packet(packet),
   })
@@ -1524,13 +1537,13 @@ fn to_units(time: i64, time_base: (i32, i32)) -> i64 {
   })
 }
 
-/// The presentation time of a packet in microseconds. FFmpeg may know only the
+/// The presentation time of a packet in units of its stream. FFmpeg may know only the
 /// decode time, or (in a broken file) neither, which becomes 0.
-fn packet_timestamp(packet: &Packet, time_base: (i32, i32)) -> i64 {
+fn packet_time(packet: &Packet) -> i64 {
   let known = [packet.pts(), packet.dts()]
     .into_iter()
     .find(|&timestamp| timestamp != AV_NOPTS_VALUE);
-  to_microseconds(known.unwrap_or(0), time_base)
+  known.unwrap_or(0)
 }
 
 fn packet_duration(packet: &Packet, time_base: (i32, i32)) -> Option<i64> {
@@ -1601,13 +1614,13 @@ mod tests {
   }
 
   #[test]
-  fn packet_timestamp_prefers_pts() {
+  fn packet_time_prefers_pts() {
     let mut packet = Packet::new().unwrap();
-    assert_eq!(packet_timestamp(&packet, (1, 30)), 0);
+    assert_eq!(packet_time(&packet), 0);
     packet.set_dts(60);
-    assert_eq!(packet_timestamp(&packet, (1, 30)), 2_000_000);
+    assert_eq!(packet_time(&packet), 60);
     packet.set_pts(90);
-    assert_eq!(packet_timestamp(&packet, (1, 30)), 3_000_000);
+    assert_eq!(packet_time(&packet), 90);
   }
 
   #[test]

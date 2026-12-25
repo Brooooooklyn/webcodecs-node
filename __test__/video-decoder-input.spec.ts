@@ -319,6 +319,65 @@ test('h264: intra slices alone make no key frame, as in Chrome', async (t) => {
 })
 
 // ============================================================================
+// User data
+// ============================================================================
+
+// Messages of ITU-T T.35 that FFmpeg's parsers refuse. Nothing of them reaches a VideoFrame, and
+// browsers decode the pictures too.
+const hdr10Plus = [0xb5, 0, 0x3c, 0, 1, 4]
+const userData = {
+  'HDR10+ that is padded with zeros': [...hdr10Plus, 1, 0x40, ...Array<number>(1016).fill(0)],
+  'HDR10+ that is cut off': [...hdr10Plus, 1, 0x40, 0],
+  'HDR10+ without windows': [...hdr10Plus, 1, 0, 0, 0, 0, 0],
+  'captions that are cut off': [0xb5, 0, 0x31, 0x47, 0x41, 0x39, 0x34, 3, 0xff],
+  'an unknown provider': [0xb5, 1, 2, 3, 4, 5],
+}
+
+/** An SEI message with 4 as its type, in an SEI NAL unit */
+function userDataSei(header: number[], message: number[]): Buffer {
+  const size = [...Array<number>(Math.floor(message.length / 255)).fill(255), message.length % 255]
+  const escaped: number[] = []
+  for (const byte of [4, ...size, ...message, 0x80]) {
+    if (byte <= 3 && escaped.at(-1) === 0 && escaped.at(-2) === 0) escaped.push(3)
+    escaped.push(byte)
+  }
+  return Buffer.from([...header, ...escaped])
+}
+
+/** A metadata OBU of the type for ITU-T T.35 */
+function userDataObu(message: number[]): Buffer {
+  const size = message.length + 2
+  return Buffer.from([0x2a, 0x80 | (size & 127), size >> 7, 4, ...message, 0x80])
+}
+
+for (const [name, message] of Object.entries(userData)) {
+  test(`pictures with user data that the decoder cannot read come out: ${name}`, async (t) => {
+    for (const codec of ['h264', 'hevc', 'av1'] as const) {
+      const { config, chunks } = await encodeVideo(codec === 'av1' ? videoCodecs.av1 : annexb[codec], 4)
+      const { decoder, errors, timestamps, close } = collectingDecoder()
+      decoder.configure(config)
+      for (const chunk of chunks) {
+        let data = chunkData(chunk)
+        if (codec === 'av1') {
+          // After the temporal delimiter
+          data = Buffer.concat([data.subarray(0, 2), userDataObu(message), data.subarray(2)])
+        } else {
+          const nals = splitAnnexb(data)
+          const slice = nals.findIndex((nal) => (codec === 'h264' ? [1, 5].includes(nal[0] & 31) : nal[0] < 64))
+          nals.splice(slice, 0, userDataSei(codec === 'h264' ? [6] : [0x4e, 1], message))
+          data = joinAnnexb(nals)
+        }
+        decoder.decode(copyChunk(chunk, { data }))
+      }
+      await decoder.flush()
+      t.deepEqual(errors, [], codec)
+      t.deepEqual(timestamps(), [0, 1000, 2000, 3000], codec)
+      close()
+    }
+  })
+}
+
+// ============================================================================
 // Alpha
 // ============================================================================
 

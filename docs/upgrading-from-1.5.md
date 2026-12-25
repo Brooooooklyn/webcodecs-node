@@ -81,6 +81,7 @@ This version does what the WebCodecs specification and Chrome do in many places 
 - MP3 has a variable bitrate by default, and can need much less than `bitrate`. Set `bitrateMode: 'constant'` for the constant rate of 1.5.
 - The last chunk of Opus and MP3 has the duration of a full packet, and FLAC does not end with an empty chunk.
 - Opus that is decoded again from its first chunk after a `flush()` loses its encoder delay each time, so that every pass gives the same samples.
+- FLAC keeps 24 bits per sample of `s32` and `f32` input. It had 16 for every input. To get smaller files with 16 bits, give it `s16` data.
 - New: encoding of PCM, µ-law, A-law, Vorbis, ALAC and AC-3, decoding of the remaining PCM formats.
 
 ## Images
@@ -107,7 +108,7 @@ This version does what the WebCodecs specification and Chrome do in many places 
 - `load()` takes file names only. URLs and FFmpeg protocol strings such as `http://`, `file://` or `concat:` do not work any more, for your security. Download the data and use `loadBuffer()`.
 - Each demuxer reads its own container only: `Mp4Demuxer` refuses a WebM file. `WebMDemuxer` and `MkvDemuxer` both read WebM and MKV.
 - Audio starts at a negative timestamp when the file says that the start is not to be heard (6.5 ms for Opus, 21.3 ms for AAC, 23 ms for MP3, at 48 kHz). Muxers write this, so audio and video stay together. Video that was cut without encoding starts at one as well, as in 1.5: decode the chunks before 0, but do not show their frames.
-- `codec` in the configs is a full codec string (`avc1.64001f`), and video configs have a `colorSpace` when the file or stream names one.
+- `codec` in the configs is a full codec string (`avc1.64001f`), and video configs have a `colorSpace` when the file or stream names one. In MP4 it has the name of the sample entry, `hvc1` or `hev1`. WebM and MKV have none, so H.265 is `hev1` there.
 - An error in the middle of a file is reported as an error, not as the end.
 - After an error `state` is `'failed'`, and every method reports the same error until you call `close()`. `loadBuffer()`, `seek()`, `demux()` and the track selection throw `TypeError` for arguments of a wrong type or range, for example `demux(-1)`.
 - `demux()` keeps the process alive until it ends, and an output callback may return a promise to slow it down. When that promise rejects, demuxing ends with the error; 1.5 went on.
@@ -116,6 +117,8 @@ This version does what the WebCodecs specification and Chrome do in many places 
 - `seek()` throws when a read of the input takes longer than a second. In a file without an index it reads up to the target, as in 1.5, and your program waits for that time.
 - Video configs have `rotation`, `flip`, `displayAspectWidth` and `displayAspectHeight` when the file has them, so the frames of an upright phone video have `displayWidth` and `displayHeight` swapped. Draw them with their `rotation`, or leave these members out of the decoder's config for the result of 1.5.
 - `codedWidth` and `codedHeight` are missing when the size of a track is not known, and optional in the types. They were 0.
+- AAC of Apple's encoders, whose delay is in a tag of iTunes instead of an edit list, starts at a negative timestamp too, and lasts that much shorter.
+- The `duration` of video chunks from WebM and MKV is `null` when the file has no durations and its pictures come at uneven times, as in recordings of browsers. It was 1 ms for most of them.
 - G.711 tracks are named `ulaw` and `alaw`; their codec was `none`. AC-3 is `ac-3` and E-AC-3 is `ec-3`, not `ac3` and `eac3`.
 - `duration` is `null`, and missing in the `tracks`, when the file does not say it, as in a live recording. It was a guess that could be far off. When nothing in an MP4 starts at zero, the time before that counts too, as it did for WebM and MKV.
 - H.264 pictures that decoding cannot start from are `'delta'` chunks, also when they refer to no other picture, as x264 makes them where a scene changes.

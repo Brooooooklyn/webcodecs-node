@@ -452,6 +452,8 @@ All of them can be decoded, with alpha where it exists.
 
 ¹ Also HE-AAC (`mp4a.40.5`, `mp4a.40.29`).
 
+FLAC and ALAC are lossless for 24 bits per sample: they store `s32` and `f32` input with 24 bits, `s16` and `u8` input with 16 bits. The first `AudioData` after `configure()` decides for all that follow. Audio that was decoded to `f32` from a lossy codec fills those bits with noise, which makes the file much larger, so copy it to `s16` first if 16 bits are enough.
+
 ### Image
 
 JPEG, PNG and APNG, WebP, GIF, BMP, AVIF and JPEG XL (`image/jpeg`, `image/png`, `image/webp`, `image/gif`, `image/bmp`, `image/avif`, `image/jxl`).

@@ -489,7 +489,7 @@ test('Mp4Muxer: hvc1 HEVC output round-trips through Mp4Demuxer and VideoDecoder
   const config = demuxer.videoDecoderConfig
   t.truthy(config, 'Should expose a video decoder config')
   if (!config) return
-  t.true(config.codec.startsWith('hev1'), 'JS-facing codec string stays hev1-prefixed')
+  t.regex(config.codec, /^hvc1\.1\.6\.L93\./, 'The codec string has the name of the sample entry')
   t.is(config.codedWidth, 128)
   t.is(config.codedHeight, 128)
   t.truthy(config.description, 'Config should carry the hvcC description')

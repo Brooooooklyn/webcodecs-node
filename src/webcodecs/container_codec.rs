@@ -37,8 +37,14 @@ pub fn codec_string(stream: &StreamInfo) -> String {
   let extradata = stream.extradata.as_deref();
   let record = extradata.and_then(|data| bitstream::description(stream.codec_id, Some(data), &[]));
   match stream.codec_id {
-    AVCodecID::H264 => h264_codec_string(record.as_deref()),
-    AVCodecID::Hevc => hevc_codec_string(record.as_deref()),
+    AVCodecID::H264 => {
+      let codec = h264_codec_string(record.as_deref());
+      named_after_sample_entry(codec, stream.codec_tag)
+    }
+    AVCodecID::Hevc => {
+      let codec = hevc_codec_string(record.as_deref());
+      named_after_sample_entry(codec, stream.codec_tag)
+    }
     AVCodecID::Vp8 => "vp8".to_string(),
     AVCodecID::Vp9 => vp9_codec_string(stream),
     AVCodecID::Av1 => av1_codec_string(stream, record.as_deref()),
@@ -58,6 +64,17 @@ pub fn codec_string(stream: &StreamInfo) -> String {
     AVCodecID::PcmAlaw => "alaw".to_string(),
     // No WebCodecs name: only tells the caller what the track is
     codec_id => format!("{codec_id:?}").to_lowercase(),
+  }
+}
+
+/// The codec string with the name that the MP4 file has for the track, which says whether parameter sets
+/// can be in the samples. For Matroska, which does not say it, they stay `avc1` and `hev1`.
+fn named_after_sample_entry(codec: String, sample_entry: [u8; 4]) -> String {
+  match &sample_entry {
+    // The second ones are those of Dolby Vision
+    b"avc3" | b"dvav" => codec.replacen("avc1", "avc3", 1),
+    b"hvc1" | b"dvh1" => codec.replacen("hev1", "hvc1", 1),
+    _ => codec,
   }
 }
 
@@ -338,12 +355,14 @@ mod tests {
       index: 0,
       media_type: MediaType::Video,
       codec_id,
+      codec_tag: [0; 4],
       width: Some(320),
       height: Some(240),
       pixel_format: Some(AVPixelFormat::Yuv420p),
       sample_rate: None,
       channels: None,
       priming: 0,
+      late: 0,
       time_base: (1, 1000),
       duration: None,
       extradata: extradata.map(<[u8]>::to_vec),
@@ -389,6 +408,23 @@ mod tests {
       codec_string(&stream(AVCodecID::Hevc, None)),
       "hev1.1.6.L93.B0"
     );
+  }
+
+  #[test]
+  fn sample_entries_name_the_codec() {
+    for (codec_id, tag, expected) in [
+      (AVCodecID::Hevc, b"hvc1", "hvc1.1.6.L93.B0"),
+      (AVCodecID::Hevc, b"dvh1", "hvc1.1.6.L93.B0"),
+      (AVCodecID::Hevc, b"hev1", "hev1.1.6.L93.B0"),
+      (AVCodecID::Hevc, b"dvhe", "hev1.1.6.L93.B0"),
+      (AVCodecID::H264, b"avc1", "avc1.42001E"),
+      (AVCodecID::H264, b"avc3", "avc3.42001E"),
+      (AVCodecID::Vp9, b"hvc1", "vp09.00.20.08"),
+    ] {
+      let mut stream = stream(codec_id, None);
+      stream.codec_tag = *tag;
+      assert_eq!(codec_string(&stream), expected);
+    }
   }
 
   #[test]

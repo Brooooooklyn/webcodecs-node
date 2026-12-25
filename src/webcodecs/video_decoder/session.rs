@@ -459,7 +459,7 @@ impl DecoderSession {
             out,
           );
         }
-        self.decode_access_unit(chunk, unit, &[], out)?;
+        self.decode_access_unit(chunk, &av1::without_t35_metadata(unit), &[], out)?;
       }
       return Ok(());
     }
@@ -485,7 +485,11 @@ impl DecoderSession {
       let error = "The chunk has more than one picture. It has to be one access unit.";
       return self.refuse(error, out);
     }
-    self.decode_access_unit(chunk, &data, &nals, out)
+    let filtered = match codec {
+      AVCodecID::Hevc => hevc::without_long_hdr10_plus(&data, &nals),
+      _ => None,
+    };
+    self.decode_access_unit(chunk, filtered.as_deref().unwrap_or(&data), &nals, out)
   }
 
   /// The error for a chunk that the decoder does not get. The pictures that it holds back are of

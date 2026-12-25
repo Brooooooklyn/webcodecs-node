@@ -12,8 +12,9 @@ use crate::codec::{
 use crate::ffi::{
   AVSampleFormat,
   accessors::{
-    ffctx_get_initial_padding, ffctx_set_bit_rate, ffctx_set_channel_layout, ffctx_set_channels,
-    ffctx_set_sample_fmt, ffctx_set_sample_rate, ffctx_set_thread_count, ffctx_set_time_base,
+    ffctx_get_initial_padding, ffctx_set_bit_rate, ffctx_set_bits_per_raw_sample,
+    ffctx_set_channel_layout, ffctx_set_channels, ffctx_set_sample_fmt, ffctx_set_sample_rate,
+    ffctx_set_thread_count, ffctx_set_time_base,
   },
 };
 
@@ -33,6 +34,8 @@ pub struct AudioEncoderSettings {
   /// default quality, for Vorbis only.
   pub bitrate: u64,
   pub constant_bitrate: bool,
+  /// Samples of 24 bits instead of 16, for FLAC and ALAC only. See `AudioEncoderSession::fit_depth`.
+  pub high_depth: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -181,6 +184,9 @@ impl AudioEncoderSettings {
       AudioEncoderCodec::Aac(_) | AudioEncoderCodec::Vorbis | AudioEncoderCodec::Ac3 => {
         AVSampleFormat::Fltp
       }
+      // The encoders take the upper 24 bits
+      AudioEncoderCodec::Flac { .. } if self.high_depth => AVSampleFormat::S32,
+      AudioEncoderCodec::Alac if self.high_depth => AVSampleFormat::S32p,
       AudioEncoderCodec::Mp3 | AudioEncoderCodec::Alac => AVSampleFormat::S16p,
       AudioEncoderCodec::Flac { .. }
       | AudioEncoderCodec::Pcm(PcmFormat::S16 | PcmFormat::Mulaw | PcmFormat::Alaw) => {
@@ -239,6 +245,9 @@ impl AudioEncoderSettings {
       let ctx = context.as_mut_ptr();
       ffctx_set_sample_rate(ctx, input.sample_rate as i32);
       ffctx_set_sample_fmt(ctx, input.format.as_raw());
+      if self.high_depth {
+        ffctx_set_bits_per_raw_sample(ctx, 24);
+      }
       match self.channel_layout() {
         Some(mask) => ffctx_set_channel_layout(ctx, mask),
         None => ffctx_set_channels(ctx, input.channels as i32),
@@ -440,6 +449,8 @@ pub struct AudioEncoderSession {
   encoded_samples: i64,
   /// Samples in the packets since the frame of `base_timestamp` came
   position: i64,
+  /// Whether `fit_depth` has seen the first audio
+  depth_is_known: bool,
 }
 
 impl AudioEncoderSession {
@@ -462,7 +473,30 @@ impl AudioEncoderSession {
       base_timestamp: None,
       encoded_samples: 0,
       position: 0,
+      depth_is_known: false,
     })
+  }
+
+  /// Choose the depth of FLAC and ALAC by the first frame, before it is encoded: 24 bits for one that
+  /// has more than 16. A stream has one depth, so later frames are converted to it.
+  ///
+  /// Returns whether the encoder was opened again, which then has another description.
+  pub fn fit_depth(&mut self, frame: &Frame) -> CodecResult<bool> {
+    use AVSampleFormat::{Flt, Fltp, S32, S32p};
+    let is_first = !std::mem::replace(&mut self.depth_is_known, true);
+    let is_lossless = matches!(
+      self.settings.codec,
+      AudioEncoderCodec::Flac { .. } | AudioEncoderCodec::Alac
+    );
+    let is_deep = matches!(frame.sample_format(), S32 | S32p | Flt | Fltp);
+    if !(is_first && is_lossless && is_deep) {
+      return Ok(false);
+    }
+    let mut settings = self.settings.clone();
+    settings.high_depth = true;
+    *self = Self::open(settings)?;
+    self.depth_is_known = true;
+    Ok(true)
   }
 
   /// Data a decoder needs besides the chunks
@@ -833,6 +867,7 @@ mod tests {
       channels: 2,
       bitrate: 128_000,
       constant_bitrate: false,
+      high_depth: false,
     }
   }
 

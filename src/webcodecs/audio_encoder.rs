@@ -130,6 +130,12 @@ impl CodecWork for EncoderWork {
   ) -> std::result::Result<(), String> {
     let session = self.session.as_mut().ok_or("No encoder")?;
     let decoder_config = &mut self.decoder_config;
+    let reopened = session
+      .fit_depth(&frame)
+      .map_err(|error| format!("Encode failed: {error}"))?;
+    if reopened && let Some(config) = decoder_config {
+      config.description = session.description().map(NewUint8Array::from);
+    }
     let result = session.encode(&frame, timestamp, &mut |chunk| {
       outputs.push(output(chunk, decoder_config.take()));
     });

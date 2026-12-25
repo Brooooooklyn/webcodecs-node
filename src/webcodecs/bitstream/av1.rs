@@ -1,11 +1,14 @@
 //! AV1: open bitstream units, the av1C record and what makes a key frame.
 
 use super::bits::{BitReader, Bytes};
+use std::borrow::Cow;
 
 const OBU_SEQUENCE_HEADER: u8 = 1;
 const OBU_TEMPORAL_DELIMITER: u8 = 2;
 const OBU_FRAME_HEADER: u8 = 3;
+const OBU_METADATA: u8 = 5;
 const OBU_FRAME: u8 = 6;
+const OBU_PADDING: u8 = 15;
 
 const HAS_EXTENSION: u8 = 0b100;
 const HAS_SIZE: u8 = 0b10;
@@ -359,6 +362,21 @@ pub fn temporal_units(chunk: &[u8]) -> impl Iterator<Item = &[u8]> {
   })
 }
 
+/// A temporal unit with padding in place of its ITU-T T.35 metadata: HDR10+, closed captions and the
+/// like. FFmpeg gives a picture up when it cannot read these, and WebCodecs shows nothing of them.
+pub fn without_t35_metadata(unit: &[u8]) -> Cow<'_, [u8]> {
+  const METADATA_TYPE_ITUT_T35: usize = 4;
+  let mut result = Cow::Borrowed(unit);
+  let mut start = 0;
+  for obu in obus(unit) {
+    if obu.kind() == OBU_METADATA && Bytes(obu.payload).leb128() == Some(METADATA_TYPE_ITUT_T35) {
+      result.to_mut()[start] = obu.header & !(0xf << 3) | OBU_PADDING << 3;
+    }
+    start += obu.data.len();
+  }
+  result
+}
+
 /// Whether the temporal unit shows a picture: one that it brings or one from before.
 pub(super) fn shows_frame(unit: &[u8]) -> bool {
   let mut always_shown = false;
@@ -479,6 +497,34 @@ mod tests {
     assert_eq!(units(&odd), [&FRAME[..], &odd[FRAME.len()..]]);
     for data in [&[][..], &[0xff], &DELIMITER, &DELIMITER.repeat(3)] {
       assert_eq!(units(data), [data]);
+    }
+  }
+
+  #[test]
+  fn t35_metadata_becomes_padding() {
+    // One with a size and an extension, one with a type in two bytes, and content light levels
+    let sized = [0x2e, 0x20, 3, 4, 0xb5, 0x80];
+    let long_type = [0x2a, 3, 0x84, 0, 0x80];
+    let light = [0x2a, 6, 1, 0, 9, 0, 9, 0x80];
+    let unit = [
+      &DELIMITER[..],
+      &sized,
+      &long_type,
+      &light,
+      &FRAME,
+      &[0xff, 5],
+    ]
+    .concat();
+    let mut expected = unit.clone();
+    (expected[2], expected[8]) = (0x7e, 0x7a);
+    assert_eq!(without_t35_metadata(&unit), expected);
+    // Without a size
+    assert_eq!(without_t35_metadata(&[0x28, 4, 0xb5]), &[0x78, 4, 0xb5][..]);
+
+    let plain = [&DELIMITER[..], &light, &FRAME].concat();
+    // Cut off, or without a type
+    for unit in [&plain[..], &sized[..5], &[0x2a, 0], &[0x2a], &[]] {
+      assert!(matches!(without_t35_metadata(unit), Cow::Borrowed(same) if same == unit));
     }
   }
 

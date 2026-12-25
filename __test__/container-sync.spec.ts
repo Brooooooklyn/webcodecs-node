@@ -18,7 +18,7 @@ import {
   WebMDemuxer,
   WebMMuxer,
 } from '../index.js'
-import { chunkData, demuxAll, findBox } from './helpers/containers.js'
+import { box, chunkData, demuxAll, findBox, replaceBox } from './helpers/containers.js'
 import { type EncodedAudio, encodeAudio, encodeVideo, HEIGHT, WIDTH } from './helpers/media.js'
 
 const SAMPLE_RATE = 48_000
@@ -160,6 +160,63 @@ for (const [codec, delay] of [
     }
   })
 }
+
+test('MP4: AAC is heard when it was recorded, with a delay that only a tag of iTunes names', async (t) => {
+  // Apple's encoders write no edit list, but the delay, the padding and the length in samples
+  const encoded = await encodeOnset('mp4a.40.2')
+  const muxer = new Mp4Muxer()
+  muxer.addAudioTrack({ codec: 'mp4a.40.2', sampleRate: SAMPLE_RATE, numberOfChannels: 1 })
+  for (const { chunk, metadata } of encoded) muxer.addAudioChunk(chunk, metadata)
+  const withEdits = muxer.finalize()
+  muxer.close()
+  const withoutEdits = replaceBox(withEdits, 'moov/trak/edts', Buffer.alloc(0))
+
+  const full = (type: string, ...parts: Uint8Array[]) => box(type, Buffer.alloc(4), ...parts)
+  const hex = (value: number, digits = 8) => value.toString(16).toUpperCase().padStart(digits, '0')
+  const value = ` 00000000 ${hex(1024)} 000001C0 ${hex(SAMPLE_RATE, 16)}${' 00000000'.repeat(8)}`
+  const entry = box(
+    '----',
+    full('mean', Buffer.from('com.apple.iTunes')),
+    full('name', Buffer.from('iTunSMPB')),
+    box('data', Buffer.from([0, 0, 0, 1, 0, 0, 0, 0]), Buffer.from(value)),
+  )
+  const handler = full('hdlr', Buffer.alloc(4), Buffer.from('mdirappl'), Buffer.alloc(9))
+  const tag = box('udta', full('meta', handler, box('ilst', entry)))
+  const tagged = (file: Uint8Array) => {
+    const { body, end } = findBox(file, 'moov')!
+    return replaceBox(file, 'moov', box('moov', file.subarray(body, end), tag))
+  }
+
+  const plain = await demuxAll(Mp4Demuxer, withoutEdits)
+  t.is(plain.audio[0].timestamp, 0)
+  const expected = await demuxAll(Mp4Demuxer, withEdits)
+  t.is(expected.audio[0].timestamp, -21_333)
+  const starts = [0, 300_000, 640_000]
+  /** The first chunk after a seek() */
+  const firstAt = async (file: Uint8Array, target: number) => {
+    const chunks: number[] = []
+    const demuxer = new Mp4Demuxer({
+      audioOutput: ({ timestamp }) => void chunks.push(timestamp),
+      error: (error) => t.fail(error.message),
+    })
+    await demuxer.loadBuffer(file)
+    demuxer.seek(target)
+    await demuxer.demuxAsync()
+    demuxer.close()
+    return chunks[0]
+  }
+  for (const [name, file] of Object.entries({ tag: tagged(withoutEdits), 'tag and edits': tagged(withEdits) })) {
+    const found = await demuxAll(Mp4Demuxer, file)
+    const times = ({ audio }: typeof found) => audio.map(({ timestamp }) => timestamp)
+    t.deepEqual(times(found), times(expected), name)
+    const onset = await decodedOnset(found.audioConfig!, found.audio)
+    t.true(Math.abs(onset - ONSET_TIME) < 500, `${name}: ${onset}`)
+    // The sound ends that much earlier too
+    t.true(Math.abs(plain.duration! - 21_333 - found.duration!) <= 1, `${name}: ${found.duration}`)
+    t.is(found.tracks[0].duration, found.duration!, name)
+    for (const start of starts) t.is(await firstAt(file, start), await firstAt(withEdits, start), `${name}, ${start}`)
+  }
+})
 
 for (const live of [false, true]) {
   test(`${live ? 'live ' : ''}WebM: the blocks of both tracks are in order`, async (t) => {

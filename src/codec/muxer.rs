@@ -13,9 +13,10 @@ use crate::ffi::accessors::{
   ffcodecpar_set_color_range, ffcodecpar_set_color_space, ffcodecpar_set_color_trc,
   ffcodecpar_set_display_matrix, ffcodecpar_set_extradata, ffcodecpar_set_format,
   ffcodecpar_set_frame_size, ffcodecpar_set_height, ffcodecpar_set_initial_padding,
-  ffcodecpar_set_sample_rate, ffcodecpar_set_width, fffmt_get_stream, fffmt_set_pb,
-  ffstream_get_codecpar, ffstream_get_index, ffstream_get_time_base, ffstream_set_avg_frame_rate,
-  ffstream_set_sample_aspect_ratio, ffstream_set_time_base,
+  ffcodecpar_set_sample_rate, ffcodecpar_set_unnamed_channels, ffcodecpar_set_width,
+  fffmt_get_stream, fffmt_set_pb, ffstream_get_codecpar, ffstream_get_index,
+  ffstream_get_time_base, ffstream_set_avg_frame_rate, ffstream_set_sample_aspect_ratio,
+  ffstream_set_time_base,
 };
 use crate::ffi::avformat::{
   AVCodecParameters, AVFormatContext, AVStream, av_interleaved_write_frame, av_write_frame,
@@ -308,7 +309,12 @@ impl MuxerContext {
       ffcodecpar_set_codec_type(codecpar, media_type::AUDIO);
       ffcodecpar_set_codec_id(codecpar, config.codec_id as c_int);
       ffcodecpar_set_sample_rate(codecpar, config.sample_rate as c_int);
-      ffcodecpar_set_channels(codecpar, config.channels as c_int);
+      match config.codec_id {
+        // The codec has an order of its own. FFmpeg's default for 3 and 4 channels is another, which
+        // it would write into Matroska files.
+        AVCodecID::Flac => ffcodecpar_set_unnamed_channels(codecpar, config.channels as c_int),
+        _ => ffcodecpar_set_channels(codecpar, config.channels as c_int),
+      }
       ffcodecpar_set_format(codecpar, config.sample_format as c_int);
       if let Some(frame_size) = config.frame_size {
         ffcodecpar_set_frame_size(codecpar, frame_size as c_int);

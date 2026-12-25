@@ -6,16 +6,16 @@ use super::CodecError;
 use super::avio_context::{CustomIOContext, restrict_io};
 use super::io_buffer::InputStream;
 use crate::ffi::accessors::{
-  ffcodecpar_get_channels, ffcodecpar_get_codec_id, ffcodecpar_get_codec_type,
-  ffcodecpar_get_color_primaries, ffcodecpar_get_color_range, ffcodecpar_get_color_space,
-  ffcodecpar_get_color_trc, ffcodecpar_get_display_matrix, ffcodecpar_get_extradata,
-  ffcodecpar_get_extradata_size, ffcodecpar_get_format, ffcodecpar_get_height,
-  ffcodecpar_get_initial_padding, ffcodecpar_get_level, ffcodecpar_get_profile,
-  ffcodecpar_get_sample_aspect_ratio, ffcodecpar_get_sample_rate, ffcodecpar_get_width,
-  fffmt_get_duration, fffmt_get_index_size, fffmt_get_key_frame_after, fffmt_get_nb_streams,
-  fffmt_get_stream, fffmt_is_duration_guessed, fffmt_set_pb, ffstream_get_avg_frame_rate,
-  ffstream_get_codecpar, ffstream_get_disposition, ffstream_get_end, ffstream_get_index,
-  ffstream_get_time_base,
+  ffcodecpar_get_channels, ffcodecpar_get_codec_id, ffcodecpar_get_codec_tag,
+  ffcodecpar_get_codec_type, ffcodecpar_get_color_primaries, ffcodecpar_get_color_range,
+  ffcodecpar_get_color_space, ffcodecpar_get_color_trc, ffcodecpar_get_display_matrix,
+  ffcodecpar_get_extradata, ffcodecpar_get_extradata_size, ffcodecpar_get_format,
+  ffcodecpar_get_height, ffcodecpar_get_initial_padding, ffcodecpar_get_level,
+  ffcodecpar_get_profile, ffcodecpar_get_sample_aspect_ratio, ffcodecpar_get_sample_rate,
+  ffcodecpar_get_width, fffmt_get_duration, fffmt_get_index_size, fffmt_get_key_frame_after,
+  fffmt_get_nb_streams, fffmt_get_stream, fffmt_is_duration_guessed, fffmt_set_pb,
+  ffstream_drop_uneven_frame_rate, ffstream_get_avg_frame_rate, ffstream_get_codecpar,
+  ffstream_get_disposition, ffstream_get_end, ffstream_get_index, ffstream_get_time_base,
 };
 use crate::ffi::avformat::{
   AVFormatContext, av_find_input_format, av_guess_sample_aspect_ratio, av_read_frame,
@@ -177,6 +177,8 @@ pub struct StreamInfo {
   pub media_type: MediaType,
   /// Codec ID
   pub codec_id: AVCodecID,
+  /// The name of the sample entry in an MP4 file. Matroska has none, so all bytes are 0 there.
+  pub codec_tag: [u8; 4],
   /// Width and height of the pictures (if video). Either both are known or none.
   pub width: Option<u32>,
   pub height: Option<u32>,
@@ -186,8 +188,11 @@ pub struct StreamInfo {
   pub sample_rate: Option<u32>,
   /// Audio channels (if audio)
   pub channels: Option<u32>,
-  /// Samples from the encoder's delay at the start. The timestamps count them already.
+  /// Samples from the encoder's delay at the start
   pub priming: i32,
+  /// How much of that the timestamps of the packets do not count, in time_base units: nothing,
+  /// except in a file that has the delay in a tag of iTunes instead of an edit list.
+  pub late: i64,
   /// Stream time base (num, den)
   pub time_base: (i32, i32),
   /// When the stream ends, in time_base units from zero
@@ -331,13 +336,43 @@ impl DemuxerContext {
     }
     let declared = std::mem::take(&mut demuxer.streams);
     demuxer.parse_streams();
-    // What the container says is about pictures of the size that it gives. The bitstream may crop
-    // them, for example from 1088 rows to 1080.
-    for (stream, declared) in demuxer.streams.iter_mut().zip(declared) {
+    let mut streams = std::mem::take(&mut demuxer.streams);
+    for (stream, declared) in streams.iter_mut().zip(declared) {
+      // What the container says is about pictures of the size that it gives. The bitstream may crop
+      // them, for example from 1088 rows to 1080.
       stream.display_aspect = declared.display_aspect.or(stream.display_aspect);
+      if container == InputContainer::IsoBmff {
+        // The delay is in samples of the declared rate, not of the one that SBR makes of it
+        stream.late = demuxer.uncounted_delay(&declared);
+        let end = stream.duration.map(|end| end.saturating_sub(stream.late));
+        stream.duration = end.filter(|end| *end > 0);
+      }
+    }
+    demuxer.streams = streams;
+    for index in 0..unsafe { fffmt_get_nb_streams(ctx) } {
+      // SAFETY: the stream belongs to the context
+      unsafe { ffstream_drop_uneven_frame_rate(fffmt_get_stream(ctx, index)) };
     }
     demuxer.first_index_size = demuxer.index_size();
     Ok(demuxer)
+  }
+
+  /// See `StreamInfo::late`. FFmpeg says for AAC how many samples of an `iTunSMPB` tag are not to be
+  /// heard, but lets the packets start at zero. With an edit list they start before it.
+  fn uncounted_delay(&mut self, stream: &StreamInfo) -> i64 {
+    let time_base = AVRational::new(stream.time_base.0, stream.time_base.1);
+    let (AVCodecID::Aac, 1.., Some(rate @ 1..)) =
+      (stream.codec_id, stream.priming, stream.sample_rate)
+    else {
+      return 0;
+    };
+    let starts_at_zero = self.key_frame_after(stream.index, i64::MIN) == Some(0);
+    if !starts_at_zero || time_base.num < 1 || time_base.den < 1 {
+      return 0;
+    }
+    let sample_time = AVRational::new(1, rate as i32);
+    // SAFETY: only computes
+    unsafe { av_rescale_q(stream.priming.into(), sample_time, time_base) }
   }
 
   /// Parse stream information from format context
@@ -368,6 +403,7 @@ impl DemuxerContext {
       let index = unsafe { ffstream_get_index(stream) };
       let codec_id_raw = unsafe { ffcodecpar_get_codec_id(codecpar) };
       let codec_id = AVCodecID::from_raw(codec_id_raw);
+      let codec_tag = unsafe { ffcodecpar_get_codec_tag(codecpar) }.to_le_bytes();
 
       // Get time base
       let mut time_base_num = 0i32;
@@ -447,12 +483,14 @@ impl DemuxerContext {
         index,
         media_type,
         codec_id,
+        codec_tag,
         width,
         height,
         pixel_format,
         sample_rate,
         channels,
         priming: unsafe { ffcodecpar_get_initial_padding(codecpar) },
+        late: 0,
         time_base: (time_base_num, time_base_den),
         duration,
         extradata,
@@ -558,7 +596,12 @@ impl DemuxerContext {
 
   /// Get the container duration in AV_TIME_BASE units (microseconds)
   pub fn duration_us(&self) -> Option<i64> {
-    let duration = unsafe { fffmt_get_duration(self.ptr.as_ptr()) };
+    // It counts a delay that `late` is about
+    let duration = if self.streams.iter().any(|stream| stream.late > 0) {
+      0
+    } else {
+      unsafe { fffmt_get_duration(self.ptr.as_ptr()) }
+    };
     // FFmpeg counts from the first picture or sample on, if no track starts at zero
     let ends = self.streams.iter().filter_map(|stream| {
       let time_base = AVRational::new(stream.time_base.0, stream.time_base.1);

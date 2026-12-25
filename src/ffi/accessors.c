@@ -359,6 +359,10 @@ void ffctx_set_sample_fmt(AVCodecContext* ctx, int sample_fmt) {
     ctx->sample_fmt = sample_fmt;
 }
 
+void ffctx_set_bits_per_raw_sample(AVCodecContext* ctx, int bits) {
+    ctx->bits_per_raw_sample = bits;
+}
+
 /* The functions of FFmpeg that fill a layout do not free the channel map of the one before. */
 
 void ffctx_set_channels(AVCodecContext* ctx, int channels) {
@@ -534,6 +538,17 @@ void ffstream_set_avg_frame_rate(AVStream* stream, int num, int den) {
     stream->avg_frame_rate = (AVRational){ num, den };
 }
 
+/* FFmpeg gives each packet that has no duration that of one picture at its "real" frame rate. When
+ * pictures come at uneven times, that is the lowest rate whose grid has all these times, down to one unit
+ * of the time base, 1 ms in Matroska. Packets have no duration then without that rate. */
+void ffstream_drop_uneven_frame_rate(AVStream* stream) {
+    double average = av_q2d(stream->avg_frame_rate);
+    int is_even = av_q2d(stream->r_frame_rate) <= 1.5 * average;
+    if (stream->codecpar->codec_type == AVMEDIA_TYPE_VIDEO && !is_even) {
+        stream->r_frame_rate = (AVRational){ 0, 1 };
+    }
+}
+
 // The shape of a pixel. FFmpeg refuses to write a file when the stream and its parameters differ.
 void ffstream_set_sample_aspect_ratio(AVStream* stream, int num, int den) {
     stream->sample_aspect_ratio = (AVRational){ num, den };
@@ -592,6 +607,10 @@ void ffcodecpar_set_codec_id(AVCodecParameters* par, int codec_id) {
     par->codec_id = codec_id;
 }
 
+unsigned int ffcodecpar_get_codec_tag(const AVCodecParameters* par) {
+    return par->codec_tag;
+}
+
 void ffcodecpar_set_codec_tag(AVCodecParameters* par, unsigned int codec_tag) {
     par->codec_tag = codec_tag;
 }
@@ -635,6 +654,12 @@ int ffcodecpar_get_channels(const AVCodecParameters* par) {
 void ffcodecpar_set_channels(AVCodecParameters* par, int channels) {
     av_channel_layout_uninit(&par->ch_layout);
     av_channel_layout_default(&par->ch_layout, channels);
+}
+
+/* Without saying which speaker a channel is for */
+void ffcodecpar_set_unnamed_channels(AVCodecParameters* par, int channels) {
+    av_channel_layout_uninit(&par->ch_layout);
+    par->ch_layout = (AVChannelLayout){ .order = AV_CHANNEL_ORDER_UNSPEC, .nb_channels = channels };
 }
 
 void ffcodecpar_set_frame_size(AVCodecParameters* par, int frame_size) {

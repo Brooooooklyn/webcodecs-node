@@ -149,6 +149,7 @@ mod tests {
       channels,
       bitrate,
       constant_bitrate: false,
+      high_depth: false,
     };
     let error = settings.open().err().expect("a refusal");
     explain_encoder(&settings, error)

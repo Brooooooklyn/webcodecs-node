@@ -544,9 +544,83 @@ test('a last chunk with a few samples of every number of channels is lossless to
         const difference = channels.flatMap((samples, c) =>
           [...samples].map((value, i) => Math.abs(value - signal(i, c))),
         )
-        // They have 16 bits.
-        t.true(Math.max(...difference) < 1.01 / 32768, `${Math.max(...difference)}: ${label}`)
+        // They have 24 bits.
+        t.true(Math.max(...difference) < 1.01 / 2 ** 23, `${Math.max(...difference)}: ${label}`)
       }
     }
   }
 })
+
+// Loud and quiet samples, up to full scale and with more than 24 bits
+const DEEP = Int32Array.from({ length: 30_000 }, (_, i) => Math.trunc(sound(i / 48000) * 2 ** (31 - (i % 24))))
+DEEP.set([2 ** 31 - 1, -(2 ** 31), 256, -256, 0])
+
+/** Encodes `parts` one after the other, and gives the bits per sample and the samples that come out. */
+async function lossless(
+  codec: string,
+  parts: { format: AudioSampleFormat; data: Int32Array | Int16Array | Float32Array }[],
+) {
+  const chunks: EncodedAudioChunk[] = []
+  const configs: AudioDecoderConfig[] = []
+  const errors: Error[] = []
+  const encoder = new AudioEncoder({
+    output: (chunk, metadata) => {
+      chunks.push(chunk)
+      if (metadata?.decoderConfig) configs.push(metadata.decoderConfig as AudioDecoderConfig)
+    },
+    error: (error) => errors.push(error),
+  })
+  encoder.configure({ codec, sampleRate: 48000, numberOfChannels: 2 })
+  for (const [i, { format, data }] of parts.entries()) {
+    const numberOfFrames = DEEP.length / 2
+    const timestamp = i * 312_500
+    encoder.encode(new AudioData({ format, sampleRate: 48000, numberOfChannels: 2, numberOfFrames, timestamp, data }))
+  }
+  await encoder.flush()
+  encoder.close()
+  const outputs: AudioData[] = []
+  const decoder = new AudioDecoder({
+    output: (data) => outputs.push(data),
+    error: (error) => errors.push(error),
+  })
+  decoder.configure(configs[0])
+  for (const chunk of chunks) decoder.decode(chunk)
+  await decoder.flush()
+  decoder.close()
+  if (errors.length > 0) throw errors[0]
+  if (configs.length !== 1) throw new Error(`${configs.length} decoder configs`)
+  const samples = outputs.flatMap((data) => {
+    const part = new Int32Array(data.numberOfFrames * 2)
+    data.copyTo(part, { planeIndex: 0, format: 's32' })
+    return [...part]
+  })
+  const description = Buffer.from(configs[0].description as Uint8Array)
+  // STREAMINFO of FLAC, and the last 24 bytes of the magic cookie of ALAC
+  const bits = codec === 'flac' ? ((description.readUInt32BE(8 + 10) >> 4) & 31) + 1 : description.at(-24 + 5)
+  return { bits, samples }
+}
+
+for (const codec of ['flac', 'alac']) {
+  test(`${codec}: 24 bits of s32 and f32 input come back, and s16 stays s16`, async (t) => {
+    const deep = DEEP.map((value) => value & ~255)
+    const flat = DEEP.map((value) => value & ~65535)
+    const s32 = { format: 's32' as const, data: DEEP }
+    const f32 = { format: 'f32' as const, data: Float32Array.from(deep, (value) => value / 2 ** 31) }
+    const s16 = { format: 's16' as const, data: Int16Array.from(DEEP, (value) => value >> 16) }
+    for (const { parts, bits, expected } of [
+      { parts: [s32], bits: 24, expected: deep },
+      { parts: [f32], bits: 24, expected: deep },
+      { parts: [s16], bits: 16, expected: flat },
+      // The first input decides for the stream
+      { parts: [s32, s16], bits: 24, expected: [...deep, ...flat] },
+    ]) {
+      const label = parts.map(({ format }) => format).join(', ')
+      const found = await lossless(codec, parts)
+      t.is(found.bits, bits, label)
+      t.is(found.samples.length, expected.length, label)
+      const wrong = found.samples.findIndex((value, i) => value !== expected[i])
+      t.is(wrong, -1, `${label}: sample ${wrong} is ${found.samples[wrong]}, not ${expected[wrong]}`)
+    }
+    t.is((await lossless(codec, [s16, s32])).bits, 16)
+  })
+}

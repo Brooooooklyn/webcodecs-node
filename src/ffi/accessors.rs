@@ -114,6 +114,7 @@ unsafe extern "C" {
 
   pub fn ffctx_set_sample_rate(ctx: *mut AVCodecContext, sample_rate: c_int);
   pub fn ffctx_set_sample_fmt(ctx: *mut AVCodecContext, sample_fmt: c_int);
+  pub fn ffctx_set_bits_per_raw_sample(ctx: *mut AVCodecContext, bits: c_int);
   pub fn ffctx_set_channels(ctx: *mut AVCodecContext, channels: c_int);
   pub fn ffctx_set_channel_layout(ctx: *mut AVCodecContext, channel_layout: u64);
 
@@ -269,6 +270,7 @@ unsafe extern "C" {
   pub fn ffstream_set_time_base(stream: *mut AVStream, num: c_int, den: c_int);
   pub fn ffstream_get_avg_frame_rate(stream: *const AVStream, num: *mut c_int, den: *mut c_int);
   pub fn ffstream_set_avg_frame_rate(stream: *mut AVStream, num: c_int, den: c_int);
+  pub fn ffstream_drop_uneven_frame_rate(stream: *mut AVStream);
   pub fn ffstream_set_sample_aspect_ratio(stream: *mut AVStream, num: c_int, den: c_int);
   pub fn ffstream_get_disposition(stream: *const AVStream) -> c_int;
   pub fn ffstream_get_end(stream: *const AVStream) -> i64;
@@ -281,6 +283,7 @@ unsafe extern "C" {
   pub fn ffcodecpar_set_codec_type(par: *mut AVCodecParameters, codec_type: c_int);
   pub fn ffcodecpar_get_codec_id(par: *const AVCodecParameters) -> c_int;
   pub fn ffcodecpar_set_codec_id(par: *mut AVCodecParameters, codec_id: c_int);
+  pub fn ffcodecpar_get_codec_tag(par: *const AVCodecParameters) -> c_uint;
   pub fn ffcodecpar_set_codec_tag(par: *mut AVCodecParameters, codec_tag: c_uint);
   pub fn ffcodecpar_get_format(par: *const AVCodecParameters) -> c_int;
   pub fn ffcodecpar_set_format(par: *mut AVCodecParameters, format: c_int);
@@ -292,6 +295,7 @@ unsafe extern "C" {
   pub fn ffcodecpar_set_sample_rate(par: *mut AVCodecParameters, sample_rate: c_int);
   pub fn ffcodecpar_get_channels(par: *const AVCodecParameters) -> c_int;
   pub fn ffcodecpar_set_channels(par: *mut AVCodecParameters, channels: c_int);
+  pub fn ffcodecpar_set_unnamed_channels(par: *mut AVCodecParameters, channels: c_int);
   pub fn ffcodecpar_set_frame_size(par: *mut AVCodecParameters, frame_size: c_int);
   pub fn ffcodecpar_get_initial_padding(par: *const AVCodecParameters) -> c_int;
   pub fn ffcodecpar_set_initial_padding(par: *mut AVCodecParameters, samples: c_int);
