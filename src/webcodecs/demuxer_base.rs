@@ -223,8 +223,14 @@ const SEEK_AHEAD_BYTES: usize = 16 << 20;
 /// file, in microseconds
 const SEEK_MARGIN: i64 = 500_000;
 
-/// How often seek() tries at most. A search in the margin takes about 20 tries.
+/// How often seek() tries at most to find the right key frame. A search in the margin takes about 20
+/// tries.
 const SEEK_ROUNDS: usize = 100;
+
+/// How many pictures that decoding cannot start from seek() skips at most, one after the other, and how
+/// many bytes of them: hours of H.264 with intra refresh. That takes some seconds at most.
+const MOST_DELTAS: usize = 10_000;
+const MOST_DELTA_BYTES: usize = 2 << 30;
 
 /// How often FFmpeg seeks to the same place at most, because it read more of the index of an MP4 file.
 const SEEK_REPEATS: usize = 8;
@@ -487,7 +493,8 @@ impl Source {
     let is_h264 = stream.is_some_and(|s| s.codec_id == AVCodecID::H264);
     let units = |time| time_base.map_or(time, |time_base| to_units(time, time_base));
     let mut target = units(timestamp);
-    for _ in 0..SEEK_ROUNDS {
+    let mut bytes = 0;
+    for _ in 0..MOST_DELTAS {
       if video_track.is_some() && self.container == InputContainer::IsoBmff && self.can_read_ahead {
         self.seek_mp4(stream_index, target, units(SEEK_MARGIN))?;
       } else {
@@ -505,8 +512,15 @@ impl Source {
         Some(time) if is_h264 && time <= target => target = time.saturating_sub(1),
         _ => return Ok(()),
       }
+      let ahead = self.ahead.iter().flatten().flatten();
+      bytes += ahead
+        .map(|(packet, _)| packet.as_slice().len())
+        .sum::<usize>();
+      if bytes > MOST_DELTA_BYTES {
+        break;
+      }
     }
-    // Do not try all of a long file one by one. Decoding can start at the first one.
+    // Decoding can start at the first one
     let first = self.demuxer.key_frame_after(stream_index, i64::MIN);
     self.demuxer.seek(stream_index, first.unwrap_or(0))?;
     self.forget_ahead();

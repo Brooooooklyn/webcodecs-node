@@ -593,6 +593,26 @@ for (const { name, Muxer, Demuxer, options } of LAYOUTS) {
   })
 }
 
+for (const { name, Muxer, Demuxer, options } of LAYOUTS) {
+  test(`${name}: seek() finds the last IDR picture of a long intra refresh stream`, async (t) => {
+    // Every picture is said to be a key frame. The last IDR picture is far back, but not the first one.
+    const clip = h264Stream([0, 1, 2, 3, 4, 5, 6, 7, 8, 9], { refs: 1 }).map(chunkData)
+    const muxer = new Muxer(options)
+    muxer.addVideoTrack({ codec: 'avc1.4d001e', width: 16, height: 16 })
+    for (let i = 0; i < 1000; i++) {
+      const data = i === 0 || i === 300 ? clip[0] : clip[1 + (i % 9)]
+      muxer.addVideoChunk(new EncodedVideoChunk({ type: 'key', timestamp: i * 40_000, data }))
+    }
+    const demuxer = new Demuxer({ error: (error) => t.fail(error.message) })
+    await demuxer.loadBuffer(muxer.finalize())
+    muxer.close()
+    demuxer.seek(35_000_000)
+    const { value } = await demuxer[Symbol.asyncIterator]().next()
+    t.deepEqual([value?.videoChunk?.timestamp, value?.videoChunk?.type], [12_000_000, 'key'])
+    demuxer.close()
+  })
+}
+
 test('Mp4Demuxer: a key frame has the same time after any seeks before', async (t) => {
   // FFmpeg reads the parts of the index in another order each time
   for (const times of [
