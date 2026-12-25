@@ -12,7 +12,7 @@ import { underAsan } from './helpers/asan.js'
 
 const execFileAsync = promisify(execFile)
 
-/** Runs a scenario of the probe, which never calls gc(). */
+/** Runs a scenario of the probe. Only the one of a stalled muxer calls gc(). */
 async function probe<T>(scenario: string, ...args: string[]): Promise<T> {
   // CI sets WEBCODECS_LOG. The child runs without it: execFile() ends a child whose log is above 1 MiB.
   const { WEBCODECS_LOG: _, ...env } = process.env

@@ -6,6 +6,8 @@
 const { execFileSync } = require('node:child_process')
 const { readFileSync } = require('node:fs')
 const { PerformanceObserver, constants } = require('node:perf_hooks')
+const { setFlagsFromString } = require('node:v8')
+const { runInNewContext } = require('node:vm')
 const { Worker, isMainThread } = require('node:worker_threads')
 
 const {
@@ -194,7 +196,18 @@ const scenarios = {
 
   /** The MB that a streaming muxer still has once 200 MB that waited in it were read */
   async stalled() {
+    // The chunks that were read are garbage, which does not count
+    setFlagsFromString('--expose-gc')
+    const gc = runInNewContext('gc')
+    const collect = async () => {
+      // V8 gives the memory of buffers back in the background, until the next collection at the latest
+      for (let i = 0; i < 2; i++) {
+        gc()
+        await turn()
+      }
+    }
     filled(200).close()
+    await collect()
     const before = process.memoryUsage.rss()
     const muxer = filled(200, { streaming: true })
     muxer.flush()
@@ -202,7 +215,7 @@ const scenarios = {
     // Not the data, which V8 would count
     for (let chunk; (chunk = muxer.read());) read += chunk.length
     globalThis.kept = muxer
-    await turn()
+    await collect()
     return { read, left: Math.round((process.memoryUsage.rss() - before) / MB) }
   },
 
