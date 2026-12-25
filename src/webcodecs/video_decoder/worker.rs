@@ -47,18 +47,16 @@ impl CodecWork for DecoderWork {
 
   fn process(&mut self, chunk: SharedChunk, outputs: &mut dyn Sink<Output>) -> Result<(), String> {
     let Some(session) = &mut self.session else {
-      return Err("EncodingError: No decoder".into());
+      return Err("No decoder".into());
     };
-    let result = session.decode(&chunk, &mut |frame| outputs.push(output(frame)));
-    result.map_err(|message| format!("EncodingError: {message}"))
+    session.decode(&chunk, &mut |frame| outputs.push(output(frame)))
   }
 
   fn flush(&mut self, outputs: &mut dyn Sink<Output>) -> Result<(), String> {
     let Some(session) = &mut self.session else {
       return Ok(());
     };
-    let result = session.drain(&mut |frame| outputs.push(output(frame)));
-    result.map_err(|message| format!("EncodingError: {message}"))
+    session.drain(&mut |frame| outputs.push(output(frame)))
   }
 }
 

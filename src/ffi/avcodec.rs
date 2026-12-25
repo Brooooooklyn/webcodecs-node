@@ -3,7 +3,10 @@
 //! Provides encoding and decoding functionality.
 
 use super::types::*;
-use std::os::raw::{c_char, c_int};
+use std::os::raw::{c_char, c_int, c_uint};
+
+/// AV_CODEC_RECEIVE_FRAME_FLAG_SYNCHRONOUS
+pub const RECEIVE_FRAME_SYNCHRONOUS: c_uint = 1;
 
 unsafe extern "C" {
   // ========================================================================
@@ -90,13 +93,18 @@ unsafe extern "C" {
   /// # Arguments
   /// * `avctx` - Codec context
   /// * `frame` - Frame to store decoded data
+  /// * `flags` - 0 or `RECEIVE_FRAME_SYNCHRONOUS`
   ///
   /// # Returns
   /// * 0 on success
   /// * AVERROR(EAGAIN) - output not available, must send more input
   /// * AVERROR_EOF - decoder has been fully flushed
   /// * AVERROR(EINVAL) - codec not opened
-  pub fn avcodec_receive_frame(avctx: *mut AVCodecContext, frame: *mut AVFrame) -> c_int;
+  pub fn avcodec_receive_frame_flags(
+    avctx: *mut AVCodecContext,
+    frame: *mut AVFrame,
+    flags: c_uint,
+  ) -> c_int;
 
   // ========================================================================
   // Codec Control

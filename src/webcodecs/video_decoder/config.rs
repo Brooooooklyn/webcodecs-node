@@ -104,8 +104,8 @@ pub(super) struct DecoderPlan {
   pub(super) sps: Option<H264Sps>,
   /// In the config
   pub(super) coded_size: Option<(u32, u32)>,
-  /// What the stream says when the config has none: the description at first, then the key chunk
-  /// that decoding starts at. H.264 has it in the `sps`.
+  /// What the stream says: the description at first, then the last key chunk. H.264 has it in the
+  /// `sps`.
   pub(super) stream_size: Option<(u32, u32)>,
   pub(super) low_delay: bool,
   /// The hardware to try before software, best first.

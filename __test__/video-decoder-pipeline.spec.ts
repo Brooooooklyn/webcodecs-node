@@ -18,8 +18,10 @@ import {
   copyChunk,
   decodeVideo,
   encodeVideo,
+  joinAnnexb,
   planeAverages,
   readVideo,
+  splitAnnexb,
   videoCodecs,
   withoutVui,
 } from './helpers/video-chunks.js'
@@ -356,7 +358,7 @@ test('HEVC with B-frames comes out in order with optimizeForLatency', async (t) 
 // ============================================================================
 
 const inBand = {
-  h264: { ...videoCodecs.h264, avc: { format: 'annexb' } },
+  h264: { codec: 'avc1.42001F', avc: { format: 'annexb' } },
   hevc: { ...videoCodecs.hevc, hevc: { format: 'annexb' } },
   vp8: videoCodecs.vp8,
   vp9: videoCodecs.vp9,
@@ -369,7 +371,8 @@ for (const [name, codec] of Object.entries(inBand)) {
       const sizes = [
         [320, 192],
         [160, 96],
-        [640, 368],
+        // Enough pixels for another number of threads
+        [1024, 576],
       ]
       const videos = await Promise.all(
         sizes.map(([width, height], i) => encodeVideo({ ...codec, width, height }, 5, i * 5)),
@@ -398,6 +401,79 @@ for (const [name, codec] of Object.entries(inBand)) {
     })
   }
 }
+
+for (const [name, codec] of Object.entries(inBand)) {
+  test(`${name}: a small video after a large one is held back by one frame at most`, async (t) => {
+    const large = await encodeVideo({ ...codec, width: 1024, height: 576 }, 6)
+    const small = await encodeVideo(codec, 12, 6)
+    for (const flush of [false, true]) {
+      const { decoder, frames, errors, timestamps, close } = collectingDecoder()
+      decoder.configure({ codec: small.config.codec, hardwareAcceleration: 'prefer-software' })
+      for (const chunk of large.chunks) decoder.decode(chunk)
+      if (flush) await decoder.flush()
+      for (const [i, chunk] of small.chunks.entries()) {
+        decoder.decode(chunk)
+        await waitFor(() => frames.length >= 6 + i || errors.length > 0, `output of chunk ${i}, flush ${flush}`)
+      }
+      await decoder.flush()
+      t.deepEqual(errors, [])
+      t.deepEqual(timestamps(), ms(0, 18))
+      close()
+    }
+  })
+}
+
+test('hevc: a VPS that comes only once serves the whole stream', async (t) => {
+  const sizes = [
+    { width: 320, height: 192 },
+    { width: 1024, height: 576 },
+  ]
+  for (const [first, second] of [sizes, sizes.toReversed()]) {
+    const { config, chunks } = await encodeVideo({ ...inBand.hevc, ...first }, 3)
+    const later = await encodeVideo({ ...inBand.hevc, ...second }, 3, 3)
+    const nals = splitAnnexb(chunkData(later.chunks[0]))
+    const isVps = (nal: Uint8Array) => nal[0] >> 1 === 32
+    t.true(nals.some(isVps))
+    const data = joinAnnexb(nals.filter((nal) => !isVps(nal)))
+    for (const flush of [false, true]) {
+      const { decoder, errors, timestamps, close } = collectingDecoder()
+      decoder.configure({ codec: config.codec })
+      for (const chunk of chunks) decoder.decode(chunk)
+      if (flush) await decoder.flush()
+      decoder.decode(copyChunk(later.chunks[0], { data }))
+      for (const chunk of later.chunks.slice(1)) decoder.decode(chunk)
+      await decoder.flush()
+      t.deepEqual(errors, [])
+      t.deepEqual(timestamps(), ms(0, 6))
+      close()
+    }
+  }
+})
+
+test('h264: parameter sets of earlier chunks serve the whole stream', async (t) => {
+  // The second video holds back more pictures than the first and has a size of its own.
+  const first = h264Stream([0, 2], { refs: 1 })
+  const second = h264Stream([0, 2], { refs: 4, crop: 4, id: 1 })
+  const slice = splitAnnexb(chunkData(first[0])).slice(2)
+  const third = [copyChunk(first[0], { data: joinAnnexb(slice) }), first[1]]
+  for (const flush of [false, true]) {
+    const { decoder, frames, errors, timestamps, close } = collectingDecoder()
+    decoder.configure({ codec: 'avc1.4d001e' })
+    const chunks = [first, second, third].flat()
+    for (const [i, chunk] of chunks.entries()) {
+      if (flush && i === 2) await decoder.flush()
+      decoder.decode(copyChunk(chunk, { timestamp: i * 1000 }))
+    }
+    await decoder.flush()
+    t.deepEqual(errors, [])
+    t.deepEqual(timestamps(), ms(0, 6))
+    t.deepEqual(
+      frames.map((frame) => frame.visibleRect?.height),
+      [16, 16, 12, 12, 16, 16],
+    )
+    close()
+  }
+})
 
 test('the display aspect ratio of the config applies to every size of the stream', async (t) => {
   const small = await encodeVideo({ ...videoCodecs.vp8, width: 160, height: 96 }, 2)

@@ -17,7 +17,9 @@ import {
   collectingDecoder,
   copyChunk,
   encodeVideo,
+  joinAnnexb,
   planeAverages,
+  splitAnnexb,
   videoCodecs,
 } from './helpers/video-chunks.js'
 
@@ -25,19 +27,6 @@ const annexb = {
   h264: { ...videoCodecs.h264, avc: { format: 'annexb' } },
   hevc: { ...videoCodecs.hevc, hevc: { format: 'annexb' } },
 } as const
-
-/** NAL units with start codes of 3 or 4 bytes */
-function splitAnnexb(data: Uint8Array): Buffer[] {
-  const bytes = Buffer.from(data).toString('latin1')
-  // oxlint-disable-next-line no-control-regex
-  const startCode = /\0?\0\0\x01/
-  return bytes
-    .split(startCode)
-    .slice(1)
-    .map((nal) => Buffer.from(nal, 'latin1'))
-}
-
-const joinAnnexb = (nals: Uint8Array[]) => Buffer.concat(nals.flatMap((nal) => [Buffer.from([0, 0, 0, 1]), nal]))
 
 function joinPrefixed(nals: Uint8Array[]): Buffer {
   const length = (nal: Uint8Array) => Buffer.from(Uint32Array.of(nal.length).buffer).swap32()

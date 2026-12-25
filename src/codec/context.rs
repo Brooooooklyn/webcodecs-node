@@ -11,16 +11,16 @@ use crate::ffi::{
     ffctx_set_thread_type, ffctx_set_width, ffframe_get_opaque,
   },
   avcodec::{
-    avcodec_alloc_context3, avcodec_default_get_buffer2, avcodec_find_decoder,
-    avcodec_find_decoder_by_name, avcodec_find_encoder_by_name, avcodec_flush_buffers,
-    avcodec_free_context, avcodec_open2, avcodec_receive_frame, avcodec_receive_packet,
-    avcodec_send_frame, avcodec_send_packet,
+    RECEIVE_FRAME_SYNCHRONOUS, avcodec_alloc_context3, avcodec_default_get_buffer2,
+    avcodec_find_decoder, avcodec_find_decoder_by_name, avcodec_find_encoder_by_name,
+    avcodec_flush_buffers, avcodec_free_context, avcodec_open2, avcodec_receive_frame_flags,
+    avcodec_receive_packet, avcodec_send_frame, avcodec_send_packet,
   },
   avutil::{av_opt_set_int, opt_flag},
   error::{AVERROR_EAGAIN, AVERROR_EOF, AVERROR_OPTION_NOT_FOUND},
   picture_buffer::ffframe_leave_pool,
 };
-use std::ffi::{CString, c_char, c_int};
+use std::ffi::{CString, c_char, c_int, c_uint};
 use std::ptr::NonNull;
 use std::sync::Arc;
 
@@ -31,7 +31,7 @@ use super::{
   CodecError, CodecResult, DecoderConfig, Frame, HwDeviceContext, HwFrameContext, Packet,
 };
 
-/// What `avcodec_receive_frame` gave
+/// What `avcodec_receive_frame_flags` gave
 enum Received {
   Frame(Frame),
   /// The decoder needs more input first (EAGAIN).
@@ -348,9 +348,9 @@ impl CodecContext {
     Ok(true)
   }
 
-  fn receive(&mut self) -> CodecResult<Received> {
+  fn receive(&mut self, flags: c_uint) -> CodecResult<Received> {
     let mut frame = Frame::new()?;
-    let ret = unsafe { avcodec_receive_frame(self.ptr.as_ptr(), frame.as_mut_ptr()) };
+    let ret = unsafe { avcodec_receive_frame_flags(self.ptr.as_ptr(), frame.as_mut_ptr(), flags) };
     match ret {
       AVERROR_EAGAIN => return Ok(Received::NeedMoreInput),
       AVERROR_EOF => return Ok(Received::EndOfStream),
@@ -367,7 +367,17 @@ impl CodecContext {
 
   /// A decoded frame, `None` when the decoder needs more input first or is drained
   pub fn receive_frame(&mut self) -> CodecResult<Option<Frame>> {
-    match self.receive()? {
+    self.receive_with(0)
+  }
+
+  /// Like `receive_frame`, but does not leave a frame to a frame thread that works on it: waits for
+  /// the next one. FFmpeg gives a frame out by itself only when all its threads are busy.
+  pub fn wait_for_frame(&mut self) -> CodecResult<Option<Frame>> {
+    self.receive_with(RECEIVE_FRAME_SYNCHRONOUS)
+  }
+
+  fn receive_with(&mut self, flags: c_uint) -> CodecResult<Option<Frame>> {
+    match self.receive(flags)? {
       Received::Frame(frame) => Ok(Some(frame)),
       Received::NeedMoreInput | Received::EndOfStream => Ok(None),
     }
@@ -426,7 +436,7 @@ impl CodecContext {
     const MAX_CONSECUTIVE_EAGAIN: u32 = 100;
     let mut consecutive_eagain = 0;
     loop {
-      match self.receive()? {
+      match self.receive(0)? {
         Received::Frame(frame) => {
           frames.push(frame);
           consecutive_eagain = 0;

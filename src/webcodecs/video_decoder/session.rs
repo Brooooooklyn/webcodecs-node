@@ -14,12 +14,13 @@ use crate::codec::{
 };
 use crate::ffi::log::QuietLog;
 use crate::ffi::{AV_NOPTS_VALUE, AVCodecID, AVHWDeviceType};
-use crate::webcodecs::bitstream::h264::{H264Sps, MAX_REORDER_DEPTH};
-use crate::webcodecs::bitstream::nal::{nals, to_framing};
+use crate::webcodecs::bitstream::h264::{self, H264Sps, MAX_REORDER_DEPTH};
+use crate::webcodecs::bitstream::nal::{join_nals, nals, to_framing};
 use crate::webcodecs::bitstream::{
   NalFraming, av1, display_event_count, h264_in_band_sps, has_several_frames, hevc, picture_size,
   stream_framing,
 };
+use crate::webcodecs::codec_core::not_opened;
 use crate::webcodecs::decoded_frame::{DecodedSource, decoded_frame_format, separate_chroma};
 use crate::webcodecs::{EncodedVideoChunkInner, EncodedVideoChunkType, VideoFrame};
 
@@ -42,24 +43,27 @@ const MAX_PENDING: usize = 64;
 /// Each one more gives another picture and can be a few bytes long.
 const MAX_TEMPORAL_UNITS: usize = 64;
 
-/// Threads for a picture size: one per eighth of a 1080p picture, from 2 to 16, but at most one more
-/// than there are cores, as FFmpeg does itself. Each frame thread holds back one more frame, so a
-/// small picture gets few.
-fn thread_count(pixels: u64, cores: usize) -> u32 {
-  const PIXELS_PER_THREAD: u64 = 1920 * 1080 / 8;
-  let wanted = pixels.div_ceil(PIXELS_PER_THREAD).clamp(2, 16);
-  wanted.min(cores as u64 + 1) as u32
+/// How many threads are worth it for pictures of a size: one per eighth of a 1080p picture, which has
+/// 1088 rows for a decoder, from 2 to 16.
+fn useful_threads((width, height): (u32, u32)) -> u32 {
+  const PIXELS_PER_THREAD: u64 = 1920 * 1088 / 8;
+  let pixels = u64::from(width) * u64::from(height);
+  pixels.div_ceil(PIXELS_PER_THREAD).clamp(2, 16) as u32
 }
 
-/// The threads of a software decoder for what is known about the stream by now
-fn software_threads(plan: &DecoderPlan, sps: Option<H264Sps>) -> u32 {
-  let (width, height) = plan
-    .coded_size
-    .or(sps.map(|sps| (sps.width, sps.height)))
+/// The size of the pictures as far as it is known by now. The stream knows it better than the config.
+fn picture_size_of(plan: &DecoderPlan, sps: Option<H264Sps>) -> (u32, u32) {
+  sps
+    .map(|sps| (sps.width, sps.height))
     .or(plan.stream_size)
-    .unwrap_or((1920, 1080));
+    .or(plan.coded_size)
+    .unwrap_or((1920, 1080))
+}
+
+/// The threads of a software decoder: at most one more than there are cores, as FFmpeg does itself.
+fn software_threads(plan: &DecoderPlan, sps: Option<H264Sps>) -> u32 {
   let cores = std::thread::available_parallelism().map_or(1, usize::from);
-  thread_count(u64::from(width) * u64::from(height), cores)
+  useful_threads(picture_size_of(plan, sps)).min(cores as u32 + 1)
 }
 
 /// H.264: how many frames the decoder holds back from the start to put them in output order.
@@ -302,7 +306,7 @@ impl AlphaDecoder {
   }
 }
 
-/// Errors become the EncodingError that closes the decoder.
+/// Errors close the decoder. They are an EncodingError unless they begin with another name.
 type DecodeResult = Result<(), String>;
 
 pub(super) struct DecoderSession {
@@ -312,16 +316,23 @@ pub(super) struct DecoderSession {
   /// How many of the plan's devices are out: they did not open or gave nothing. The context runs on
   /// the one after them, or in software when there is none.
   devices_out: usize,
+  /// What the context was opened with, if it is a software decoder
+  threads: u32,
   /// How the chunks have their NAL units, since the first one.
   stream_framing: Option<NalFraming>,
-  /// What the open context knows about an H.264 stream.
+  /// What is known about an H.264 stream.
   sps: Option<H264Sps>,
+  /// H.264: the parameter sets that came in chunks, by type and id. Pictures may refer to them for
+  /// as long as the stream goes on, so a new context has to get them too.
+  sets: BTreeMap<(u8, u32), Vec<u8>>,
   /// HEVC: which chunks give no frame.
   left_out: hevc::LeftOut,
+  /// The context got no packet since it was opened.
+  fresh: bool,
   /// The context got no packet since it was opened or flushed.
   idle: bool,
-  /// The context gave no frame since then.
-  silent: bool,
+  /// The timestamp of the last frame that the context gave since then.
+  last_frame: Option<i64>,
   pending: PendingChunks,
   next_seq: u64,
   alpha: Option<AlphaDecoder>,
@@ -342,15 +353,18 @@ impl DecoderSession {
     let context = Self::open_best(&plan, plan.sps, opener, &mut devices_out)?;
     Ok(Self {
       stream_framing: None,
+      threads: software_threads(&plan, plan.sps),
       sps: plan.sps,
+      sets: BTreeMap::new(),
       hardware_trial: (devices_out < plan.hardware.len()).then(Vec::new),
       plan,
       context,
       opener,
       devices_out,
       left_out: hevc::LeftOut::default(),
+      fresh: true,
       idle: true,
-      silent: true,
+      last_frame: None,
       pending: PendingChunks::default(),
       next_seq: 1,
       alpha: None,
@@ -407,12 +421,15 @@ impl DecoderSession {
       return Ok(());
     }
     let result = self.drain_context(out);
-    if self.hardware_trial.is_none() {
-      return result;
+    if self.hardware_trial.is_some() {
+      // A stream too short for the silence to show in decode().
+      self.replace_hardware(result.err().as_deref().unwrap_or(NO_OUTPUT), out)?;
+      return self.drain(out);
     }
-    // A stream too short for the silence to show in decode().
-    self.replace_hardware(result.err().as_deref().unwrap_or(NO_OUTPUT), out)?;
-    self.drain(out)
+    if let Some(alpha) = self.alpha.as_mut() {
+      alpha.clear();
+    }
+    result
   }
 
   /// The hardware decoder never gave a frame: starts over with the next one, or in software.
@@ -421,7 +438,11 @@ impl DecoderSession {
     let device = self.plan.hardware.get(self.devices_out);
     tracing::warn!(target: "webcodecs", codec = ?self.plan.codec, ?device, reason, "Hardware decoder failed, decoding again without it");
     self.devices_out += 1;
-    self.reopen(self.sps)?;
+    // The chunks bring everything again.
+    self.sets.clear();
+    self.alpha = None;
+    self.idle = true;
+    self.reopen(self.sps, true, out)?;
     self.hardware_trial = (self.devices_out < self.plan.hardware.len()).then(Vec::new);
     // The next one may fail as well. It then hands on what it got, and the rest goes to its
     // successor.
@@ -431,15 +452,33 @@ impl DecoderSession {
     Ok(())
   }
 
-  /// Replaces the context, whose pending chunks are given up.
-  fn reopen(&mut self, sps: Option<H264Sps>) -> DecodeResult {
-    self.context = Self::open_best(&self.plan, sps, self.opener, &mut self.devices_out)
-      .map_err(|error| format!("Failed to open decoder: {error}"))?;
-    self.sps = sps;
+  /// Replaces the context by one for what is known about the stream by now. The old one first gives
+  /// the frames of all chunks that it got. It goes on when there are too few threads or too little
+  /// memory for another one, unless it is `unfit`.
+  fn reopen(
+    &mut self,
+    sps: Option<H264Sps>,
+    unfit: bool,
+    out: &mut dyn Sink<VideoFrame>,
+  ) -> DecodeResult {
+    let mut devices_out = self.devices_out;
+    let opened = Self::open_best(&self.plan, sps, self.opener, &mut devices_out);
+    if let Err(error) = &opened
+      && !unfit
+    {
+      tracing::debug!(target: "webcodecs", codec = ?self.plan.codec, %error, "No better decoder, the old one goes on");
+      return Ok(());
+    }
+    if !self.idle {
+      self.drain_context(out)?;
+    }
+    self.context = opened.map_err(not_opened_again)?;
+    self.devices_out = devices_out;
+    self.threads = software_threads(&self.plan, sps);
+    self.fresh = true;
     self.idle = true;
-    self.silent = true;
+    self.last_frame = None;
     self.pending = PendingChunks::default();
-    self.alpha = None;
     Ok(())
   }
 
@@ -449,7 +488,6 @@ impl DecoderSession {
       return self.refuse("Cannot decode empty frame data", out);
     }
     if self.plan.codec == AVCodecID::Av1 {
-      self.follow_picture_size(data, &[])?;
       // One temporal unit per chunk is the rule. Like Chrome this gives the frames of all: libaom
       // would give only the last of a packet.
       for (count, unit) in av1::temporal_units(data).enumerate() {
@@ -459,12 +497,13 @@ impl DecoderSession {
             out,
           );
         }
+        self.follow_picture_size(unit, &[], out)?;
         self.decode_access_unit(chunk, &av1::without_t35_metadata(unit), &[], out)?;
       }
       return Ok(());
     }
     if !matches!(self.plan.codec, AVCodecID::H264 | AVCodecID::Hevc) {
-      self.follow_picture_size(data, &[])?;
+      self.follow_picture_size(data, &[], out)?;
       return self.decode_access_unit(chunk, data, &[], out);
     }
 
@@ -477,7 +516,7 @@ impl DecoderSession {
       if let Err(error) = hevc::check_picture_parameter_sets(&nals) {
         return self.refuse(error, out);
       }
-      self.follow_picture_size(&data, &nals)?;
+      self.follow_picture_size(&data, &nals, out)?;
     } else if chunk.chunk_type == EncodedVideoChunkType::Key {
       self.follow_in_band_sps(&nals, out)?;
     }
@@ -487,7 +526,7 @@ impl DecoderSession {
     }
     let filtered = match codec {
       AVCodecID::Hevc => hevc::without_long_hdr10_plus(&data, &nals),
-      _ => None,
+      _ => self.with_earlier_sets(&data, &nals),
     };
     self.decode_access_unit(chunk, filtered.as_deref().unwrap_or(&data), &nals, out)
   }
@@ -536,13 +575,12 @@ impl DecoderSession {
     if matches!(self.plan.codec, AVCodecID::Vp8 | AVCodecID::Vp9)
       && let Some(alpha) = alpha_data(chunk)
     {
-      self
-        .push_alpha(seq, alpha)
-        .map_err(|error| format!("Failed to decode the alpha channel: {error}"))?;
+      self.push_alpha(seq, alpha)?;
     }
 
     let packet = make_packet(chunk, data, seq).map_err(|error| error.to_string())?;
     let mut frames = Vec::new();
+    self.fresh = false;
     self.idle = false;
     let result = {
       let _quiet = self.hardware_trial.as_ref().map(|_| QuietLog::start());
@@ -550,52 +588,122 @@ impl DecoderSession {
     };
     self.follow_reordering();
     self.finish_frames(frames, out)?;
-    result.map_err(|error| format!("Decode failed: {error}"))?;
+    result.map_err(decode_failed)?;
+    self.limit_delay(out)?;
     self.check_started_pictures(seq)?;
     self.give_up_all_but(MAX_PENDING)
   }
 
-  /// A config without a size: each frame thread holds back a frame, so a stream that is smaller than
-  /// the decoder was opened for would be late, and a larger one slow. Decoding starts here, so
-  /// nothing is lost when the decoder is opened again for the size of the key frame.
-  fn follow_picture_size(&mut self, data: &[u8], nals: &[&[u8]]) -> DecodeResult {
-    if !self.idle || self.plan.coded_size.is_some() {
-      return Ok(());
-    }
+  /// Large pictures need more threads, whose number is set when a decoder is opened. So it is opened
+  /// again where a key chunk says that the pictures are larger from now on, but only if nothing is
+  /// lost with the old one. For small pictures it stays, as `limit_delay` keeps it from being late.
+  fn follow_picture_size(
+    &mut self,
+    data: &[u8],
+    nals: &[&[u8]],
+    out: &mut dyn Sink<VideoFrame>,
+  ) -> DecodeResult {
     let Some(size) = picture_size(self.plan.codec, data, nals) else {
       return Ok(());
     };
-    let threads = software_threads(&self.plan, None);
     self.plan.stream_size = Some(size);
     // The threads of a hardware decoder do not depend on it
-    let in_software = self.devices_out == self.plan.hardware.len();
-    if in_software && software_threads(&self.plan, None) != threads {
-      self.reopen(None)?;
+    if self.runs_on_hardware() {
+      return Ok(());
     }
-    Ok(())
+    let threads = software_threads(&self.plan, None);
+    let is_av1 = self.plan.codec == AVCodecID::Av1;
+    // `limit_delay` does nothing for dav1d.
+    let is_better = threads > self.threads || is_av1 && threads < self.threads;
+    let loses_nothing = match self.plan.codec {
+      AVCodecID::Av1 => self.idle || av1::starts_sequence(data),
+      // Later pictures may need parameter sets that only the old decoder got.
+      AVCodecID::Hevc => self.fresh,
+      // A key frame of VP8 or VP9 replaces all that a decoder knows.
+      _ => true,
+    };
+    if !is_better || !loses_nothing {
+      return Ok(());
+    }
+    self.reopen(None, false, out)
+  }
+
+  fn runs_on_hardware(&self) -> bool {
+    self.devices_out < self.plan.hardware.len()
+  }
+
+  /// FFmpeg's decoders give a frame out when all their frame threads are busy, so small pictures
+  /// would be late with a decoder that has the threads for large ones. This waits for those that are
+  /// more than the threads for their size would hold back.
+  fn limit_delay(&mut self, out: &mut dyn Sink<VideoFrame>) -> DecodeResult {
+    // An H.264 decoder has the threads for the size in the SPS.
+    let is_frame_threaded = matches!(
+      self.plan.codec,
+      AVCodecID::Vp8 | AVCodecID::Vp9 | AVCodecID::Hevc
+    );
+    if !is_frame_threaded || self.runs_on_hardware() {
+      return Ok(());
+    }
+    let threads = useful_threads(picture_size_of(&self.plan, None)).min(self.threads);
+    loop {
+      let held_back = threads as i32 - 1 + self.context.reorder_depth();
+      if self.frames_to_come() as i32 <= held_back {
+        return Ok(());
+      }
+      let Some(frame) = self.context.wait_for_frame().map_err(decode_failed)? else {
+        return Ok(());
+      };
+      self.finish_frames(vec![frame], out)?;
+    }
+  }
+
+  /// The chunks that are pending, without those that belong before the last frame: they give none any
+  /// more.
+  fn frames_to_come(&self) -> usize {
+    let chunks = self.pending.0.values();
+    match self.last_frame {
+      Some(last) => chunks.filter(|chunk| chunk.timestamp >= last).count(),
+      None => chunks.len(),
+    }
   }
 
   /// H.264 without an avcC: the key frame's own SPS says how much the decoder must hold back, and
-  /// that is set when it is opened. Between two streams it is opened again for a new SPS, within
-  /// one only when it would hold back too little.
+  /// that is set when it is opened, as are the threads. Between two streams it is opened again for a
+  /// new SPS, within one only when it would hold back too little or has other threads than it needs.
   fn follow_in_band_sps(&mut self, nals: &[&[u8]], out: &mut dyn Sink<VideoFrame>) -> DecodeResult {
     let Some(sps) = h264_in_band_sps(nals) else {
       return Ok(());
     };
+    let is_new = self.sps.replace(sps) != Some(sps);
     let depth = initial_reorder_depth(Some(sps), self.plan.low_delay);
-    let stale = if self.idle {
-      self.sps != Some(sps)
-    } else {
-      i32::from(depth) > self.context.reorder_depth()
-    };
-    if !stale {
-      self.sps = Some(sps);
+    // It would lose frames.
+    let unfit = i32::from(depth) > self.context.reorder_depth();
+    let is_better = is_new
+      && (self.idle
+        || !self.runs_on_hardware() && software_threads(&self.plan, Some(sps)) != self.threads);
+    // Pictures after a key picture of another kind may refer to some before it.
+    let loses_nothing = self.idle || nals.iter().any(|nal| h264::nal_type(nal) == h264::NAL_IDR);
+    if !(unfit || is_better) || !loses_nothing {
       return Ok(());
     }
-    if !self.idle {
-      self.drain_context(out)?;
+    self.reopen(Some(sps), unfit, out)
+  }
+
+  /// The first data for a context that was opened in the middle of an H.264 stream: `data` with
+  /// `nals`, after the parameter sets of earlier chunks.
+  fn with_earlier_sets(&mut self, data: &[u8], nals: &[&[u8]]) -> Option<Vec<u8>> {
+    let earlier = (self.fresh && !self.sets.is_empty()).then(|| {
+      let sets: Vec<_> = self.sets.values().map(Vec::as_slice).collect();
+      let mut joined = join_nals(&sets, self.plan.framing)?;
+      joined.extend_from_slice(data);
+      Some(joined)
+    });
+    for nal in nals {
+      if let Some(id) = h264::parameter_set_id(nal) {
+        self.sets.insert(id, nal.to_vec());
+      }
     }
-    self.reopen(Some(sps))
+    earlier.flatten()
   }
 
   /// H.264 at low delay starts with no frame held back when nothing says that the stream reorders.
@@ -623,12 +731,15 @@ impl DecoderSession {
     }
   }
 
-  fn push_alpha(&mut self, seq: u64, data: &[u8]) -> CodecResult<()> {
+  fn push_alpha(&mut self, seq: u64, data: &[u8]) -> DecodeResult {
     let alpha = match &mut self.alpha {
       Some(alpha) => alpha,
-      None => self.alpha.insert(AlphaDecoder::open(&self.plan)?),
+      None => self
+        .alpha
+        .insert(AlphaDecoder::open(&self.plan).map_err(not_opened_again)?),
     };
-    alpha.push(seq, data)
+    let result = alpha.push(seq, data);
+    result.map_err(|error| format!("Failed to decode the alpha channel: {error}"))
   }
 
   fn drain_context(&mut self, out: &mut dyn Sink<VideoFrame>) -> DecodeResult {
@@ -641,12 +752,9 @@ impl DecoderSession {
     result.map_err(|error| format!("Flush failed: {error}"))?;
     self.check_started_pictures(self.next_seq)?;
     self.give_up_all_but(0)?;
-    if let Some(alpha) = self.alpha.as_mut() {
-      alpha.clear();
-    }
     self.context.flush();
     self.idle = true;
-    self.silent = true;
+    self.last_frame = None;
     Ok(())
   }
 
@@ -675,7 +783,7 @@ impl DecoderSession {
   /// is not what the decoder was told. Else nothing may be wrong: a stream can say that a picture is
   /// not shown.
   fn give_up_all_but(&mut self, count: usize) -> DecodeResult {
-    if self.silent && self.pending.0.len() > count {
+    if self.last_frame.is_none() && self.pending.0.len() > count {
       return Err("The decoder gave no frame for any chunk".into());
     }
     let chunks = self.pending.give_up_all_but(count);
@@ -692,9 +800,9 @@ impl DecoderSession {
     if self.hardware_trial.is_some() && frames.iter().any(|frame| !frame.format().is_hardware()) {
       return Err("the device does not take this stream".into());
     }
-    self.silent &= frames.is_empty();
     for frame in frames {
       let origin = self.pending.origin_of(&frame);
+      self.last_frame = Some(origin.timestamp);
       // One VideoFrame per chunk: the visible frames of a VP9 superframe are the spatial layers of
       // one picture, and the last is the finest. libvpx, and so Chrome, gives only that one.
       if origin
@@ -749,6 +857,14 @@ impl DecoderSession {
   }
 }
 
+fn not_opened_again(error: CodecError) -> String {
+  not_opened(error, |error| format!("Failed to open decoder: {error}"))
+}
+
+fn decode_failed(error: CodecError) -> String {
+  format!("Decode failed: {error}")
+}
+
 fn make_packet(chunk: &EncodedVideoChunkInner, data: &[u8], seq: u64) -> CodecResult<Packet> {
   let mut packet = Packet::new()?;
   // First: it resets every other field.
@@ -764,10 +880,17 @@ fn make_packet(chunk: &EncodedVideoChunkInner, data: &[u8], seq: u64) -> CodecRe
 
 #[cfg(test)]
 mod tests {
-  use std::cell::RefCell;
+  use std::cell::{Cell, RefCell};
 
   use super::*;
-  use crate::ffi::AVPixelFormat;
+  use crate::codec::encoder::{
+    EncoderCandidate, EncoderPlan, EncoderSession, FrameParams, VideoCodec, VideoEncoderSettings,
+    test_settings,
+  };
+  use crate::ffi::error::AVERROR_EAGAIN;
+  use crate::ffi::{AVPixelFormat, FFmpegError};
+  use crate::webcodecs::bitstream::bits::Bits;
+  use crate::webcodecs::bitstream::nal::to_annexb;
   use crate::webcodecs::{VideoDecoderConfig, VideoPixelFormat};
 
   const H264: &[u8] = include_bytes!("../../../__test__/fixtures/wpt/h264.annexb");
@@ -829,14 +952,17 @@ mod tests {
 
   #[test]
   fn threads_follow_the_picture_size() {
-    let threads = |width: u64, height: u64| thread_count(width * height, 64);
-    assert_eq!(threads(320, 240), 2);
-    assert_eq!(threads(1280, 720), 4);
-    assert_eq!(threads(1920, 1080), 8);
-    assert_eq!(threads(3840, 2160), 16);
-    assert_eq!(threads(7680, 4320), 16);
-    assert_eq!(thread_count(3840 * 2160, 4), 5);
-    assert_eq!(thread_count(320 * 240, 1), 2);
+    for (size, threads) in [
+      ((320, 240), 2),
+      ((1280, 720), 4),
+      ((1920, 1080), 8),
+      ((1920, 1088), 8),
+      ((3840, 2160), 16),
+      ((7680, 4320), 16),
+      ((u32::MAX, u32::MAX), 16),
+    ] {
+      assert_eq!(useful_threads(size), threads, "{size:?}");
+    }
   }
 
   #[test]
@@ -1030,6 +1156,159 @@ mod tests {
     assert_eq!(session.devices_out, FAULTY.len());
   }
 
+  thread_local! {
+    /// How many decoders `scarce` still opens
+    static LEFT: Cell<usize> = const { Cell::new(0) };
+    /// The threads of those that it opened
+    static OPENED: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+  }
+
+  /// A machine that runs out of threads
+  fn scarce(
+    plan: &DecoderPlan,
+    sps: Option<H264Sps>,
+    device: Option<AVHWDeviceType>,
+  ) -> CodecResult<CodecContext> {
+    let left = LEFT.get();
+    if left == 0 {
+      return Err(FFmpegError::from_code(AVERROR_EAGAIN).into());
+    }
+    LEFT.set(left - 1);
+    OPENED.with_borrow_mut(|opened| opened.push(software_threads(plan, sps)));
+    open_context(plan, sps, device)
+  }
+
+  /// Three pictures, the first at `from` ms
+  fn encoded(codec: VideoCodec, (width, height): (u32, u32), from: i64) -> Vec<SharedChunk> {
+    let settings = VideoEncoderSettings {
+      width,
+      height,
+      ..test_settings(codec)
+    };
+    let mut encoder = EncoderSession::new(EncoderPlan {
+      software: EncoderCandidate::software(&settings).unwrap(),
+      settings,
+      hardware: None,
+      prefers_hardware: false,
+    });
+    let mut picture = Frame::new_video(width, height, AVPixelFormat::Yuv420p).unwrap();
+    for plane in 0..3 {
+      picture.plane_data_mut(plane).unwrap().fill(128);
+    }
+    let mut packets = Vec::new();
+    for i in from..from + 3 {
+      let params = FrameParams {
+        timestamp: i * 1000,
+        ..Default::default()
+      };
+      encoder.encode(&picture, params, &mut packets).unwrap();
+    }
+    encoder.finish(&mut packets).unwrap();
+    let chunk = |packet: &crate::codec::encoder::EncodedPacket| {
+      Arc::new(EncodedVideoChunkInner {
+        data: EncodedData::Bytes(packet.packet.as_slice().to_vec()),
+        chunk_type: match packet.packet.is_key() {
+          true => EncodedVideoChunkType::Key,
+          false => EncodedVideoChunkType::Delta,
+        },
+        timestamp_us: packet.timestamp,
+        duration_us: None,
+        dts_us: None,
+      })
+    };
+    packets.iter().map(chunk).collect()
+  }
+
+  #[test]
+  fn a_stream_that_grows_gets_the_threads_for_it() {
+    const SMALL: (u32, u32) = (320, 192);
+    const LARGE: (u32, u32) = (1920, 1088);
+    for (codec, string) in [
+      (VideoCodec::H264, "avc1.64002a"),
+      (VideoCodec::Vp8, "vp8"),
+      (VideoCodec::Vp9, "vp09.00.40.08"),
+      (VideoCodec::Av1, "av01.0.08M.08"),
+      (VideoCodec::Hevc, "hev1.1.6.L120.B0"),
+    ] {
+      let small = encoded(codec, SMALL, 0);
+      let chunks = [small, encoded(codec, LARGE, 3)].concat();
+      for (width, height) in [(None, None), (Some(SMALL.0), Some(SMALL.1))] {
+        // When there are no threads for a better decoder, the first one gives the frames.
+        for decoders in [usize::MAX, 1] {
+          LEFT.set(decoders);
+          OPENED.take();
+          let plan = DecoderPlan::resolve(&VideoDecoderConfig {
+            codec: string.into(),
+            coded_width: width,
+            coded_height: height,
+            ..Default::default()
+          })
+          .unwrap();
+          let wanted = software_threads(
+            &DecoderPlan {
+              stream_size: Some(LARGE),
+              ..plan.clone()
+            },
+            None,
+          );
+          let mut session = DecoderSession::open_with(plan, scarce).unwrap();
+          let mut frames = Vec::new();
+          for chunk in &chunks {
+            session.decode(chunk, &mut frames).unwrap();
+          }
+          session.drain(&mut frames).unwrap();
+          assert_eq!(timestamps(&frames), expected(6), "{codec:?}");
+          let opened = OPENED.take();
+          if decoders == 1 {
+            assert_eq!(opened.len(), 1);
+          } else if codec == VideoCodec::Hevc && width.is_some() {
+            // It has parameter sets that may not come again, so it keeps the threads for the config.
+            assert_eq!(opened.len(), 1);
+          } else {
+            assert_eq!(opened.last(), Some(&wanted), "{codec:?}");
+          }
+        }
+      }
+    }
+  }
+
+  #[test]
+  fn too_few_threads_are_an_error_only_without_a_decoder_that_fits() {
+    // The decoder is open before the first SPS comes. It holds back more than it has to.
+    LEFT.set(1);
+    let mut session = DecoderSession::open_with(plan(false), scarce).unwrap();
+    let mut frames = Vec::new();
+    for chunk in &chunks() {
+      session.decode(chunk, &mut frames).unwrap();
+    }
+    session.drain(&mut frames).unwrap();
+    assert_eq!(timestamps(&frames), expected(10));
+
+    // The one for the first SPS holds nothing back. The next SPS does not say how much it has to be.
+    LEFT.set(2);
+    let mut session = DecoderSession::open_with(plan(false), scarce).unwrap();
+    let mut frames = Vec::new();
+    for chunk in &chunks() {
+      session.decode(chunk, &mut frames).unwrap();
+    }
+    let sps = Bits::default().u(77, 8).u(0, 8).u(30, 8).ue(0).ue(4).ue(0);
+    let sps = sps.ue(4).ue(1).u(0, 1).ue(0).ue(0).u(0b11, 2).u(0, 2);
+    let next = SharedChunk::new(EncodedVideoChunkInner {
+      data: EncodedData::Bytes(to_annexb(&[
+        &sps.nal(&[0x67]),
+        &[0x68, 0xce, 0x3c, 0x80],
+        &[0x65, 0x88],
+      ])),
+      chunk_type: EncodedVideoChunkType::Key,
+      timestamp_us: 10_000,
+      duration_us: None,
+      dts_us: None,
+    });
+    let error = session.decode(&next, &mut frames).unwrap_err();
+    assert!(error.starts_with("OperationError: "), "{error}");
+    assert_eq!(timestamps(&frames), expected(10));
+  }
+
   /// Linux and Windows have NVDEC or Direct3D in the archives of this package.
   #[test]
   #[cfg(any(
@@ -1164,13 +1443,13 @@ mod tests {
       );
     }
     assert!(session.give_up_all_but(MAX_PENDING).is_err());
-    session.silent = false;
+    session.last_frame = Some(0);
     assert!(session.give_up_all_but(MAX_PENDING).is_ok());
     assert_eq!(session.pending.0.len(), MAX_PENDING);
     assert_eq!(frames.len(), 0);
 
     // Once there was a frame, others may be missing.
-    session.silent = false;
+    session.last_frame = Some(0);
     assert_eq!(session.give_up_all_but(0), Ok(()));
   }
 

@@ -89,22 +89,41 @@ for (const codec of ['vp8', 'vp9'] as const) {
   })
 }
 
+/** A gray frame whose alpha tells its number */
+function frameWithAlpha(n: number, width: number, height: number): VideoFrame {
+  const luma = width * height
+  const data = new Uint8Array(luma * 2.5).fill(128)
+  data.fill(20 + n * 40, luma * 1.5)
+  return new VideoFrame(data, {
+    format: 'I420A',
+    codedWidth: width,
+    codedHeight: height,
+    timestamp: n * 1000,
+  })
+}
+
+test('vp9: a stream keeps its alpha when the pictures get larger', async (t) => {
+  const codec = { codec: 'vp09.00.10.08', alpha: 'keep', bitrate: 400_000 } as const
+  const small = await encodeVideo({ ...codec, width: 64, height: 48 }, 3, 0, frameWithAlpha)
+  const large = await encodeVideo({ ...codec, width: 1024, height: 576 }, 3, 3, frameWithAlpha)
+  const frames = await decodeVideo({ config: small.config, chunks: [...small.chunks, ...large.chunks] })
+  t.deepEqual(
+    frames.map((frame) => [frame.timestamp, frame.codedWidth, frame.format]),
+    [64, 64, 64, 1024, 1024, 1024].map((width, n) => [n * 1000, width, 'I420A']),
+  )
+  for (const [n, frame] of frames.entries()) {
+    const averages = await planeAverages(frame)
+    t.true(Math.abs(averages[3] - (20 + n * 40)) < 4, `alpha ${averages[3]} of frame ${n}`)
+    frame.close()
+  }
+})
+
 test('vp9: alpha survives encoding with VideoEncoder', async (t) => {
   const video = await encodeVideo(
     { codec: 'vp09.00.10.08', width: 64, height: 48, alpha: 'keep', bitrate: 400_000 },
     5,
     0,
-    (n, width, height) => {
-      const luma = width * height
-      const data = new Uint8Array(luma * 2.5).fill(128)
-      for (let i = 0; i < luma; i++) data[luma * 1.5 + i] = 20 + n * 40
-      return new VideoFrame(data, {
-        format: 'I420A',
-        codedWidth: width,
-        codedHeight: height,
-        timestamp: n * 1000,
-      })
-    },
+    frameWithAlpha,
   )
   const frames = await decodeVideo(video)
   t.is(frames.length, 5)

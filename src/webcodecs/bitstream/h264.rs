@@ -19,6 +19,22 @@ pub fn nal_type(nal: &[u8]) -> u8 {
   nal[0] & 0x1f
 }
 
+/// The type and the id of a parameter set. A later one with the same replaces it.
+pub fn parameter_set_id(nal: &[u8]) -> Option<(u8, u32)> {
+  // More than any that is valid has
+  const MAX_SIZE: usize = 4096;
+  let kind = nal_type(nal);
+  let position = match kind {
+    // Behind profile, constraints and level
+    NAL_SPS => 4,
+    NAL_PPS => 1,
+    _ => return None,
+  };
+  let id = BitReader::of_nal_payload(nal.get(position..)?, 8).ue()?;
+  let max_id = if kind == NAL_SPS { 31 } else { 255 };
+  (id <= max_id && nal.len() <= MAX_SIZE).then_some((kind, id))
+}
+
 /// The size of the lengths before NAL units, from the lengthSizeMinusOne of a record. 3 bytes are
 /// reserved.
 pub(super) fn length_size(length_size_minus_one: u8) -> Option<u8> {
@@ -501,6 +517,37 @@ mod tests {
   use super::super::reorder_depth as declared_depth;
   use super::*;
   use crate::ffi::AVCodecID;
+
+  #[test]
+  fn parameter_sets_have_a_type_and_an_id() {
+    let sps = |id| {
+      Bits::default()
+        .u(77, 8)
+        .u(0, 8)
+        .u(30, 8)
+        .ue(id)
+        .nal(&[0x67])
+    };
+    let pps = |id| Bits::default().ue(id).nal(&[0x68]);
+    assert_eq!(parameter_set_id(&sps(0)), Some((NAL_SPS, 0)));
+    assert_eq!(parameter_set_id(&sps(31)), Some((NAL_SPS, 31)));
+    assert_eq!(parameter_set_id(&pps(1)), Some((NAL_PPS, 1)));
+    assert_eq!(parameter_set_id(&pps(255)), Some((NAL_PPS, 255)));
+    let long = [&pps(1)[..], &[1; 5000]].concat();
+    // A slice, SEI, sets that end early, are too long or have an id that does not exist
+    let others: [&[u8]; 7] = [
+      &[0x65, 0x88],
+      &[6, 5],
+      &sps(0)[..4],
+      &[0x68],
+      &long,
+      &sps(32),
+      &pps(256),
+    ];
+    for nal in others {
+      assert_eq!(parameter_set_id(nal), None, "{nal:?}");
+    }
+  }
 
   /// An SPS up to its vui_parameters_present_flag: 320x240, POC type 0.
   fn sps(profile: u32, constraints: u32, poc_type: u32) -> Bits {

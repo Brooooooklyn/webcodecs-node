@@ -106,6 +106,14 @@ pub fn to_length_prefixed(nals: &[&[u8]], length_size: u8) -> Option<Vec<u8>> {
   Some(data)
 }
 
+/// Write NAL units with the `framing`. `None` when one is too long for it.
+pub fn join_nals(nals: &[&[u8]], framing: NalFraming) -> Option<Vec<u8>> {
+  match framing {
+    NalFraming::AnnexB => Some(to_annexb(nals)),
+    NalFraming::LengthPrefixed(size) => to_length_prefixed(nals, size),
+  }
+}
+
 /// Changes the framing of a chunk. One that has the right framing already is borrowed, as is one that
 /// cannot be changed because it is damaged or too long for a length: the decoder reports that.
 pub fn to_framing(data: &[u8], from: NalFraming, to: NalFraming) -> Cow<'_, [u8]> {
@@ -116,10 +124,7 @@ pub fn to_framing(data: &[u8], from: NalFraming, to: NalFraming) -> Cow<'_, [u8]
     NalFraming::AnnexB => Some(annexb_nals(data)).filter(|nals| !nals.is_empty()),
     NalFraming::LengthPrefixed(size) => length_prefixed_nals(data, size),
   };
-  let rewritten = nals.and_then(|nals| match to {
-    NalFraming::AnnexB => Some(to_annexb(&nals)),
-    NalFraming::LengthPrefixed(size) => to_length_prefixed(&nals, size),
-  });
+  let rewritten = nals.and_then(|nals| join_nals(&nals, to));
   rewritten.map_or(Cow::Borrowed(data), Cow::Owned)
 }
 

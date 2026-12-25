@@ -39,6 +39,8 @@ interface H264StreamOptions {
   crop?: number
   /** aspect_ratio_idc, for example 14: pixels of 4:3 */
   pixelAspect?: number
+  /** The id of the SPS and of the PPS */
+  id?: number
 }
 
 /** The gray value of picture `n` */
@@ -50,13 +52,13 @@ const pictureLuma = (n: number): number => 20 + n * 4
  */
 export function h264Stream(
   pocs: number[],
-  { profile = 77, refs, crop = 0, pixelAspect = 0 }: H264StreamOptions,
+  { profile = 77, refs, crop = 0, pixelAspect = 0, id = 0 }: H264StreamOptions,
 ): EncodedVideoChunk[] {
   const sps = new Bits()
     .u(profile, 8)
     .u(0, 8)
     .u(30, 8) // level 3: MaxDpbFrames is 16 for this size
-    .ue(0)
+    .ue(id)
     .ue(4) // 8 bits of frame_num
     .ue(0)
     .ue(4) // 8 bits of pic_order_cnt_lsb
@@ -76,11 +78,11 @@ export function h264Stream(
   // The VUI has only the shape of a pixel
   if (pixelAspect) sps.u(1, 1).u(pixelAspect, 8).u(0, 8)
   const spsNal = sps.nal(0x67)
-  const pps = new Bits().ue(0).ue(0).u(0, 2).ue(0).ue(0).ue(0).u(0, 3).ue(0).ue(0).ue(0).u(0, 3).nal(0x68)
+  const pps = new Bits().ue(id).ue(id).u(0, 2).ue(0).ue(0).ue(0).u(0, 3).ue(0).ue(0).ue(0).u(0, 3).nal(0x68)
 
   return pocs.map((poc, n) => {
     const idr = n === 0
-    const slice = new Bits().ue(0).ue(7).ue(0).u(n, 8)
+    const slice = new Bits().ue(0).ue(7).ue(id).u(n, 8)
     if (idr) slice.ue(0)
     slice.u(poc, 8).u(0, idr ? 2 : 1) // no reference picture marking
     slice.ue(0).ue(25).align() // qp delta, then an I_PCM macroblock

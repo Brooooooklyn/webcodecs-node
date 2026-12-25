@@ -161,6 +161,20 @@ export function chunkData(chunk: EncodedVideoChunk): Uint8Array {
   return data
 }
 
+/** NAL units with start codes of 3 or 4 bytes */
+export function splitAnnexb(data: Uint8Array): Buffer[] {
+  const bytes = Buffer.from(data).toString('latin1')
+  // oxlint-disable-next-line no-control-regex
+  const startCode = /\0?\0\0\x01/
+  return bytes
+    .split(startCode)
+    .slice(1)
+    .map((nal) => Buffer.from(nal, 'latin1'))
+}
+
+export const joinAnnexb = (nals: Uint8Array[]): Buffer =>
+  Buffer.concat(nals.flatMap((nal) => [Buffer.from([0, 0, 0, 1]), nal]))
+
 /**
  * An avcC whose SPS (High profile, no scaling lists) has no VUI, so that nothing tells how far the
  * stream reorders.
