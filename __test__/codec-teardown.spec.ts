@@ -882,14 +882,8 @@ test.serial('synchronous exception schedulers consume each listener exception on
     {
       name: 'repeated synchronous reporter',
       run: (reporter) => {
-        let listenerError: unknown
-        try {
-          reporter()
-        } catch (error) {
-          listenerError = error
-        }
         reporter()
-        throw listenerError
+        reporter()
       },
     },
     {

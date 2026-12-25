@@ -40,6 +40,9 @@ pub(crate) struct Wake {
   env: usize,
   work: Arc<Work>,
   steps: Arc<Steps>,
+  /// Of the file that made it. The accessors of a second file of this package take the codec too, but
+  /// have a `LOOPS` of their own.
+  keep_loop_alive: fn(usize, u64, bool),
 }
 
 /// What is left to do for a [`Wake`]. Only changes under the lock of the queue, which it is in while
@@ -197,8 +200,12 @@ impl Wake {
         runs: AtomicUsize::new(0),
         forget: AtomicBool::new(false),
       });
-      let steps = this.steps.clone();
-      Ok(Self { env, work, steps })
+      Ok(Self {
+        env,
+        work,
+        steps: this.steps.clone(),
+        keep_loop_alive,
+      })
     })
   }
 
@@ -211,16 +218,20 @@ impl Wake {
 
   /// Whether it keeps the event loop alive. It does not in the beginning. JS thread
   pub(crate) fn keep_loop_alive(&self, busy: bool) {
-    with_loops(|loops| {
-      if let Some(this) = loops.get_mut(&self.env)
-        && let Some(target) = this.targets.get_mut(&self.work.id)
-        && target.busy != busy
-      {
-        target.busy = busy;
-        this.count_busy(self.env, busy);
-      }
-    });
+    (self.keep_loop_alive)(self.env, self.work.id, busy);
   }
+}
+
+fn keep_loop_alive(env: usize, id: u64, busy: bool) {
+  with_loops(|loops| {
+    if let Some(this) = loops.get_mut(&env)
+      && let Some(target) = this.targets.get_mut(&id)
+      && target.busy != busy
+    {
+      target.busy = busy;
+      this.count_busy(env, busy);
+    }
+  });
 }
 
 /// Runs `work` once the current task and its microtasks are over, and keeps the event loop alive until
@@ -302,7 +313,8 @@ impl StepQueue {
     if work.is_left() {
       self.ready.push_back(work);
     }
-    // Already now, because this call of the function does one step, and JS can run the event loop in it
+    // A call of the function does one step. When JS runs the event loop itself in that step, the next
+    // call has to wait all the same: Node.js does not call a threadsafe function within itself.
     if !self.ready.is_empty() {
       self.call(RUN);
     }

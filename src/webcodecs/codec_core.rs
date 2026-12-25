@@ -49,6 +49,11 @@ pub(crate) trait CodecWork: Default + 'static {
   /// About how many bytes a codec with this config keeps, for the garbage collector
   fn memory(config: &Self::Config) -> u64;
 
+  /// Whether the config needs something that the state from before a reset() still holds
+  fn is_exclusive(_config: &Self::Config) -> bool {
+    false
+  }
+
   /// Finishes all earlier input with the old config and takes the new one, or fails: see
   /// [`unsupported`] and [`not_opened`].
   fn configure(
@@ -457,7 +462,12 @@ impl<W: CodecWork, F: Fn(Wakeups)> Worker<W, F> {
       };
       let mut done = None;
       let result = match command {
-        Command::Configure(config) => work.configure(*config, &mut outputs),
+        Command::Configure(config) => {
+          if (*config).as_ref().is_ok_and(W::is_exclusive) {
+            self.queue.wait_for_earlier(self.generation, deadline);
+          }
+          work.configure(*config, &mut outputs)
+        }
         Command::Process(input) => work.process(input, &mut outputs),
         Command::Flush => {
           done = Some(Item::Flushed);
@@ -497,6 +507,9 @@ impl<W: CodecWork, F: Fn(Wakeups)> Sink<Output> for Outputs<'_, W, F> {
 
 #[cfg(test)]
 mod tests {
+  use std::sync::atomic::{AtomicU32, Ordering};
+  use std::sync::mpsc::{Receiver, Sender, channel};
+
   use super::*;
   use crate::ffi::FFmpegError;
   use crate::ffi::error::{AVERROR_EAGAIN, AVERROR_EINVAL, AVERROR_ENOMEM};
@@ -591,6 +604,118 @@ mod tests {
       items(&["fine", "error", "fine"]),
       ["output", "output", error]
     );
+  }
+
+  /// Its state takes one of the counted slots.
+  #[derive(Default)]
+  struct TakesSlot(Option<Arc<AtomicU32>>);
+
+  struct SlotConfig {
+    taken: Arc<AtomicU32>,
+    is_exclusive: bool,
+    fails: bool,
+  }
+
+  impl CodecWork for TakesSlot {
+    const NAME: &'static str = "Test";
+    type Config = SlotConfig;
+    /// Tells that the call began, and waits for its end.
+    type Input = (Sender<()>, Receiver<()>);
+
+    fn memory(_config: &SlotConfig) -> u64 {
+      0
+    }
+
+    fn is_exclusive(config: &SlotConfig) -> bool {
+      config.is_exclusive
+    }
+
+    fn configure(
+      &mut self,
+      config: std::result::Result<SlotConfig, String>,
+      _outputs: &mut dyn Sink<Output>,
+    ) -> std::result::Result<(), String> {
+      let config = config?;
+      let before = config.taken.fetch_add(1, Ordering::SeqCst);
+      self.0 = Some(config.taken);
+      match config.fails {
+        true => Err(format!("OperationError: {before} taken")),
+        false => Ok(()),
+      }
+    }
+
+    fn process(
+      &mut self,
+      (began, end): (Sender<()>, Receiver<()>),
+      _outputs: &mut dyn Sink<Output>,
+    ) -> std::result::Result<(), String> {
+      began.send(()).unwrap();
+      let _ = end.recv();
+      Ok(())
+    }
+
+    fn flush(&mut self, _outputs: &mut dyn Sink<Output>) -> std::result::Result<(), String> {
+      Ok(())
+    }
+  }
+
+  impl Drop for TakesSlot {
+    fn drop(&mut self) {
+      if let Some(taken) = &self.0 {
+        taken.fetch_sub(1, Ordering::SeqCst);
+      }
+    }
+  }
+
+  #[test]
+  fn after_a_reset_only_an_exclusive_config_waits_for_the_old_state() {
+    for (is_exclusive, expected) in [(false, "1 taken"), (true, "0 taken")] {
+      let taken = Arc::new(AtomicU32::new(0));
+      let queue = Queue::<TakesSlot>::default();
+      let configure = |is_exclusive, fails| {
+        let config = SlotConfig {
+          taken: taken.clone(),
+          is_exclusive,
+          fails,
+        };
+        queue.add(Command::Configure(Box::new(Ok(config))), false);
+      };
+      let start = |generation| {
+        queue.release();
+        let worker = Worker {
+          generation,
+          queue: queue.clone(),
+          wake: |_| {},
+        };
+        std::thread::spawn(move || worker.run())
+      };
+
+      let (tell, began) = channel();
+      let (finish, end) = channel();
+      configure(false, false);
+      queue.add(Command::Process((tell, end)), false);
+      let old = start(0);
+      began.recv().unwrap();
+      let _ = queue.clear();
+      configure(is_exclusive, true);
+      let new = start(1);
+      if is_exclusive {
+        // It does not get further, however long the call of the old one takes.
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!new.is_finished());
+        finish.send(()).unwrap();
+        new.join().unwrap();
+      } else {
+        new.join().unwrap();
+        finish.send(()).unwrap();
+      }
+      old.join().unwrap();
+      let Some(Item::Error(error)) = queue.next().map(|next| next.item) else {
+        panic!("no error");
+      };
+      assert_eq!(error, format!("OperationError: {expected}"));
+      assert_eq!(taken.load(Ordering::SeqCst), 0);
+    }
   }
 
   #[test]

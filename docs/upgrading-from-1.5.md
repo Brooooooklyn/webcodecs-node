@@ -164,6 +164,7 @@ This version does what the WebCodecs specification and Chrome do in many places 
 - `flush()` rejects with the same error object that the `error` callback gets.
 - A codec pauses while 32 MB or more in at least 4 outputs wait for your code, so it does not fill the memory when you are slow.
 - Timers, I/O and other codecs get their turn between the callbacks of a busy codec or demuxer. 1.5 let them wait while up to 1000 callbacks ran.
+- A callback that runs the event loop itself, as the package `deasync` does, gets no results of other codecs and demuxers meanwhile.
 - Callbacks see the `AsyncLocalStorage` stores that were set when the codec or demuxer was made, in every version of Node.js. In 1.5 there were none from Node.js 24 on, and a store that referred to the codec was never collected.
 - An exception in your output callback is an uncaught exception, and `flush()` resolves. In 1.5 `flush()` rejected with it.
 - A codec that is not referenced any more is collected, also without `close()`. One that still has work finishes it first.

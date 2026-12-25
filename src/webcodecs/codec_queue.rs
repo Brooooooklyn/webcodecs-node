@@ -267,7 +267,9 @@ impl<C> CodecQueue<C> {
   pub(crate) fn enter(&self, generation: u64, deadline: Instant) -> Option<Entered<'_, C>> {
     let mut state = self.state.lock();
     while state.generation == generation && state.entered.len() >= MAX_ENTERED {
-      if self.changed.wait_until(&mut state, deadline).timed_out() {
+      let late = self.changed.wait_until(&mut state, deadline).timed_out();
+      // They can have left before this thread got the lock back.
+      if late && state.entered.len() >= MAX_ENTERED {
         // The next worker does not wait for this one again.
         state.entered.remove(0);
         break;
@@ -280,6 +282,16 @@ impl<C> CodecQueue<C> {
         generation,
       }
     })
+  }
+
+  /// Wait until the workers before this one have freed their FFmpeg state, but not longer than until
+  /// `deadline`, or the end of the generation.
+  pub(crate) fn wait_for_earlier(&self, generation: u64, deadline: Instant) {
+    let mut state = self.state.lock();
+    while state.generation == generation
+      && state.entered.first() != Some(&generation)
+      && !self.changed.wait_until(&mut state, deadline).timed_out()
+    {}
   }
 
   /// Wait for the next command, and for JS if it is behind with the outputs. `None`: the generation
@@ -537,6 +549,29 @@ mod tests {
     assert!(fourth.join().unwrap());
     drop(second);
     queue.wait_until_left(never);
+  }
+
+  #[test]
+  fn a_worker_can_wait_until_the_one_before_has_left() {
+    let queue = Arc::new(started(1));
+    let never = Instant::now() + Duration::from_secs(600);
+    let first = queue.enter(0, never).unwrap();
+    queue.wait_for_earlier(0, never);
+    let _ = queue.clear();
+    let second = queue.enter(1, never).unwrap();
+    queue.wait_for_earlier(1, Instant::now());
+
+    let waits = waiting_in(&queue, move |queue| queue.wait_for_earlier(1, never));
+    drop(first);
+    waits.join().unwrap();
+
+    // Nobody waits for a generation that is over.
+    let _ = queue.clear();
+    let _third = queue.enter(2, never).unwrap();
+    let waits = waiting_in(&queue, move |queue| queue.wait_for_earlier(2, never));
+    let _ = queue.clear();
+    waits.join().unwrap();
+    drop(second);
   }
 
   #[test]

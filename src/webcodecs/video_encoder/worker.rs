@@ -64,6 +64,11 @@ impl CodecWork for EncoderWork {
     encoders * ((megabytes << 20) + bytes_per_pixel * pixels)
   }
 
+  /// Without a free slot for a hardware encoder, the stream would stay in software.
+  fn is_exclusive(ResolvedConfig { plan, .. }: &ResolvedConfig) -> bool {
+    plan.hardware.is_some()
+  }
+
   fn configure(
     &mut self,
     config: Result<ResolvedConfig, String>,

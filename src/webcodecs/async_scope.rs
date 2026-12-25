@@ -12,8 +12,7 @@ use napi::bindgen_prelude::*;
 use napi::{check_status, sys};
 
 use super::closure;
-use super::codec_object::{report, thrown_value};
-use super::error::undefined;
+use super::error::{take_pending_exception, undefined};
 use super::event_target::anchor_callback;
 use super::intrinsics::{self, Intrinsic};
 use super::js_ref::JsRef;
@@ -95,8 +94,9 @@ pub(crate) fn run_in(scope: Option<&AsyncScope>, env: &Env, work: impl FnOnce(&E
       Ok(())
     });
     let ran = run.and_then(|run| call_in(scope, env, undefined(env), run.raw(), &[]));
-    if let Err(error) = ran {
-      report(env, thrown_value(env, error));
+    if ran.is_err() {
+      // What `work` reported ends the program, and Deno stops all JS then, also this call.
+      let _ = take_pending_exception(env);
     }
   }
   if let Some(work) = work.take() {

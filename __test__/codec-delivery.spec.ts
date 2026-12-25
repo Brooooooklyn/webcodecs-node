@@ -334,10 +334,11 @@ linuxTest('a codec that is reset again and again has two encoders at most', asyn
       let outputs = 0
       const encoder = new VideoEncoder({ output: () => outputs++, error: console.error })
       const config = { codec: 'avc1.640028', width, height, hardwareAcceleration: 'prefer-software' }
+      const before = threads()
       encoder.configure(config)
       encoder.encode(frame)
       await encoder.flush()
-      const ofOne = threads()
+      const ofOne = threads() - before
       let most = 0
       for (let i = 0; i < 50; i++) {
         encoder.reset()
@@ -348,15 +349,14 @@ linuxTest('a codec that is reset again and again has two encoders at most', asyn
       }
       outputs = 0
       await encoder.flush()
-      console.log(JSON.stringify({ more: most - ofOne, outputs }))
+      console.log(JSON.stringify({ ofOne, most: most - before, outputs }))
     }
     main()
   `)
-  const { more, outputs } = JSON.parse(stdout) as { more: number; outputs: number }
+  const { ofOne, most, outputs } = JSON.parse(stdout) as Record<string, number>
   t.is(outputs, 1)
-  // Those of the second encoder, and workers that wait or are just ending. With an encoder for each
-  // reset it would be over 100.
-  t.true(more < 30, `${more} more threads`)
+  // Some more for workers that wait or are just ending
+  t.true(most <= 2 * ofOne + 6, `${most} threads, and ${ofOne} of one encoder`)
 })
 
 linuxTest('the worker thread of a codec ends after an error, while JS still holds the codec', async (t) => {

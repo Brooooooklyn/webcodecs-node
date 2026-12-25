@@ -238,6 +238,36 @@ for (const maker of [0, 1]) {
   })
 }
 
+test('a second file of the package can change what the event loop waits for', async (t) => {
+  // It has variables of its own, where it looked for the env of the codec in vain. So the process
+  // ended before the event, or never.
+  const directory = mkdtempSync(join(tmpdir(), 'webcodecs-copy-'))
+  t.teardown(() => rmSync(directory, { recursive: true, force: true }))
+  for (const what of ['set', 'clear']) {
+    const script = `
+      const { AudioDecoder, EncodedAudioChunk } = require('./index.js')
+      const file = Object.keys(require.cache).find((name) => name.endsWith('.node'))
+      const other = ${JSON.stringify(join(directory, `${what}.node`))}
+      require('node:fs').copyFileSync(file, other)
+      const copy = { exports: {} }
+      process.dlopen(copy, other)
+      const { set } = Object.getOwnPropertyDescriptor(copy.exports.AudioDecoder.prototype, 'ondequeue')
+      let events = 0
+      const count = () => events++
+      const decoder = new AudioDecoder({ output() {}, error() {} })
+      decoder.configure({ codec: 'pcm-s16', sampleRate: 48000, numberOfChannels: 1 })
+      if (${what === 'clear'}) decoder.ondequeue = count
+      decoder.decode(new EncodedAudioChunk({ type: 'key', timestamp: 0, data: new Uint8Array(960) }))
+      // The event for the chunk that it drops is on its way.
+      decoder.reset()
+      set.call(decoder, ${what === 'clear'} ? null : count)
+      process.on('exit', () => console.log(events))
+    `
+    const { stdout } = await runScript(script)
+    t.is(stdout.trim(), what === 'set' ? '1' : '0', what)
+  }
+})
+
 test('observers of one copy of the package on a frame of the other', async (t) => {
   // A frame has observers from all, and is collected or closed after the env of either one ended. The
   // third copy is another file, as in the node_modules of another package, with variables of its own.

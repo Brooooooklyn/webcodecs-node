@@ -107,6 +107,9 @@ test('what callbacks throw is an uncaught exception in their context, or an erro
     const until = async (count) => { while (seen.length < count) await pause() }
     async function use(decoder) {
       const config = { codec: 'pcm-s16', sampleRate: 48000, numberOfChannels: 1 }
+      const once = { once: true }
+      decoder.addEventListener('dequeue', () => { throw new Error('listener') }, once)
+      decoder.addEventListener('dequeue', { handleEvent() { throw new Error('handleEvent') } }, once)
       decoder.configure(config)
       decoder.decode(new EncodedAudioChunk({ type: 'key', timestamp: 0, data: new Uint8Array(960) }))
       await decoder.flush()
@@ -114,21 +117,20 @@ test('what callbacks throw is an uncaught exception in their context, or an erro
     }
     async function main() {
       await use(storage.run('store', () => new AudioDecoder(callbacks)))
-      await until(2)
+      await until(4)
       const ofDecoder = domain.create().on('error', note('domain'))
       await use(storage.run('store', () => ofDecoder.run(() => new AudioDecoder(callbacks))))
-      await until(4)
-      console.log(JSON.stringify(seen))
+      await until(8)
+      console.log(JSON.stringify(seen.sort()))
     }
     main()
   `
   const { stdout } = await execFileAsync(process.execPath, ['-e', script], { cwd: ROOT, timeout: 60_000 })
-  t.deepEqual(JSON.parse(stdout), [
-    'uncaught output: store',
-    'uncaught error: store',
-    'domain output: store',
-    'domain error: store',
-  ])
+  const thrown = ['error', 'handleEvent', 'listener', 'output']
+  t.deepEqual(
+    JSON.parse(stdout),
+    ['domain', 'uncaught'].flatMap((where) => thrown.map((what) => `${where} ${what}: store`)),
+  )
 })
 
 test('async_hooks see a resource with the name of the class', (t) => {

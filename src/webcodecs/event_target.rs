@@ -781,20 +781,21 @@ pub(crate) fn report_exception(env: &Env, exception: sys::napi_value) {
     return;
   }
   // Before anything is reported: that can run code of the page, which can have kept the reporter.
-  drop(waiting.take());
-  // The page's own `queueMicrotask` threw. That can be this exception, if it called the reporter.
-  if let Ok(Some(thrown)) = take_pending_exception(env)
-    && !is_same(env, thrown.raw(), exception)
-  {
+  let unreported = waiting.take().is_some();
+  // The page's own `queueMicrotask` threw, also after it called the reporter.
+  if let Ok(Some(thrown)) = take_pending_exception(env) {
     report(env, thrown.raw());
   }
-  report(env, exception);
+  if unreported {
+    report(env, exception);
+  }
 }
 
 fn report_in_microtask(env: &Env, waiting: Rc<Cell<Option<JsRef>>>) -> Result<()> {
   let reporter = function(env, "reportListenerException", move |call| {
     if let Some(exception) = waiting.take().and_then(|exception| exception.get()) {
-      unsafe { sys::napi_throw(call.env.raw(), exception) };
+      // Not thrown: a `domain` that this microtask runs in would be left before the report.
+      report(call.env, exception);
     }
     Ok(())
   })?;
