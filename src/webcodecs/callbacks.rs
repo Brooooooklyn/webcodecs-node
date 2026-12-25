@@ -18,8 +18,8 @@ pub(crate) type Callback = FunctionRef<Unknown<'static>, UnknownReturnValue>;
 
 pub(crate) struct Callbacks {
   holder: HolderRef,
-  /// With their ids. None once closed, so that an owner which is still referenced keeps no more
-  /// alive than it has to
+  /// With their ids. Empty after [`release`](Self::release), so that a closed owner which is still
+  /// referenced does not keep them alive
   refs: RefCell<Vec<(u64, JsRef)>>,
   scope: Option<AsyncScope>,
 }

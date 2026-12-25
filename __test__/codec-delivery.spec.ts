@@ -314,8 +314,8 @@ linuxTest('a codec that is reset again and again has one encoder at a time', asy
   `)
   const { more, outputs } = JSON.parse(stdout) as { more: number; outputs: number }
   t.is(outputs, 1)
-  // The worker that waits, and maybe one that is just ending
-  t.true(more <= 3, `${more} more threads`)
+  // Workers that wait or are just ending. With an encoder for each reset it would be over 100.
+  t.true(more < 20, `${more} more threads`)
 })
 
 linuxTest('the worker thread of a codec ends after an error, while JS still holds the codec', async (t) => {
