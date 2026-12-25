@@ -71,7 +71,7 @@ mozilla.org. The header of `src/ffi/jpeg_blink.c` has all of it.
 ## Changes
 
 - **FFmpeg and x265** are built with the patches in `tools/build-ffmpeg/patches`. Each names the changed files, what
-  changes and why, and the date.
+  changes and why, and the date. The source archive has those of its release. The repository can have newer ones for the next.
 - **The JPEG code in FFmpeg**: the FFmpeg project changed the files `jfdctfst.c`, `jfdctint_template.c` and `jrevdct.c` of
   the Independent JPEG Group in `libavcodec`. It renamed the functions, made `jfdctint` a template for several bit depths,
   and added transforms of 2-4-8, 4x4, 2x2 and 1x1 samples. Our patches do not touch them.

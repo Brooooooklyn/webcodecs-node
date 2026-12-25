@@ -1,0 +1,66 @@
+Date: Fri, 25 Dec 2026 03:28:16 +0000
+Subject: avcodec: show AV1 pictures whose ITU-T T.35 metadata is
+ invalid
+
+The three AV1 decoders gave up a decoded picture when dynamic HDR metadata,
+captions or film grain in one of its metadata OBUs could not be parsed. Log it,
+and go on without this metadata, as the H.264 and HEVC decoders do for SEI
+messages. AV_EF_EXPLODE and a lack of memory still end the decoding.
+---
+ libavcodec/av1dec.c    | 8 +++++++-
+ libavcodec/libaomdec.c | 4 +++-
+ libavcodec/libdav1d.c  | 4 +++-
+ 3 files changed, 13 insertions(+), 3 deletions(-)
+
+diff --git a/libavcodec/av1dec.c b/libavcodec/av1dec.c
+index d614c8d..c84509b 100644
+--- a/libavcodec/av1dec.c
++++ b/libavcodec/av1dec.c
+@@ -1019,8 +1019,14 @@ static int export_metadata(AVCodecContext *avctx, AVFrame *frame)
+     }
+ 
+     while (av_fifo_read(s->itut_t35_fifo, &itut_t35, 1) >= 0) {
+-        if (ret >= 0)
++        if (ret >= 0) {
+             ret = export_itut_t35(avctx, frame, &itut_t35);
++            if (ret < 0 && ret != AVERROR(ENOMEM) &&
++                !(avctx->err_recognition & AV_EF_EXPLODE)) {
++                av_log(avctx, AV_LOG_WARNING, "Ignoring invalid ITU-T T.35 metadata\n");
++                ret = 0;
++            }
++        }
+         av_buffer_unref(&itut_t35.payload_ref);
+     }
+ 
+diff --git a/libavcodec/libaomdec.c b/libavcodec/libaomdec.c
+index 5ddb983..78e2194 100644
+--- a/libavcodec/libaomdec.c
++++ b/libavcodec/libaomdec.c
+@@ -176,8 +176,10 @@ static int decode_metadata(AVCodecContext *avctx, AVFrame *frame,
+         switch (metadata->type) {
+         case OBU_METADATA_TYPE_ITUT_T35: {
+             int res = decode_metadata_itu_t_t35(avctx, frame, metadata->payload, metadata->sz);
+-            if (res < 0)
++            if (res == AVERROR(ENOMEM) || (res < 0 && avctx->err_recognition & AV_EF_EXPLODE))
+                 return res;
++            if (res < 0)
++                av_log(avctx, AV_LOG_WARNING, "Ignoring invalid ITU-T T.35 metadata\n");
+             break;
+         }
+         default:
+diff --git a/libavcodec/libdav1d.c b/libavcodec/libdav1d.c
+index 0f713ef..1d17b08 100644
+--- a/libavcodec/libdav1d.c
++++ b/libavcodec/libdav1d.c
+@@ -496,8 +496,10 @@ static int libdav1d_receive_frame(AVCodecContext *c, AVFrame *frame)
+         const Dav1dITUTT35 *itut_t35 = p->itut_t35;
+ #endif
+         res = parse_itut_t35_metadata(dav1d, p, itut_t35, c, frame);
+-        if (res < 0)
++        if (res == AVERROR(ENOMEM) || (res < 0 && c->err_recognition & AV_EF_EXPLODE))
+             goto fail;
++        if (res < 0)
++            av_log(c, AV_LOG_WARNING, "Ignoring invalid ITU-T T.35 metadata\n");
+ #if FF_DAV1D_VERSION_AT_LEAST(6,9)
+         }
+ #endif

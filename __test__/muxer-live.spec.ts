@@ -17,6 +17,7 @@ import {
   WebMMuxer,
 } from '../index.js'
 import { boxes, chunkData, type Demuxed, demuxAll } from './helpers/containers.js'
+import { hasPatchesAfterWebcodecs2 } from './helpers/ffmpeg-archive.js'
 import { silentAvcc } from './helpers/h264-stream.js'
 import { encodeAudio, encodeVideo, FRAME_DURATION, HEIGHT, WIDTH } from './helpers/media.js'
 
@@ -71,6 +72,26 @@ for (const [Muxer, Demuxer] of [
       [undefined, undefined],
     )
   })
+}
+
+// The header comes before the chunks, and cannot be changed at the end. Readers may ignore
+// BlockAdditions that it does not announce.
+const testLiveAlpha = hasPatchesAfterWebcodecs2() ? test : test.failing
+for (const Muxer of [MkvMuxer, WebMMuxer]) {
+  for (const codec of ['vp8', 'vp09.00.10.08']) {
+    testLiveAlpha(`${Muxer.name}: the header of a live file with ${codec} announces the alpha`, async (t) => {
+      const video = await encodeVideo({ codec, alpha: 'keep' })
+      for (const alpha of [undefined, true]) {
+        const muxer = new Muxer({ live: true })
+        muxer.addVideoTrack({ codec, ...size, alpha })
+        for (const { chunk, metadata } of video) muxer.addVideoChunk(chunk, metadata)
+        const file = Buffer.from(muxer.finalize())
+        muxer.close()
+        t.true(file.includes(Buffer.from([0x53, 0xc0, 0x81, 1])), 'AlphaMode')
+        t.true(file.includes(Buffer.from([0x55, 0xee, 0x81, 1])), 'MaxBlockAdditionID')
+      }
+    })
+  }
 }
 
 type AnyMuxer = Mp4Muxer | WebMMuxer | MkvMuxer

@@ -583,6 +583,7 @@ WebM and MKV store the alpha picture: create the muxer's track with `alpha: true
 ## Queues, Backpressure and Lifetime
 
 - `encode()` and `decode()` only queue work; each codec has a thread of its own. Watch `encodeQueueSize` or `decodeQueueSize` and the `dequeue` event so that the queue does not grow without limit.
+- FFmpeg and the encoders start more threads, up to a few per core. Where the number of threads is limited, as in many containers, leave room for them: an H.265 encoder that cannot start one never answers, and later encoders of the process (all but H.264) wait for it.
 - Outputs arrive while a `flush()` is pending. `flush()` resolves after the last of them.
 - When 32 MB or more in at least 4 outputs wait for their callback, the codec pauses until your code lets the event loop run. So never wait for a queue in a blocking loop.
 - `close()` and `reset()` drop all work that is queued. Call `flush()` first if you want its results.

@@ -14,6 +14,8 @@ import {
   hasDav1d,
   hasOpusPrediction,
   hasPatchedEncoders,
+  hasPatchesAfterWebcodecs2,
+  reportsMissingHevcThreads,
 } from './helpers/ffmpeg-archive.js'
 
 const windows = process.platform === 'win32'
@@ -28,6 +30,7 @@ test('AV1 is decoded by dav1d on Windows, and everywhere with our patches', (t) 
 
 test('an archive has all of our patches or none', (t) => {
   t.is(hasOpusPrediction(), hasPatchedEncoders())
+  t.is(reportsMissingHevcThreads(), hasPatchesAfterWebcodecs2())
 })
 
 test('libvpx has high bit depth, on Windows only since our patches', (t) => {

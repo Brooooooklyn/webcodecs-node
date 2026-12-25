@@ -30,6 +30,12 @@ function addonHas(text: string): boolean {
 export const hasPatchedEncoders = (): boolean =>
   addonHas('Encode each frame with the q index requested by AVFrame.quality')
 
+/** Whether FFmpeg has the patches from 0021 on, which are newer than the release `ffmpeg-n9.0.2-webcodecs2`. */
+export const hasPatchesAfterWebcodecs2 = (): boolean => addonHas('Ignoring invalid ITU-T T.35 metadata')
+
+/** Whether x265 has an error for a thread that does not start, a patch of the same age, instead of waiting for it. */
+export const reportsMissingHevcThreads = (): boolean => addonHas('Unable to start the thread of a frame encoder')
+
 /** Whether libopus can encode a packet that a decoder can start with. */
 export const hasOpusPrediction = (): boolean => addonHas('Let packets depend on the ones before')
 

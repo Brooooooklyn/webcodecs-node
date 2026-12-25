@@ -1,12 +1,19 @@
 /*
- * Checks the changes of ../patches/ffmpeg that are about broken input, odd
- * timestamps and decoders that start in the middle of a stream. Without them,
- * most of these tests hang, which ends them after a minute, or abort.
+ * Checks the changes of ../patches that are about broken input, odd timestamps,
+ * decoders that start in the middle of a stream and a lack of threads. Without
+ * them, most of these tests hang, which ends them after a minute, or abort.
  */
 
+#define _GNU_SOURCE /* RTLD_NEXT */
+
+#include <dlfcn.h>
+#include <errno.h>
+#include <limits.h>
 #include <math.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -42,6 +49,61 @@ static void timed_out(int signal) {
   static const char message[] = "FAIL: the last test does not end\n";
   ENSURE(write(STDOUT_FILENO, message, sizeof(message) - 1) > 0);
   _exit(1);
+}
+
+/* ---- Threads --------------------------------------------------------------
+ */
+
+typedef int CreateThread(pthread_t *, const pthread_attr_t *, void *(*)(void *),
+                         void *);
+
+#if defined(__linux__) && !defined(__GLIBC__)
+/* A static program with musl has no other pthread_create(), but this one */
+CreateThread __pthread_create;
+#endif
+
+static atomic_int threads_left = INT_MAX; /* that can still be started */
+static atomic_int threads_running;
+
+typedef struct Start {
+  void *(*run)(void *);
+  void *argument;
+} Start;
+
+static void *run_thread(void *argument) {
+  Start start = *(Start *)argument;
+  void *result;
+
+  free(argument);
+  result = start.run(start.argument);
+  atomic_fetch_sub(&threads_running, 1);
+  return result;
+}
+
+/* Stands in for the one of the system, and fails as if there were a limit */
+int pthread_create(pthread_t *thread, const pthread_attr_t *attributes,
+                   void *(*run)(void *), void *argument) {
+#if defined(__linux__) && !defined(__GLIBC__)
+  CreateThread *create = __pthread_create;
+#else
+  CreateThread *create = (CreateThread *)dlsym(RTLD_NEXT, "pthread_create");
+#endif
+  Start *start;
+  int error;
+
+  if (threads_left != INT_MAX && atomic_fetch_sub(&threads_left, 1) <= 0)
+    return EAGAIN;
+  start = malloc(sizeof(*start));
+  if (!start)
+    return EAGAIN;
+  *start = (Start){run, argument};
+  atomic_fetch_add(&threads_running, 1);
+  error = create(thread, attributes, run_thread, start);
+  if (error) {
+    atomic_fetch_sub(&threads_running, 1);
+    free(start);
+  }
+  return error;
 }
 
 /* ---- Codecs ---------------------------------------------------------------
@@ -255,6 +317,211 @@ static void test_hevc_narrow(void) {
     snprintf(what, sizeof(what), "%dx%d pictures: samples are off by up to %d",
              width, height, error);
     report(error < 32, what);
+  }
+}
+
+/* x265 waited for ever for a thread that did not start, while avcodec_open2()
+ * held a lock that other encoders need */
+static void test_x265_threads(void) {
+  /* All kinds of threads that it has: 2 workers, 2 for the lookahead and 2 for
+   * frames, and only those for frames */
+  static const struct {
+    const char *params;
+    int threads;
+  } cases[] = {
+      {"log-level=none:pools=4:lookahead-threads=2:frame-threads=2", 6},
+      {"log-level=none:pools=none:frame-threads=2", 2}};
+
+  current = "libx265";
+  for (int i = 0; i < FF_ARRAY_ELEMS(cases); i++) {
+    int limit, remaining = 0, encodes = 0;
+    char what[128];
+
+    for (limit = 0; !encodes && limit < 100; limit++) {
+      AVCodecContext *enc = new_picture_encoder("libx265", 0);
+      int before = threads_running, ret;
+
+      enc->width = 640;
+      enc->height = 360;
+      av_opt_set(enc->priv_data, "preset", "ultrafast", 0);
+      av_opt_set(enc->priv_data, "tune", "zerolatency", 0);
+      av_opt_set(enc->priv_data, "x265-params", cases[i].params, 0);
+      threads_left = limit;
+      ret = avcodec_open2(enc, NULL, NULL);
+      threads_left = INT_MAX;
+      if (ret >= 0) {
+        AVFrame *picture = new_picture(enc, 0);
+        AVPacket *pkt = av_packet_alloc();
+
+        ENSURE(pkt && avcodec_send_frame(enc, picture) >= 0);
+        avcodec_send_frame(enc, NULL);
+        encodes = avcodec_receive_packet(enc, pkt) >= 0;
+        av_packet_free(&pkt);
+        av_frame_free(&picture);
+      }
+      avcodec_free_context(&enc);
+      remaining += threads_running - before;
+    }
+    limit--;
+    snprintf(what, sizeof(what),
+             "needs %d threads, and does not open with less", limit);
+    report(encodes && limit == cases[i].threads, what);
+    report(!remaining, "stops the threads that it could start");
+  }
+}
+
+typedef enum Message {
+  HDR10_PLUS_PADDED,
+  HDR10_PLUS_TOO_LONG,
+  HDR10_PLUS_CUT,
+  CAPTIONS_CUT,
+  MESSAGES
+} Message;
+
+static const char *const message_names[MESSAGES] = {
+    "HDR10+ metadata with zeros after it",
+    "HDR10+ metadata that is too long",
+    "HDR10+ metadata that is cut off",
+    "captions that are cut off",
+};
+
+/* User data as defined by ITU-T T.35. Returns its size. */
+static int write_message(uint8_t data[1024], Message message) {
+  static const uint8_t captions[] = {0xb5, 0,   0x31, 'G', 'A',
+                                     '9',  '4', 3,    0xff};
+  /* Version 1 with one window */
+  static const uint8_t hdr10_plus[] = {0xb5, 0, 0x3c, 0, 1, 4, 1, 0x40, 0};
+
+  memset(data, 0, 1024);
+  if (message == CAPTIONS_CUT) {
+    memcpy(data, captions, sizeof(captions));
+    return sizeof(captions);
+  }
+  memcpy(data, hdr10_plus, sizeof(hdr10_plus));
+  data[1023] = message == HDR10_PLUS_TOO_LONG;
+  return message == HDR10_PLUS_CUT ? sizeof(hdr10_plus) : 1024;
+}
+
+static void insert(AVPacket **pkt, int at, const uint8_t *data, int size) {
+  AVPacket *changed = av_packet_alloc();
+
+  ENSURE(changed && av_new_packet(changed, (*pkt)->size + size) >= 0);
+  memcpy(changed->data, (*pkt)->data, at);
+  memcpy(changed->data + at, data, size);
+  memcpy(changed->data + at + size, (*pkt)->data + at, (*pkt)->size - at);
+  av_packet_free(pkt);
+  *pkt = changed;
+}
+
+/* Puts an SEI message before the first slice */
+static void insert_sei(AVPacket **pkt, const uint8_t *message, int size) {
+  uint8_t sei[2048] = {0, 0, 0, 1, 39 << 1, 1, 4}, *out = sei + 7;
+  int at, zeros = 0, left = size;
+
+  for (at = 0; memcmp((*pkt)->data + at, "\0\0\1", 3) ||
+               (*pkt)->data[at + 3] >> 1 >= 32;
+       at++)
+    ENSURE(at + 4 < (*pkt)->size);
+  for (; left >= 255; left -= 255)
+    *out++ = 255;
+  *out++ = left;
+  for (int i = 0; i < size; i++) {
+    if (zeros == 2 && message[i] <= 3) {
+      *out++ = 3;
+      zeros = 0;
+    }
+    *out++ = message[i];
+    zeros = message[i] ? 0 : zeros + 1;
+  }
+  *out++ = 0x80;
+  insert(pkt, at, sei, out - sei);
+}
+
+/* Puts a metadata OBU before the first frame */
+static void insert_obu(AVPacket **pkt, const uint8_t *message, int size) {
+  /* The type 4, for T.35, comes before the message, and a stop bit after it */
+  uint8_t obu[2048] = {5 << 3 | 2, (size + 2) | 0x80, (size + 2) >> 7, 4};
+  int at = 0;
+
+  memcpy(obu + 4, message, size);
+  obu[4 + size] = 0x80;
+  for (;;) {
+    int header = (*pkt)->data[at], type = header >> 3 & 15;
+    int next = at + 1 + (header >> 2 & 1), length = 0, shift = 0;
+
+    if (type == 3 || type == 6)
+      break;
+    ENSURE(header & 2);
+    do {
+      ENSURE(next < (*pkt)->size);
+      length |= ((*pkt)->data[next] & 0x7f) << shift;
+      shift += 7;
+    } while ((*pkt)->data[next++] & 0x80);
+    at = next + length;
+    ENSURE(at < (*pkt)->size);
+  }
+  insert(pkt, at, obu, 5 + size);
+}
+
+/* Decodes 3 pictures, each with a message. Counts those that have HDR10+
+ * metadata afterwards in hdr. */
+static int decode_message(const char *encoder, const char *decoder,
+                          Message message, int *hdr) {
+  int av1 = !!strcmp(encoder, "libx265");
+  AVCodecContext *enc =
+      av1 ? new_picture_encoder(encoder, 0) : new_hevc_encoder(64, 64);
+  AVCodecContext *dec =
+      avcodec_alloc_context3(avcodec_find_decoder_by_name(decoder));
+  AVFrame *frame = av_frame_alloc();
+  uint8_t data[1024];
+  int size = write_message(data, message), pictures = 0;
+
+  if (av1) {
+    av_opt_set(enc->priv_data, "usage", "realtime", 0);
+    av_opt_set(enc->priv_data, "cpu-used", "8", 0);
+    ENSURE(avcodec_open2(enc, NULL, NULL) >= 0);
+  }
+  ENSURE(frame && avcodec_open2(dec, NULL, NULL) >= 0);
+  *hdr = 0;
+  for (int i = 0; i <= 3; i++) {
+    AVFrame *picture = new_picture(enc, i);
+    AVPacket *pkt = i < 3 ? encode_one(enc, picture) : NULL;
+
+    ENSURE(pkt || i == 3);
+    if (pkt)
+      (av1 ? insert_obu : insert_sei)(&pkt, data, size);
+    avcodec_send_packet(dec, pkt);
+    while (avcodec_receive_frame(dec, frame) >= 0) {
+      pictures++;
+      *hdr += !!av_frame_get_side_data(frame, AV_FRAME_DATA_DYNAMIC_HDR_PLUS);
+    }
+    av_packet_free(&pkt);
+    av_frame_free(&picture);
+  }
+  av_frame_free(&frame);
+  avcodec_free_context(&dec);
+  avcodec_free_context(&enc);
+  return pictures;
+}
+
+/* A picture was lost with the metadata next to it */
+static void test_broken_metadata(void) {
+  static const char *const codecs[][2] = {{"libx265", "hevc"},
+                                          {"libaom-av1", "libdav1d"},
+                                          {"libaom-av1", "libaom-av1"}};
+
+  for (int i = 0; i < FF_ARRAY_ELEMS(codecs); i++) {
+    current = codecs[i][1];
+    for (int message = 0; message < MESSAGES; message++) {
+      int hdr;
+      int pictures = decode_message(codecs[i][0], codecs[i][1], message, &hdr);
+      char what[128];
+
+      snprintf(what, sizeof(what), "%d of 3 pictures, %d with metadata: %s",
+               pictures, hdr, message_names[message]);
+      report(pictures == 3 && hdr == (message == HDR10_PLUS_PADDED ? 3 : 0),
+             what);
+    }
   }
 }
 
@@ -850,16 +1117,52 @@ static void test_images(void) {
          "an image next to a movie is not read");
 }
 
+/* ---- WebM -----------------------------------------------------------------
+ */
+
+/* The header of a live file has to say at once that there are BlockAdditions */
+static void test_live_alpha(void) {
+  static const uint8_t max_id[] = {0x55, 0xee, 0x81, 1};
+  AVFormatContext *mux;
+  AVDictionary *options = NULL;
+  AVStream *st;
+  uint8_t *data;
+  int size, found = 0;
+
+  current = "webm";
+  ENSURE(avformat_alloc_output_context2(&mux, NULL, "webm", NULL) >= 0);
+  ENSURE(avio_open_dyn_buf(&mux->pb) >= 0);
+  st = avformat_new_stream(mux, NULL);
+  ENSURE(st);
+  st->codecpar->codec_type = AVMEDIA_TYPE_VIDEO;
+  st->codecpar->codec_id = AV_CODEC_ID_VP9;
+  st->codecpar->format = AV_PIX_FMT_YUVA420P;
+  st->codecpar->width = st->codecpar->height = 64;
+  av_dict_set(&options, "live", "1", 0);
+  ENSURE(avformat_write_header(mux, &options) >= 0);
+  av_dict_free(&options);
+  size = avio_close_dyn_buf(mux->pb, &data);
+  for (int i = 0; i + (int)sizeof(max_id) <= size; i++)
+    found += !memcmp(data + i, max_id, sizeof(max_id));
+  report(found == 1, "a live file announces the BlockAdditions of its alpha");
+  av_free(data);
+  avformat_free_context(mux);
+}
+
 int main(void) {
   void (*const tests[])(void) = {
       test_hevc_current_picture,
       test_hevc_narrow,
+      test_broken_metadata,
       test_jxl_truncated,
       test_jxl_exif,
       test_opus_prediction,
       test_muxer_gaps,
       test_images,
       test_fragment_index,
+      test_live_alpha,
+      /* The last one, because it can leave a lock behind when it fails */
+      test_x265_threads,
   };
 
   setvbuf(stdout, NULL, _IOLBF, 0);

@@ -78,6 +78,9 @@ Other changes to FFmpeg:
   an animated AVIF.
 - The MP4 demuxer keeps the timestamps of fragments that have negative composition offsets. The MP4 muxer returns an error
   for timestamps that it cannot write instead of ending the process.
+- Metadata that cannot be parsed does not cost the HEVC or AV1 picture next to it. HDR10+ metadata with zeros after it, which
+  some phones write, is read.
+- The Matroska muxer writes `MaxBlockAdditionID` into the header of a live file with alpha.
 
 Changes to x265:
 
@@ -85,6 +88,11 @@ Changes to x265:
 - The field `m_bframeDelayTime` is initialized.
 - Pictures that are one CTU wide get their right border. Without it they were predicted from memory that nothing had written,
   and got worse with every picture.
+- The encoder does not open when the system refuses it a thread. It waited for ever, and FFmpeg held a lock meanwhile that most
+  other encoders need as well.
+
+The release `ffmpeg-n9.0.2-webcodecs2` has the patches for FFmpeg up to `0020` and those for x265 up to `0003`. The later ones
+wait for the next release.
 
 ### Change a patch
 
@@ -114,8 +122,8 @@ cargo run --release -p build-ffmpeg -- --target x86_64-unknown-linux-gnu --outpu
 ```
 
 [`tests/run.sh`](tests/run.sh) checks the changes with the real libraries. `wrapper_options.c` reads the quantizers from the
-bitstream, measures the rates, and decodes streams whose upper layers are dropped. `robustness.c` has the broken files and
-the odd timestamps. The workflow runs both for x86_64 Linux. To run them with Zig:
+bitstream, measures the rates, and decodes streams whose upper layers are dropped. `robustness.c` has the broken files, the
+odd timestamps and the lack of threads. The workflow runs both for x86_64 Linux. To run them with Zig:
 
 ```bash
 CC="zig cc -target x86_64-linux-gnu" CXX="zig c++ -target x86_64-linux-gnu" \
@@ -138,7 +146,9 @@ archives until both are changed:
 
 3. In `build.rs`, set `DEFAULT_FFMPEG_RELEASE_TAG` to the new tag, and replace the ten digests in
    `DEFAULT_FFMPEG_ARCHIVE_SHA256`.
-4. Commit this as one change. CI then builds and tests the addon with the new archives on all targets, and fails if the source
+4. Change what is only true for the archives before: the name of the release above and in [CLAUDE.md](../../CLAUDE.md), and with
+   the patch `x265/0004` the sentence in the [README](../../README.md) of the package about threads that cannot start.
+5. Commit this as one change. CI then builds and tests the addon with the new archives on all targets, and fails if the source
    archive is not the one that `build.rs` names.
 
 To test a release before that, set `FFMPEG_RELEASE_TAG`, and `FFMPEG_ARCHIVE_SHA256` to the digest of the archive for the
