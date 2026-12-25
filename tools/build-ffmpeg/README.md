@@ -81,6 +81,7 @@ Other changes to FFmpeg:
 - Metadata that cannot be parsed does not cost the HEVC or AV1 picture next to it. HDR10+ metadata with zeros after it, which
   some phones write, is read.
 - The Matroska muxer writes `MaxBlockAdditionID` into the header of a live file with alpha.
+- The libvpx encoders do not read past the chroma that belongs to the alpha of a picture with one row and an odd width.
 
 Changes to x265:
 
