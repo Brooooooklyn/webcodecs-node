@@ -613,14 +613,15 @@ jobs:
         with:
           subject-path: npm/*/*.node
       # The commit of `npm version`, also when it was merged as a pull request: then a merge commit has it
-      # as the title or as the second parent. Other commits can start a line with a version number too.
+      # as the title or as the second parent. That is what main was before when somebody pushes after a
+      # `git pull`. Other commits can start a line with a version number too.
       - name: Look for a release
         id: release
         run: |
           version=$(node -p 'require("./package.json").version')
           release='^v?([0-9]+\.[0-9]+\.[0-9]+[^ ]*)( \(#[0-9]+\))?$'
           subject=$(git log -1 --pretty=%s)
-          if [[ ! $subject =~ $release ]]; then
+          if [[ ! $subject =~ $release && $(git rev-parse -q --verify HEAD^2) != "$BEFORE" ]]; then
             subject=$(git log -1 --pretty=%s HEAD^2 2> /dev/null || true)
           fi
           if [[ ! $subject =~ $release ]]; then
@@ -633,6 +634,8 @@ jobs:
           else
             echo "tag=latest" >> "$GITHUB_OUTPUT"
           fi
+        env:
+          BEFORE: ${{ github.event.before }}
       # The GPL asks for the source of the binaries, so it has to be there first
       - name: Publish the source
         if: steps.release.outputs.tag

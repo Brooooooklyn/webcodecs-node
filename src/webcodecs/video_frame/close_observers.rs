@@ -180,7 +180,7 @@ fn call_observers(env: &Env, holder: Option<napi::sys::napi_value>, callbacks: V
     }
   }
   for exception in thrown {
-    event_target::report_exception(env, exception);
+    event_target::report_exception(env, None, exception);
   }
 }
 

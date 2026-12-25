@@ -12,6 +12,7 @@ use napi::bindgen_prelude::*;
 use napi::{check_status, sys};
 
 use super::closure;
+use super::codec_object::report;
 use super::error::{take_pending_exception, undefined};
 use super::event_target::anchor_callback;
 use super::intrinsics::{self, Intrinsic};
@@ -49,6 +50,11 @@ impl AsyncScope {
       sys::napi_new_instance(env.raw(), resource, 1, &class.raw(), &mut instance)
     })?;
     anchor_callback(env, env, Some(holder), id, instance).map(|scope| Some(Self(scope)))
+  }
+
+  /// One that stays without the holder. Like every `JsRef` it has to be dropped before the env ends.
+  pub(crate) fn hold(&self, env: &Env) -> Option<Self> {
+    JsRef::strong(env, self.0.get()?).map(Self).ok()
   }
 
   /// Call `function` in it.
@@ -94,9 +100,13 @@ pub(crate) fn run_in(scope: Option<&AsyncScope>, env: &Env, work: impl FnOnce(&E
       Ok(())
     });
     let ran = run.and_then(|run| call_in(scope, env, undefined(env), run.raw(), &[]));
-    if ran.is_err() {
-      // What `work` reported ends the program, and Deno stops all JS then, also this call.
-      let _ = take_pending_exception(env);
+    // Deno stops all JS once `work` has reported an uncaught exception, which looks like a null that
+    // was thrown. It throws itself what it cannot report.
+    if ran.is_err()
+      && let Ok(Some(thrown)) = take_pending_exception(env)
+      && !matches!(thrown.get_type(), Ok(ValueType::Null))
+    {
+      report(env, thrown.raw());
     }
   }
   if let Some(work) = work.take() {

@@ -13,6 +13,7 @@ use crate::webcodecs::codec_queue::Output;
 use crate::webcodecs::external_memory::Reporting;
 
 use super::config::ResolvedConfig;
+use super::hardware;
 use super::output::{Orientation, OutputStream, color_tags};
 use super::types::VideoEncoderEncodeOptions;
 
@@ -64,9 +65,10 @@ impl CodecWork for EncoderWork {
     encoders * ((megabytes << 20) + bytes_per_pixel * pixels)
   }
 
-  /// Without a free slot for a hardware encoder, the stream would stay in software.
+  /// The hardware encoder from before may have the last slot. Without one the stream would stay in
+  /// software, unless it prefers hardware.
   fn is_exclusive(ResolvedConfig { plan, .. }: &ResolvedConfig) -> bool {
-    plan.hardware.is_some()
+    plan.hardware.is_some() && !plan.prefers_hardware && !hardware::is_slot_free()
   }
 
   fn configure(

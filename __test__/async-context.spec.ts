@@ -97,7 +97,7 @@ test('what callbacks throw is an uncaught exception in their context, or an erro
     const { AudioDecoder, EncodedAudioChunk } = require('./index.js')
     const storage = new AsyncLocalStorage()
     const seen = []
-    const note = (where) => ({ message }) => seen.push(where + ' ' + message + ': ' + storage.getStore())
+    const note = (where) => (thrown) => seen.push(where + ' ' + (thrown.message ?? thrown) + ': ' + storage.getStore())
     process.on('uncaughtException', note('uncaught'))
     const callbacks = {
       output(data) { data.close(); throw new Error('output') },
@@ -108,6 +108,7 @@ test('what callbacks throw is an uncaught exception in their context, or an erro
     async function use(decoder) {
       const config = { codec: 'pcm-s16', sampleRate: 48000, numberOfChannels: 1 }
       const once = { once: true }
+      decoder.addEventListener('dequeue', () => { throw 'a string' }, once)
       decoder.addEventListener('dequeue', () => { throw new Error('listener') }, once)
       decoder.addEventListener('dequeue', { handleEvent() { throw new Error('handleEvent') } }, once)
       decoder.configure(config)
@@ -117,16 +118,16 @@ test('what callbacks throw is an uncaught exception in their context, or an erro
     }
     async function main() {
       await use(storage.run('store', () => new AudioDecoder(callbacks)))
-      await until(4)
+      await until(5)
       const ofDecoder = domain.create().on('error', note('domain'))
       await use(storage.run('store', () => ofDecoder.run(() => new AudioDecoder(callbacks))))
-      await until(8)
+      await until(10)
       console.log(JSON.stringify(seen.sort()))
     }
     main()
   `
   const { stdout } = await execFileAsync(process.execPath, ['-e', script], { cwd: ROOT, timeout: 60_000 })
-  const thrown = ['error', 'handleEvent', 'listener', 'output']
+  const thrown = ['a string', 'error', 'handleEvent', 'listener', 'output']
   t.deepEqual(
     JSON.parse(stdout),
     ['domain', 'uncaught'].flatMap((where) => thrown.map((what) => `${where} ${what}: store`)),

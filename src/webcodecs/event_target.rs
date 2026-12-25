@@ -24,6 +24,7 @@ use super::error::{
 };
 use super::intrinsics::{self, Intrinsic};
 use super::js_ref::JsRef;
+use super::module_load::is_deno;
 use super::wake::after_task;
 use super::webidl::{
   Dictionary, FromDictionary, boolean, dictionary_arguments, is_dictionary, string,
@@ -328,7 +329,7 @@ impl EventListeners {
       match is_aborted(&signal) {
         Ok(true) => self.registry.borrow_mut().remove_id(env, &event_type, id),
         Ok(false) => {}
-        Err(error) => report_exception(env, thrown_value(env, error)),
+        Err(error) => report_exception(env, None, thrown_value(env, error)),
       }
     }
   }
@@ -719,12 +720,8 @@ pub(crate) fn dispatch(
   // DOM: every listener exception is reported (not propagated from
   // dispatchEvent). Schedule a rethrow on the microtask queue so each
   // surfaces as an uncaught error while the caller still sees a normal return.
-  if !thrown.is_empty() {
-    run_in(scope, env, move |env| {
-      for exception in thrown {
-        report_exception(env, exception);
-      }
-    });
+  for exception in thrown {
+    report_exception(env, scope, exception);
   }
 }
 
@@ -758,42 +755,58 @@ fn call_listener(
   call_in(scope, env, this, function.raw(), &[event.raw()]).map(|_| ())
 }
 
-/// Report an exception of a listener as an uncaught error: in a microtask, so that every one of them
-/// is reported while the caller goes on.
+/// Report an exception of a listener as an uncaught error in `scope`: in a microtask, so that every
+/// one of them is reported while the caller goes on.
 ///
-/// The page can replace `queueMicrotask`: by one that calls the reporter at once, more than once or
-/// never. So a task of ours follows, and whoever comes first takes the exception.
-pub(crate) fn report_exception(env: &Env, exception: sys::napi_value) {
-  // There are only references to objects, and JS can throw anything.
-  let Ok(reference) = JsRef::strong(env, exception) else {
-    return report(env, exception);
-  };
-  let waiting = Rc::new(Cell::new(Some(reference)));
+/// The page can replace `queueMicrotask`: by one that throws, or that calls the reporter at once, more
+/// than once or never. So a task of ours follows, and whoever comes first takes the exception.
+pub(crate) fn report_exception(env: &Env, scope: Option<&AsyncScope>, exception: sys::napi_value) {
+  let waiting = Rc::new(Cell::new(Thrown::keep(env, exception).ok()));
   let in_task = waiting.clone();
-  let scheduled = report_in_microtask(env, waiting.clone()).and_then(|()| {
-    after_task(env, move |env| {
-      if let Some(exception) = in_task.take().and_then(|exception| exception.get()) {
-        report(env, exception);
-      }
-    })
+  let task_scope = scope.and_then(|scope| scope.hold(env));
+  let task = after_task(env, move |env| {
+    if let Some(exception) = in_task.take().and_then(|thrown| thrown.get(env)) {
+      run_in(task_scope.as_ref(), env, move |env| report(env, exception));
+    }
   });
-  if scheduled.is_ok() {
-    return;
+  if task.is_err() {
+    waiting.take();
+    return run_in(scope, env, move |env| report(env, exception));
   }
-  // Before anything is reported: that can run code of the page, which can have kept the reporter.
-  let unreported = waiting.take().is_some();
-  // The page's own `queueMicrotask` threw, also after it called the reporter.
-  if let Ok(Some(thrown)) = take_pending_exception(env) {
-    report(env, thrown.raw());
-  }
-  if unreported {
-    report(env, exception);
+  // Deno only shows "null" for what is reported in a microtask.
+  if !is_deno(env) {
+    run_in(scope, env, move |env| {
+      if report_in_microtask(env, waiting).is_err()
+        && let Ok(Some(thrown)) = take_pending_exception(env)
+      {
+        report(env, thrown.raw());
+      }
+    });
   }
 }
 
-fn report_in_microtask(env: &Env, waiting: Rc<Cell<Option<JsRef>>>) -> Result<()> {
+/// Keeps what JS threw, which can be anything, while references are only to objects.
+struct Thrown(JsRef);
+
+impl Thrown {
+  fn keep(env: &Env, value: sys::napi_value) -> Result<Self> {
+    let holder = Object::new(env)?.raw();
+    define_value(env, holder, env.create_string(Self::KEY)?.raw(), value)?;
+    JsRef::strong(env, holder).map(Self)
+  }
+
+  fn get(self, env: &Env) -> Option<sys::napi_value> {
+    let holder = Object::from_raw(env.raw(), self.0.get()?);
+    let value = holder.get_named_property::<Unknown>(Self::KEY);
+    value.ok().map(|value| value.raw())
+  }
+
+  const KEY: &str = "value";
+}
+
+fn report_in_microtask(env: &Env, waiting: Rc<Cell<Option<Thrown>>>) -> Result<()> {
   let reporter = function(env, "reportListenerException", move |call| {
-    if let Some(exception) = waiting.take().and_then(|exception| exception.get()) {
+    if let Some(exception) = waiting.take().and_then(|thrown| thrown.get(call.env)) {
       // Not thrown: a `domain` that this microtask runs in would be left before the report.
       report(call.env, exception);
     }

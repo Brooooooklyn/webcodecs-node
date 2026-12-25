@@ -147,6 +147,10 @@ const HARDWARE_SLOTS: u32 = if cfg!(target_os = "macos") { 2 } else { 4 };
 
 static SLOTS_IN_USE: AtomicU32 = AtomicU32::new(0);
 
+pub(super) fn is_slot_free() -> bool {
+  SLOTS_IN_USE.load(Ordering::SeqCst) < HARDWARE_SLOTS
+}
+
 /// One of the `HARDWARE_SLOTS`, taken until it is dropped
 struct HardwareSlot;
 

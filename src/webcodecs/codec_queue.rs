@@ -8,11 +8,11 @@
 //! commands and items of the old one, and its worker ends at its next look at the queue.
 
 use std::collections::VecDeque;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use napi::bindgen_prelude::{JsValuesTupleIntoVec, Result};
 use napi::sys;
-use parking_lot::{Condvar, Mutex};
+use parking_lot::{Condvar, Mutex, MutexGuard};
 
 /// The worker waits with its next command while JS has yet to take this much...
 const MAX_WAITING_BYTES: usize = 32 << 20;
@@ -20,7 +20,7 @@ const MAX_WAITING_BYTES: usize = 32 << 20;
 const MIN_WAITING_OUTPUTS: usize = 4;
 
 /// So many workers can have FFmpeg state: the one of the present and one that finishes its last call
-const MAX_ENTERED: usize = 2;
+const MAX_HOLDERS: usize = 2;
 
 /// The arguments of an output callback, made into JS values on the JS thread
 pub(crate) struct Output {
@@ -76,10 +76,17 @@ pub(crate) struct CodecQueue<C> {
   changed: Condvar,
 }
 
+/// A worker that has FFmpeg state
+struct Holder {
+  generation: u64,
+  /// When its generation was over
+  ended: Option<Instant>,
+}
+
 struct State<C> {
   generation: u64,
-  /// The generations whose workers have FFmpeg state (see `enter`), the oldest first
-  entered: Vec<u64>,
+  /// The oldest first (see `enter`)
+  holders: Vec<Holder>,
   commands: VecDeque<C>,
   /// How many of the commands the worker may take (see `release`)
   released: usize,
@@ -103,7 +110,7 @@ impl<C> State<C> {
   fn new(generation: u64, listening: bool) -> Self {
     Self {
       generation,
-      entered: Vec::new(),
+      holders: Vec::new(),
       commands: VecDeque::new(),
       released: 0,
       running: false,
@@ -225,7 +232,10 @@ impl<C> CodecQueue<C> {
     let mut state = self.state.lock();
     let cleared = State::new(state.generation + 1, state.listening);
     let mut old = std::mem::replace(&mut *state, cleared);
-    state.entered = std::mem::take(&mut old.entered);
+    state.holders = std::mem::take(&mut old.holders);
+    for holder in &mut state.holders {
+      holder.ended.get_or_insert_with(Instant::now);
+    }
     let wakeups = if old.is_dequeue_coming() {
       state.schedule_dequeue()
     } else {
@@ -237,10 +247,33 @@ impl<C> CodecQueue<C> {
     Wakeups(wakeups)
   }
 
-  /// Wait until no worker has FFmpeg state, but not longer than until `deadline`.
-  pub(crate) fn wait_until_left(&self, deadline: Instant) {
-    let mut state = self.state.lock();
-    while !state.entered.is_empty() && !self.changed.wait_until(&mut state, deadline).timed_out() {}
+  /// After `clear`: wait until no worker has FFmpeg state, see `wait_for_holders`.
+  pub(crate) fn wait_until_left(&self, limit: Duration) {
+    let state = &mut self.state.lock();
+    self.wait_for_holders(state, limit, |state| !state.holders.is_empty());
+  }
+}
+
+impl<C> CodecQueue<C> {
+  /// Wait for the workers of older generations to free their FFmpeg state, as long as `goes_on`. Each
+  /// has `limit` after the end of its generation. After that nobody waits for it any more, because
+  /// its last call can hang.
+  fn wait_for_holders(
+    &self,
+    state: &mut MutexGuard<'_, State<C>>,
+    limit: Duration,
+    goes_on: impl Fn(&State<C>) -> bool,
+  ) {
+    while goes_on(state)
+      && let Some(ended) = state.holders.first().and_then(|holder| holder.ended)
+    {
+      let deadline = ended + limit;
+      if Instant::now() < deadline {
+        self.changed.wait_until(state, deadline);
+      } else {
+        state.holders.remove(0);
+      }
+    }
   }
 }
 
@@ -253,7 +286,9 @@ pub(crate) struct Entered<'a, C> {
 impl<C> Drop for Entered<'_, C> {
   fn drop(&mut self) {
     let mut state = self.queue.state.lock();
-    state.entered.retain(|&entered| entered != self.generation);
+    state
+      .holders
+      .retain(|holder| holder.generation != self.generation);
     self.queue.changed.notify_all();
   }
 }
@@ -262,21 +297,18 @@ impl<C> Drop for Entered<'_, C> {
 impl<C> CodecQueue<C> {
   /// Workers call this before they make FFmpeg state, so that a codec which is reset often does not
   /// have many encoders that finish their last call. One of them holds nobody up: after a seek, the
-  /// new picture should not wait for the old one. Waits until `deadline` at most, because the calls
-  /// can hang. `None`: the generation is over.
-  pub(crate) fn enter(&self, generation: u64, deadline: Instant) -> Option<Entered<'_, C>> {
-    let mut state = self.state.lock();
-    while state.generation == generation && state.entered.len() >= MAX_ENTERED {
-      let late = self.changed.wait_until(&mut state, deadline).timed_out();
-      // They can have left before this thread got the lock back.
-      if late && state.entered.len() >= MAX_ENTERED {
-        // The next worker does not wait for this one again.
-        state.entered.remove(0);
-        break;
-      }
-    }
+  /// new picture should not wait for the old one. `limit`: see `wait_for_holders`. `None`: the
+  /// generation is over.
+  pub(crate) fn enter(&self, generation: u64, limit: Duration) -> Option<Entered<'_, C>> {
+    let state = &mut self.state.lock();
+    self.wait_for_holders(state, limit, |state| {
+      state.generation == generation && state.holders.len() >= MAX_HOLDERS
+    });
     (state.generation == generation).then(|| {
-      state.entered.push(generation);
+      state.holders.push(Holder {
+        generation,
+        ended: None,
+      });
       Entered {
         queue: self,
         generation,
@@ -284,14 +316,11 @@ impl<C> CodecQueue<C> {
     })
   }
 
-  /// Wait until the workers before this one have freed their FFmpeg state, but not longer than until
-  /// `deadline`, or the end of the generation.
-  pub(crate) fn wait_for_earlier(&self, generation: u64, deadline: Instant) {
-    let mut state = self.state.lock();
-    while state.generation == generation
-      && state.entered.first() != Some(&generation)
-      && !self.changed.wait_until(&mut state, deadline).timed_out()
-    {}
+  /// Wait until the workers before this one have freed their FFmpeg state, see `wait_for_holders`, or
+  /// until the generation is over.
+  pub(crate) fn wait_for_earlier(&self, generation: u64, limit: Duration) {
+    let state = &mut self.state.lock();
+    self.wait_for_holders(state, limit, |state| state.generation == generation);
   }
 
   /// Wait for the next command, and for JS if it is behind with the outputs. `None`: the generation
@@ -529,46 +558,45 @@ mod tests {
     assert!(!queue.state.lock().is_js_behind());
   }
 
+  const NEVER: Duration = Duration::from_secs(600);
+
   #[test]
   fn two_workers_at_a_time_have_ffmpeg_state() {
     let queue = Arc::new(started(1));
-    let never = Instant::now() + Duration::from_secs(600);
-    let first = queue.enter(0, never).unwrap();
+    let first = queue.enter(0, NEVER).unwrap();
     let _ = queue.clear();
-    assert!(queue.enter(0, never).is_none(), "its generation is over");
-    let second = queue.enter(1, never).unwrap();
+    assert!(queue.enter(0, NEVER).is_none(), "its generation is over");
+    let second = queue.enter(1, NEVER).unwrap();
     let _ = queue.clear();
 
     // One that is reset while it waits does not come in.
-    let third = waiting_in(&queue, move |queue| queue.enter(2, never).is_some());
+    let third = waiting_in(&queue, |queue| queue.enter(2, NEVER).is_some());
     let _ = queue.clear();
     assert!(!third.join().unwrap());
 
-    let fourth = waiting_in(&queue, move |queue| queue.enter(3, never).is_some());
+    let fourth = waiting_in(&queue, |queue| queue.enter(3, NEVER).is_some());
     drop(first);
     assert!(fourth.join().unwrap());
     drop(second);
-    queue.wait_until_left(never);
+    queue.wait_until_left(NEVER);
   }
 
   #[test]
-  fn a_worker_can_wait_until_the_one_before_has_left() {
+  fn a_worker_can_wait_until_the_ones_before_have_left() {
     let queue = Arc::new(started(1));
-    let never = Instant::now() + Duration::from_secs(600);
-    let first = queue.enter(0, never).unwrap();
-    queue.wait_for_earlier(0, never);
+    let first = queue.enter(0, NEVER).unwrap();
+    queue.wait_for_earlier(0, NEVER);
     let _ = queue.clear();
-    let second = queue.enter(1, never).unwrap();
-    queue.wait_for_earlier(1, Instant::now());
+    let second = queue.enter(1, NEVER).unwrap();
 
-    let waits = waiting_in(&queue, move |queue| queue.wait_for_earlier(1, never));
+    let waits = waiting_in(&queue, |queue| queue.wait_for_earlier(1, NEVER));
     drop(first);
     waits.join().unwrap();
 
     // Nobody waits for a generation that is over.
     let _ = queue.clear();
-    let _third = queue.enter(2, never).unwrap();
-    let waits = waiting_in(&queue, move |queue| queue.wait_for_earlier(2, never));
+    let _third = queue.enter(2, NEVER).unwrap();
+    let waits = waiting_in(&queue, |queue| queue.wait_for_earlier(2, NEVER));
     let _ = queue.clear();
     waits.join().unwrap();
     drop(second);
@@ -577,17 +605,47 @@ mod tests {
   #[test]
   fn workers_that_hang_hold_nobody_up() {
     let queue = started(1);
-    let hangs: Vec<_> = (0..4)
+    let holders = || -> Vec<u64> {
+      let state = queue.state.lock();
+      state
+        .holders
+        .iter()
+        .map(|holder| holder.generation)
+        .collect()
+    };
+    let mut hangs: Vec<_> = (0..4)
       .map(|generation| {
-        let entered = queue.enter(generation, Instant::now()).unwrap();
+        let entered = queue.enter(generation, Duration::ZERO).unwrap();
         let _ = queue.clear();
         entered
       })
       .collect();
-    queue.wait_until_left(Instant::now());
-    assert_eq!(queue.state.lock().entered, [2, 3]);
-    // When they go on after all, only those that somebody waits for let others in.
+    assert_eq!(holders(), [2, 3]);
+    hangs.push(queue.enter(4, Duration::ZERO).unwrap());
+    queue.wait_for_earlier(4, Duration::ZERO);
+    assert_eq!(holders(), [4]);
+    let _ = queue.clear();
+    queue.wait_until_left(Duration::ZERO);
+    assert!(holders().is_empty());
+    // They go on after all.
     drop(hangs);
-    assert!(queue.state.lock().entered.is_empty());
+    assert!(queue.enter(5, NEVER).is_some());
+  }
+
+  #[test]
+  fn a_worker_that_hangs_has_one_limit_for_all_who_wait() {
+    const LIMIT: Duration = Duration::from_millis(200);
+    let queue = started(1);
+    let hangs = queue.enter(0, LIMIT).unwrap();
+    let reset = Instant::now();
+    for generation in 1..=5 {
+      let _ = queue.clear();
+      let _entered = queue.enter(generation, LIMIT).unwrap();
+      queue.wait_for_earlier(generation, LIMIT);
+      assert!(reset.elapsed() >= LIMIT);
+    }
+    // Far less than the limits of five, also on a busy machine
+    assert!(reset.elapsed() < LIMIT * 4, "{:?}", reset.elapsed());
+    drop(hangs);
   }
 }

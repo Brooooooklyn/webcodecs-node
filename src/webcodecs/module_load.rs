@@ -68,15 +68,18 @@ fn shape_classes(env: &Env, exports: Object) -> Result<()> {
 /// second time there, and the process aborts.
 unsafe fn keep_env_for_late_finalizers(env: napi::sys::napi_env) -> Result<napi::sys::napi_value> {
   let env = Env::from_raw(env);
-  // Runs no JS, which a terminated worker could not
-  let version = env.get_node_version();
-  let in_deno = version.is_ok_and(|version| version.release == "Deno");
-  if !in_deno {
+  if !is_deno(&env) {
     let _ = env.add_async_cleanup_hook(env.raw() as usize, |env| {
       let _ = Env::from_raw(env as _).add_async_cleanup_hook((), |()| {});
     });
   }
   Ok(super::error::undefined(&env))
+}
+
+/// Runs no JS, which a terminated worker could not.
+pub(crate) fn is_deno(env: &Env) -> bool {
+  let version = env.get_node_version();
+  version.is_ok_and(|version| version.release == "Deno")
 }
 
 /// The export that napi-rs makes of the result, until [`on_module_load`] deletes it

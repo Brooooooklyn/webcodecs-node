@@ -759,7 +759,11 @@ test.serial('a failed exception scheduler does not stop codec error callbacks', 
       ].sort(),
       failCase.name,
     )
-    t.deepEqual(log.slice(-2), [`error:${failCase.error}`, `flush:${failCase.error}`], failCase.name)
+    t.deepEqual(
+      log.filter((entry) => !entry.startsWith('uncaught:')).slice(-2),
+      [`error:${failCase.error}`, `flush:${failCase.error}`],
+      failCase.name,
+    )
   }
 })
 
@@ -951,7 +955,11 @@ test.serial('synchronous exception schedulers consume each listener exception on
       // What the scheduler itself throws is not lost either.
       if (scheduler.throws) expected.push('uncaught:queue-microtask-call', 'uncaught:queue-microtask-call')
       t.deepEqual(log.filter((entry) => entry.startsWith('uncaught:')).sort(), expected.sort(), label)
-      t.deepEqual(log.slice(-2), [`error:${failCase.error}`, `flush:${failCase.error}`], label)
+      t.deepEqual(
+        log.filter((entry) => !entry.startsWith('uncaught:')).slice(-2),
+        [`error:${failCase.error}`, `flush:${failCase.error}`],
+        label,
+      )
     }
   }
 })

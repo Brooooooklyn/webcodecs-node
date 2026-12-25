@@ -276,7 +276,7 @@ impl<W: CodecWork> Codec<W> {
     self.js.object.close(env);
     // So that the FFmpeg state is gone before the next codec is made, also that from before a reset()
     let deadline = Instant::now() + CALL_LIMIT;
-    self.js.queue.wait_until_left(deadline);
+    self.js.queue.wait_until_left(CALL_LIMIT);
     if let Some((_, worker)) = self.worker.take() {
       env_workers::join(env, worker, deadline);
     }
@@ -450,8 +450,7 @@ impl<W: CodecWork, F: Fn(Wakeups)> Worker<W, F> {
   }
 
   fn work(&self) {
-    let deadline = Instant::now() + CALL_LIMIT;
-    let Some(_entered) = self.queue.enter(self.generation, deadline) else {
+    let Some(_entered) = self.queue.enter(self.generation, CALL_LIMIT) else {
       return;
     };
     let mut work = W::default();
@@ -464,7 +463,7 @@ impl<W: CodecWork, F: Fn(Wakeups)> Worker<W, F> {
       let result = match command {
         Command::Configure(config) => {
           if (*config).as_ref().is_ok_and(W::is_exclusive) {
-            self.queue.wait_for_earlier(self.generation, deadline);
+            self.queue.wait_for_earlier(self.generation, CALL_LIMIT);
           }
           work.configure(*config, &mut outputs)
         }
