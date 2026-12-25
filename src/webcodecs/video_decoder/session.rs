@@ -667,14 +667,14 @@ impl DecoderSession {
     }
   }
 
-  /// The chunks that are pending, without those that belong before the last frame: they give none any
-  /// more. After a jump back, the timestamps of later chunks are lower too.
+  /// The chunks that are pending, without those that belong before the last frame or that the decoder
+  /// leaves out: they give none. After a jump back, the timestamps of later chunks are lower too.
   fn frames_to_come(&self) -> usize {
     let Some(last) = self.last_frame else {
       return self.pending.0.len();
     };
     let is_to_come = |(seq, chunk): &(&u64, &ChunkMeta)| {
-      chunk.timestamp >= last.timestamp || **seq > last.seq && !chunk.optional
+      !chunk.optional && (chunk.timestamp >= last.timestamp || **seq > last.seq)
     };
     self.pending.0.iter().filter(is_to_come).count()
   }
@@ -683,7 +683,7 @@ impl DecoderSession {
   /// is opened, as are the threads. Between two streams it is opened again for a new SPS, within one
   /// only when it would hold back too little or has other threads than it needs.
   fn follow_sps(&mut self, nals: &[&[u8]], out: &mut dyn Sink<VideoFrame>) -> DecodeResult {
-    let Some(sps) = h264_in_band_sps(nals).or_else(|| self.sps_of_earlier(nals)) else {
+    let Some(sps) = self.sps_of_picture(nals).or_else(|| h264_in_band_sps(nals)) else {
       return Ok(());
     };
     let is_new = self.sps.replace(sps) != Some(sps);
@@ -701,12 +701,9 @@ impl DecoderSession {
     self.reopen(Some(sps), unfit, out)
   }
 
-  /// The SPS of an H.264 key frame that comes without one. It can go back to another than the last.
-  fn sps_of_earlier(&self, nals: &[&[u8]]) -> Option<H264Sps> {
-    if self.sets.is_empty() {
-      // Only the description has any, and `sps` is from there
-      return None;
-    }
+  /// The SPS that an H.264 key frame refers to. It can go back to an earlier one, also in a chunk that
+  /// brings those of the next stream.
+  fn sps_of_picture(&self, nals: &[&[u8]]) -> Option<H264Sps> {
     let description = self.plan.description.as_deref().unwrap_or_default();
     let mut earlier = description_nals(AVCodecID::H264, description);
     earlier.extend(self.sets.values().map(Vec::as_slice));
@@ -830,15 +827,6 @@ impl DecoderSession {
         seq: origin.seq.unwrap_or(self.next_seq),
         timestamp: origin.timestamp,
       });
-      // VP9 can grow between key frames
-      let size = (frame.width(), frame.height());
-      let pixels = |(width, height)| u64::from(width) * u64::from(height);
-      if self.plan.codec == AVCodecID::Vp9
-        && origin.seq >= Some(self.sized_since)
-        && (self.plan.stream_size).is_some_and(|known| pixels(known) < pixels(size))
-      {
-        self.plan.stream_size = Some(size);
-      }
       // One VideoFrame per chunk: the visible frames of a VP9 superframe are the spatial layers of
       // one picture, and the last is the finest. libvpx, and so Chrome, gives only that one.
       if origin
@@ -846,6 +834,10 @@ impl DecoderSession {
         .is_some_and(|seq| self.pending.0.contains_key(&seq))
       {
         continue;
+      }
+      // VP9 can change its size between key frames
+      if self.plan.codec == AVCodecID::Vp9 && origin.seq >= Some(self.sized_since) {
+        self.plan.stream_size = Some((frame.width(), frame.height()));
       }
       let mut frame = if frame.format().is_hardware() {
         download_hw_frame(&frame)
@@ -1309,21 +1301,50 @@ mod tests {
   }
 
   #[test]
-  fn vp9_can_grow_without_a_key_frame() {
+  fn vp9_can_change_its_size_without_a_key_frame() {
     let config = VideoDecoderConfig {
       codec: "vp09.00.40.08".into(),
       ..Default::default()
     };
-    let plan = DecoderPlan::resolve(&config).unwrap();
-    let mut session = DecoderSession::open_with(plan, open_context).unwrap();
-    let mut frames = Vec::new();
-    for chunk in encoded(VideoCodec::Vp9, (320, 192), 0) {
-      session.decode(&chunk, &mut frames).unwrap();
-      // As if the key frame had been smaller
-      session.plan.stream_size = Some((160, 96));
+    // As if the key frame had been smaller or larger
+    for size_before in [(160, 96), (640, 384)] {
+      let plan = DecoderPlan::resolve(&config).unwrap();
+      let mut session = DecoderSession::open_with(plan, open_context).unwrap();
+      let mut frames = Vec::new();
+      for chunk in encoded(VideoCodec::Vp9, (320, 192), 0) {
+        session.decode(&chunk, &mut frames).unwrap();
+        session.plan.stream_size = Some(size_before);
+      }
+      session.drain(&mut frames).unwrap();
+      assert_eq!(session.plan.stream_size, Some((320, 192)));
     }
-    session.drain(&mut frames).unwrap();
-    assert_eq!(session.plan.stream_size, Some((320, 192)));
+  }
+
+  #[test]
+  fn a_decoder_waits_for_no_frame_that_does_not_come() {
+    let mut session = DecoderSession::open(vp9_plan()).unwrap();
+    let chunk = |timestamp, optional| ChunkMeta {
+      timestamp,
+      duration: None,
+      remaining: 1,
+      optional,
+      started: false,
+    };
+    // The first two were left out. After the frame at 90 the stream goes back to 0.
+    session.pending.0 = [
+      (1, chunk(50, true)),
+      (2, chunk(60, true)),
+      (3, chunk(80, false)),
+      (5, chunk(0, false)),
+      (6, chunk(10, false)),
+    ]
+    .into();
+    assert_eq!(session.frames_to_come(), 5);
+    for (seq, timestamp) in [(4, 90), (4, 0)] {
+      session.last_frame = Some(LastFrame { seq, timestamp });
+      let late = usize::from(timestamp <= 80);
+      assert_eq!(session.frames_to_come(), 2 + late);
+    }
   }
 
   #[test]

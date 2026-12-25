@@ -499,6 +499,29 @@ test('h264: a key frame without parameter sets can go back to those before the l
   }
 })
 
+test('h264: a key frame can bring the parameter sets of the next video', async (t) => {
+  const [key, ...deltas] = h264Stream([0, 8, 4, 2, 6], { refs: 4, id: 1 })
+  const slice = splitAnnexb(chunkData(key)).at(-1)!
+  const next = await encodeVideo({ ...inBand.h264, width: 1024, height: 576 }, 3, 40)
+  const sets = splitAnnexb(chunkData(next.chunks[0])).filter((nal) => [7, 8].includes(nal[0] & 31))
+  t.is(sets.length, 2)
+  for (const nals of [
+    [...sets, slice],
+    [slice, ...sets],
+  ]) {
+    const again = [copyChunk(key, { data: joinAnnexb(nals) }), ...deltas]
+    const later = again.map((chunk) => copyChunk(chunk, { timestamp: chunk.timestamp + 20_000 }))
+    const { decoder, errors, timestamps, close } = collectingDecoder()
+    decoder.configure({ codec: 'avc1.4d001f' })
+    for (const chunk of [key, ...deltas, ...later, ...next.chunks]) decoder.decode(chunk)
+    await decoder.flush()
+    t.deepEqual(errors, [])
+    const shown = [0, 2, 4, 6, 8, 20, 22, 24, 26, 28].map((time) => time * 1000)
+    t.deepEqual(timestamps(), [...shown, ...ms(40, 43)])
+    close()
+  }
+})
+
 test('the display aspect ratio of the config applies to every size of the stream', async (t) => {
   const small = await encodeVideo({ ...videoCodecs.vp8, width: 160, height: 96 }, 2)
   const large = await encodeVideo({ ...videoCodecs.vp8, width: 320, height: 192 }, 2, 2)
