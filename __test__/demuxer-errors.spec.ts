@@ -7,9 +7,10 @@ import { fileURLToPath } from 'node:url'
 
 import test from 'ava'
 
-import { EncodedAudioChunk, MkvDemuxer, Mp4Demuxer, Mp4Muxer, WebMDemuxer } from '../index.js'
+import { EncodedAudioChunk, MkvDemuxer, Mp4Demuxer, Mp4Muxer, WebMDemuxer, WebMMuxer } from '../index.js'
 import { demuxAll } from './helpers/containers.js'
-import { hasPatchedEncoders } from './helpers/ffmpeg-archive.js'
+import { hasPatchedEncoders, hasPatchesAfterWebcodecs2 } from './helpers/ffmpeg-archive.js'
+import { encodeVideo, HEIGHT, WIDTH } from './helpers/media.js'
 
 const avif = (name: string) => new URL(`fixtures/avif/${name}.avif`, import.meta.url)
 
@@ -67,6 +68,26 @@ test('demuxAsync() tells the error callback once', async (t) => {
   await t.throwsAsync(demuxer.demuxAsync(), { message })
   t.deepEqual(errors, [message])
   demuxer.close()
+})
+
+// Unpatched, FFmpeg goes on at the next cluster without a word
+const testBrokenMetadata = hasPatchesAfterWebcodecs2() ? test : test.failing
+testBrokenMetadata('metadata in a WebM file that cannot be read does not cost chunks', async (t) => {
+  const video = await encodeVideo({ codec: 'vp8' })
+  const muxer = new WebMMuxer()
+  muxer.addVideoTrack({ codec: 'vp8', width: WIDTH, height: HEIGHT, alpha: true })
+  // The start of HDR10+ metadata that has no window
+  const alphaSideData = new Uint8Array([0xb5, 0, 0x3c, 0, 1, 4, 1, 0])
+  for (const { chunk } of video) muxer.addVideoChunk(chunk, { alphaSideData })
+  const file = Buffer.from(muxer.finalize())
+  muxer.close()
+
+  // The BlockAddID says what follows: 1 for alpha, 4 for metadata
+  const id = Buffer.from([0xee, 0x81, 1, 0xa5])
+  let additions = 0
+  for (let at = file.indexOf(id); at >= 0; at = file.indexOf(id), additions++) file[at + 2] = 4
+  t.is(additions, video.length)
+  t.is((await demuxAll(WebMDemuxer, file)).video.length, video.length)
 })
 
 test('an image is no movie', async (t) => {

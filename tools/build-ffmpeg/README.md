@@ -78,8 +78,8 @@ Other changes to FFmpeg:
   an animated AVIF.
 - The MP4 demuxer keeps the timestamps of fragments that have negative composition offsets. The MP4 muxer returns an error
   for timestamps that it cannot write instead of ending the process.
-- Metadata that cannot be parsed does not cost the HEVC or AV1 picture next to it. HDR10+ metadata with zeros after it, which
-  some phones write, is read.
+- Metadata that cannot be parsed does not cost the HEVC or AV1 picture next to it, nor the rest of a cluster in a Matroska or
+  WebM file. HDR10+ metadata with zeros after it, which some phones write, is read.
 - The Matroska muxer writes `MaxBlockAdditionID` into the header of a live file with alpha.
 - The libvpx encoders do not read past the chroma that belongs to the alpha of a picture with one row and an odd width.
 

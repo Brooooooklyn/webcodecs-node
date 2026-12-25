@@ -23,6 +23,7 @@
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 #include <libavutil/channel_layout.h>
+#include <libavutil/hdr_dynamic_metadata.h>
 #include <libavutil/intreadwrite.h>
 #include <libavutil/lfg.h>
 #include <libavutil/opt.h>
@@ -916,12 +917,18 @@ static int64_t seek_input(void *opaque, int64_t offset, int whence) {
   return input->position = offset;
 }
 
-/* Reads a file to its end. Frees the data. Returns the number of streams. */
-static int demux(uint8_t *data, int size) {
+typedef struct Contents {
+  int streams;
+  int packets;
+  int with_metadata; /* packets with HDR10+ metadata */
+} Contents;
+
+/* Reads a file to its end. Frees the data. */
+static Contents demux(const char *format, uint8_t *data, int size) {
   Input input = {data, size, 0};
   AVFormatContext *ctx = avformat_alloc_context();
   AVPacket *pkt = av_packet_alloc();
-  int streams = 0;
+  Contents contents = {0};
 
   ENSURE(ctx && pkt);
   ctx->pb = avio_alloc_context(av_malloc(32768), 32768, 0, &input, read_input,
@@ -929,17 +936,22 @@ static int demux(uint8_t *data, int size) {
   ENSURE(ctx->pb);
   ctx->flags |= AVFMT_FLAG_CUSTOM_IO;
   AVIOContext *pb = ctx->pb;
-  if (avformat_open_input(&ctx, NULL, av_find_input_format("mov"), NULL) >= 0) {
-    streams = ctx->nb_streams;
-    while (av_read_frame(ctx, pkt) >= 0)
+  if (avformat_open_input(&ctx, NULL, av_find_input_format(format), NULL) >=
+      0) {
+    contents.streams = ctx->nb_streams;
+    while (av_read_frame(ctx, pkt) >= 0) {
+      contents.packets++;
+      contents.with_metadata +=
+          !!av_packet_get_side_data(pkt, AV_PKT_DATA_DYNAMIC_HDR10_PLUS, NULL);
       av_packet_unref(pkt);
+    }
     avformat_close_input(&ctx);
   }
   av_packet_free(&pkt);
   av_free(pb->buffer);
   avio_context_free(&pb);
   av_free(data);
-  return streams;
+  return contents;
 }
 
 typedef struct Boxes {
@@ -1123,7 +1135,7 @@ static int demux_fragments(Fragments file) {
   write_box(&boxes, "mdat", 0, 1 + file.truns * file.samples);
 
   size = avio_close_dyn_buf(boxes.pb, &data);
-  return demux(data, size);
+  return demux("mov", data, size).streams;
 }
 
 static long peak_memory(void) {
@@ -1175,7 +1187,8 @@ static void test_images(void) {
   ENSURE(avio_open_dyn_buf(&boxes.pb) >= 0);
   write_image(&boxes, INT_MAX / 8);
   size = avio_close_dyn_buf(boxes.pb, &data);
-  report(!demux(data, size), "a file with only images has no streams");
+  report(!demux("mov", data, size).streams,
+         "a file with only images has no streams");
   report(peak_memory() - before < 500,
          "the number of images in it does not take 2 GB");
 
@@ -1186,33 +1199,86 @@ static void test_images(void) {
 /* ---- WebM -----------------------------------------------------------------
  */
 
-/* The header of a live file has to say at once that there are BlockAdditions */
-static void test_live_alpha(void) {
-  static const uint8_t max_id[] = {0x55, 0xee, 0x81, 1};
+static AVFormatContext *new_webm_muxer(enum AVPixelFormat format, int live) {
   AVFormatContext *mux;
   AVDictionary *options = NULL;
   AVStream *st;
-  uint8_t *data;
-  int size, found = 0;
 
-  current = "webm";
   ENSURE(avformat_alloc_output_context2(&mux, NULL, "webm", NULL) >= 0);
   ENSURE(avio_open_dyn_buf(&mux->pb) >= 0);
   st = avformat_new_stream(mux, NULL);
   ENSURE(st);
   st->codecpar->codec_type = AVMEDIA_TYPE_VIDEO;
   st->codecpar->codec_id = AV_CODEC_ID_VP9;
-  st->codecpar->format = AV_PIX_FMT_YUVA420P;
+  st->codecpar->format = format;
   st->codecpar->width = st->codecpar->height = 64;
-  av_dict_set(&options, "live", "1", 0);
+  av_dict_set_int(&options, "live", live, 0);
   ENSURE(avformat_write_header(mux, &options) >= 0);
   av_dict_free(&options);
+  return mux;
+}
+
+/* The header of a live file has to say at once that there are BlockAdditions */
+static void test_live_alpha(void) {
+  static const uint8_t max_id[] = {0x55, 0xee, 0x81, 1};
+  AVFormatContext *mux = new_webm_muxer(AV_PIX_FMT_YUVA420P, 1);
+  uint8_t *data;
+  int size, found = 0;
+
+  current = "webm";
   size = avio_close_dyn_buf(mux->pb, &data);
   for (int i = 0; i + (int)sizeof(max_id) <= size; i++)
     found += !memcmp(data + i, max_id, sizeof(max_id));
   report(found == 1, "a live file announces the BlockAdditions of its alpha");
   av_free(data);
   avformat_free_context(mux);
+}
+
+/* The demuxer dropped the block, and all behind it in the cluster */
+static void test_block_addition(void) {
+  /* The start of HDR10+ metadata, up to the number of windows */
+  static const uint8_t start[] = {0xb5, 0, 0x3c, 0, 1, 4, 1, 0x40};
+  static const uint8_t frame[] = {0x86, 0, 0, 0}; /* that is shown */
+  uint8_t message[1024];
+
+  current = "webm";
+  for (int broken = 0; broken < 2; broken++) {
+    AVFormatContext *mux = new_webm_muxer(AV_PIX_FMT_YUV420P, 0);
+    Contents contents;
+    uint8_t *data;
+    int size, found = 0;
+    char what[128];
+
+    for (int i = 0; i < 4; i++) {
+      AVPacket *pkt = copy_packet(frame, sizeof(frame));
+      size_t metadata_size;
+      AVDynamicHDRPlus *metadata = av_dynamic_hdr_plus_alloc(&metadata_size);
+
+      /* What follows the 6 bytes that identify it, without the other zeros */
+      write_message(message, HDR10_PLUS_PADDED);
+      ENSURE(av_dynamic_hdr_plus_from_t35(metadata, message + 6, 32) >= 0);
+      ENSURE(av_packet_add_side_data(pkt, AV_PKT_DATA_DYNAMIC_HDR10_PLUS,
+                                     (uint8_t *)metadata, metadata_size) >= 0);
+      pkt->pts = pkt->dts = i * 33;
+      pkt->flags = i ? 0 : AV_PKT_FLAG_KEY;
+      ENSURE(av_write_frame(mux, pkt) >= 0);
+      av_packet_free(&pkt);
+    }
+    ENSURE(av_write_trailer(mux) >= 0);
+    size = avio_close_dyn_buf(mux->pb, &data);
+    avformat_free_context(mux);
+    /* There cannot be 0 windows */
+    for (int i = 0; i + (int)sizeof(start) <= size; i++)
+      if (!memcmp(data + i, start, sizeof(start)) && found++ == 1 && broken)
+        data[i + 7] = 0;
+    ENSURE(found == 4);
+
+    contents = demux("webm", data, size);
+    snprintf(what, sizeof(what), "%d of 4 blocks, %d with metadata: %s",
+             contents.packets, contents.with_metadata,
+             broken ? "one HDR10+ message is broken" : "all are right");
+    report(contents.packets == 4 && contents.with_metadata == 4 - broken, what);
+  }
 }
 
 int main(void) {
@@ -1227,6 +1293,7 @@ int main(void) {
       test_images,
       test_fragment_index,
       test_live_alpha,
+      test_block_addition,
       test_x265_files,
       /* The last one, because it can leave a lock behind when it fails */
       test_x265_threads,
