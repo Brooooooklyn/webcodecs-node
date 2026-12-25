@@ -275,8 +275,6 @@ unsafe extern "C" {
   pub fn ffstream_get_id(stream: *const AVStream) -> c_int;
   pub fn ffstream_get_start_time(stream: *const AVStream) -> i64;
   pub fn ffstream_get_duration(stream: *const AVStream) -> i64;
-  pub fn ffstream_get_nb_frames(stream: *const AVStream) -> i64;
-  pub fn ffstream_get_first_timestamp(stream: *mut AVStream, found: *mut i64) -> c_int;
   pub fn ffstream_get_time_to_next(stream: *mut AVStream, timestamp: i64, end: i64) -> i64;
 
   // ========================================================================

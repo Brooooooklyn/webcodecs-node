@@ -28,7 +28,7 @@ src/
 │   │   └── level.rs, x264_rate.rs
 │   ├── audio/            # Audio encoding and decoding sessions; refusal.rs names the option at fault
 │   ├── muxer.rs, demuxer.rs, decode_order.rs, io_buffer.rs, avio_context.rs   # Containers
-│   ├── mp4_boxes.rs      # What FFmpeg does not tell of an MP4 file: whether it is an image, its edit lists
+│   ├── mp4_boxes.rs      # What FFmpeg does not tell of an MP4 file: whether it is an image, when its tracks end
 │   ├── hwdevice.rs, hwframes.rs, media_foundation.rs                          # Hardware
 │   └── jpeg.rs           # Blink's JPEG decoder on Chrome's libjpeg-turbo (vendor/)
 ├── webcodecs/            # The classes that JS sees
@@ -201,8 +201,8 @@ The modules `ffi`, `codec` and `webcodecs` are private, so rustc finds unused co
 - Encoder delay of audio: files start at a negative time, as an edit list (MP4) or `CodecDelay` (Matroska). FFmpeg does not move the timestamps for a delay in a tag of iTunes, so the demuxer does (`late` in `StreamInfo`).
 - States: muxer `configuring -> muxing -> finalized -> closed`, demuxer `unloaded -> ready -> demuxing -> ended -> closed`. `failed` is reached from any state in which FFmpeg is called, keeps the first error, and only `close()` leaves it.
 - FFmpeg marks H.264 pictures of intra slices as key frames, whatever the file says, guesses a duration from the bit rate, and gives a packet that the file ends in as if it were whole. `DemuxerContext::open()` and `read_packet()`, and `is_key_frame()` in `demuxer_base.rs` correct these. `seek()` goes on to an earlier key frame when it finds a picture that is none.
-- `duration` is when the last chunk ends, from zero, for a track and for the file. FFmpeg's values have another meaning for each kind of MP4 file and leave out the edits of fragments, so `codec/mp4_boxes.rs` reads the edit lists and the time of the first fragment, and `end_of_track()` has the rules. What is not known is left out: the tracks of Matroska, and fragments from a pipe.
-- FFmpeg makes up the duration of a packet without one from a frame rate. `CodedRate` in `codec/demuxer.rs` finds out when that is wrong, and `restore_duration()` takes the durations of VP8 and VP9 in MP4 from the index, because FFmpeg drops them.
+- `duration` is when the last chunk ends, from zero, for a track and for the file. FFmpeg's values have another meaning for each kind of MP4 file, and leave out the reordering of the last pictures and the edits of fragments. So `Movie::end_of_track()` in `codec/mp4_boxes.rs` computes it from the boxes: the end of the last samples (of the table in the header, or of the last fragments), then the edit list. It uses nothing that FFmpeg found out by reading packets, and only the start and the end of long tables. Where it finds no answer (a compressed header, damage), FFmpeg's values from the header count, and it never makes a `load()` fail. What is not known is left out: the tracks of Matroska, and fragments from a pipe. `Rereadable` in `io_buffer.rs` keeps the start of a pipe, so that its header can be read twice.
+- FFmpeg makes up the duration of a packet without one from a frame rate. `compare_made_up_durations()` in `codec/demuxer.rs` decides once, from the first packets of a file, whether that is wrong, so a chunk always has the same duration. `restore_duration()` takes the durations of VP8 and VP9 in MP4 from the index, because FFmpeg drops them, but only when no fragment that is not read yet can lie between two entries.
 - Demuxers only accept their own container (`Mp4Demuxer` refuses AVIF and HEIF) and never open URLs or other files (`container-security.spec.ts`).
 
 ## Logging

@@ -3,15 +3,15 @@
  */
 
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import test from 'ava'
+import test, { type ExecutionContext } from 'ava'
 
 import { EncodedAudioChunk, EncodedVideoChunk, MkvDemuxer, MkvMuxer, Mp4Demuxer, Mp4Muxer } from '../index.js'
-import { box, chunkData, type Demuxed, demuxAll, findBox, replaceBox } from './helpers/containers.js'
+import { box, boxes, chunkData, type Demuxed, demuxAll, findBox, replaceBox } from './helpers/containers.js'
 import { type EncodedAudio, encodeAudio, type EncodedVideo, encodeVideo, HEIGHT, WIDTH } from './helpers/media.js'
 
 const fixture = (name: string) => readFileSync(join(import.meta.dirname, 'fixtures', name))
@@ -102,24 +102,92 @@ for (const [name, options] of Object.entries(MP4_LAYOUTS)) {
       'both from zero': { video: video(0), audio: repeated(aac, 0, 2_000_000) },
       'late audio': { video: video(0), audio: repeated(aac, 1_500_000, 2_000_000) },
       'late video': { video: video(1_500_000), audio: repeated(aac, 0, 2_000_000) },
+      // To learn about the tracks, FFmpeg reads 5 s of the file
+      'much later audio': { video: video(0), audio: repeated(aac, 30_000_000, 2_000_000) },
+      'much later video': { video: video(8_000_000), audio: repeated(aac, 0, 9_000_000) },
       'only late audio': { audio: repeated(opus, 1_500_000, 2_000_000) },
       // As an encoder gives it, whose first samples are not to be heard
       'audio with a delay': { audio: aac },
       'audio with a delay and video': { video: video(0), audio: repeated(aac, -21_333, 3_000_000) },
     })) {
-      const result = await demuxAll(Mp4Demuxer, mux(new Mp4Muxer(options), media))
-      const ends: number[] = []
-      for (const type of ['video', 'audio'] as const) {
-        if (!('video' in media) && type === 'video') continue
-        const end = lastEnd(result[type])
-        ends.push(end)
-        t.true(isClose(trackEnd(result, type), end), `${message}: ${type} ${trackEnd(result, type)}, not ${end}`)
-      }
-      const end = Math.max(...ends)
-      t.true(isClose(result.duration, end), `${message}: file ${result.duration}, not ${end}`)
+      const file = mux(new Mp4Muxer(options), media)
+      checkEnds(t, await demuxAll(Mp4Demuxer, file), message)
+      if (name === 'fragmented') checkEnds(t, await demuxAll(Mp4Demuxer, withIndex(file)), `${message}, with an index`)
     }
   })
 }
+
+/** The tracks and the file have to end with their last chunk. */
+function checkEnds(t: ExecutionContext, result: Demuxed, message: string): void {
+  const ends = (['video', 'audio'] as const).map((type) => {
+    if (result[type].length === 0) return 0
+    const end = lastEnd(result[type])
+    t.true(isClose(trackEnd(result, type), end), `${message}: ${type} ${trackEnd(result, type)}, not ${end}`)
+    return end
+  })
+  const end = Math.max(...ends)
+  t.true(isClose(result.duration, end), `${message}: file ${result.duration}, not ${end}`)
+}
+
+/** Give a file of fragments an index of all of them, for its first track. */
+function withIndex(file: Uint8Array, distance = 0n): Buffer {
+  const starts = boxes(file).filter(({ type }) => type === 'moof')
+  const index = Buffer.alloc(32 + 12 * starts.length)
+  index[0] = 1
+  index.writeUInt32BE(1, 4)
+  index.writeUInt32BE(1000, 8)
+  index.writeBigUInt64BE(distance, 20)
+  index.writeUInt16BE(starts.length, 30)
+  for (const [i, { start }] of starts.entries()) {
+    const end = starts[i + 1]?.start ?? file.length
+    index.writeUInt32BE(end - start, 32 + 12 * i)
+    index.writeUInt32BE(400, 36 + 12 * i)
+  }
+  return Buffer.concat([file.subarray(0, starts[0].start), box('sidx', index), file.subarray(starts[0].start)])
+}
+
+test('MP4: a damaged index does not keep a file from being read', async (t) => {
+  const file = mux(new Mp4Muxer({ fragmented: true }), {
+    video: await encodeVideo({ codec: H264 }),
+    audio: await encodeAudio({ codec: 'opus' }),
+  })
+  const directory = mkdtempSync(join(tmpdir(), 'webcodecs-'))
+  try {
+    const path = join(directory, 'index.mp4')
+    for (const distance of [100n, 1n << 40n, 1n << 61n, (1n << 64n) - 1n]) {
+      const damaged = withIndex(file, distance)
+      writeFileSync(path, damaged)
+      // An operating system refuses positions that a buffer does not mind
+      for (const source of [path, damaged]) checkEnds(t, await demuxAll(Mp4Demuxer, source), `${distance}`)
+    }
+  } finally {
+    rmSync(directory, { recursive: true })
+  }
+})
+
+test('MP4: damage in the header does not hide what is right', async (t) => {
+  const video = await encodeVideo({ codec: H264 })
+  const file = mux(new Mp4Muxer(), {
+    video: retimed(
+      video,
+      video.map((_, i) => 80_000 + i * 40_000),
+      80_000 + video.length * 40_000,
+    ),
+    audio: repeated(await encodeAudio({ codec: 'opus' }), 0, 1_000_000),
+  })
+  // Bytes that belong to nothing, at the end of the first track or of its edit list
+  for (const path of ['moov/trak', 'moov/trak/edts']) {
+    const size = readBox(file, path)
+    const longer = box(path.split('/').at(-1)!, size.subarray(8), Buffer.alloc(4))
+    checkEnds(t, await demuxAll(Mp4Demuxer, replaceBox(file, path, longer)), path)
+  }
+  // An edit of 200 s in 1 s of pictures that are reordered
+  const long = Buffer.from(fixture('wpt/h264_sei.mp4'))
+  const { body } = findBox(long, 'moov/trak/edts/elst')!
+  t.is(long.readUInt32BE(body + 8), 1000)
+  long.writeUInt32BE(200_000, body + 8)
+  checkEnds(t, await demuxAll(Mp4Demuxer, long), 'a long edit')
+})
 
 test('MP4: pictures that are shown before the first key frame do not make the track longer', async (t) => {
   const video = await encodeVideo({ codec: H264 })
@@ -178,7 +246,7 @@ function readBox(file: Uint8Array, path: string): Uint8Array {
 
 const testPipe = process.platform === 'win32' ? test.skip : test
 
-testPipe('MP4: a duration that is not known from the start of a pipe is left out', async (t) => {
+testPipe('MP4: the duration from a pipe is that of the header, and that of fragments is left out', async (t) => {
   const pictures = await encodeVideo({ codec: H264 })
   const video = (start: number) =>
     retimed(
@@ -188,16 +256,19 @@ testPipe('MP4: a duration that is not known from the start of a pipe is left out
     )
   const directory = mkdtempSync(join(tmpdir(), 'webcodecs-'))
   try {
-    for (const [name, options, start, expected] of [
-      ['whole', { fastStart: true }, 0, 480_000],
-      // An edit list says when it starts, and FFmpeg does not tell what is in it
-      ['late', { fastStart: true }, 2_500_000, null],
-      // Each fragment says when it ends
-      ['fragmented', { fragmented: true }, 0, null],
+    const whole = mux(new Mp4Muxer({ fastStart: true }), { video: video(0) })
+    // Says that there can be fragments after the samples of the header
+    const { start, end } = findBox(whole, 'moov/udta')!
+    const goesOn = replaceBox(whole, 'moov/udta', box('mvex', box('free', Buffer.alloc(end - start - 16))))
+    for (const [name, file, expected] of [
+      ['whole', whole, 480_000],
+      ['late', mux(new Mp4Muxer({ fastStart: true }), { video: video(2_500_000) }), 2_980_000],
+      ['fragmented', mux(new Mp4Muxer({ fragmented: true }), { video: video(0) }), null],
+      ['maybe more', goesOn, null],
     ] as const) {
       const pipe = join(directory, name)
       execFileSync('mkfifo', [pipe])
-      const writing = writeFile(pipe, mux(new Mp4Muxer(options), { video: video(start) }))
+      const writing = writeFile(pipe, file)
       const result = await demuxAll(Mp4Demuxer, pipe)
       await writing
       t.is(result.video.length, 12, name)
@@ -232,6 +303,25 @@ test('MP4: chunks of VP9 have the durations of the file', async (t) => {
     video.map(({ duration }) => duration),
     expected,
   )
+})
+
+test('MP4: chunks of VP9 have the same durations after a seek', async (t) => {
+  // Made with FFmpeg: 2 pictures per second in fragments of 2 s, with an index. FFmpeg reads a fragment when
+  // it gets there, so the next picture that it knows can be that of a later one.
+  const chunks: EncodedVideoChunk[] = []
+  const demuxer = new Mp4Demuxer({ videoOutput: (chunk) => void chunks.push(chunk), error: (e) => t.fail(e.message) })
+  await demuxer.loadBuffer(fixture('duration/vp9-index.mp4'))
+  t.is(demuxer.duration, 30_000_000)
+  for (const time of [20_000_000, 9_000_000]) {
+    demuxer.seek(time)
+    await demuxer.demuxAsync(3)
+  }
+  demuxer.seek(0)
+  chunks.length = 0
+  await demuxer.demuxAsync()
+  t.is(chunks.length, 60)
+  t.deepEqual([...new Set(chunks.map(({ duration }) => duration))], [500_000])
+  demuxer.close()
 })
 
 test('Matroska: the file has a duration, and a track none', async (t) => {
@@ -276,3 +366,29 @@ for (const codec of [H264, 'hvc1.1.6.L93.B0']) {
     }
   })
 }
+
+test('Matroska: a chunk has the same duration however it is read', async (t) => {
+  // One picture is missing near the end
+  const times = Array.from({ length: 80 }, (_, i) => (i < 70 ? i : i + 1) * 40_000)
+  const even = times.map((_, i) => i * 40_000)
+  const video = await encodeVideo(
+    { codec: H264, framerate: 25, latencyMode: 'realtime' },
+    { timestamps: even, keyFrames: [0, 40] },
+  )
+  let durations: (number | null)[] = []
+  const demuxer = new MkvDemuxer({
+    videoOutput: ({ duration }) => void durations.push(duration),
+    error: (e) => t.fail(e.message),
+  })
+  await demuxer.loadBuffer(mux(new MkvMuxer(), { video: retimed(video, times) }))
+  await demuxer.demuxAsync()
+  const first = durations
+  t.is(first.length, times.length)
+  for (const count of [undefined, 1, 7]) {
+    durations = []
+    demuxer.seek(0)
+    while (demuxer.state !== 'ended') await demuxer.demuxAsync(count)
+    t.deepEqual(durations, first, `${count} at once`)
+  }
+  demuxer.close()
+})

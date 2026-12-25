@@ -358,9 +358,10 @@ impl Source {
       keeps_dts: false,
       ahead: VecDeque::new(),
     };
-    // The first chunks too should not have made up durations
-    if source.demuxer.has_coded_rates() {
+    if source.demuxer.makes_up_durations() {
       source.read_ahead(READ_AHEAD_PACKETS);
+      let first = source.ahead.iter().flatten().flatten();
+      source.demuxer.compare_made_up_durations(first);
     }
     Ok(source)
   }
@@ -453,7 +454,7 @@ impl Source {
         if let Some(change) = change {
           fit_decoder_config(&mut packet, change)?;
         }
-        if self.demuxer.makes_up_durations(stream_index) {
+        if self.demuxer.is_duration_made_up(&packet) {
           packet.set_duration(0);
         }
         return Ok(Some(DemuxerChunk::Video(video_chunk(

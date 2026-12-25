@@ -3,6 +3,7 @@
 //! FFmpeg never opens anything itself: input comes from an owned buffer or an
 //! already open file, output goes to a memory buffer or a streaming queue.
 
+use super::avio_context::BUFFER_SIZE;
 use parking_lot::Mutex;
 use std::collections::{TryReserveError, VecDeque};
 use std::fs::File;
@@ -116,6 +117,84 @@ impl<I: Seek, F> Seek for Cancellable<I, F> {
 
 impl<I: InputStream, F: Fn() -> bool + Send> InputStream for Cancellable<I, F> {
   fn size(&mut self) -> io::Result<u64> {
+    self.input.size()
+  }
+
+  fn is_seekable(&self) -> bool {
+    self.input.is_seekable()
+  }
+}
+
+/// The most that is kept of a pipe. The header of a film of some hours has about 20 MB.
+const MAX_KEPT: usize = 64 << 20;
+
+/// An input that can be read again from its start once, also when it is a pipe.
+pub struct Rereadable<I> {
+  input: I,
+  /// The start of a pipe
+  kept: Vec<u8>,
+  position: u64,
+  is_keeping: bool,
+}
+
+impl<I: InputStream> Rereadable<I> {
+  pub fn new(input: I) -> Self {
+    Self {
+      is_keeping: !input.is_seekable(),
+      input,
+      kept: Vec::new(),
+      position: 0,
+    }
+  }
+
+  /// Go to the start. A pipe can do that once, and from then on it cannot seek.
+  pub fn start_again(&mut self) -> io::Result<()> {
+    if self.is_keeping {
+      self.is_keeping = false;
+      self.position = 0;
+      return Ok(());
+    }
+    self.input.rewind()
+  }
+}
+
+impl<I: InputStream> Read for Rereadable<I> {
+  fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+    if !self.is_keeping && self.position >= self.kept.len() as u64 {
+      self.kept = Vec::new();
+      return self.input.read(buf);
+    }
+    while self.position >= self.kept.len() as u64 && self.kept.len() < MAX_KEPT {
+      // FFmpeg can go back in a pipe by what it read at once
+      let mut next = [0; BUFFER_SIZE];
+      let count = self.input.read(&mut next)?;
+      if count == 0 {
+        break;
+      }
+      self.kept.extend(&next[..count]);
+    }
+    let count = read_at(&self.kept, self.position, buf);
+    self.position += count as u64;
+    Ok(count)
+  }
+}
+
+impl<I: InputStream> Seek for Rereadable<I> {
+  fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+    if !self.is_keeping {
+      return self.input.seek(pos);
+    }
+    self.position = seek_position(pos, self.position, MAX_KEPT as u64)?;
+    Ok(self.position)
+  }
+}
+
+impl<I: InputStream> InputStream for Rereadable<I> {
+  /// How much can be read at most, while the start of a pipe is kept
+  fn size(&mut self) -> io::Result<u64> {
+    if self.is_keeping {
+      return Ok(MAX_KEPT as u64);
+    }
     self.input.size()
   }
 
@@ -477,6 +556,55 @@ mod tests {
       assert!(blocks.iter().all(|block| block.capacity() <= BLOCK));
       assert!(blocks.concat() == expected, "step {step}");
     }
+  }
+
+  /// A pipe that never has more than some bytes
+  struct Pipe(io::Cursor<Vec<u8>>);
+
+  impl Read for Pipe {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+      let count = buf.len().min(7);
+      self.0.read(&mut buf[..count])
+    }
+  }
+
+  impl Seek for Pipe {
+    fn seek(&mut self, _: SeekFrom) -> io::Result<u64> {
+      Err(io::ErrorKind::NotSeekable.into())
+    }
+  }
+
+  impl InputStream for Pipe {
+    fn size(&mut self) -> io::Result<u64> {
+      Err(io::ErrorKind::NotSeekable.into())
+    }
+
+    fn is_seekable(&self) -> bool {
+      false
+    }
+  }
+
+  #[test]
+  fn the_start_of_a_pipe_can_be_read_twice() {
+    let bytes: Vec<u8> = (0..1000).map(|i| (i % 251) as u8).collect();
+    let mut input = Rereadable::new(Pipe(io::Cursor::new(bytes.clone())));
+    assert!(!input.is_seekable());
+    let mut four = [0; 4];
+    for start in [0, 300, 20, 900] {
+      input.seek(SeekFrom::Start(start)).unwrap();
+      input.read_exact(&mut four).unwrap();
+      assert_eq!(four, bytes[start as usize..][..4]);
+    }
+    // Only as much as was asked for was read, in case that no more comes
+    assert_eq!(input.kept.len(), 910);
+    input.seek(SeekFrom::Start(5000)).unwrap();
+    assert_eq!(input.read(&mut four).unwrap(), 0);
+    input.start_again().unwrap();
+    assert!(input.seek(SeekFrom::Start(0)).is_err());
+    let mut read = Vec::new();
+    input.read_to_end(&mut read).unwrap();
+    assert_eq!(read, bytes);
+    assert_eq!(input.kept.capacity(), 0);
   }
 
   #[test]

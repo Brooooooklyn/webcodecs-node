@@ -17,7 +17,7 @@ use std::os::raw::{c_char, c_int, c_void};
 use std::ptr::{self, NonNull};
 
 /// Size of FFmpeg's buffer in front of the callbacks (32KB)
-const BUFFER_SIZE: usize = 32 * 1024;
+pub const BUFFER_SIZE: usize = 32 * 1024;
 
 const AVIO_SEEKABLE_NORMAL: c_int = 1;
 

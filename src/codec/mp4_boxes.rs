@@ -4,18 +4,27 @@ use super::io_buffer::InputStream;
 use crate::ffi::AVRational;
 use crate::ffi::avutil::av_rescale_q;
 use std::io::{self, BufReader, Read, Seek};
+use std::iter::{repeat, repeat_n};
 use std::ops::Range;
 
-/// How many boxes are looked at, at the top of a file and again in its `moov` box. Each one can cost
-/// a read of its own.
+/// How many boxes are looked at in another one, and at the top of a file before the `moov` box. Each
+/// one can cost a read of its own.
 const MAX_BOXES: usize = 10_000;
+
+/// How many are looked at after the `moov` box. Every picture can have two.
+const MAX_FRAGMENT_BOXES: usize = 1 << 20;
 
 /// What is read at once, enough for all that comes before the media of a track
 const READ_SIZE: usize = 512;
 
-/// The most that is read of a list, more than any real file has. The longest index of fragments has
-/// 786 KB.
-const MAX_LIST_SIZE: u64 = 1 << 20;
+/// The most that is read of a list. A single fragment of some hours has a few megabytes.
+const MAX_LIST_SIZE: u64 = 16 << 20;
+
+/// The most that is read of the start of a table of samples, and of its end
+const MAX_TABLE_SIZE: u64 = 64 << 10;
+
+/// The most pictures that are decoded after one that is shown later
+const MOST_REORDERED: usize = 16;
 
 /// What a file of ISO base media boxes holds
 pub enum Contents {
@@ -24,7 +33,7 @@ pub enum Contents {
   Movie(Movie),
 }
 
-/// What the header of a movie says of its timing
+/// What a movie says of its timing
 #[derive(Debug, Default)]
 pub struct Movie {
   /// Whether samples can come in fragments after the header
@@ -32,7 +41,7 @@ pub struct Movie {
   /// Whether an index before the fragments lists all of them. FFmpeg then reads each one only when it
   /// gets there.
   pub has_whole_index: bool,
-  /// Units of a second for the durations of edits
+  /// Units of a second for the durations of edits. 0 when it is not known.
   time_scale: i32,
   tracks: Vec<Track>,
 }
@@ -41,8 +50,17 @@ pub struct Movie {
 struct Track {
   id: u32,
   edits: Vec<Edit>,
-  /// The time of the first fragment in the media: what an index of all says, else when it is decoded
-  first_fragment: Option<i64>,
+  /// How many samples the header has
+  samples: u32,
+  /// How long it takes to decode each of them, and how much later it is shown
+  durations: Table,
+  offsets: Table,
+  /// The duration of samples in fragments that do not name one
+  default_duration: u32,
+  /// When the samples in the last fragments end, in the time of the media
+  fragments_end: Option<i64>,
+  /// How many samples were looked at for that
+  fragment_samples: u64,
 }
 
 /// An entry of an edit list. These say what is shown of the media of a track, one after the other.
@@ -53,52 +71,220 @@ struct Edit {
   media_time: i64,
 }
 
-/// When the media of a track are shown, in units of the track
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Edits {
-  /// When the last edit ends, from zero. `None` without edits.
-  pub end: Option<i64>,
-  /// By how much the end can be off, because the durations of edits have units of their own
-  pub precision: i64,
-  /// When the start of the media would be shown, from zero: before it if the first edit leaves
-  /// something out, and later if it is a pause
-  pub media_start: i64,
-  /// Whether more than one part of the media is shown
-  pub are_many: bool,
-  /// The time of the first fragment in the media
-  pub first_fragment: i64,
+/// How many samples in a row have which value
+type Run = (u32, u32);
+
+/// The start and the end of a table with a value for each sample
+#[derive(Debug, Default)]
+struct Table {
+  first: Vec<Run>,
+  last: Vec<Run>,
+  is_whole: bool,
 }
 
 impl Movie {
-  /// The edits of the track with this ID, or `None` when the header has no such track.
+  /// When a track ends, in units of the track from zero: with its last sample, or with its last edit if
+  /// that is earlier. `None` when the boxes do not tell.
   ///
-  /// Rounded as FFmpeg does it, so that the times fit to the timestamps of the packets.
-  pub fn edits(&self, track_id: u32, time_base: AVRational) -> Option<Edits> {
-    let track = self.tracks.iter().find(|track| track.id == track_id)?;
+  /// `duration` is what FFmpeg has from the header: how long it takes to decode the samples, or how long
+  /// the edits are if that is less. The result fits to the timestamps that FFmpeg gives the packets.
+  pub fn end_of_track(
+    &self,
+    id: u32,
+    time_base: AVRational,
+    is_video: bool,
+    duration: i64,
+  ) -> Option<i64> {
+    let mut found = self.tracks.iter().filter(|track| track.id == id);
+    let (Some(track), None) = (found.next(), found.next()) else {
+      return None;
+    };
+    if track.is_empty() {
+      // FFmpeg gives it the end of the index
+      return self.has_whole_index.then_some(0);
+    }
+    if self.time_scale == 0 && !track.edits.is_empty() {
+      return None;
+    }
     let movie_units = AVRational::new(1, self.time_scale.max(1));
     // SAFETY: only computes
-    let units = |time| unsafe { av_rescale_q(time, movie_units, time_base) };
-    let is_empty = |edit: &&Edit| edit.media_time == -1;
-    let durations = track.edits.iter().map(|edit| units(edit.duration));
-    let end = durations.fold(0, i64::saturating_add);
-    let pause = track.edits.first().filter(is_empty);
-    let pause = pause.map_or(0, |pause| units(pause.duration));
-    let shown = track.edits.iter().find(|edit| !is_empty(edit));
-    Some(Edits {
-      end: (!track.edits.is_empty()).then_some(end),
-      precision: units(1).saturating_add(1),
-      media_start: pause.saturating_sub(shown.map_or(0, |edit| edit.media_time.max(0))),
-      are_many: track.edits.iter().filter(|edit| !is_empty(edit)).count() > 1,
-      first_fragment: track.first_fragment.unwrap_or(0),
-    })
+    let units = |edit: &Edit| unsafe { av_rescale_q(edit.duration, movie_units, time_base) };
+    let edited = track.edits.iter().map(units).fold(0, i64::saturating_add);
+    // FFmpeg's duration can be that of an index in other units, or of a shorter track. But hours for
+    // seconds are damage.
+    let is_plausible = |end: &i64| duration == 0 || end / 100 <= duration;
+    let known = track.fragments_end.filter(is_plausible);
+    let media_end = match known.or_else(|| track.end_in_header(duration)) {
+      Some(end) => end,
+      // The media are longer than all edits
+      None if track.fragment_samples == 0 && (1..=duration).contains(&edited) => {
+        return Some(duration);
+      }
+      None => duration.saturating_add(track.extra_time()),
+    };
+    let mut end = 0_i64;
+    let mut shown = 0_i64;
+    for edit in &track.edits {
+      if edit.media_time == -1 {
+        end = end.saturating_add(units(edit));
+        continue;
+      }
+      let mut start = edit.media_time.max(0);
+      if is_video && shown == 0 && track.fragment_samples == 0 {
+        start = track.first_shown(start);
+      }
+      // Some edits claim more than there is
+      let mut length = media_end.saturating_sub(start).max(0);
+      if edit.duration > 0 && track.fragment_samples == 0 {
+        length = length.min(units(edit));
+      }
+      shown = shown.saturating_add(length);
+      end = end.saturating_add(length);
+    }
+    if track.edits.iter().all(|edit| edit.media_time == -1) {
+      shown = media_end;
+      end = end.saturating_add(media_end);
+    }
+    (shown > 0).then_some(end)
   }
 
-  fn set_first_fragment(&mut self, track_id: u32, time: i64) {
-    let track = self.tracks.iter_mut().find(|track| track.id == track_id);
-    if let Some(track) = track {
-      track.first_fragment.get_or_insert(time);
+  /// Read what a fragment has of one track. The fragments have to come from the last one on.
+  fn read_track_fragment(
+    &mut self,
+    input: &mut BufReader<impl Read + Seek>,
+    range: Range<u64>,
+  ) -> io::Result<()> {
+    let mut track = None;
+    let mut duration = 0;
+    let mut start = None;
+    let (mut durations, mut offsets) = (Vec::new(), Vec::new());
+    for (kind, content) in boxes(input, range)? {
+      match &kind {
+        b"tfhd" => {
+          let content = read_content(input, content, 24)?;
+          let id = u32_at(&content, 4);
+          let found = self.tracks.iter_mut().find(|track| Some(track.id) == id);
+          let Some(found) = found.filter(|track| !track.is_end_sure()) else {
+            return Ok(());
+          };
+          duration = found.default_duration;
+          track = Some(found);
+          let flags = u32_at(&content, 0).unwrap_or(0);
+          // What can come before the duration
+          let at = 8 + optional(flags, 0x1) * 2 + optional(flags, 0x2);
+          if flags & 0x8 != 0 {
+            duration = u32_at(&content, at).unwrap_or(duration);
+          }
+        }
+        b"tfdt" => start = time_at(&read_content(input, content, 12)?, 4),
+        b"trun" => {
+          let content = read_content(input, content, MAX_LIST_SIZE)?;
+          parse_samples(&content, duration, &mut durations, &mut offsets);
+        }
+        _ => {}
+      }
     }
+    let Some(track) = track.filter(|_| !durations.is_empty()) else {
+      return Ok(());
+    };
+    let samples = durations.iter().map(|&(count, _)| u64::from(count)).sum();
+    if let Some(start) = start {
+      let end = start.saturating_add(total(durations.iter().copied()));
+      let end = end.saturating_add(extra_time(&durations, &offsets));
+      track.fragments_end = track.fragments_end.max(Some(end));
+      track.fragment_samples = track.fragment_samples.saturating_add(samples);
+    } else {
+      // Old files do not say it. The ones before end earlier.
+      track.fragment_samples = u64::MAX;
+      track.durations.last = durations;
+      track.offsets.last = offsets;
+    }
+    Ok(())
   }
+}
+
+impl Track {
+  /// Whether there are no samples at all
+  fn is_empty(&self) -> bool {
+    self.samples == 0 && self.fragment_samples == 0
+  }
+
+  /// When the samples in the header end, in the time of the media. `None` when there are more, their table
+  /// is too long to read all of it, or damaged: FFmpeg's `duration` is a bit shorter at most.
+  fn end_in_header(&self, duration: i64) -> Option<i64> {
+    let mut left = self.samples;
+    let decoded = total(self.durations.first.iter().map(|&(count, value)| {
+      let count = count.min(left);
+      left -= count;
+      (count, value)
+    }));
+    let is_plausible = duration == 0 || (duration..=duration.saturating_mul(2)).contains(&decoded);
+    let is_known = self.durations.is_whole && self.fragment_samples == 0 && is_plausible;
+    is_known.then(|| decoded.saturating_add(self.extra_time()))
+  }
+
+  /// See `extra_time()`
+  fn extra_time(&self) -> i64 {
+    extra_time(&self.durations.last, &self.offsets.last)
+  }
+
+  /// When the first picture is shown that does not come before `time`, both in the time of the media.
+  /// FFmpeg lets the video start with it.
+  fn first_shown(&self, time: i64) -> i64 {
+    let mut decoded = 0_i64;
+    let samples = samples(self.durations.first.iter(), self.offsets.first.iter());
+    let shown = samples
+      .take(MAX_TABLE_SIZE as usize)
+      .map(|(duration, offset)| {
+        let shown = decoded.saturating_add(offset);
+        decoded = decoded.saturating_add(duration);
+        shown
+      });
+    shown.filter(|shown| *shown >= time).min().unwrap_or(time)
+  }
+
+  /// Whether no earlier fragment can have a sample that ends later than those that were looked at
+  fn is_end_sure(&self) -> bool {
+    self.fragment_samples > MOST_REORDERED as u64
+  }
+}
+
+/// The duration of each sample, and how much later than it is decoded it is shown
+fn samples<'a>(
+  durations: impl Iterator<Item = &'a Run>,
+  offsets: impl Iterator<Item = &'a Run>,
+) -> impl Iterator<Item = (i64, i64)> {
+  let each = |&(count, value): &Run| repeat_n(value, count as usize);
+  // Many tracks have no offsets
+  let offsets = offsets.flat_map(each).chain(repeat(0));
+  // These have a sign, also where the box says something else
+  let sample = |(duration, offset): (u32, u32)| (duration.into(), (offset as i32).into());
+  durations.flat_map(each).zip(offsets).map(sample)
+}
+
+/// How long all samples take
+fn total(durations: impl Iterator<Item = Run>) -> i64 {
+  let each = durations.map(|(count, duration)| i64::from(count).saturating_mul(duration.into()));
+  each.fold(0, i64::saturating_add)
+}
+
+/// How much later the last picture ends than the time that it takes to decode all samples. These are the
+/// last ones.
+fn extra_time(durations: &[Run], offsets: &[Run]) -> i64 {
+  let last: Vec<_> = samples(durations.iter().rev(), offsets.iter().rev())
+    .take(MOST_REORDERED + 1)
+    .collect();
+  // More than that is damage
+  let longest = last.iter().map(|(duration, _)| *duration).max();
+  let most = longest.unwrap_or(0) * MOST_REORDERED as i64;
+  let mut later = 0;
+  let mut extra = None;
+  for (duration, offset) in last {
+    let offset = if offset.abs() <= most { offset } else { 0 };
+    extra = extra.max(Some(offset - later));
+    later += duration;
+  }
+  extra.unwrap_or(0)
 }
 
 /// Read what `input` holds. An error when there are too many boxes to tell.
@@ -107,6 +293,7 @@ impl Movie {
 /// keep it busy for ever, and others take gigabytes.
 pub fn read(input: &mut impl InputStream) -> io::Result<Contents> {
   let size = input.size()?;
+  let is_seekable = input.is_seekable();
   let mut input = BufReader::with_capacity(READ_SIZE, input);
   let mut position = 0;
   let mut has_meta = false;
@@ -120,9 +307,13 @@ pub fn read(input: &mut impl InputStream) -> io::Result<Contents> {
     };
     if &kind == b"moov" {
       let after = content.end;
-      let mut movie = read_movie(&mut input, content)?;
-      if movie.is_fragmented {
-        read_fragments(&mut input, after..size, &mut movie)?;
+      // From here on FFmpeg may read what this cannot
+      let mut movie = read_movie(&mut input, content).unwrap_or_default();
+      if movie.is_fragmented
+        && is_seekable
+        && read_fragments(&mut input, after..size, &mut movie).is_err()
+      {
+        movie.tracks.clear();
       }
       return Ok(Contents::Movie(movie));
     }
@@ -136,131 +327,160 @@ pub fn read(input: &mut impl InputStream) -> io::Result<Contents> {
   Err(io::Error::new(io::ErrorKind::InvalidData, message))
 }
 
-/// Read the edit lists in a `moov` box. What comes after damage or too many boxes is left out.
 fn read_movie(input: &mut BufReader<impl Read + Seek>, moov: Range<u64>) -> io::Result<Movie> {
   let mut movie = Movie::default();
-  let mut position = moov.start;
-  for _ in 0..MAX_BOXES {
-    let Some((kind, content)) = box_at(input, position, moov.end)? else {
-      break;
-    };
-    position = content.end;
+  let mut defaults = Vec::new();
+  for (kind, content) in boxes(input, moov)? {
     match &kind {
-      // Go on with the boxes in it
-      b"trak" => {
-        movie.tracks.push(Track::default());
-        position = content.start;
-      }
-      b"edts" => position = content.start,
-      b"mvex" => movie.is_fragmented = true,
       b"mvhd" => {
-        let time_scale = field_after_times(&read_content(input, content, 24)?);
-        movie.time_scale = time_scale.and_then(|v| v.try_into().ok()).unwrap_or(1);
+        let time_scale = after_times(&read_content(input, content, 24)?);
+        movie.time_scale = time_scale.and_then(|v| v.try_into().ok()).unwrap_or(0);
       }
-      b"tkhd" => {
-        let id = field_after_times(&read_content(input, content, 24)?);
-        if let (Some(track), Some(id)) = (movie.tracks.last_mut(), id) {
-          track.id = id;
-        }
-      }
-      b"elst" => {
-        let edits = parse_edits(&read_content(input, content, MAX_LIST_SIZE)?);
-        if let Some(track) = movie.tracks.last_mut() {
-          track.edits = edits;
-        }
+      b"trak" => movie.tracks.push(read_track(input, content)?),
+      b"mvex" => {
+        movie.is_fragmented = true;
+        defaults = boxes(input, content)?;
       }
       _ => {}
+    }
+  }
+  for (kind, content) in defaults {
+    let content = read_content(input, content, 16)?;
+    let id = u32_at(&content, 4).filter(|_| &kind == b"trex");
+    let track = movie.tracks.iter_mut().find(|track| Some(track.id) == id);
+    if let (Some(track), Some(duration)) = (track, u32_at(&content, 12)) {
+      track.default_duration = duration;
     }
   }
   Ok(movie)
 }
 
-/// Look for an index of all fragments, or else for the first fragment of each track. FFmpeg reads
-/// these boxes too.
+fn read_track(input: &mut BufReader<impl Read + Seek>, trak: Range<u64>) -> io::Result<Track> {
+  let mut track = Track::default();
+  let mut inside = boxes(input, trak)?;
+  while let Some((kind, content)) = inside.pop() {
+    match &kind {
+      b"edts" | b"mdia" | b"minf" | b"stbl" => inside.extend(boxes(input, content)?),
+      b"tkhd" => {
+        track.id = after_times(&read_content(input, content, 24)?).unwrap_or(0);
+      }
+      b"elst" => track.edits = parse_edits(&read_content(input, content, MAX_LIST_SIZE)?),
+      b"stsz" | b"stz2" => {
+        track.samples = u32_at(&read_content(input, content, 12)?, 8).unwrap_or(0);
+      }
+      b"stts" => track.durations = read_table(input, content)?,
+      b"ctts" => track.offsets = read_table(input, content)?,
+      _ => {}
+    }
+  }
+  Ok(track)
+}
+
+/// Find out when the samples in the fragments of each track end
 fn read_fragments(
   input: &mut BufReader<impl Read + Seek>,
   range: Range<u64>,
   movie: &mut Movie,
 ) -> io::Result<()> {
-  let mut position = range.start;
-  let mut track_id = None;
-  for _ in 0..MAX_BOXES {
-    if movie.tracks.iter().all(|t| t.first_fragment.is_some()) {
-      break;
-    }
-    let Some((kind, content)) = box_at(input, position, range.end)? else {
-      break;
-    };
-    position = content.end;
-    match &kind {
-      // Each track can have one
-      b"sidx" => {
-        let index = read_content(input, content.clone(), MAX_LIST_SIZE)?;
-        let Some(index) = FragmentIndex::parse(&index, content.end) else {
-          continue;
-        };
-        // FFmpeg allows an index for seeking after the fragments
-        let next = box_at(input, index.end, range.end)?;
-        if index.end <= range.end && next.is_none_or(|(kind, _)| &kind == b"mfra") {
-          movie.has_whole_index = true;
-          movie.set_first_fragment(index.track_id, index.start);
-        }
-      }
-      b"moof" if movie.has_whole_index => break,
-      // Go on with the boxes in it
-      b"moof" | b"traf" => position = content.start,
-      b"tfhd" => track_id = u32_at(&read_content(input, content, 8)?, 4),
-      b"tfdt" => {
-        let content = read_content(input, content, 12)?;
-        let time = if content.first() == Some(&1) {
-          i64_at(&content, 4)
-        } else {
-          u32_at(&content, 4).map(i64::from)
-        };
-        if let (Some(track_id), Some(time)) = (track_id, time) {
-          movie.set_first_fragment(track_id, time);
-        }
-      }
-      _ => {}
-    }
+  let has_skipped = read_last_fragments(input, range.clone(), movie, true)?;
+  if has_skipped && movie.tracks.iter().any(Track::is_empty) {
+    // It can have ended long before the others
+    read_last_fragments(input, range, movie, false)?;
   }
   Ok(())
 }
 
-/// What a `sidx` box says of the fragments that it lists
-struct FragmentIndex {
-  track_id: u32,
-  /// When the first one is shown
-  start: i64,
-  /// Where the last one ends in the file
-  end: u64,
+/// Read the fragments from the last one on, until the end of each track is sure. To get there, only read
+/// the headers of all boxes before, or skip them when `uses_index`. Returns whether it did.
+fn read_last_fragments(
+  input: &mut BufReader<impl Read + Seek>,
+  range: Range<u64>,
+  movie: &mut Movie,
+  uses_index: bool,
+) -> io::Result<bool> {
+  let mut position = range.start;
+  let mut has_skipped = false;
+  let mut fragments: Vec<Range<u64>> = Vec::new();
+  // Where the last ones start, and where they end. Each track can have an index.
+  let mut last_parts = None;
+  let mut index_end = 0;
+  for _ in 0..MAX_FRAGMENT_BOXES {
+    let Some((kind, content)) = box_at(input, position, range.end)? else {
+      movie.has_whole_index = fragments.last().is_some_and(|last| last.start < index_end);
+      while let Some(fragment) = fragments.pop()
+        && !movie.tracks.iter().all(Track::is_end_sure)
+      {
+        for (kind, content) in boxes(input, fragment)?.into_iter().rev() {
+          if &kind == b"traf" {
+            movie.read_track_fragment(input, content)?;
+          }
+        }
+      }
+      return Ok(has_skipped);
+    };
+    position = content.end;
+    match &kind {
+      b"sidx" if fragments.is_empty() => {
+        let index = read_content(input, content, MAX_LIST_SIZE)?;
+        if let Some(parts) = parse_index(&index, position) {
+          index_end = parts.end.max(index_end);
+          last_parts = Some(last_parts.map_or(parts.start, |start: u64| start.min(parts.start)));
+        }
+      }
+      b"moof" => match last_parts.take().filter(|_| uses_index) {
+        Some(start) if (position..range.end).contains(&start) => {
+          position = start;
+          has_skipped = true;
+        }
+        _ => fragments.push(content),
+      },
+      _ => {}
+    }
+  }
+  Err(io::ErrorKind::InvalidData.into())
 }
 
-impl FragmentIndex {
-  /// Parse the content of a box that ends at `position`, or `None` if it is damaged
-  fn parse(content: &[u8], position: u64) -> Option<Self> {
-    let (start, distance, list) = if *content.first()? == 1 {
-      (i64_at(content, 12)?, i64_at(content, 20)?, 32)
-    } else {
-      let field = |start| u32_at(content, start).map(i64::from);
-      (field(12)?, field(16)?, 24)
-    };
-    let count = u16::from_be_bytes(*content.get(list - 2..)?.first_chunk()?);
-    let entries = content
-      .get(list..)?
-      .as_chunks::<12>()
-      .0
-      .iter()
-      .take(count.into());
+/// Where the last fragments in a `sidx` box are, or `None` if it is damaged. The box ends at
+/// `position`.
+fn parse_index(content: &[u8], position: u64) -> Option<Range<u64>> {
+  let is_long = *content.first()? == 1;
+  let distance = time_at(content, if is_long { 20 } else { 16 })?;
+  let list = if is_long { 32 } else { 24 };
+  let count = usize::from(u16::from_be_bytes(*content.get(list - 2..)?.first_chunk()?));
+  let mut start = position.checked_add(distance.try_into().ok()?)?;
+  let mut end = start;
+  for (i, entry) in content
+    .get(list..)?
+    .as_chunks::<12>()
+    .0
+    .get(..count)?
+    .iter()
+    .enumerate()
+  {
+    // Each can have as little as one picture
+    if i + MOST_REORDERED < count {
+      start = end;
+    }
     // The highest bit says what the entry is about
-    let sizes = entries.filter_map(|entry| Some(u64::from(u32_at(entry, 0)? & 0x7FFF_FFFF)));
-    let first = position.checked_add(distance.try_into().ok()?)?;
-    Some(Self {
-      track_id: u32_at(content, 4)?,
-      start,
-      end: first.checked_add(sizes.sum())?,
-    })
+    end = end.checked_add((u32_at(entry, 0)? & 0x7FFF_FFFF).into())?;
   }
+  Some(start..end)
+}
+
+/// The boxes in `range`, without those after damage and more than there can be in a real file
+fn boxes(
+  input: &mut BufReader<impl Read + Seek>,
+  range: Range<u64>,
+) -> io::Result<Vec<([u8; 4], Range<u64>)>> {
+  let mut found = Vec::new();
+  let mut position = range.start;
+  while found.len() < MAX_BOXES
+    && let Some((kind, content)) = box_at(input, position, range.end)?
+  {
+    position = content.end;
+    found.push((kind, content));
+  }
+  Ok(found)
 }
 
 /// The type of the box at `position`, and where its content is. `None` when there is none before
@@ -294,18 +514,84 @@ fn read_content(
   range: Range<u64>,
   limit: u64,
 ) -> io::Result<Vec<u8>> {
-  // Keeps what is in the buffer, unlike seek()
-  let distance = range.start.wrapping_sub(input.stream_position()?);
-  input.seek_relative(distance as i64)?;
   let mut bytes = Vec::new();
   let size = limit.min(range.end.saturating_sub(range.start));
-  input.by_ref().take(size).read_to_end(&mut bytes)?;
+  if size > 0 {
+    // Keeps what is in the buffer, unlike seek()
+    let distance = range.start.wrapping_sub(input.stream_position()?);
+    input.seek_relative(distance as i64)?;
+    input.by_ref().take(size).read_to_end(&mut bytes)?;
+  }
   Ok(bytes)
 }
 
+/// Read a box that has a value for runs of samples
+fn read_table(input: &mut BufReader<impl Read + Seek>, range: Range<u64>) -> io::Result<Table> {
+  const RUN: u64 = 8;
+  let count = u32_at(&read_content(input, range.start..range.end, 8)?, 4).unwrap_or(0);
+  let start = range.start + 8;
+  let count = u64::from(count).min(range.end.saturating_sub(start) / RUN);
+  let end = start + count * RUN;
+  let mut runs = |start| {
+    let content = read_content(input, start..end, MAX_TABLE_SIZE)?;
+    let runs = content.as_chunks::<8>().0.iter();
+    let run = |run| Some((u32_at(run, 0)?, u32_at(run, 4)?));
+    io::Result::Ok(runs.filter_map(|bytes| run(bytes)).collect())
+  };
+  Ok(Table {
+    first: runs(start)?,
+    last: runs(start.max(end.saturating_sub(MAX_TABLE_SIZE)))?,
+    is_whole: count * RUN <= MAX_TABLE_SIZE,
+  })
+}
+
+/// Parse the content of a `trun` box. Nothing is added when it is damaged.
+fn parse_samples(
+  content: &[u8],
+  default_duration: u32,
+  durations: &mut Vec<Run>,
+  offsets: &mut Vec<Run>,
+) {
+  let (Some(flags), Some(count)) = (u32_at(content, 0), u32_at(content, 4)) else {
+    return;
+  };
+  let start = 8 + optional(flags, 0x1) + optional(flags, 0x4);
+  let offset_at = [0x100, 0x200, 0x400].map(|flag| optional(flags, flag));
+  let offset_at = offset_at.iter().sum::<usize>();
+  let size = offset_at + optional(flags, 0x800);
+  if size == 0 {
+    durations.push((count, default_duration));
+    offsets.push((count, 0));
+    return;
+  }
+  let samples = content.get(start..).unwrap_or(&[]).chunks_exact(size);
+  if samples.len() < count as usize {
+    return;
+  }
+  for sample in samples.take(count as usize) {
+    let duration = u32_at(sample, 0).filter(|_| flags & 0x100 != 0);
+    durations.push((1, duration.unwrap_or(default_duration)));
+    offsets.push((1, u32_at(sample, offset_at).unwrap_or(0)));
+  }
+}
+
+/// The size of a field that is only there if the box has this flag
+fn optional(flags: u32, flag: u32) -> usize {
+  if flags & flag == 0 { 0 } else { 4 }
+}
+
 /// The field after the times of creation and change, with which `mvhd` and `tkhd` start
-fn field_after_times(content: &[u8]) -> Option<u32> {
+fn after_times(content: &[u8]) -> Option<u32> {
   u32_at(content, if *content.first()? == 1 { 20 } else { 12 })
+}
+
+/// A time, which has 64 bits in version 1 of a box
+fn time_at(content: &[u8], start: usize) -> Option<i64> {
+  if *content.first()? == 1 {
+    i64_at(content, start)
+  } else {
+    u32_at(content, start).map(i64::from)
+  }
 }
 
 fn u32_at(content: &[u8], start: usize) -> Option<u32> {
@@ -411,133 +697,293 @@ mod tests {
     fields.flat_map(|field| field.to_be_bytes()).collect()
   }
 
-  fn movie(boxes: &[&[u8]]) -> Movie {
-    // A time scale of 1000
-    let header = mp4_box(b"mvhd", &[&fields(0, &[0, 0, 1000, 0, 0])]);
-    let moov = mp4_box(b"moov", &[&header, &boxes.concat()]);
-    let mut file = BufferInput::new([mp4_box(b"ftyp", &[b"isom"]), moov].concat());
-    match read(&mut file).unwrap() {
+  fn read_file(boxes: &[&[u8]]) -> Movie {
+    let file = [&mp4_box(b"ftyp", &[b"isom"]), &boxes.concat()[..]].concat();
+    match read(&mut BufferInput::new(file)).unwrap() {
       Contents::Movie(movie) => movie,
       Contents::Image => panic!("no movie"),
     }
   }
 
-  fn track(id: u32, edits: &[u8]) -> Vec<u8> {
-    let header = mp4_box(b"tkhd", &[&fields(0, &[0, 0, id, 0, 0])]);
-    let list = mp4_box(b"edts", &[&mp4_box(b"elst", &[edits])]);
-    // More than what is read at once
-    let media = mp4_box(b"mdia", &[&[0; 3000]]);
-    mp4_box(b"trak", &[&header, &list, &media])
+  /// With a time scale of 1000
+  fn moov(boxes: &[&[u8]]) -> Vec<u8> {
+    let header = mp4_box(b"mvhd", &[&fields(0, &[0, 0, 1000, 0, 0])]);
+    mp4_box(b"moov", &[&header, &boxes.concat()])
   }
 
-  #[test]
-  fn the_edits_of_each_track_are_in_its_own_units() {
-    const EMPTY: u32 = -1_i32 as u32;
-    const RATE: u32 = 0x1_0000;
-    let late = fields(0, &[2, 2000, EMPTY, RATE, 6500, 1024, RATE]);
-    // 64 bits
-    let long = fields(1, &[1, 1, 0, 0, 4800, RATE]);
-    let twice = fields(0, &[2, 1000, 0, RATE, 1000, 0, RATE]);
-    let boxes = [
-      track(1, &late),
-      track(2, &long),
-      track(7, &twice),
-      track(8, &[]),
+  /// A track with pairs of a duration and a media time as edits, and with runs of samples
+  fn track(id: u32, edits: &[[i32; 2]], durations: &[Run], offsets: &[(u32, i32)]) -> Vec<u8> {
+    let table = |kind, runs: &[Run]| {
+      let runs = runs.iter().flat_map(|&(count, value)| [count, value]);
+      let content: Vec<u32> = std::iter::once(runs.clone().count() as u32 / 2)
+        .chain(runs)
+        .collect();
+      mp4_box(kind, &[&fields(0, &content)])
+    };
+    let samples = durations.iter().map(|(count, _)| count).sum();
+    let offsets: Vec<Run> = offsets
+      .iter()
+      .map(|&(count, offset)| (count, offset as u32))
+      .collect();
+    let samples = [
+      table(b"stts", durations),
+      table(b"ctts", &offsets),
+      mp4_box(b"stsz", &[&fields(0, &[0, samples])]),
+    ];
+    let mut list = vec![edits.len() as u32];
+    list.extend(
+      edits
+        .iter()
+        .flat_map(|edit| [edit[0] as u32, edit[1] as u32, 0x1_0000]),
+    );
+    let content = [
+      mp4_box(b"tkhd", &[&fields(0, &[0, 0, id, 0, 0])]),
+      mp4_box(b"edts", &[&mp4_box(b"elst", &[&fields(0, &list)])]),
       mp4_box(
-        b"trak",
-        &[&mp4_box(b"tkhd", &[&fields(1, &[0, 0, 0, 0, 9])])],
+        b"mdia",
+        &[&mp4_box(
+          b"minf",
+          &[&mp4_box(b"stbl", &[&samples.concat()])],
+        )],
       ),
     ];
-    let movie = movie(&boxes.each_ref().map(Vec::as_slice));
-    assert!(!movie.is_fragmented);
-    let edits = |id, units| {
-      let edits = movie.edits(id, AVRational::new(1, units));
-      edits.map(|edits| (edits.end, edits.media_start, edits.are_many))
-    };
-    assert_eq!(
-      edits(1, 12_800),
-      Some((Some(108_800), 25_600 - 1024, false))
-    );
-    let length = (1 << 32) * 48;
-    assert_eq!(edits(2, 48_000), Some((Some(length), -4800, false)));
-    assert_eq!(edits(7, 1000), Some((Some(2000), 0, true)));
-    assert_eq!(edits(8, 1000), Some((None, 0, false)));
-    assert_eq!(edits(9, 1000), Some((None, 0, false)));
-    assert_eq!(edits(3, 1000), None);
+    mp4_box(b"trak", &[&content.concat()])
   }
 
   #[test]
-  fn the_first_fragment_or_a_whole_index_is_found() {
-    let ftyp = mp4_box(b"ftyp", &[b"isom"]);
-    let tracks = [track(1, &[]), track(2, &[])].concat();
-    let moov = mp4_box(b"moov", &[&tracks, &mp4_box(b"mvex", &[])]);
-    let fragment = |id, time: &[u8]| {
-      let header = mp4_box(b"tfhd", &[&fields(0, &[id])]);
-      let samples = mp4_box(b"traf", &[&header, &mp4_box(b"tfdt", &[time])]);
-      let moof = mp4_box(b"moof", &[&mp4_box(b"mfhd", &[&[0; 8]]), &samples]);
-      [moof, mp4_box(b"mdat", &[&[1; 2000]])].concat()
+  fn a_track_ends_with_its_last_sample_or_edit() {
+    const EMPTY: i32 = -1;
+    // 100 pictures of 40 ms, of which each second one is shown after the next one
+    let time_base = AVRational::new(1, 10_000);
+    let even = [(100, 400)];
+    let mut reordered = [(1, 800), (1, 0)].repeat(50);
+    let long: Vec<Run> = (0..20_000).map(|i| (1, 399 + i % 3)).collect();
+    let end = |edits: &[[i32; 2]], durations: &[Run], offsets: &[(u32, i32)], duration| {
+      let movie = read_file(&[&moov(&[&track(1, edits, durations, offsets)])]);
+      movie.end_of_track(1, time_base, true, duration)
     };
-    let fragments = [
-      fragment(1, &fields(0, &[500])),
-      fragment(1, &fields(0, &[700])),
-      fragment(2, &fields(1, &[1, 2])),
-    ]
-    .concat();
-    let size = fragments.len() as u32;
-    let index = |id, distance, sizes: &[u32]| {
-      let entries: Vec<u32> = sizes.iter().flat_map(|size| [*size, 1000, 0]).collect();
-      let start = [id, 1000, 40 + id, distance, sizes.len() as u32];
-      mp4_box(b"sidx", &[&fields(0, &[&start[..], &entries].concat())])
-    };
-    let end = mp4_box(b"mfra", &[&[0; 20]]);
-    let from_fragments = [500, (1 << 32) + 2];
-    for (index, last, is_whole, first) in [
-      (vec![], &end[..], false, from_fragments),
-      (index(1, 0, &[size]), &[], true, [41, 0]),
-      (index(1, 0, &[size - 100, 100]), &end, true, [41, 0]),
-      (index(1, 0, &[size - 100]), &end, false, from_fragments),
-      (index(1, 0, &[size + 100]), &[], false, from_fragments),
+    for (edits, durations, offsets, duration, expected) in [
+      (&[][..], &even[..], &[][..], 40_000, 40_000),
+      (&[], &even, &reordered, 40_000, 40_400),
+      (&[[4000, 0]], &even, &reordered, 40_000, 40_000),
+      (&[[4000, 400]], &even, &reordered, 40_000, 40_000),
+      // It starts with the first picture that is shown after this time
+      (&[[4000, 10]], &even, &reordered, 40_000, 40_000),
       (
-        [index(1, 44, &[size]), index(2, 0, &[size])].concat(),
-        &end,
-        true,
-        [41, 42],
+        &[[2000, EMPTY], [1000, 400]],
+        &even,
+        &reordered,
+        30_000,
+        30_000,
       ),
-      (index(1, 0, &[1 << 31]), &end, false, from_fragments),
-      (mp4_box(b"sidx", &[&[1; 20]]), &end, false, from_fragments),
+      (
+        &[[2000, EMPTY], [9000, 400]],
+        &even,
+        &reordered,
+        40_000,
+        60_000,
+      ),
+      (&[[1000, 0], [1000, 0]], &even, &[], 20_000, 20_000),
+      (&[[2000, EMPTY]], &even, &[], 20_000, 60_000),
+      // An edit that somebody wrote before the end was known
+      (&[[0, 400]], &even, &reordered, 40_000, 40_000),
+      // Some writers leave out the last pictures in the duration, or all of it
+      (&[], &even, &reordered, 39_600, 40_400),
+      (&[], &even, &reordered, 0, 40_400),
+      // Damage
+      (&[], &[(100, 400_000)], &[], 40_000, 40_000),
+      (&[], &even, &[(99, 0), (1, 0x7000_0000)], 40_000, 40_000),
+      // Too long to read all of it
+      (&[], &long, &[(20_000, 800)], 7_999_998, 8_000_798),
+      (&[[1000, 10]], &long, &[], 10_000, 10_000),
+      (&[[900_000, 0]], &long, &[], 7_999_998, 7_999_998),
     ] {
-      let file = [&ftyp, &moov, &index, &fragments, last].concat();
-      let Contents::Movie(movie) = read(&mut BufferInput::new(file)).unwrap() else {
-        panic!("no movie");
-      };
+      let message = format!("{edits:?}, {} runs, {duration}", durations.len());
+      assert_eq!(
+        end(edits, durations, offsets, duration),
+        Some(expected),
+        "{message}"
+      );
+    }
+    // Nothing of it is shown, or nothing is there
+    assert_eq!(end(&[[4000, 50_000]], &even, &[], 40_000), None);
+    // Without a mvhd box nobody knows how long the edits are
+    let headless = mp4_box(
+      b"moov",
+      &[&track(1, &[[4000, EMPTY], [4000, 0]], &even, &[])],
+    );
+    let end_of = |movie: Movie| movie.end_of_track(1, AVRational::new(1, 10_000), true, 40_000);
+    assert_eq!(end_of(read_file(&[&headless])), None);
+    assert_eq!(end(&[[4000, EMPTY]], &[], &[], 40_000), None);
+
+    // The last pictures are shown before others
+    reordered.extend([(1, 1600), (1, 0), (1, -400), (1, -400)]);
+    assert_eq!(end(&[], &[(104, 400)], &reordered, 41_600), Some(42_000));
+  }
+
+  #[test]
+  fn an_id_names_one_track() {
+    let samples = |id| track(id, &[], &[(10, 100)], &[]);
+    let movie = read_file(&[&moov(&[
+      &samples(1),
+      &samples(2),
+      &samples(2),
+      &track(3, &[], &[], &[]),
+    ])]);
+    let ends = [1, 2, 3, 4].map(|id| movie.end_of_track(id, AVRational::new(1, 1000), false, 1000));
+    assert_eq!(ends, [Some(1000), None, None, None]);
+  }
+
+  /// A fragment with samples of (duration, offset). Without a time it is an old one.
+  fn fragment(id: u32, time: Option<u32>, samples: &[(u32, i32)]) -> Vec<u8> {
+    let time = time.map(|time| mp4_box(b"tfdt", &[&fields(1, &[0, time])]));
+    // Both boxes have fields that come before those that count
+    let mut run = vec![samples.len() as u32, 7];
+    run.extend(
+      samples
+        .iter()
+        .flat_map(|&(duration, offset)| [duration, 7, offset as u32]),
+    );
+    let samples = [
+      mp4_box(
+        b"tfhd",
+        &[&0x2_u32.to_be_bytes(), &id.to_be_bytes(), &[7; 4]],
+      ),
+      time.unwrap_or_default(),
+      mp4_box(b"trun", &[&0xB01_u32.to_be_bytes(), &fields(0, &run)[4..]]),
+    ];
+    let moof = mp4_box(b"moof", &[&mp4_box(b"traf", &[&samples.concat()])]);
+    [moof, mp4_box(b"mdat", &[&[1; 2000]])].concat()
+  }
+
+  /// An index of fragments with these sizes
+  fn index(distance: usize, sizes: &[usize]) -> Vec<u8> {
+    let entries = sizes.iter().flat_map(|size| [*size as u32, 1000, 0]);
+    let start = [1, 1000, 0, distance as u32, sizes.len() as u32];
+    mp4_box(
+      b"sidx",
+      &[&fields(
+        0,
+        &start.into_iter().chain(entries).collect::<Vec<u32>>(),
+      )],
+    )
+  }
+
+  #[test]
+  fn fragments_say_when_a_track_ends() {
+    let edits = [[1000, -1], [0, 40]];
+    let tracks = [
+      track(1, &edits, &[], &[]),
+      track(2, &[], &[], &[]),
+      track(3, &[], &[], &[]),
+    ];
+    let header = moov(&[&tracks.concat(), &mp4_box(b"mvex", &[])]);
+    let mut fragments = vec![fragment(2, Some(0), &[(500, 0)])];
+    for i in 0..30 {
+      fragments.push(fragment(1, Some(i * 80), &[(40, 80), (40, 0)]));
+    }
+    let sizes: Vec<_> = fragments.iter().map(Vec::len).collect();
+    let sum: usize = sizes.iter().sum();
+    let no_index = Vec::new();
+    for (index, is_whole) in [
+      (no_index, false),
+      (index(0, &sizes), true),
+      // That of one track before that of another
+      (
+        [index(index(0, &sizes).len(), &sizes), index(0, &sizes)].concat(),
+        true,
+      ),
+      // Damaged ones
+      (index(0, &[sum - 100, 100]), true),
+      (index(0, &sizes[..sizes.len() - 1]), false),
+      (index(usize::MAX, &sizes), true),
+      (index(0, &[0x7FFF_FFFF; 40]), true),
+      (mp4_box(b"sidx", &[&[1; 20]]), false),
+    ] {
+      let movie = read_file(&[&header, &index, &fragments.concat()]);
       assert!(movie.is_fragmented);
       assert_eq!(movie.has_whole_index, is_whole);
-      let edits = |id| movie.edits(id, AVRational::new(1, 1000)).unwrap();
-      assert_eq!([1, 2].map(|id| edits(id).first_fragment), first);
+      let end = |id, duration| movie.end_of_track(id, AVRational::new(1, 1000), true, duration);
+      // The one before the last picture ends last. The index can be that of a shorter track.
+      assert_eq!(
+        [1, 2, 3].map(|id| end(id, 500)),
+        [Some(1000 + 2400), Some(500), is_whole.then_some(0)]
+      );
+      // The time of a fragment is damaged
+      assert_eq!(end(1, 10_000), Some(1000 + 2400));
+      assert_eq!(end(1, 10), None);
     }
+    // FFmpeg knows when a fragment starts that does not say it
+    fragments.push(fragment(1, None, &[(40, 80), (40, 0)]));
+    let movie = read_file(&[&header, &fragments.concat()]);
+    let end = movie.end_of_track(1, AVRational::new(1, 1000), true, 2480);
+    assert_eq!(end, Some(1000 + 2480));
   }
 
   #[test]
-  fn damaged_boxes_end_the_header() {
-    let list = fields(0, &[1, 500, 0, 0]);
-    let whole = track(1, &list);
-    for length in 0..200 {
-      movie(&[&whole, &whole[..length]]);
-      movie(&[&whole[..length]]);
-    }
-    // More entries than the box has room for, and none
+  fn samples_of_fragments_have_defaults() {
+    let default = mp4_box(b"trex", &[&fields(0, &[1, 1, 25, 0, 0])]);
+    let header = moov(&[&track(1, &[], &[], &[]), &mp4_box(b"mvex", &[&default])]);
+    let end = |header_flags: u32, content: &[u8], runs: &[u8]| {
+      let header_box = mp4_box(
+        b"tfhd",
+        &[&header_flags.to_be_bytes(), &[0, 0, 0, 1], content],
+      );
+      let time = mp4_box(b"tfdt", &[&fields(0, &[100])]);
+      let moof = mp4_box(b"moof", &[&mp4_box(b"traf", &[&header_box, &time, runs])]);
+      let movie = read_file(&[&header, &moof]);
+      movie.end_of_track(1, AVRational::new(1, 1000), true, 0)
+    };
+    let run = |flags: u32, content: &[u32]| {
+      mp4_box(b"trun", &[&flags.to_be_bytes(), &fields(0, content)[4..]])
+    };
+    let ten = run(0, &[10]);
+    assert_eq!(end(0, &[], &ten), Some(100 + 250));
+    assert_eq!(end(0x8, &[0, 0, 0, 30], &ten), Some(100 + 300));
+    let all = [&[0; 12][..], &[0, 0, 0, 30]].concat();
+    assert_eq!(end(0xB, &all, &[&ten[..], &ten].concat()), Some(100 + 600));
+    // Only offsets, after the position of the data and the flags of the first sample
+    assert_eq!(end(0, &[], &run(0x805, &[2, 9, 9, 50, 0])), Some(100 + 75));
+    // Fewer samples than it claims, and more than there can be
+    assert_eq!(end(0, &[], &run(0x800, &[3, 50, 0])), None);
+    assert_eq!(end(0x8, &[0xFF; 4], &run(0, &[u32::MAX])), Some(i64::MAX));
+  }
+
+  #[test]
+  fn damage_only_hides_the_box_that_it_is_in() {
     let time_base = AVRational::new(1, 1000);
-    let edits = |list: &[u32]| movie(&[&track(1, &fields(0, list))]).edits(1, time_base);
-    assert_eq!(edits(&[u32::MAX, 500, 0, 0]).unwrap().end, Some(500));
-    assert_eq!(edits(&[1, 500, 0]).unwrap().end, None);
-    let longest = [1, 0x7FFF_FFFF, u32::MAX, 0, 0, 0];
-    let movie = movie(&[
-      &track(1, &fields(1, &longest)),
-      &mp4_box(b"mvex", &[]),
-      &mp4_box(b"trak", &[&[0, 0, 0, 1], b"free", &[0xFF; 8]]),
-    ]);
-    assert!(movie.is_fragmented);
-    movie.edits(1, AVRational::new(1, i32::MAX));
-    movie.edits(1, AVRational::new(0, 0));
+    let edits = [[500, -1], [500, 0]];
+    let whole = track(1, &edits, &[(20, 50)], &[(20, 0)]);
+    let end = |boxes: &[&[u8]]| read_file(&[&moov(boxes)]).end_of_track(1, time_base, true, 1000);
+    assert_eq!(end(&[&whole]), Some(1000));
+    for length in 0..whole.len() {
+      assert_eq!(
+        end(&[&whole, &whole[..length.min(20)]]),
+        Some(1000),
+        "{length}"
+      );
+      end(&[&whole[..length]]);
+      for value in [0, 1, 0x7F, 0xFF] {
+        let mut damaged = whole.clone();
+        damaged[length] = value;
+        let fragments = [fragment(1, Some(0), &[(40, 80)]), index(0, &[9])].concat();
+        let more = mp4_box(b"mvex", &[]);
+        end(&[&damaged]);
+        read_file(&[&moov(&[&damaged, &more]), &fragments]).end_of_track(1, time_base, true, 9);
+        let mut damaged = fragments;
+        if let Some(byte) = damaged.get_mut(length) {
+          *byte = value;
+        }
+        read_file(&[&moov(&[&whole, &more]), &damaged]).end_of_track(1, time_base, true, 9);
+      }
+    }
+    // Bytes that belong to nothing
+    let stray = [[0; 3], [0xFF; 3]].concat();
+    assert_eq!(end(&[&whole, &stray]), Some(1000));
+    // Units that make no sense
+    let movie = read_file(&[&moov(&[&whole])]);
+    for time_base in [AVRational::new(1, i32::MAX), AVRational::new(0, 0)] {
+      movie.end_of_track(1, time_base, true, i64::MAX);
+    }
   }
 }

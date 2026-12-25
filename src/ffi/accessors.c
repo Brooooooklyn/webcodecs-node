@@ -536,7 +536,7 @@ void ffstream_set_avg_frame_rate(AVStream* stream, int num, int den) {
 /* FFmpeg gives each packet that has no duration that of one picture at its "real" frame rate. When
  * pictures come at uneven times, that is the lowest rate whose grid has all these times, down to one unit
  * of the time base, 1 ms in Matroska. Packets have no duration then without that rate, unless the
- * bitstream names another one: see CodedRate in demuxer.rs. */
+ * bitstream names another one: see made_up_duration() in demuxer.rs. */
 void ffstream_drop_uneven_frame_rate(AVStream* stream) {
     double average = av_q2d(stream->avg_frame_rate);
     int is_even = av_q2d(stream->r_frame_rate) <= 1.5 * average;
@@ -568,31 +568,19 @@ int64_t ffstream_get_duration(const AVStream* stream) {
     return stream->duration;
 }
 
-int64_t ffstream_get_nb_frames(const AVStream* stream) {
-    return stream->nb_frames;
-}
-
-/* The decode time of the first packet in the index of the demuxer. Returns 0 if there is none. */
-int ffstream_get_first_timestamp(AVStream* stream, int64_t* found) {
-    const AVIndexEntry* entry = avformat_index_get_entry(stream, 0);
-    if (!entry) {
-        return 0;
-    }
-    *found = entry->timestamp;
-    return 1;
-}
-
-/* How long after the packet with this decode time the next one comes in the index of the demuxer. For
- * the last one that is `end`, unless this is AV_NOPTS_VALUE. Returns 0 if it is not known. */
+/* How long after the packet with this decode time the next one comes in the index of the demuxer.
+ * Returns 0 if it is not known. `end` is when the last one ends, or AV_NOPTS_VALUE if there can be more
+ * packets than in the index, also between two of them. Those behind each other in the file have none
+ * between them. */
 int64_t ffstream_get_time_to_next(AVStream* stream, int64_t timestamp, int64_t end) {
     int index = av_index_search_timestamp(stream, timestamp, AVSEEK_FLAG_ANY | AVSEEK_FLAG_BACKWARD);
     const AVIndexEntry* entry = avformat_index_get_entry(stream, index);
+    const AVIndexEntry* next = avformat_index_get_entry(stream, index + 1);
     if (!entry || entry->timestamp != timestamp) {
         return 0;
     }
-    entry = avformat_index_get_entry(stream, index + 1);
-    if (entry) {
-        end = entry->timestamp;
+    if (next && (end != AV_NOPTS_VALUE || next->pos == entry->pos + entry->size)) {
+        end = next->timestamp;
     }
     return end == AV_NOPTS_VALUE ? 0 : av_sat_sub64(end, timestamp);
 }
