@@ -514,6 +514,22 @@ testPipe('Matroska: load() does not wait for more of a pipe than FFmpeg needs', 
   await loadsBefore(t, video, 21, matroskaOf([slides, silence(0)]))
   const faster = pictures({ codec: 'V_MPEG4/ISO/AVC', video }, every(100, 70))
   await loadsBefore(t, video, 52, matroskaOf([faster, silence(0)]))
+  // Nor of a file with other units, where FFmpeg measures the time of all tracks wrong
+  await loadsBefore(t, video, 7, matroskaOf([slides, silence(70_000, 100)], 1000))
+  await loadsBefore(t, video, 21, matroskaOf([slides, silence(0)], 1000))
+})
+
+testPipe('Matroska: load() measures how much HEVC it has seen, and has a limit of packets', async (t) => {
+  const times = Array.from({ length: 70 }, (_, i) => i * 200_000)
+  const hevc = await encodeVideo({ codec: HEVC, framerate: 5, latencyMode: 'realtime' }, { timestamps: times })
+  const slow = pictures({ codec: 'V_MPEGH/ISO/HEVC', video: hevc }, every(200, 70))
+  await loadsBefore(t, hevc, 34, matroskaOf([slow, silence(0)]))
+
+  // Of a damaged file, where time does not go on
+  const [first, second, third] = await encodedH264
+  const still = [first, ...Array.from({ length: 1100 }, () => second), third]
+  const track = pictures({ codec: 'V_MPEG4/ISO/AVC', video: still }, every(0, still.length))
+  await loadsBefore(t, still, still.length - 1, matroskaOf([track, silence(0)]))
 })
 
 /** Load `file` from a pipe that pauses before a picture */
@@ -555,7 +571,10 @@ interface Track {
 }
 
 /** The first chunks of a video, shown at other times */
-function pictures({ codec, video, description }: EncodedTrack, times: { time: number; duration?: number }[]): Track {
+function pictures(
+  { codec, video, description }: EncodedTrack,
+  times: readonly { time: number; duration?: number }[],
+): Track {
   const config = video[0].metadata!.decoderConfig!
   description ??= config.description as Uint8Array | undefined
   const frames = times.map((time, i) => {
@@ -572,11 +591,11 @@ interface EncodedTrack {
   description?: Uint8Array
 }
 
-/** Packets of 20 ms, which hold nothing */
-function silence(until: number): Track {
+/** Packets of Opus, which hold nothing */
+function silence(until: number, distance = 20): Track {
   const description = Buffer.from('OpusHead\x01\x01\0\0\x80\xbb\0\0\0\0\0', 'latin1')
   const data = Buffer.from([0xf8, 0xff, 0xfe])
-  const frames = Array.from({ length: until / 20 }, (_, i) => ({ time: i * 20, data }))
+  const frames = every(distance, until / distance).map((time) => ({ ...time, data }))
   return { codec: 'A_OPUS', description, frames }
 }
 
@@ -736,25 +755,50 @@ test('Matroska: the durations that a file leaves out follow from the others and 
   }
 })
 
+test('Matroska: pictures of VP8 that are not shown have no duration, and the others keep theirs', async (t) => {
+  const config = { codec: 'vp8', framerate: 25, latencyMode: 'realtime' } as const
+  const video = await encodeVideo(config, { timestamps: Array.from({ length: 40 }, (_, i) => i * 40_000) })
+  const track = pictures({ codec: 'V_VP8', video }, every(40, video.length))
+  // Encoders with two passes put a reference for later pictures before some of them
+  const hidden = [1, 9, 23].map((i) => {
+    const data = track.frames[i].data.slice()
+    data[0] &= ~0x10
+    return { time: i * 40 - 1, data, isDelta: true }
+  })
+  const { video: found } = await demuxAll(
+    MkvDemuxer,
+    matroskaOf([{ ...track, frames: [...track.frames, ...hidden] }, silence(0)]),
+  )
+  t.is(found.length, video.length + hidden.length)
+  for (const { timestamp, duration } of found) t.is(duration, timestamp % 40_000 === 0 ? 40_000 : null, `${timestamp}`)
+})
+
 test('Matroska: a track that starts late has its durations and its profile', async (t) => {
   const first = { codec: 'V_VP9', video: await encodedVp9 }
+  const manyTimes = Array.from({ length: 200 }, (_, i) => i * 16_000)
+  const fast = {
+    codec: 'V_MPEGH/ISO/HEVC',
+    video: await encodeVideo({ codec: HEVC, framerate: 60, latencyMode: 'realtime' }, { timestamps: manyTimes }),
+  }
   const aac = await encodeAudio({ codec: AAC, aac: { format: 'aac' } })
   // The file has no description of VP9: the pictures tell that these have 10 bits
   const deep = {
     codec: 'V_VP9',
     video: await encodeVideo({ codec: 'vp09.02.10.10' }, { timestamps: [0, 40_000, 80_000] }),
   }
-  for (const [distance, start] of [
-    [16, 1000],
-    [40, 2500],
-    [40, 3400],
-  ]) {
+  for (const [name, track, times, start] of [
+    ['a picture each 16 ms', first, every(16, pictureCount), 1000],
+    ['a picture each 40 ms', first, every(40, pictureCount), 2500],
+    ['a picture each 40 ms', first, every(40, pictureCount), 3400],
+    ['a pause after 5 pictures', first, [...every(40, 5), ...every(40, 80, 4200)], 5700],
+    ['a picture of HEVC each 16 ms', fast, every(16, 200), 2900],
+  ] as const) {
     for (const [unitsPerMs, expected] of [
       [1, 21_000],
       [1000, 21_333],
     ]) {
-      const message = `${start} ms after a picture each ${distance} ms, ${unitsPerMs} units`
-      const video = pictures(first, every(distance, pictureCount))
+      const message = `from ${start} ms, ${name}, ${unitsPerMs} units`
+      const video = pictures(track, times)
       const frames = aac.map(({ chunk }, i) => ({ time: start + (i * 1024) / 48, data: chunkData(chunk) }))
       const description = aac[0].metadata!.decoderConfig!.description as Uint8Array
       const audio: Track = { codec: 'A_AAC', description, frames }
@@ -765,7 +809,7 @@ test('Matroska: a track that starts late has its durations and its profile', asy
       const demuxer = new MkvDemuxer({ error: (e) => t.fail(e.message) })
       await demuxer.loadBuffer(matroskaOf([video, pictures(deep, every(40, 3, start))], unitsPerMs))
       const codecs = demuxer.tracks.map(({ codec }) => codec)
-      t.regex(codecs[0], /^vp09\.00\.\d\d\.08$/, message)
+      t.regex(codecs[0], track === first ? /^vp09\.00\.\d\d\.08$/ : /^hev1\.1\./, message)
       t.regex(codecs[1], /^vp09\.02\.\d\d\.10$/, message)
       demuxer.close()
     }

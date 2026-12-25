@@ -20,6 +20,8 @@ pub struct PictureTimes {
   times: Vec<i64>,
   /// So many of them have no others in between that are decoded later
   complete: usize,
+  /// Whether they are decoded in this order
+  is_in_order: bool,
 }
 
 impl PictureTimes {
@@ -36,7 +38,8 @@ impl PictureTimes {
     if found > MOST_REORDERED || decoded.contains(&AV_NOPTS_VALUE) {
       return None;
     }
-    // A picture that is decoded later is shown before so many of them at most
+    // A picture that is decoded later is shown before so many of them at most. After a whole video none
+    // comes: whether its end is cut off or a picture was shown for longer cannot be told.
     let open = match is_whole {
       true => 0,
       false => found.max(reordered.unwrap_or(MOST_REORDERED)),
@@ -45,6 +48,7 @@ impl PictureTimes {
     times.sort_unstable();
     Some(Self {
       complete: times.len().saturating_sub(open),
+      is_in_order: found == 0,
       times,
     })
   }
@@ -65,15 +69,17 @@ impl PictureTimes {
     };
     // Timestamps are rounded
     let most = (duration / 8.0).max(1.0);
+    let last = self.times.len().saturating_sub(2);
+    let mut missing = 0.0;
     let is_even = |(i, distance): (usize, i64)| {
       let distance = distance as f64;
-      let pictures = match i + 1 < self.complete {
-        true => 1.0,
-        false => (distance / duration)
-          .round()
-          .clamp(1.0, 1.0 + MOST_REORDERED as f64),
+      // Others can come in between. Before the first one that does, only the last picture is early.
+      let between = match i + 1 >= self.complete && (i == last || !self.is_in_order) {
+        true => ((distance / duration).round() - 1.0).max(0.0),
+        false => 0.0,
       };
-      (distance - pictures * duration).abs() <= most
+      missing += between;
+      missing <= MOST_REORDERED as f64 && (distance - (1.0 + between) * duration).abs() <= most
     };
     let is_even = self.times.len() > 1 && self.distances().enumerate().all(is_even);
     (is_even && duration >= 0.5).then(|| duration.round() as i64)
@@ -192,6 +198,21 @@ mod tests {
         );
       }
     }
+  }
+
+  #[test]
+  fn pictures_that_come_in_order_have_no_gaps() {
+    let gaps = [5, 2, 1, 6, 8, 1, 4, 3, 1, 1, 2, 7, 1, 4, 2, 1].map(|count| count * 40);
+    let times = at_distances(&[&[40; 4], &gaps[..]].concat());
+    for count in 6..=times.len() {
+      let is_even = count == 6;
+      let found = even_duration(&times[..count], Some(MOST_REORDERED), Some(40.0));
+      assert_eq!(found, is_even.then_some(40), "{count}");
+    }
+    // One came late, but so many cannot be missing
+    let mut times = at_distances(&[&[40; 4], &gaps[..]].concat());
+    times.swap(1, 2);
+    assert_eq!(even_duration(&times, Some(MOST_REORDERED), None), None);
   }
 
   #[test]

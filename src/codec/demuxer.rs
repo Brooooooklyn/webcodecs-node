@@ -19,8 +19,8 @@ use crate::ffi::accessors::{
   fffmt_set_pb, ffstream_drop_uneven_frame_rate, ffstream_get_avg_frame_rate,
   ffstream_get_codecpar, ffstream_get_disposition, ffstream_get_duration, ffstream_get_id,
   ffstream_get_index, ffstream_get_real_frame_rate, ffstream_get_start_time,
-  ffstream_get_time_base, ffstream_get_time_to_next, ffstream_mark_made_up_durations,
-  ffstream_set_time_base,
+  ffstream_get_time_base, ffstream_get_time_to_next, ffstream_mark_time_base,
+  ffstream_set_rate_of_one_unit, ffstream_set_time_base,
 };
 use crate::ffi::avformat::{
   AVFormatContext, AVStream, av_find_input_format, av_guess_sample_aspect_ratio, av_read_frame,
@@ -230,6 +230,8 @@ pub struct DemuxerContext {
   /// The videos of a Matroska file that does not name their frame rate, with their time bases. Their
   /// packets have a duration in the file, or none.
   videos_without_rate: Vec<(i32, AVRational)>,
+  /// Those of them whose bitstream can name one
+  marked: Vec<(i32, AVRational)>,
   /// What `index_size()` was after opening
   first_index_size: i64,
   /// How many of the packets are left that FFmpeg read when it opened the file
@@ -318,6 +320,7 @@ impl DemuxerContext {
       duration: None,
       late_fragments: movie.late_fragments,
       videos_without_rate: Vec::new(),
+      marked: Vec::new(),
       first_index_size: 0,
       first_packets: 0,
       even_durations: HashMap::new(),
@@ -341,31 +344,49 @@ impl DemuxerContext {
     if container == InputContainer::Matroska {
       let is_video =
         |stream: &&StreamInfo| stream.media_type == MediaType::Video && !stream.attached_picture;
-      let videos = demuxer.streams.iter().filter(is_video);
-      demuxer.videos_without_rate = videos
-        // SAFETY: the stream belongs to the context
-        .filter(|stream| unsafe { real_frame_rate(stream_at(stream.index as u32)) }.num == 0)
-        .map(|stream| (stream.index, stream.time_base()))
-        .collect();
+      // SAFETY: the streams belong to the context
+      let has_no_rate =
+        |stream: &&StreamInfo| unsafe { real_frame_rate(stream_at(stream.index as u32)) }.num == 0;
+      let videos = demuxer.streams.iter().filter(is_video).filter(has_no_rate);
+      for video in videos {
+        unsafe { ffstream_set_rate_of_one_unit(stream_at(video.index as u32)) };
+        let video_and_time_base = (video.index, video.time_base());
+        demuxer.videos_without_rate.push(video_and_time_base);
+        // FFmpeg does not parse HEVC in Matroska, and the others name none
+        if !matches!(
+          video.codec_id,
+          AVCodecID::Hevc | AVCodecID::Vp8 | AVCodecID::Vp9
+        ) {
+          demuxer.marked.push(video_and_time_base);
+        }
+      }
     }
-    let time_base = |index| {
-      let mut videos = demuxer.videos_without_rate.iter();
-      let video = videos.find(|(video, _)| *video as u32 == index);
-      video.map_or(AVRational::new(0, 1), |(_, time_base)| *time_base)
-    };
-    let time_bases: Vec<_> = (0..unsafe { fffmt_get_nb_streams(ctx) })
-      .map(time_base)
-      .collect();
+    // Those that count when FFmpeg cannot tell how long the packets are that it has read
+    let mut time_bases = vec![AVRational::new(0, 1); times_in_header.len()];
+    let is_below_ms =
+      |time_base: AVRational| i64::from(time_base.num) * 1001 < time_base.den.into();
+    let is_misled = demuxer
+      .marked
+      .iter()
+      .any(|(_, time_base)| is_below_ms(*time_base));
+    for stream in demuxer.streams.iter().filter(is_media) {
+      let is_counted = is_misled && !stream.attached_picture;
+      if is_counted || demuxer.is_without_rate(stream.index) {
+        time_bases[stream.index as usize] = stream.time_base();
+      }
+    }
     let mut kept = 0;
-    // SAFETY: there is a time base for each stream, and FFmpeg adds none after the header
-    let ret =
-      demuxer.read(|ctx| unsafe { fffmt_find_stream_info(ctx, time_bases.as_ptr(), &mut kept) });
+    demuxer.mark(true);
+    // SAFETY: there is a time base for each stream that the context has now
+    let ret = unsafe { fffmt_find_stream_info(ctx, time_bases.as_ptr(), &mut kept) };
+    demuxer.mark(false);
     demuxer.first_packets = kept as usize;
     if ret < 0 {
       return Err(FFmpegError::from_code(ret).into());
     }
     let declared = std::mem::take(&mut demuxer.streams);
     demuxer.parse_streams();
+    demuxer.mark(true);
     let mut streams = std::mem::take(&mut demuxer.streams);
     // Of fragments from a pipe FFmpeg has only seen the first
     let is_end_known = is_seekable || !movie.is_fragmented;
@@ -557,21 +578,18 @@ impl DemuxerContext {
     }
   }
 
-  /// Let FFmpeg read packets. In the videos without a rate, those without a duration get that of one
-  /// unit, see `ffstream_mark_made_up_durations()`.
-  fn read<T>(&mut self, read: impl FnOnce(*mut AVFormatContext) -> T) -> T {
-    let ctx = self.ptr.as_ptr();
-    // SAFETY: the streams belong to the context
-    unsafe {
-      let stream_at = |index: i32| fffmt_get_stream(ctx, index as u32);
-      for (index, _) in &self.videos_without_rate {
-        ffstream_mark_made_up_durations(stream_at(*index));
+  /// Let FFmpeg give the packets without a duration that of one unit, see
+  /// `ffstream_mark_time_base()`. Whatever uses the time bases of FFmpeg needs them unmarked.
+  fn mark(&mut self, is_marked: bool) {
+    for (index, time_base) in &self.marked {
+      // SAFETY: the stream belongs to the context
+      unsafe {
+        let stream = fffmt_get_stream(self.ptr.as_ptr(), *index as u32);
+        match is_marked {
+          true => ffstream_mark_time_base(stream),
+          false => ffstream_set_time_base(stream, time_base.num, time_base.den),
+        }
       }
-      let result = read(ctx);
-      for (index, time_base) in &self.videos_without_rate {
-        ffstream_set_time_base(stream_at(*index), time_base.num, time_base.den);
-      }
-      result
     }
   }
 
@@ -595,7 +613,7 @@ impl DemuxerContext {
 
     let ret = loop {
       self.first_packets = self.first_packets.saturating_sub(1);
-      let ret = self.read(|ctx| unsafe { av_read_frame(ctx, packet.as_mut_ptr()) });
+      let ret = unsafe { av_read_frame(self.ptr.as_ptr(), packet.as_mut_ptr()) };
       if ret < 0 || packet.flags() & pkt_flag::CORRUPT == 0 {
         break ret;
       }
@@ -669,7 +687,7 @@ impl DemuxerContext {
     reordered: impl Fn(&StreamInfo) -> Option<usize>,
   ) {
     let mut found: HashMap<i32, (Vec<i64>, Vec<i64>)> = HashMap::new();
-    for (packet, stream_index) in packets {
+    for (packet, stream_index) in packets.filter(|(packet, _)| self.is_shown(packet)) {
       let (times, durations) = found.entry(*stream_index).or_default();
       // Some tracks only have decode times
       times.push(match packet.pts() {
@@ -703,11 +721,22 @@ impl DemuxerContext {
     }
   }
 
+  /// Whether a packet has a picture to show. VP8 has others that later ones refer to, at the time of the
+  /// next picture or just before it.
+  pub fn is_shown(&self, packet: &super::Packet) -> bool {
+    let stream = self.get_stream(packet.stream_index());
+    let is_vp8 = stream.is_some_and(|stream| stream.codec_id == AVCodecID::Vp8);
+    const SHOW_FRAME: u8 = 1 << 4;
+    let first = packet.as_slice().first();
+    !is_vp8 || first.is_none_or(|first| first & SHOW_FRAME != 0)
+  }
+
   /// Give a packet of a video that has no duration in the file the one that its pictures have, if they
   /// come at even times
   pub fn complete_duration(&self, packet: &mut super::Packet) {
     if packet.duration() == 0
       && let Some(duration) = self.even_durations.get(&packet.stream_index())
+      && self.is_shown(packet)
     {
       packet.set_duration(*duration);
     }
@@ -721,6 +750,7 @@ impl DemuxerContext {
     if stream_index != -1 && !u32::try_from(stream_index).is_ok_and(exists) {
       return Err(CodecError::InvalidState("No such stream".to_string()));
     }
+    self.mark(false);
     let ret = unsafe {
       av_seek_frame(
         self.ptr.as_ptr(),
@@ -729,6 +759,7 @@ impl DemuxerContext {
         seek_flag::BACKWARD,
       )
     };
+    self.mark(true);
 
     match ret {
       0.. => Ok(()),

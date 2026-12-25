@@ -393,11 +393,14 @@ impl Source {
       }
       let read = self.demuxer.read_packet();
       let packet = match &read {
-        Ok(Some((packet, stream))) => Some((packet.as_slice().len(), *stream)),
+        Ok(Some((packet, stream))) => {
+          let is_shown = self.demuxer.is_shown(packet);
+          Some((packet.as_slice().len(), *stream, is_shown))
+        }
         _ => None,
       };
       self.ahead.push_back(read);
-      let Some((size, stream)) = packet else {
+      let Some((size, stream, is_shown)) = packet else {
         is_whole = true;
         break;
       };
@@ -405,7 +408,9 @@ impl Source {
         packets += 1;
         bytes += size;
       }
-      if let Some(count) = found.get_mut(&stream) {
+      if let Some(count) = found.get_mut(&stream)
+        && is_shown
+      {
         *count += 1;
       }
     }
