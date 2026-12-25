@@ -527,12 +527,13 @@ async function loadsBefore(t: ExecutionContext, video: EncodedVideo, picture: nu
     const demuxer = new MkvDemuxer({ videoOutput: () => void count++, error: (e) => t.fail(e.message) })
     const loading = demuxer.load(path)
     const pipe = await open(path, 'w')
-    await pipe.writeFile(file.subarray(0, pause))
+    // Not awaited: load() can end before it has read all of this, and macOS keeps little of the rest
+    const start = pipe.writeFile(file.subarray(0, pause))
     const stop = new AbortController()
     const late = setTimeout(20_000, 'waits', { signal: stop.signal }).catch(() => {})
     t.is(await Promise.race([loading, late]), undefined)
     stop.abort()
-    const writing = pipe.writeFile(file.subarray(pause)).then(() => pipe.close())
+    const writing = start.then(() => pipe.writeFile(file.subarray(pause))).then(() => pipe.close())
     await loading
     await demuxer.demuxAsync()
     await writing
