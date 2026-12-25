@@ -121,7 +121,8 @@ This version does what the WebCodecs specification and Chrome do in many places 
 - AAC of Apple's encoders, whose delay is in a tag of iTunes instead of an edit list, starts at a negative timestamp too, and lasts that much shorter.
 - The `duration` of video chunks from WebM and MKV is `null` when the file has no durations and its pictures come at uneven times, as in recordings of browsers. It was 1 ms for most of them.
 - G.711 tracks are named `ulaw` and `alaw`; their codec was `none`. AC-3 is `ac-3` and E-AC-3 is `ec-3`, not `ac3` and `eac3`.
-- `duration` is `null`, and missing in the `tracks`, when the file does not say it, as in a live recording. It was a guess that could be far off. When nothing in an MP4 starts at zero, the time before that counts too, as it did for WebM and MKV.
+- `duration` is `null`, and missing in the `tracks`, when the file does not say it, as in a live recording, or a fragmented MP4 that comes through a pipe. It was a guess that could be far off. The tracks of WebM and MKV never have one; some had that of the whole file.
+- `duration` is when the last video or audio ends, counted from zero, and so is that of each track of an MP4. In 1.5 the time before the first chunk was missing in many MP4 files and counted twice in fragmented ones, which also had the delay of the audio encoder in it. An edit list that cuts a track counts too.
 - H.264 pictures that decoding cannot start from are `'delta'` chunks, also when they refer to no other picture, as x264 makes them where a scene changes.
 - A file that ends in the middle of a chunk gives the chunks before it, not that part.
 - The errors of `load()` name the file and say what is wrong with it: `Failed to open './video.mp4': ...`, `The input is not an MP4 file`.

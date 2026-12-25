@@ -28,6 +28,7 @@ src/
 │   │   └── level.rs, x264_rate.rs
 │   ├── audio/            # Audio encoding and decoding sessions; refusal.rs names the option at fault
 │   ├── muxer.rs, demuxer.rs, decode_order.rs, io_buffer.rs, avio_context.rs   # Containers
+│   ├── mp4_boxes.rs      # What FFmpeg does not tell of an MP4 file: whether it is an image, its edit lists
 │   ├── hwdevice.rs, hwframes.rs, media_foundation.rs                          # Hardware
 │   └── jpeg.rs           # Blink's JPEG decoder on Chrome's libjpeg-turbo (vendor/)
 ├── webcodecs/            # The classes that JS sees
@@ -199,7 +200,8 @@ The modules `ffi`, `codec` and `webcodecs` are private, so rustc finds unused co
 - Rotation, flip and aspect ratio come from the `decoderConfig` of the first chunk (`Display` in `muxer_track.rs`) and go into the display matrix and the sample aspect ratio. Demuxers leave out what a `VideoFrame` cannot be shown with. The ratio of a container is about the size that the container gives, before the cropping of the bitstream.
 - Encoder delay of audio: files start at a negative time, as an edit list (MP4) or `CodecDelay` (Matroska). FFmpeg does not move the timestamps for a delay in a tag of iTunes, so the demuxer does (`late` in `StreamInfo`).
 - States: muxer `configuring -> muxing -> finalized -> closed`, demuxer `unloaded -> ready -> demuxing -> ended -> closed`. `failed` is reached from any state in which FFmpeg is called, keeps the first error, and only `close()` leaves it.
-- FFmpeg marks H.264 pictures of intra slices as key frames, whatever the file says, guesses a duration from the bit rate, and gives a packet that the file ends in as if it were whole. `Demuxer::read_packet()`, `ffstream_get_end()` and `is_key_frame()` in `demuxer_base.rs` correct these.
+- FFmpeg marks H.264 pictures of intra slices as key frames, whatever the file says, guesses a duration from the bit rate, and gives a packet that the file ends in as if it were whole. `DemuxerContext::open()` and `read_packet()`, and `is_key_frame()` in `demuxer_base.rs` correct these.
+- `duration` is when the last chunk ends, from zero, for a track and for the file. FFmpeg's values have another meaning for each kind of MP4 file and leave out the edits of fragments, so `codec/mp4_boxes.rs` reads the edit lists and the time of the first fragment, and `end_of_track()` has the rules. What is not known is left out: the tracks of Matroska, and fragments from a pipe.
 - Demuxers only accept their own container (`Mp4Demuxer` refuses AVIF and HEIF) and never open URLs or other files (`container-security.spec.ts`).
 
 ## Logging

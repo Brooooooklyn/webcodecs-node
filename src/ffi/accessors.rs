@@ -250,7 +250,6 @@ unsafe extern "C" {
   pub fn fffmt_get_nb_streams(ctx: *const AVFormatContext) -> c_uint;
   pub fn fffmt_get_stream(ctx: *mut AVFormatContext, index: c_uint) -> *mut AVStream;
   pub fn fffmt_get_duration(ctx: *const AVFormatContext) -> i64;
-  pub fn fffmt_is_duration_guessed(ctx: *const AVFormatContext) -> c_int;
   pub fn fffmt_get_key_frame_after(
     ctx: *mut AVFormatContext,
     index: c_uint,
@@ -273,7 +272,11 @@ unsafe extern "C" {
   pub fn ffstream_drop_uneven_frame_rate(stream: *mut AVStream);
   pub fn ffstream_set_sample_aspect_ratio(stream: *mut AVStream, num: c_int, den: c_int);
   pub fn ffstream_get_disposition(stream: *const AVStream) -> c_int;
-  pub fn ffstream_get_end(stream: *const AVStream) -> i64;
+  pub fn ffstream_get_id(stream: *const AVStream) -> c_int;
+  pub fn ffstream_get_start_time(stream: *const AVStream) -> i64;
+  pub fn ffstream_get_duration(stream: *const AVStream) -> i64;
+  pub fn ffstream_get_nb_frames(stream: *const AVStream) -> i64;
+  pub fn ffstream_get_first_timestamp(stream: *mut AVStream, found: *mut i64) -> c_int;
 
   // ========================================================================
   // AVCodecParameters Accessors

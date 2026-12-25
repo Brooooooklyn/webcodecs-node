@@ -660,7 +660,10 @@ export declare class MkvDemuxer {
   loadBuffer(data: Uint8Array): Promise<void>
   /** Get all tracks */
   get tracks(): Array<DemuxerTrackInfo>
-  /** When the media ends, in microseconds from zero. `null` when the file does not say it. */
+  /**
+   * When the last video or audio ends, in microseconds from zero. `null` when the file does not
+   * say it.
+   */
   get duration(): number | null
   /** Get video decoder configuration for the selected video track */
   get videoDecoderConfig(): DemuxerVideoDecoderConfig | null
@@ -856,7 +859,10 @@ export declare class Mp4Demuxer {
   loadBuffer(data: Uint8Array): Promise<void>
   /** Get all tracks */
   get tracks(): Array<DemuxerTrackInfo>
-  /** When the media ends, in microseconds from zero. `null` when the file does not say it. */
+  /**
+   * When the last video or audio ends, in microseconds from zero. `null` when the file does not
+   * say it.
+   */
   get duration(): number | null
   /** Get video decoder configuration for the selected video track */
   get videoDecoderConfig(): DemuxerVideoDecoderConfig | null
@@ -1340,7 +1346,10 @@ export declare class WebMDemuxer {
   loadBuffer(data: Uint8Array): Promise<void>
   /** Get all tracks */
   get tracks(): Array<DemuxerTrackInfo>
-  /** When the media ends, in microseconds from zero. `null` when the file does not say it. */
+  /**
+   * When the last video or audio ends, in microseconds from zero. `null` when the file does not
+   * say it.
+   */
   get duration(): number | null
   /** Get video decoder configuration for the selected video track */
   get videoDecoderConfig(): DemuxerVideoDecoderConfig | null
@@ -1617,7 +1626,10 @@ export interface DemuxerTrackInfo {
   trackType: 'video' | 'audio' | 'subtitle' | 'data'
   /** Codec string (WebCodecs format) */
   codec: string
-  /** When the track ends, in microseconds from zero, if the file says it */
+  /**
+   * When the track ends, in microseconds from zero, if the file says it. WebM and MKV only say when
+   * the whole file ends.
+   */
   duration?: number
   /** Coded width (video only, and only when it is known) */
   codedWidth?: number

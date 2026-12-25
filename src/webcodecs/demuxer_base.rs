@@ -127,7 +127,8 @@ pub struct DemuxerTrackInfo {
   pub track_type: String,
   /// Codec string (WebCodecs format)
   pub codec: String,
-  /// When the track ends, in microseconds from zero, if the file says it
+  /// When the track ends, in microseconds from zero, if the file says it. WebM and MKV only say when
+  /// the whole file ends.
   pub duration: Option<i64>,
   /// Coded width (video only, and only when it is known)
   pub coded_width: Option<u32>,
@@ -765,7 +766,7 @@ impl DemuxerInner {
     self.status.lock().streams.iter().map(track_info).collect()
   }
 
-  /// When the media ends, in microseconds from zero. `null` when the file does not say it.
+  /// When the last video or audio ends, in microseconds from zero. `null` when the file does not say it.
   pub fn duration(&self) -> Option<i64> {
     self.status.lock().duration
   }
@@ -1280,7 +1281,8 @@ macro_rules! demuxer_members {
         self.inner.tracks()
       }
 
-      /// When the media ends, in microseconds from zero. `null` when the file does not say it.
+      /// When the last video or audio ends, in microseconds from zero. `null` when the file does not
+      /// say it.
       #[napi(catch_unwind, getter)]
       pub fn duration(&self) -> Option<i64> {
         self.inner.duration()

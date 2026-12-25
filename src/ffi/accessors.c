@@ -473,11 +473,6 @@ int64_t fffmt_get_duration(const AVFormatContext* ctx) {
     return ctx->duration;
 }
 
-/* Whether the durations are only a guess from the size of the file and the bit rate of some codecs */
-int fffmt_is_duration_guessed(const AVFormatContext* ctx) {
-    return ctx->duration_estimation_method == AVFMT_DURATION_FROM_BITRATE;
-}
-
 /* The decode time of the first key frame after `timestamp` in the index of the demuxer. Returns 0
  * if there is none. */
 int fffmt_get_key_frame_after(AVFormatContext* ctx, unsigned int index, int64_t timestamp,
@@ -559,32 +554,31 @@ int ffstream_get_disposition(const AVStream* stream) {
     return stream->disposition;
 }
 
-/* When the stream ends, counted from zero. FFmpeg's MP4 demuxer gives a duration from the first picture
- * on, or from zero (for a file of fragments, and where edits cut the end off). It does not tell which
- * one, so take the one that leaves a duration for the last packet that fits to the one before. */
-int64_t ffstream_get_end(const AVStream* stream) {
-    AVStream* st = (AVStream*)stream;
-    int64_t duration = stream->duration;
-    int entries = avformat_index_get_entries_count(st);
-    if (entries == 0 || duration <= 0 || stream->start_time == AV_NOPTS_VALUE ||
-        stream->start_time <= 0) {
-        return duration;
+/* The ID of the track in the file */
+int ffstream_get_id(const AVStream* stream) {
+    return stream->id;
+}
+
+int64_t ffstream_get_start_time(const AVStream* stream) {
+    return stream->start_time;
+}
+
+int64_t ffstream_get_duration(const AVStream* stream) {
+    return stream->duration;
+}
+
+int64_t ffstream_get_nb_frames(const AVStream* stream) {
+    return stream->nb_frames;
+}
+
+/* The decode time of the first packet in the index of the demuxer. Returns 0 if there is none. */
+int ffstream_get_first_timestamp(AVStream* stream, int64_t* found) {
+    const AVIndexEntry* entry = avformat_index_get_entry(stream, 0);
+    if (!entry) {
+        return 0;
     }
-    /* Decode times */
-    int64_t first = avformat_index_get_entry(st, 0)->timestamp;
-    int64_t last = avformat_index_get_entry(st, entries - 1)->timestamp;
-    int64_t from_zero = av_sat_sub64(duration, last);
-    if (from_zero > 0 && entries > 1) {
-        int64_t from_first = av_sat_add64(from_zero, first);
-        int64_t before = av_sat_sub64(last, avformat_index_get_entry(st, entries - 2)->timestamp);
-        if (FFABS64U(av_sat_sub64(from_zero, before)) <= FFABS64U(av_sat_sub64(from_first, before))) {
-            return duration;
-        }
-    } else if (from_zero > 0 && stream->nb_frames == 0) {
-        /* A single packet, in a fragment */
-        return duration;
-    }
-    return av_sat_add64(stream->start_time, duration);
+    *found = entry->timestamp;
+    return 1;
 }
 
 /* ============================================================================

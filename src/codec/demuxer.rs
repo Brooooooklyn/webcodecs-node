@@ -5,6 +5,7 @@
 use super::CodecError;
 use super::avio_context::{CustomIOContext, restrict_io};
 use super::io_buffer::InputStream;
+use super::mp4_boxes::{self, Contents, Movie};
 use crate::ffi::accessors::{
   ffcodecpar_get_channels, ffcodecpar_get_codec_id, ffcodecpar_get_codec_tag,
   ffcodecpar_get_codec_type, ffcodecpar_get_color_primaries, ffcodecpar_get_color_range,
@@ -13,9 +14,10 @@ use crate::ffi::accessors::{
   ffcodecpar_get_height, ffcodecpar_get_initial_padding, ffcodecpar_get_level,
   ffcodecpar_get_profile, ffcodecpar_get_sample_aspect_ratio, ffcodecpar_get_sample_rate,
   ffcodecpar_get_width, fffmt_get_duration, fffmt_get_index_size, fffmt_get_key_frame_after,
-  fffmt_get_nb_streams, fffmt_get_stream, fffmt_is_duration_guessed, fffmt_set_pb,
-  ffstream_drop_uneven_frame_rate, ffstream_get_avg_frame_rate, ffstream_get_codecpar,
-  ffstream_get_disposition, ffstream_get_end, ffstream_get_index, ffstream_get_time_base,
+  fffmt_get_nb_streams, fffmt_get_stream, fffmt_set_pb, ffstream_drop_uneven_frame_rate,
+  ffstream_get_avg_frame_rate, ffstream_get_codecpar, ffstream_get_disposition,
+  ffstream_get_duration, ffstream_get_first_timestamp, ffstream_get_id, ffstream_get_index,
+  ffstream_get_nb_frames, ffstream_get_start_time, ffstream_get_time_base,
 };
 use crate::ffi::avformat::{
   AVFormatContext, av_find_input_format, av_guess_sample_aspect_ratio, av_read_frame,
@@ -25,11 +27,10 @@ use crate::ffi::avformat::{
 use crate::ffi::avutil::{av_opt_set, av_rescale_q};
 use crate::ffi::error::{AVERROR_EOF, AVERROR_INVALIDDATA};
 use crate::ffi::{
-  AVCodecID, AVColorPrimaries, AVColorRange, AVColorSpace, AVColorTransferCharacteristic,
-  AVPixelFormat, AVRational, FFmpegError, pkt_flag,
+  AV_NOPTS_VALUE, AVCodecID, AVColorPrimaries, AVColorRange, AVColorSpace,
+  AVColorTransferCharacteristic, AVPixelFormat, AVRational, FFmpegError, pkt_flag,
 };
 use std::ffi::CStr;
-use std::io::{self, Read, SeekFrom};
 use std::os::raw::c_int;
 use std::ptr::{self, NonNull};
 
@@ -103,49 +104,6 @@ impl InputContainer {
   }
 }
 
-/// Whether a file of ISO base media boxes is an AVIF or HEIF image: it has a `meta` box, but no
-/// movie. An error when there are too many boxes to tell.
-///
-/// FFmpeg without our patches makes a track of each picture and tile in it. Some broken images
-/// keep it busy for ever, and others take gigabytes.
-fn is_image(input: &mut impl InputStream) -> io::Result<bool> {
-  // Each one costs a read of its own
-  const MAX_BOXES: usize = 10_000;
-
-  let size = input.size()?;
-  let mut position = 0_u64;
-  let mut has_meta = false;
-  for _ in 0..MAX_BOXES {
-    let mut header = Vec::with_capacity(16);
-    input.seek(SeekFrom::Start(position))?;
-    input.by_ref().take(16).read_to_end(&mut header)?;
-    let Some((length, rest)) = header.split_first_chunk() else {
-      return Ok(has_meta);
-    };
-    let (kind, rest) = rest.split_at(rest.len().min(4));
-    if kind == b"moov" {
-      return Ok(false);
-    }
-    has_meta |= kind == b"meta";
-    let length = match u32::from_be_bytes(*length) {
-      1 => rest
-        .first_chunk()
-        .map_or(0, |long| u64::from_be_bytes(*long)),
-      short => u64::from(short),
-    };
-    // 0 stands for the rest of the file
-    if length < 8 || length >= size.saturating_sub(position) {
-      return Ok(has_meta);
-    }
-    position += length;
-  }
-  if has_meta {
-    return Ok(true);
-  }
-  let message = format!("The input has more than {MAX_BOXES} boxes before its moov box");
-  Err(io::Error::new(io::ErrorKind::InvalidData, message))
-}
-
 /// Media type for stream identification
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MediaType {
@@ -199,7 +157,7 @@ pub struct StreamInfo {
   pub late: i64,
   /// Stream time base (num, den)
   pub time_base: (i32, i32),
-  /// When the stream ends, in time_base units from zero
+  /// When the stream ends, in time_base units from zero. Only MP4 says it.
   pub duration: Option<i64>,
   /// Codec extradata (avcC, hvcC, etc.)
   pub extradata: Option<Vec<u8>>,
@@ -254,6 +212,8 @@ pub struct DemuxerContext {
   io: CustomIOContext,
   /// Cached stream information
   streams: Vec<StreamInfo>,
+  /// When the media end, in microseconds from zero
+  duration: Option<i64>,
   /// What `index_size()` was after opening
   first_index_size: i64,
 }
@@ -264,13 +224,17 @@ impl DemuxerContext {
     mut input: impl InputStream + 'static,
     container: InputContainer,
   ) -> Result<Self, CodecError> {
+    let mut movie = None;
     if container == InputContainer::IsoBmff && input.is_seekable() {
-      let image = is_image(&mut input).and_then(|image| input.rewind().map(|()| image));
-      if image.map_err(|error| CodecError::Container(error.to_string()))? {
-        return Err(CodecError::Container(
-          "The input is an AVIF or HEIF image, not an MP4 movie".into(),
-        ));
-      }
+      let contents = mp4_boxes::read(&mut input).and_then(|found| input.rewind().map(|()| found));
+      movie = match contents.map_err(|error| CodecError::Container(error.to_string()))? {
+        Contents::Movie(movie) => Some(movie),
+        Contents::Image => {
+          return Err(CodecError::Container(
+            "The input is an AVIF or HEIF image, not an MP4 movie".into(),
+          ));
+        }
+      };
     }
     let mut io = CustomIOContext::reader(input).map_err(CodecError::AllocationFailed)?;
 
@@ -327,9 +291,16 @@ impl DemuxerContext {
       ptr: unsafe { NonNull::new_unchecked(ctx) },
       io,
       streams: Vec::new(),
+      duration: None,
       first_index_size: 0,
     };
     demuxer.parse_streams();
+    // avformat_find_stream_info() fills in guesses for what the file does not say
+    let stream_at = |index| unsafe { fffmt_get_stream(ctx, index) };
+    let durations: Vec<i64> = (0..unsafe { fffmt_get_nb_streams(ctx) })
+      .map(|index| unsafe { ffstream_get_duration(stream_at(index)) })
+      .collect();
+    let duration = unsafe { fffmt_get_duration(ctx) };
     let is_media = |s: &&StreamInfo| matches!(s.media_type, MediaType::Video | MediaType::Audio);
     if demuxer.streams.iter().filter(is_media).count() > MAX_PROBED_TRACKS {
       unsafe { set_option(ctx, c"codec_whitelist", c"none")? };
@@ -341,24 +312,101 @@ impl DemuxerContext {
     let declared = std::mem::take(&mut demuxer.streams);
     demuxer.parse_streams();
     let mut streams = std::mem::take(&mut demuxer.streams);
+    let mut ends = Vec::new();
     for (stream, declared) in streams.iter_mut().zip(declared) {
       // What the container says is about pictures of the size that it gives. The bitstream may crop
       // them, for example from 1088 rows to 1080.
       stream.display_aspect = declared.display_aspect.or(stream.display_aspect);
-      if container == InputContainer::IsoBmff {
-        // The delay is in samples of the declared rate, not of the one that SBR makes of it
-        stream.late = demuxer.uncounted_delay(&declared);
-        let end = stream.duration.map(|end| end.saturating_sub(stream.late));
-        stream.duration = end.filter(|end| *end > 0);
+      match container {
+        InputContainer::IsoBmff => {
+          // The delay is in samples of the declared rate, not of the one that SBR makes of it
+          stream.late = demuxer.uncounted_delay(&declared);
+          let duration = durations.get(stream.index as usize).copied().unwrap_or(0);
+          let end = demuxer.end_of_track(stream, duration, movie.as_ref());
+          let end = end.map(|end| end.saturating_sub(stream.late));
+          let time_base = AVRational::new(stream.time_base.0, stream.time_base.1);
+          // SAFETY: only computes
+          let microseconds =
+            |end| unsafe { av_rescale_q(end, time_base, AVRational::MICROSECONDS) };
+          if !stream.attached_picture {
+            ends.push((stream.media_type, end.map(microseconds)));
+          }
+          stream.duration = end.filter(|end| *end > 0);
+        }
+        InputContainer::Matroska => {}
       }
     }
     demuxer.streams = streams;
+    demuxer.duration = match container {
+      InputContainer::IsoBmff => end_of_movie(&ends),
+      InputContainer::Matroska => Some(duration),
+    };
     for index in 0..unsafe { fffmt_get_nb_streams(ctx) } {
       // SAFETY: the stream belongs to the context
-      unsafe { ffstream_drop_uneven_frame_rate(fffmt_get_stream(ctx, index)) };
+      unsafe { ffstream_drop_uneven_frame_rate(stream_at(index)) };
     }
     demuxer.first_index_size = demuxer.index_size();
     Ok(demuxer)
+  }
+
+  /// When a track of an MP4 file ends, in units of the track from zero. `None` when that is not known.
+  ///
+  /// `duration` is what FFmpeg has after it read the header. That is how long the media of the track
+  /// take, or when its last edit ends, if this is less. For a file of fragments it is the end of the
+  /// media before any edits, which can start late.
+  fn end_of_track(&self, info: &StreamInfo, duration: i64, movie: Option<&Movie>) -> Option<i64> {
+    let duration = duration.max(0);
+    let is_video = info.media_type == MediaType::Video;
+    let time_base = AVRational::new(info.time_base.0, info.time_base.1);
+    let mut first = 0;
+    // SAFETY: the stream belongs to the context
+    let (id, start, is_in_header) = unsafe {
+      let stream = fffmt_get_stream(self.ptr.as_ptr(), u32::try_from(info.index).ok()?);
+      let start = ffstream_get_start_time(stream);
+      let has_start =
+        ffstream_get_first_timestamp(stream, &mut first) != 0 && start != AV_NOPTS_VALUE;
+      (
+        ffstream_get_id(stream) as u32,
+        if has_start { start } else { first },
+        ffstream_get_nb_frames(stream) > 0,
+      )
+    };
+    let Some(movie) = movie else {
+      // A pipe is not read twice, so the edits are not known. They do not matter for a track that
+      // starts at zero. Of fragments FFmpeg has only seen the first.
+      return (is_in_header && first <= 0).then_some(duration);
+    };
+    let edits = movie.edits(id, time_base)?;
+    if let Some(end) = edits.end
+      && !movie.is_fragmented
+    {
+      let media_end = start.saturating_add(duration);
+      // The durations in the file are from one decode time to the next. Where pictures are reordered,
+      // these do not add up to the time in which they are shown.
+      let is_exact = !edits.are_many && !(is_video && first != start);
+      let is_longer = end > media_end.saturating_add(edits.precision);
+      return Some(if is_longer && !is_exact {
+        end
+      } else {
+        end.min(media_end)
+      });
+    }
+    let first_time = if is_in_header {
+      0
+    } else {
+      edits.first_fragment
+    };
+    let first_decoded = edits.media_start.saturating_add(first_time);
+    // Pictures are shown later than they are decoded, unless the file has signed composition offsets:
+    // for these FFmpeg moves the decode times to before the first one in the file. An index has the
+    // times at which they are shown.
+    let is_late = is_video && first >= first_decoded;
+    let first_shown = if is_late || movie.has_whole_index {
+      start
+    } else {
+      first_decoded
+    };
+    Some(first_shown.saturating_add(duration.saturating_sub(first_time)))
   }
 
   /// See `StreamInfo::late`. FFmpeg says for AAC how many samples of an `iTunSMPB` tag are not to be
@@ -415,9 +463,6 @@ impl DemuxerContext {
       unsafe {
         ffstream_get_time_base(stream, &mut time_base_num, &mut time_base_den);
       }
-
-      let duration = unsafe { ffstream_get_end(stream) };
-      let duration = (duration > 0 && !self.is_duration_guessed()).then_some(duration);
 
       // Get extradata
       let extradata_ptr = unsafe { ffcodecpar_get_extradata(codecpar) };
@@ -496,7 +541,7 @@ impl DemuxerContext {
         priming: unsafe { ffcodecpar_get_initial_padding(codecpar) },
         late: 0,
         time_base: (time_base_num, time_base_den),
-        duration,
+        duration: None,
         extradata,
         profile: unsafe { ffcodecpar_get_profile(codecpar) },
         level: unsafe { ffcodecpar_get_level(codecpar) },
@@ -598,36 +643,29 @@ impl DemuxerContext {
     self.index_size() != self.first_index_size
   }
 
-  /// Get the container duration in AV_TIME_BASE units (microseconds)
+  /// When the media end, in microseconds from zero
   pub fn duration_us(&self) -> Option<i64> {
-    // It counts a delay that `late` is about
-    let duration = if self.streams.iter().any(|stream| stream.late > 0) {
-      0
-    } else {
-      unsafe { fffmt_get_duration(self.ptr.as_ptr()) }
-    };
-    // FFmpeg counts from the first picture or sample on, if no track starts at zero
-    let ends = self.streams.iter().filter_map(|stream| {
-      let time_base = AVRational::new(stream.time_base.0, stream.time_base.1);
-      let end = stream
-        .duration
-        .filter(|_| time_base.num > 0 && time_base.den > 0)?;
-      // SAFETY: only computes
-      Some(unsafe { av_rescale_q(end, time_base, AVRational::MICROSECONDS) })
-    });
-    let duration = ends.fold(duration, i64::max);
-    (duration > 0 && !self.is_duration_guessed()).then_some(duration)
-  }
-
-  /// FFmpeg guesses for a file that does not say how long it is, and can be wrong by 40 times.
-  fn is_duration_guessed(&self) -> bool {
-    unsafe { fffmt_is_duration_guessed(self.ptr.as_ptr()) != 0 }
+    self.duration.filter(|duration| *duration > 0)
   }
 
   /// Get stream info by index
   pub fn get_stream(&self, index: i32) -> Option<&StreamInfo> {
     self.streams.iter().find(|s| s.index == index)
   }
+}
+
+/// When a movie ends whose tracks end at these times, or `None` when one of them is not known.
+///
+/// Subtitles and chapters only count when there is nothing else. They can go on for much longer, as in
+/// a video that was cut.
+fn end_of_movie(ends: &[(MediaType, Option<i64>)]) -> Option<i64> {
+  let is_media = |media_type| matches!(media_type, MediaType::Video | MediaType::Audio);
+  let has_media = ends.iter().any(|(media_type, _)| is_media(*media_type));
+  let counted = ends
+    .iter()
+    .filter(|(media_type, _)| is_media(*media_type) == has_media);
+  let ends: Option<Vec<i64>> = counted.map(|(_, end)| *end).collect();
+  ends?.into_iter().max()
 }
 
 /// Width to height of a picture with this shape of a pixel, or `None` when that is square or not
@@ -711,56 +749,6 @@ mod tests {
     }
     demuxer.seek(index, 0).unwrap();
     demuxer.seek(-1, 0).unwrap();
-  }
-
-  #[test]
-  fn an_image_has_a_meta_box_and_no_movie() {
-    fn file(boxes: &[(&[u8], u32, usize)]) -> BufferInput {
-      let mut data = Vec::new();
-      for &(kind, size, payload) in boxes {
-        data.extend(size.to_be_bytes());
-        data.extend(kind);
-        data.extend(vec![0; payload]);
-      }
-      BufferInput::new(data)
-    }
-    let ftyp: (&[u8], u32, usize) = (b"ftyp", 16, 8);
-    let meta: (&[u8], u32, usize) = (b"meta", 12, 4);
-    let moov: (&[u8], u32, usize) = (b"moov", 12, 4);
-    let free: (&[u8], u32, usize) = (b"free", 8, 0);
-    // Whose size is in 64 bits
-    let mut long = file(&[ftyp, (b"mdat", 1, 12), meta, moov]);
-    let mut data = Vec::new();
-    long.read_to_end(&mut data).unwrap();
-    data[31] = 20;
-
-    for (mut input, expected) in [
-      (file(&[ftyp, meta, (b"mdat", 0, 9)]), true),
-      (file(&[ftyp, (b"mdat", 9, 1), meta]), true),
-      // Longer than the file
-      (file(&[ftyp, (b"meta", 1000, 4)]), true),
-      (file(&[ftyp, meta, moov]), false),
-      (file(&[ftyp, moov, meta]), false),
-      (BufferInput::new(data[..36].to_vec()), false),
-      (BufferInput::new(data[..48].to_vec()), true),
-      (BufferInput::new(data), false),
-      (file(&[ftyp, (b"mdat", 7, 9), meta]), false),
-      (file(&[ftyp, (b"mdat", 0, 0), meta]), false),
-      (file(&[]), false),
-      (BufferInput::new(b"text".to_vec()), false),
-      (BufferInput::new(b"\0\0\0\x08me".to_vec()), false),
-      (file(&vec![meta; 10_001]), true),
-      (
-        file(&[&[ftyp][..], &[free; 9_990], &[moov]].concat()),
-        false,
-      ),
-    ] {
-      assert_eq!(is_image(&mut input).unwrap(), expected);
-    }
-    for last in [meta, moov] {
-      let boxes = [&[ftyp][..], &[free; 10_000], &[last]].concat();
-      assert!(is_image(&mut file(&boxes)).is_err());
-    }
   }
 
   #[test]
