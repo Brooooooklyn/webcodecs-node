@@ -660,6 +660,54 @@ static void test_metadata_end(void) {
   }
 }
 
+static unsigned encode_alpha(const char *name, int width, int height) {
+  AVCodecContext *enc = new_picture_encoder(name, 0);
+  AVFrame *picture;
+  AVPacket *pkt;
+  const uint8_t *alpha;
+  unsigned checksum;
+  size_t size;
+
+  enc->width = width;
+  enc->height = height;
+  enc->pix_fmt = AV_PIX_FMT_YUVA420P;
+  av_opt_set(enc->priv_data, "deadline", "realtime", 0);
+  av_opt_set(enc->priv_data, "auto-alt-ref", "0", 0);
+  av_opt_set(enc->priv_data, "lag-in-frames", "0", 0);
+  ENSURE(avcodec_open2(enc, NULL, NULL) >= 0);
+  picture = new_picture(enc, 0);
+  memset(picture->data[3], 200, height * picture->linesize[3]);
+  pkt = encode_one(enc, picture);
+  ENSURE(pkt);
+  alpha =
+      av_packet_get_side_data(pkt, AV_PKT_DATA_MATROSKA_BLOCKADDITIONAL, &size);
+  ENSURE(alpha);
+  checksum = av_adler32_update(0, alpha, size);
+  av_packet_free(&pkt);
+  av_frame_free(&picture);
+  avcodec_free_context(&enc);
+  return checksum;
+}
+
+/* The encoder of the alpha gets planes for the chroma that FFmpeg makes */
+static void test_vpx_alpha(void) {
+  static const char *const encoders[] = {"libvpx", "libvpx-vp9"};
+
+  for (int i = 0; i < FF_ARRAY_ELEMS(encoders); i++) {
+    unsigned checksums[2];
+
+    current = encoders[i];
+    for (int run = 0; run < 2; run++) {
+      behind = run ? 0xff : 0;
+      checksums[run] = encode_alpha(encoders[i], 129, 1);
+      behind = -1;
+    }
+    report(checksums[0] == checksums[1],
+           "the alpha of a picture with one row does not depend on what is "
+           "behind it");
+  }
+}
+
 typedef struct Outcome {
   int frames;
   int errors;
@@ -1355,6 +1403,7 @@ int main(void) {
       test_hevc_narrow,
       test_broken_metadata,
       test_metadata_end,
+      test_vpx_alpha,
       test_jxl_truncated,
       test_jxl_exif,
       test_opus_prediction,
