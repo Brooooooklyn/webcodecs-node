@@ -10,18 +10,17 @@ use super::promises::{
   create_promise, decode_rejection, give_up_promises, has_call, has_calls, push_call, reject_calls,
   rejection_value, settle_call, settle_listed_call, settle_promise,
 };
-use super::read::{FrameCall, read_data};
+use super::read::{FrameCall, read};
 use super::state::{Closed, ImageDecoderInner, close_decoder, signal_tracks_ready, update_loop};
-use super::stream::{StreamEnd, collect, end_with_frame_failure};
+use super::stream::{StreamEnd, collect, end_with_frame_failure, end_with_panic};
 use super::stream_reader::{ReaderRefs, StreamReader, cancel_stream, release_refs, take_error};
 use super::tracks::{define, new_list, update_list};
 use crate::ffi::AVCodecID;
 use crate::webcodecs::buffer_source::{self, Uint8ArrayCopy};
-use crate::webcodecs::error::{construct, failed, invalid_state_error, throw_type_error};
+use crate::webcodecs::error::{construct, invalid_state_error, throw_type_error};
 use crate::webcodecs::external_memory::{ExternalMemory, KeepsMemory};
 use crate::webcodecs::webidl::{FromDictionary, check_new, promise, string};
 use napi::bindgen_prelude::*;
-use napi::tokio::task::spawn_blocking;
 use napi_derive::napi;
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -156,12 +155,7 @@ impl ImageDecoder {
       let ready_inner = inner.clone();
       spawn_work(
         &inner,
-        async move {
-          let read = move || read_data(&read_inner, FrameCall::Probe, true, false);
-          spawn_blocking(read)
-            .await
-            .map_err(|error| failed(error.to_string()))
-        },
+        async move { read(&read_inner, FrameCall::Probe, true, false).await },
         move |_, _| {
           ready_inner.lock().probing = false;
           close_if_metadata_failed(&ready_inner);
@@ -228,6 +222,7 @@ impl ImageDecoder {
       move |env, end| {
         end_inner.lock().collecting = false;
         let cause = take_error(&refs);
+        let panicked = end.is_err() && end_with_panic(&end_inner);
         let aborted = match end {
           Ok(StreamEnd::Aborted(aborted)) => Ok(aborted),
           Ok(StreamEnd::FrameFailure(error)) => match (end_with_frame_failure(&end_inner), error) {
@@ -237,7 +232,7 @@ impl ImageDecoder {
           Err(error) => Err(error),
         };
         // As the specification says for a stream that fails. (Chrome resolves.)
-        let cancel = matches!(aborted, Ok(true));
+        let cancel = panicked || matches!(aborted, Ok(true));
         let completed = match aborted {
           Ok(false) => Ok(()),
           Ok(true) => Err(abort_value(env, "Aborted by close.")),

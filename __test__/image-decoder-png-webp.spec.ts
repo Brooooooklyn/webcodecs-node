@@ -477,6 +477,29 @@ test('ImageDecoder: two PNG or WebP decode() calls made before or with the data 
 // (WebPDemuxGetFrame). Chrome fails a decode() made then, and the decoder with it; with no decode()
 // then, the frame decodes once the rest comes. The results of Chrome 155 (3 runs) are the frame of
 // the whole file, and for the decode() at the cut, the error below.
+test('ImageDecoder: a PNG or WebP in very many chunks decodes', async (t) => {
+  // It is read after each of them
+  for (const [name, type] of [
+    ['test.png', 'image/png'],
+    ['wpt/four-colors.webp', 'image/webp'],
+  ]) {
+    const data = new Uint8Array(readFileSync(join(fixtures, name)))
+    const size = Math.ceil(data.length / 150)
+    let at = 0
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        controller.enqueue(data.slice(at, (at += size)))
+        if (at >= data.length) controller.close()
+      },
+    })
+    const decoder = new ImageDecoder({ data: stream, type })
+    const { image } = await decoder.decode()
+    image.close()
+    t.is(await settled(decoder.completed), 'fulfilled', name)
+    decoder.close()
+  }
+})
+
 test('ImageDecoder: a VP8X still WebP split at its image chunk header decodes once the rest comes, and fails a decode() made at the cut, like Chrome', async (t) => {
   const cases: [string, number[]][] = [
     // VP8X, then a VP8 chunk at 30: its frame header is whole at 48 bytes

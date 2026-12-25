@@ -1931,6 +1931,10 @@ test('VideoDecoder: RGB H.264 (gbrp) decodes to I444 holding the G, B, R planes,
   const rgba = new Uint8Array(frame.allocationSize({ format: 'RGBA' }))
   await frame.copyTo(rgba, { format: 'RGBA' })
   t.deepEqual(Array.from(rgba.subarray(0, 8)), [0, 0, 255, 255, 16, 0, 239, 255])
+  const rect = { x: 5, y: 3, width: 2, height: 1 }
+  const bgrx = new Uint8Array(8)
+  await frame.copyTo(bgrx, { format: 'BGRX', rect })
+  t.deepEqual(Array.from(bgrx), [175, 48, 80, 255, 159, 48, 96, 255])
   frame.close()
 })
 

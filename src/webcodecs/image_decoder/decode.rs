@@ -1,5 +1,6 @@
 //! The work of a decode() call: its turn, and its frame
 
+use super::cores::Core;
 use super::failure::{
   abort_if_reset, closed_error, decode_failure, fail_webp_decoder, frame_failure,
   frame_index_error, unexpected_end,
@@ -16,7 +17,6 @@ use crate::webcodecs::VideoFrame;
 use crate::webcodecs::error::invalid_state_error;
 use crate::webcodecs::video_frame::{VideoColorSpace, color_space_from_frame};
 use napi::bindgen_prelude::*;
-use napi::tokio::task::spawn_blocking;
 use parking_lot::Mutex;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -222,6 +222,18 @@ pub(super) struct DecodeWork {
 }
 
 impl DecodeWork {
+  /// The first decode() call of a decoder
+  #[cfg(test)]
+  pub(super) fn first(inner: &Arc<Mutex<ImageDecoderInner>>) -> Self {
+    Self {
+      inner: inner.clone(),
+      frame_index: 0,
+      ticket: 0,
+      epoch: 0,
+      closed: false,
+    }
+  }
+
   /// Waits for the tracks, for its turn and, while more of a stream can come, for its frame. A
   /// reset() or a close() has rejected the call at once: then its work only takes its turn.
   pub(super) async fn run(self) -> Result<ImageDecodeResult> {
@@ -245,11 +257,12 @@ impl DecodeWork {
     if self.closed {
       return Err(invalid_state_error("ImageDecoder is closed"));
     }
+    let core = Core::for_frame(&self.inner, self.epoch).await;
     abort_if_reset(&self.inner, self.epoch)?;
     let (inner, frame_index, epoch) = (self.inner.clone(), self.frame_index, self.epoch);
-    let result = spawn_blocking(move || decode_frame(&inner, frame_index, epoch))
-      .await
-      .map_err(|error| Error::from_reason(format!("Decode task failed: {error}")))?;
+    let result = core
+      .run(move || decode_frame(&inner, frame_index, epoch))
+      .await?;
     // A reset() that came while it ran: what it found is dropped.
     abort_if_reset(&self.inner, self.epoch)?;
     result
@@ -260,20 +273,13 @@ impl DecodeWork {
 mod tests {
   use super::super::frames::{Image, ImageFrames, Outcome, Work};
   use super::super::state::{ImageDecoderInner, signal_tracks_ready, wait_for_change};
-  use super::super::testing::{JPEG_420, close, decoder, jpeg_decoder, reason, reset};
+  use super::super::testing::{JPEG_420, close, decoder, jpeg_decoder, poll, reason, reset};
   use super::super::tracks::ImageTrackData;
   use super::{DecodeTurn, DecodeWork, decode_frame};
   use crate::ffi::AVCodecID;
   use napi::tokio::runtime::Builder;
   use parking_lot::Mutex;
-  use std::future::Future;
-  use std::pin::Pin;
   use std::sync::Arc;
-  use std::task::{Context, Poll, Waker};
-
-  fn poll<T>(work: &mut Pin<&mut impl Future<Output = T>>) -> Poll<T> {
-    work.as_mut().poll(&mut Context::from_waker(Waker::noop()))
-  }
 
   /// `jpeg_decoder` before its tracks are ready
   fn before_the_tracks() -> Arc<Mutex<ImageDecoderInner>> {
@@ -284,11 +290,8 @@ mod tests {
 
   fn work(inner: &Arc<Mutex<ImageDecoderInner>>, epoch: u64) -> DecodeWork {
     DecodeWork {
-      inner: inner.clone(),
-      frame_index: 0,
-      ticket: 0,
       epoch,
-      closed: false,
+      ..DecodeWork::first(inner)
     }
   }
 

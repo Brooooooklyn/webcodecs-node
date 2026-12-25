@@ -4,12 +4,17 @@ use super::decode::decode_frame;
 use super::hooks::{AFTER_JPEG_DECODE, BEFORE_FRAME};
 use super::read::{FrameCall, read_data};
 use super::state::{ImageDecoderInner, close_decoder};
+use super::stream_reader::{ReaderRefs, StreamItem, StreamReader};
 use crate::ffi::AVCodecID;
+use napi::tokio::sync::mpsc::unbounded_channel;
 use parking_lot::Mutex;
 use std::cell::Cell;
+use std::future::Future;
+use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll, Waker};
 
 /// A JPEG whose data ends inside its scan: Chrome fails its frame at a decode()
 pub(super) const TRUNCATED_JPEG: &[u8] =
@@ -42,6 +47,33 @@ pub(super) fn reason<T>(result: napi::Result<T>) -> String {
   match result {
     Ok(_) => "ok".to_string(),
     Err(error) => error.reason,
+  }
+}
+
+pub(super) fn poll<T>(work: &mut Pin<&mut impl Future<Output = T>>) -> Poll<T> {
+  work.as_mut().poll(&mut Context::from_waker(Waker::noop()))
+}
+
+/// The collector's end of a stream that has given `items`
+pub(super) fn stream_of(
+  inner: &Arc<Mutex<ImageDecoderInner>>,
+  items: impl IntoIterator<Item = StreamItem>,
+) -> StreamReader {
+  let (sender, receiver) = unbounded_channel();
+  for item in items {
+    inner.lock().unhandled += 1;
+    assert!(sender.send(item).is_ok());
+  }
+  let refs = ReaderRefs {
+    read: None,
+    cancel: None,
+    reactions: None,
+    error: None,
+    thread: std::thread::current().id(),
+  };
+  StreamReader {
+    items: receiver,
+    refs: Arc::new(Mutex::new(refs)),
   }
 }
 

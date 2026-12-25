@@ -36,9 +36,6 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["s
 # Pixel loops with SIMD paths
 pixel-simd = { path = "crates/pixel-simd" }
 
-# Host functions (libuv) looked up at run time, as napi-sys looks up Node-API
-libloading = "0.9"
-
 [dev-dependencies]
 sha2 = "0.11.0"
 

@@ -387,7 +387,7 @@ pub(super) async fn wait_for_change(inner: &Arc<Mutex<ImageDecoderInner>>, seen:
   notified.await;
 }
 
-/// For the collector: wait until `done`, which only a close makes true
+/// Wait until `done`, which only a close or a reset() makes true
 pub(super) async fn wait_until(
   inner: &Arc<Mutex<ImageDecoderInner>>,
   done: impl Fn(&ImageDecoderInner) -> bool,

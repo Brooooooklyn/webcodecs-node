@@ -722,12 +722,12 @@ void ffcodecpar_set_color_range(AVCodecParameters* par, int color_range) {
     par->color_range = color_range;
 }
 
-// The nine numbers of the display matrix (see libavutil/display.h). Returns whether there is one.
 void ffcodecpar_get_sample_aspect_ratio(const AVCodecParameters* par, int* num, int* den) {
     *num = par->sample_aspect_ratio.num;
     *den = par->sample_aspect_ratio.den;
 }
 
+// The nine numbers of the display matrix (see libavutil/display.h). Returns whether there is one.
 int ffcodecpar_get_display_matrix(const AVCodecParameters* par, int32_t matrix[9]) {
     const AVPacketSideData* data = av_packet_side_data_get(
         par->coded_side_data, par->nb_coded_side_data, AV_PKT_DATA_DISPLAYMATRIX);
@@ -1291,10 +1291,40 @@ static av_always_inline void rc_rgb_row(const uint8_t *s, uint8_t *o, int n,
   }
 }
 
+// The G, B and R planes of decoded RGB video. More than 8 bits go to the nearest value.
+static av_always_inline void rc_gbr_row(const uint8_t *g, const uint8_t *b, const uint8_t *r,
+                                        uint8_t *o, int n, int depth, int ri, int bi) {
+  if (depth == 8) {
+    for (int i = 0; i < n; i++, o += 4) {
+      o[ri] = r[i]; o[1] = g[i]; o[bi] = b[i]; o[3] = 255;
+    }
+    return;
+  }
+  const uint16_t *g2 = (const uint16_t *)g, *b2 = (const uint16_t *)b, *r2 = (const uint16_t *)r;
+  const uint32_t mx = (1u << depth) - 1;
+#define RC_TO_8(v) ((uint8_t)((FFMIN((v), mx) * 255 + mx / 2) / mx))
+  for (int i = 0; i < n; i++, o += 4) {
+    o[ri] = RC_TO_8(r2[i]); o[1] = RC_TO_8(g2[i]); o[bi] = RC_TO_8(b2[i]); o[3] = 255;
+  }
+#undef RC_TO_8
+}
+
 // Front end for one row: source -> 8-bit R'G'B'A in destination byte order.
 static av_always_inline void rc_front_row(const AVFrame *f, const AVPixFmtDescriptor *d, int x,
                                           int y, int n, RcMatrixRow matrix, int yuv, uint8_t *o,
                                           int ri, int bi) {
+  if (d->flags & AV_PIX_FMT_FLAG_PLANAR && d->flags & AV_PIX_FMT_FLAG_RGB) {
+    const uint8_t *s[3];
+    for (int c = 0; c < 3; c++) {
+      int p = d->comp[c].plane;
+      s[p] = f->data[p] + (ptrdiff_t)y * f->linesize[p] + (ptrdiff_t)x * d->comp[c].step;
+    }
+    int depth = d->comp[0].depth;
+    if (depth == 8) rc_gbr_row(s[0], s[1], s[2], o, n, 8, ri, bi);
+    else if (depth == 10) rc_gbr_row(s[0], s[1], s[2], o, n, 10, ri, bi);
+    else rc_gbr_row(s[0], s[1], s[2], o, n, 12, ri, bi);
+    return;
+  }
   if (d->flags & AV_PIX_FMT_FLAG_RGB) {
     const uint8_t *s = f->data[0] + (ptrdiff_t)y * f->linesize[0];
     int step = d->comp[0].step, sa = d->nb_components == 4 ? d->comp[3].offset : -1;
@@ -1347,16 +1377,20 @@ static av_always_inline void rc_rows(const RcState *t, const AVFrame *f, const A
   }
 }
 
-// Planar/semi-planar YUV (8..16 bit LE, 1-byte or 2-byte samples) or packed 8-bit RGB.
-static int rc_direct(const AVPixFmtDescriptor *d) {
+// Planar/semi-planar YUV (8..16 bit LE, 1-byte or 2-byte samples), packed 8-bit RGB, or the planes
+// of decoded RGB video (gbrp, gbrp10, gbrp12): all that a VideoFrame can hold.
+static int rc_readable(const AVPixFmtDescriptor *d) {
   if (d->flags & (AV_PIX_FMT_FLAG_BE | AV_PIX_FMT_FLAG_PAL | AV_PIX_FMT_FLAG_HWACCEL |
                   AV_PIX_FMT_FLAG_BITSTREAM | AV_PIX_FMT_FLAG_FLOAT | AV_PIX_FMT_FLAG_BAYER))
     return 0;
+  int depth = d->comp[0].depth;
+  if (d->flags & AV_PIX_FMT_FLAG_RGB && d->flags & AV_PIX_FMT_FLAG_PLANAR)
+    return d->nb_components == 3 && d->comp[0].shift == 0 && (depth == 8 || depth == 10 || depth == 12);
   if (d->flags & AV_PIX_FMT_FLAG_RGB)
-    return !(d->flags & AV_PIX_FMT_FLAG_PLANAR) && d->comp[0].depth == 8 && d->nb_components >= 3 &&
-           d->comp[0].plane == 0 && (d->comp[0].step == 3 || d->comp[0].step == 4);
+    return depth == 8 && d->nb_components >= 3 && d->comp[0].plane == 0 &&
+           (d->comp[0].step == 3 || d->comp[0].step == 4);
   if (d->nb_components < 3 || d->comp[0].plane != 0 || d->comp[1].plane == 0) return 0;
-  return d->comp[0].depth == 8 ? d->comp[0].step == 1 : d->comp[0].step == 2;
+  return depth == 8 ? d->comp[0].step == 1 : d->comp[0].step == 2;
 }
 
 int ffframe_copy_rect_to_rgb(const AVFrame *src, int x, int y, int w, int h, int pri, int trc,
@@ -1371,11 +1405,7 @@ int ffframe_copy_rect_to_rgb(const AVFrame *src, int x, int y, int w, int h, int
   if (range < 0) range = src->color_range;
   const AVPixFmtDescriptor *d = av_pix_fmt_desc_get((enum AVPixelFormat)src->format);
   if (!d) return AVERROR(EINVAL);
-  int direct = rc_direct(d);
-  // GPU frames and formats swscale cannot read are not supported (checked before any allocation).
-  if (!direct && ((d->flags & AV_PIX_FMT_FLAG_HWACCEL) ||
-                  !sws_isSupportedInput((enum AVPixelFormat)src->format)))
-    return AVERROR(ENOSYS);
+  if (!rc_readable(d)) return AVERROR(ENOSYS);
   if (range == AVCOL_RANGE_UNSPECIFIED && (src->format == AV_PIX_FMT_YUVJ420P ||
       src->format == AV_PIX_FMT_YUVJ422P || src->format == AV_PIX_FMT_YUVJ444P))
     range = AVCOL_RANGE_JPEG;
@@ -1383,35 +1413,7 @@ int ffframe_copy_rect_to_rgb(const AVFrame *src, int x, int y, int w, int h, int
   if (!t) return AVERROR(ENOMEM);
   int ret = 0;
   int yuv = rc_setup(t, pri, trc, mat, range, target_p3);
-  const AVFrame *f = src;
-  AVFrame *tmp = NULL;
   RcAlpha al = {0};
-  if (!direct) { // rare formats (pal8, gray, rgb48, ...): whole frame to RGBA with swscale
-    struct SwsContext *s = sws_getContext(src->width, src->height, (enum AVPixelFormat)src->format,
-                                          src->width, src->height, AV_PIX_FMT_RGBA, SWS_POINT,
-                                          NULL, NULL, NULL);
-    tmp = av_frame_alloc();
-    ret = !s || !tmp ? AVERROR(ENOMEM) : 0;
-    if (!ret) {
-      int cs = mat == AVCOL_SPC_BT709 ? SWS_CS_ITU709
-             : mat == AVCOL_SPC_BT2020_NCL ? SWS_CS_BT2020
-             : SWS_CS_DEFAULT;
-      sws_setColorspaceDetails(s, sws_getCoefficients(cs), range == AVCOL_RANGE_JPEG,
-                               sws_getCoefficients(SWS_CS_DEFAULT), 1, 0, 1 << 16, 1 << 16);
-      tmp->format = AV_PIX_FMT_RGBA;
-      tmp->width = src->width;
-      tmp->height = src->height;
-      ret = av_frame_get_buffer(tmp, 0);
-    }
-    if (!ret)
-      ret = sws_scale(s, (const uint8_t *const *)src->data, src->linesize, 0, src->height,
-                      tmp->data, tmp->linesize);
-    sws_freeContext(s);
-    if (ret < 0) goto end;
-    ret = 0;
-    f = tmp;
-    d = av_pix_fmt_desc_get(AV_PIX_FMT_RGBA);
-  }
   // Chrome copies the bytes as they are only when the format and the colour space are both
   // unchanged. Other copies take its alpha path, except an RGBX/BGRX frame drawn to BGRA/BGRX
   // without a colour change (Skia's memcpy blit of an opaque N32 image).
@@ -1425,10 +1427,9 @@ int ffframe_copy_rect_to_rgb(const AVFrame *src, int x, int y, int w, int h, int
     if (!(al.lin = av_malloc(256 * 256 * sizeof(float)))) ret = AVERROR(ENOMEM);
   }
   if (ret < 0) goto end;
-  if (!dst_bgr) rc_rows(t, f, d, x, y, w, h, matrix, yuv, &al, dst, dst_stride, 0, 2);
-  else rc_rows(t, f, d, x, y, w, h, matrix, yuv, &al, dst, dst_stride, 2, 0);
+  if (!dst_bgr) rc_rows(t, src, d, x, y, w, h, matrix, yuv, &al, dst, dst_stride, 0, 2);
+  else rc_rows(t, src, d, x, y, w, h, matrix, yuv, &al, dst, dst_stride, 2, 0);
 end:
-  av_frame_free(&tmp);
   av_free(al.out);
   av_free(al.lin);
   av_free(t);

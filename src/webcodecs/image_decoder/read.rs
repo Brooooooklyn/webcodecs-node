@@ -2,6 +2,7 @@
 
 use super::avif::read_avif;
 use super::bmp::read_bmp;
+use super::cores::Core;
 use super::failure::{frame_failure, reject_metadata};
 use super::frames::{Image, ImageFrames};
 use super::gif::read_gif;
@@ -75,6 +76,19 @@ pub(super) enum Unread {
 /// is done. The others are read at growing sizes.
 pub(super) fn reads_every_chunk(codec_id: Option<AVCodecID>) -> bool {
   matches!(codec_id, Some(AVCodecID::Png | AVCodecID::Webp))
+}
+
+/// `read_data` on another thread, once there is a core for it
+pub(super) async fn read(
+  inner: &Arc<Mutex<ImageDecoderInner>>,
+  call: FrameCall,
+  data_complete: bool,
+  stream_ended: bool,
+) -> Result<()> {
+  let core = Core::for_read(inner).await;
+  let inner = inner.clone();
+  let read = move || read_data(&inner, call, data_complete, stream_ended);
+  core.run(read).await?
 }
 
 /// Read the data so far (`data_complete`: all of it) for the track, and decode nothing, except a

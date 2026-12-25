@@ -632,7 +632,6 @@ version = "1.5.0"
 dependencies = [
  "cc",
  "futures",
- "libloading",
  "napi",
  "napi-build",
  "napi-derive",

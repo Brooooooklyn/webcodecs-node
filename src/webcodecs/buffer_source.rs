@@ -23,7 +23,7 @@ use std::ptr;
 use napi::bindgen_prelude::*;
 use napi::{check_status, sys};
 
-use super::error::{native_range_error, throw_type_error, type_error};
+use super::error::{failed, native_range_error, throw_type_error, type_error};
 use super::intrinsics::{self, Intrinsic};
 use super::webidl::sequence;
 use crate::codec::packet::MAX_DATA_SIZE;
@@ -111,8 +111,9 @@ impl RawBufferSource {
     let source = create_uint8_view(self.env, self.buffer, self.byte_offset, self.len)?;
     let copy = new_uint8_array(self.env, self.len)?;
     typed_array_set(self.env, copy.value, source)?;
-    // SAFETY: only this function knows the new array, so it still has its `len` bytes, and no JS runs
-    // until `read` returns.
+    let copy = locate_array(self.env, copy.value, self.len)
+      .ok_or_else(|| failed("Shared buffer copy destination was detached"))?;
+    // SAFETY: the array has `len` bytes there, and no JS runs until `read` returns.
     read(unsafe { std::slice::from_raw_parts(copy.data, self.len) })
   }
 
@@ -243,7 +244,8 @@ fn number(env: sys::napi_env, value: usize) -> Result<sys::napi_value> {
   Ok(number)
 }
 
-/// Calls the constructor that was there at the load. That runs no code of the page.
+/// Calls the constructor that was there at the load. That runs no code of the page, unless the page
+/// had replaced it by then.
 fn construct_uint8_array(
   env: sys::napi_env,
   arguments: &[sys::napi_value],
@@ -300,8 +302,8 @@ fn typed_array_set(
   let function = intrinsics::get(env, Intrinsic::TypedArraySet)
     .ok_or_else(|| Error::from_reason("TypedArray.set intrinsic is unavailable"))?;
   let mut result = ptr::null_mut();
-  // Both arguments are fresh Uint8Arrays. The intrinsic's typed-array source
-  // path uses internal slots and does not read user properties or run user code.
+  // Both arguments are fresh Uint8Arrays. The engine's function runs no code of the page for these,
+  // but one that the page put in its place before the package was loaded can do anything with them.
   check_status!(unsafe {
     sys::napi_call_function(env, target, function, 1, &source, &mut result)
   })?;
@@ -580,6 +582,13 @@ pub(crate) unsafe fn inspect_uint16_array(
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Uint8ArrayCopy(Vec<u8>);
 
+#[cfg(test)]
+impl From<Vec<u8>> for Uint8ArrayCopy {
+  fn from(bytes: Vec<u8>) -> Self {
+    Self(bytes)
+  }
+}
+
 impl std::ops::Deref for Uint8ArrayCopy {
   type Target = [u8];
 
@@ -673,20 +682,32 @@ struct NewArray {
 /// after `worker.terminate()`.
 fn new_uint8_array(env: sys::napi_env, length: usize) -> Result<NewArray> {
   let value = construct_uint8_array(env, &[number(env, length)?])?;
+  locate_array(env, value, length)
+    .ok_or_else(|| failed(format!("new Uint8Array({length}) did not make one")))
+}
+
+/// Where an array that we made is. None if it is no `Uint8Array` with `length` bytes any more, after
+/// functions that the page replaced.
+fn locate_array(env: sys::napi_env, value: sys::napi_value, length: usize) -> Option<NewArray> {
+  let (mut kind, mut found) = (TYPED_ARRAY_TYPE_NOT_REPORTED, 0);
   let (mut data, mut buffer) = (ptr::null_mut(), ptr::null_mut());
-  let (no_kind, no_length, no_offset) = (ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
-  check_status!(unsafe {
+  let status = unsafe {
+    let no_offset = ptr::null_mut();
     sys::napi_get_typedarray_info(
       env,
       value,
-      no_kind,
-      no_length,
+      &mut kind,
+      &mut found,
       &mut data,
       &mut buffer,
       no_offset,
     )
-  })?;
-  Ok(NewArray {
+  };
+  let is_ours = status == sys::Status::napi_ok
+    && kind == sys::TypedarrayType::uint8_array
+    && found == length
+    && (length == 0 || !data.is_null());
+  is_ours.then_some(NewArray {
     value,
     buffer,
     data: data.cast(),

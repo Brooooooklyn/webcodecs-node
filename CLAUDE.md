@@ -159,7 +159,7 @@ JS thread: Codec                                Worker thread: Worker<W: CodecWo
 
 `VideoFrame.copyTo()` writes every byte on the JS thread before it returns, like Chrome. Conversions of 512K pixels or more are split over up to 4 scoped threads, for which it waits.
 
-`ImageDecoder` and the demuxers do their work in tasks of napi-rs' tokio runtime. Inside such a task use `tokio::spawn` and `tokio::task::spawn_blocking`; the functions of napi-rs with these names panic when the env ends.
+`ImageDecoder` and the demuxers do their work in tasks of napi-rs' tokio runtime. Inside such a task use `tokio::spawn` and `tokio::task::spawn_blocking`; the functions of napi-rs with these names panic when the env ends. Every read and every frame of an `ImageDecoder` needs a `Core` (`image_decoder/cores.rs`): there are as many for frames, and for reads, as the machine has. Hold none while waiting for JS or for data.
 
 The modules `ffi`, `codec` and `webcodecs` are private, so rustc finds unused code. Methods of the exported classes that JS does not see are `pub(crate)`.
 

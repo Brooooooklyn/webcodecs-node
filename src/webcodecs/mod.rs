@@ -3,7 +3,6 @@
 //! Provides spec-compliant WebCodecs API surface for Node.js via NAPI-RS.
 //! See: https://developer.mozilla.org/en-US/docs/Web/API/WebCodecs_API
 
-mod after_task;
 mod animation;
 mod apng;
 mod async_scope;

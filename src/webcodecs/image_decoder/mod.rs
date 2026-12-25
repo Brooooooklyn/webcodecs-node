@@ -11,6 +11,7 @@
 
 mod avif;
 mod bmp;
+mod cores;
 mod decode;
 mod decoder;
 mod failure;

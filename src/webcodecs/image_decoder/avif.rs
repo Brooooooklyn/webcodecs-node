@@ -9,8 +9,9 @@ use super::tracks::ImageTrackData;
 use crate::codec::{CodecContext, Frame, Packet};
 use crate::ffi::AVCodecID;
 use crate::webcodecs::avif::{self, AvifError, AvifImage, AvifSamples, Grid};
-use crate::webcodecs::bitstream::av1::starts_sequence;
+use crate::webcodecs::bitstream::av1::{starts_sequence, without_t35_metadata};
 use crate::webcodecs::decoded_frame::{avif_frame, chroma_sample};
+use std::borrow::Cow;
 use std::sync::Arc;
 
 /// The still picture, and the animation when there is one, like Chrome. (While Chrome has not
@@ -182,6 +183,9 @@ fn decode_sample(
   let mut pictures = samples.frame(data, i)?.into_iter().map(|parts| {
     let mut packet = Packet::new().ok()?;
     packet.copy_parts_from(&parts).ok()?;
+    if let Cow::Owned(data) = without_t35_metadata(packet.as_slice()) {
+      packet.copy_data_from(&data).ok()?;
+    }
     let mut frames = decode_av1(decoder, &packet).ok()?;
     if !samples.is_track() {
       // the layers of a progressive item: the last one comes at the end

@@ -112,7 +112,7 @@ pub(super) fn jpeg_frame(
     // Not after a reset(): Chrome checks the abort flag before it decodes
     // (image_decoder_core.cc Decode).
     FrameCall::Decode(epoch) => all_data && state.complete && epoch == state.cache_epoch,
-    FrameCall::Arrival(_) => true,
+    FrameCall::Arrival(epoch) => epoch == state.cache_epoch,
   };
   if !decode {
     return Ok(None);

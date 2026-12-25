@@ -12,7 +12,7 @@
 //! only after every owner released it, which napi-rs does not do any more then. Node.js 22 frees it
 //! at once, and napi-rs does not notice that another thread is just using it.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
@@ -200,6 +200,21 @@ impl Wake {
       }
     });
   }
+}
+
+/// Runs `work` once the current task and its microtasks are over, and keeps the event loop alive until
+/// then. Fake timers, which replace setImmediate() and its like, do not hold it back.
+pub(crate) fn after_task(env: &Env, work: impl FnOnce(&Env) + 'static) -> Result<()> {
+  let work = Cell::new(Some(work));
+  let wake = Wake::new(env, move |env| {
+    if let Some(work) = work.take() {
+      work(env);
+    }
+  })?;
+  wake.keep_loop_alive(true);
+  // `wake` is forgotten in the step after this one.
+  wake.call();
+  Ok(())
 }
 
 /// Any thread. The closure is dropped on the JS thread, and not in a finalizer.

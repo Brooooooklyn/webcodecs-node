@@ -446,6 +446,8 @@ mod tests {
       "yuv411p",
       "yuv420p10le",
       "yuva444p12le",
+      "gbrp",
+      "gbrp10le",
     ] {
       let mut frame = Frame::new_video_named(SIZE.0 as u32, SIZE.1 as u32, name);
       let mut noise = 1u32;
@@ -472,6 +474,61 @@ mod tests {
           }
         }
       }
+    }
+  }
+
+  /// Decoded RGB video. The planes are G, B and R.
+  #[test]
+  fn copy_rect_to_rgb_of_rgb_planes_is_exact() {
+    for (name, max) in [("gbrp", 255), ("gbrp10le", 1023), ("gbrp12le", 4095)] {
+      let mut frame = Frame::new_video_named(max + 1, 1, name);
+      let sample = |plane, x| match plane {
+        0 => x,
+        1 => max - x,
+        _ => x / 2,
+      };
+      let bytes = if max > 255 { 2 } else { 1 };
+      for plane in 0..3 {
+        let row = frame.plane_data_mut(plane).unwrap();
+        for (x, out) in (0..=max).zip(row.chunks_exact_mut(bytes)) {
+          out.copy_from_slice(&sample(plane, x).to_le_bytes()[..bytes]);
+        }
+      }
+      let to_8 = |sample| (f64::from(sample) * 255.0 / f64::from(max)).round() as u8;
+      for to_bgr in [false, true] {
+        let mut dst = vec![0; 4 * (max as usize + 1)];
+        let conversion = ToRgb { to_bgr, ..TO_RGBA };
+        let stride = dst.len();
+        Scaler::copy_rect_to_rgb(&frame, (0, 0, max + 1, 1), conversion, &mut dst, stride).unwrap();
+        for (x, pixel) in (0..=max).zip(dst.chunks(4)) {
+          let [g, b, r] = [0, 1, 2].map(|plane| to_8(sample(plane, x)));
+          let expected = if to_bgr {
+            [b, g, r, 255]
+          } else {
+            [r, g, b, 255]
+          };
+          assert_eq!(pixel, expected, "{name}, {x}");
+        }
+      }
+    }
+  }
+
+  #[test]
+  fn copy_rect_to_rgb_reads_only_the_rect() {
+    let time = |frame: &Frame, size: u32| {
+      let mut dst = vec![0; 4 * (size * size) as usize];
+      let mut copy = || {
+        let start = std::time::Instant::now();
+        let rect = (0, 0, size, size);
+        Scaler::copy_rect_to_rgb(frame, rect, TO_RGBA, &mut dst, 4 * size as usize).unwrap();
+        start.elapsed()
+      };
+      (0..5).map(|_| copy()).min().unwrap()
+    };
+    for name in ["gbrp", "gbrp10le", "yuv420p"] {
+      let frame = Frame::new_video_named(2048, 2048, name);
+      let (part, whole) = (time(&frame, 16), time(&frame, 2048));
+      assert!(part * 20 < whole, "{name}: {part:?} of {whole:?}");
     }
   }
 

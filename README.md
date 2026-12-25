@@ -180,6 +180,8 @@ decoder.close()
 
 Each frame is decoded when you ask for it. That is fastest in ascending order, because most frames build on the one before. A decoder keeps up to 64 MiB of decoded frames.
 
+You can start as many decoders as you like, with `Promise.all()` for example. They decode as many pictures at the same time as the machine has cores (at least two), and the others wait.
+
 When `data` is a `ReadableStream`, `ImageDecoder` keeps all of it in memory. Limit streams that you do not trust before you pass them on.
 
 ### Container Demuxing

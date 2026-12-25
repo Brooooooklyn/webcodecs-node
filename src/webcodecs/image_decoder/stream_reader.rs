@@ -4,7 +4,6 @@ use super::jpeg_tries::{post_before_end, post_jpeg_decode};
 use super::promises::clear_pending_exception;
 use super::state::{ImageDecoderInner, update_loop, work_done};
 use crate::ffi::AVCodecID;
-use crate::webcodecs::after_task::after_task;
 use crate::webcodecs::buffer_source::Uint8ArrayCopy;
 use crate::webcodecs::closure::{Call, function};
 use crate::webcodecs::error::{DOMExceptionName, dom_exception};
@@ -500,42 +499,28 @@ pub(super) fn start_read(
   }
   // The check runs after this task and its microtasks: a chunk or the end already queued in the
   // stream has settled the read by then. One check at most is pending, for the last read: a source
-  // that enqueues at once settles many reads in one task. It runs in the loop's check phase
-  // (`after_task`), out of reach of fake timers; where that is not there, from setImmediate.
+  // that enqueues at once settles many reads in one task. No timer of the page does it: tests
+  // replace those.
   if js.idle_check.lock().replace(read).is_some() {
     return;
   }
-  if let Some(inner) = js.inner.upgrade() {
-    inner.lock().idle_check = true;
-    update_loop(&inner);
-  }
-  let stream = Arc::downgrade(&js);
-  if after_task(
-    env,
-    Box::new(move || {
-      if let Some(stream) = stream.upgrade() {
-        stream.check_idle();
-      }
-    }),
-  ) {
+  let Some(inner) = js.inner.upgrade() else {
     return;
+  };
+  let stream = Arc::downgrade(&js);
+  {
+    let mut guard = inner.lock();
+    guard.idle_check = true;
+    // Once a closed decoder let go of it, nothing waits for the stream.
+    if let Some(js) = &guard.js {
+      js.run(Box::new(move |_| {
+        if let Some(stream) = stream.upgrade() {
+          stream.check_idle();
+        }
+      }));
+    }
   }
-  let check = js.clone();
-  let scheduled = function(env, "checkStreamIdle", move |_| {
-    check.check_idle();
-    Ok(())
-  })
-  .and_then(|check| {
-    let global = env.get_global()?;
-    let schedule = global
-      .get_named_property::<Function<Function<(), ()>, Unknown>>("setImmediate")
-      .or_else(|_| global.get_named_property("setTimeout"))?;
-    schedule.call(check).map(|_| ())
-  });
-  if scheduled.is_err() {
-    clear_pending_exception(env);
-    js.check_idle();
-  }
+  update_loop(&inner);
 }
 
 /// `promise.then(on_value, on_error)`: either reaction runs one microtask after the promise

@@ -11,11 +11,13 @@ import test from 'ava'
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
+import { availableParallelism } from 'node:os'
 import { dirname, extname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 
 import { ImageDecoder } from '../index.js'
+import { underAsan } from './helpers/asan.js'
 import { bmp, gif, png, pngChunk } from './helpers/image-files.js'
 
 const fixtures = join(dirname(fileURLToPath(import.meta.url)), 'fixtures')
@@ -152,6 +154,42 @@ for (const [name, type, make] of [
     for (const [i, row] of Object.entries(again)) t.is(row, rows[Number(i)], `frame ${i} again`)
   })
 }
+
+/** In a process of its own: how far the peak RSS rose, in MiB, by many pictures at the same time */
+const AT_ONCE = `
+const { ImageDecoder } = require('./index.js');
+(async () => {
+  const [count, base64] = process.argv.slice(1);
+  const data = Buffer.from(base64, 'base64');
+  const start = process.resourceUsage().maxRSS;
+  const decode = async () => {
+    const decoder = new ImageDecoder({ type: 'image/png', data });
+    const { image } = await decoder.decode();
+    image.close();
+    decoder.close();
+  };
+  await Promise.all(Array.from({ length: Number(count) }, decode));
+  console.log(Math.round((process.resourceUsage().maxRSS - start) / 1024));
+})();`
+
+test('ImageDecoder: many pictures at the same time take the memory of as many as there are cores', async (t) => {
+  if (underAsan) return t.pass('it keeps freed memory')
+  // 16 MiB each
+  const side = 2048
+  const row = Array.from({ length: side / 8 }, (_, x) => x & 255)
+  const data = png(
+    side,
+    side,
+    0,
+    1,
+    Array.from({ length: side }, () => row),
+  )
+  const count = 16 * Math.max(2, availableParallelism())
+  const base64 = Buffer.from(data).toString('base64')
+  const { stdout } = await promisify(execFile)(process.execPath, ['-e', AT_ONCE, String(count), base64])
+  const grown = Number(stdout)
+  t.true(grown > 0 && grown < (count * 16) / 2, `${grown} MiB for ${count} pictures`)
+})
 
 /** A gray AVIF of 256x256 pixels, 263 bytes: one tile whose blocks all skip */
 const GRAY_AVIF = Buffer.from(

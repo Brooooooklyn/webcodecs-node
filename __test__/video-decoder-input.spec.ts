@@ -3,10 +3,12 @@
  * without frames, and none hangs the decoder or makes it grow.
  */
 
+import { readFileSync } from 'node:fs'
+
 import test from 'ava'
 import type { ExecutionContext } from 'ava'
 
-import { EncodedVideoChunk, VideoDecoder, WebMDemuxer, WebMMuxer } from '../index.js'
+import { EncodedVideoChunk, ImageDecoder, VideoDecoder, WebMDemuxer, WebMMuxer } from '../index.js'
 import type { VideoDecoderConfig } from '../index.js'
 import { hasPatchedEncoders } from './helpers/ffmpeg-archive.js'
 import { h264Stream } from './helpers/h264-stream.js'
@@ -374,6 +376,23 @@ for (const [name, message] of Object.entries(userData)) {
       t.deepEqual(timestamps(), [0, 1000, 2000, 3000], codec)
       close()
     }
+  })
+
+  test(`an AVIF with user data that the decoder cannot read is decoded: ${name}`, async (t) => {
+    const file = readFileSync(new URL('fixtures/avif/s8_420.avif', import.meta.url))
+    const obu = userDataObu(message)
+    // The only item is the last thing in the file, and begins with a temporal delimiter
+    const extent = file.indexOf('iloc') + 4 + 4 + 2 + 2 + 2 + 2 + 2
+    const start = file.readUInt32BE(extent)
+    file.writeUInt32BE(file.length - start + obu.length, extent + 4)
+    const mdat = file.indexOf('mdat') - 4
+    file.writeUInt32BE(file.length - mdat + obu.length, mdat)
+    const data = Buffer.concat([file.subarray(0, start + 2), obu, file.subarray(start + 2)])
+    const decoder = new ImageDecoder({ type: 'image/avif', data })
+    const { image } = await decoder.decode()
+    t.is(image.format, 'I420')
+    image.close()
+    decoder.close()
   })
 }
 

@@ -16,15 +16,15 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::after_task::after_task_with_napi;
 use super::async_scope::{AsyncScope, call_in};
 use super::closure::{Call, function};
 use super::codec_object::{report, thrown_value};
 use super::error::{
-  failed, invalid_state_error, new_event, take_pending_exception, throw_as_native_error, type_error,
+  invalid_state_error, new_event, take_pending_exception, throw_as_native_error, type_error,
 };
 use super::intrinsics::{self, Intrinsic};
 use super::js_ref::JsRef;
+use super::wake::after_task;
 use super::webidl::{
   Dictionary, FromDictionary, boolean, dictionary_arguments, is_dictionary, string,
 };
@@ -746,15 +746,11 @@ pub(crate) fn report_exception(env: &Env, exception: sys::napi_value) {
   let waiting = Rc::new(Cell::new(Some(reference)));
   let in_task = waiting.clone();
   let scheduled = report_in_microtask(env, waiting.clone()).and_then(|()| {
-    let raw_env = env.raw();
-    let task = move || {
+    after_task(env, move |env| {
       if let Some(exception) = in_task.take().and_then(|exception| exception.get()) {
-        report(&Env::from_raw(raw_env), exception);
+        report(env, exception);
       }
-    };
-    after_task_with_napi(env, Box::new(task))
-      .then_some(())
-      .ok_or_else(|| failed("No task"))
+    })
   });
   if scheduled.is_ok() {
     return;

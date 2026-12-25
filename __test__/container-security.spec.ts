@@ -113,6 +113,29 @@ for (const type of ['image/jxl', 'image/avif']) {
   })
 }
 
+test('boxes in front of or behind the meta box of an AVIF do not hide it from Mp4Demuxer', async (t) => {
+  // FFmpeg would make a track of each tile, and can take for ever with those of a broken file
+  const image = fs.readFileSync(path.join(FIXTURES, 'avif/grid8_420.avif'))
+  const free = (count: number) => Buffer.concat(Array.from({ length: count }, () => box('free')))
+  const start = image.readUInt32BE(0)
+  const before = (count: number) => Buffer.concat([image.subarray(0, start), free(count), image.subarray(start)])
+  const isImage = 'Failed to open buffer: The input is an AVIF or HEIF image, not an MP4 movie'
+  for (const [data, message] of [
+    [Buffer.concat([image, free(1000)]), isImage],
+    [Buffer.concat([image, free(20_000)]), isImage],
+    [before(1000), isImage],
+    [before(20_000), 'Failed to open buffer: The input has more than 10000 boxes before its moov box'],
+  ] as const) {
+    t.is((await errorOf(demuxAll(Mp4Demuxer, data)))?.message, message)
+  }
+  // Movies can have many boxes in front as well
+  const movie = fs.readFileSync(path.join(FIXTURES, 'h264_p3.mp4'))
+  const moov = findBox(movie, 'moov')!.start
+  const { video } = await demuxAll(Mp4Demuxer, movie)
+  const spread = Buffer.concat([movie.subarray(0, moov), free(5000), movie.subarray(moov)])
+  t.is((await demuxAll(Mp4Demuxer, spread)).video.length, video.length)
+})
+
 // ============================================================================
 // References inside a real container
 // ============================================================================

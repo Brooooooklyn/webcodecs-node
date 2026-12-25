@@ -206,13 +206,8 @@ impl Frame {
     unsafe { ffi::accessors::ffframe_get_pict_type(self.as_ptr()) == 1 }
   }
 
-  /// Set quality for per-frame QP control during encoding.
-  ///
-  /// The value should be `QP * FF_QP2LAMBDA` where FF_QP2LAMBDA is 118 in FFmpeg.
-  ///
-  /// Note: This per-frame quality field is only used by H.264/HEVC encoders (x264/x265).
-  /// For these codecs, QP is 0-51 per W3C WebCodecs spec.
-  /// VP9/AV1 encoders use qmin/qmax on the codec context instead.
+  /// The quantizer of this frame, for encoders with the option `frame_qp`:
+  /// `(quantizer + 1) * FF_QP2LAMBDA`, or 0 for none
   #[inline]
   pub fn set_quality(&mut self, quality: i32) {
     unsafe { ffframe_set_quality(self.as_mut_ptr(), quality) }
@@ -565,8 +560,7 @@ impl Frame {
   /// The buffer is freed only when all references are dropped.
   ///
   /// # Performance
-  /// This copies only ~200 bytes (AVFrame struct) vs 3-12 MB for deep_clone.
-  /// At 60fps 4K, this saves ~744 MB/s of memory bandwidth.
+  /// This copies only the AVFrame struct, not the samples.
   pub fn shallow_clone(&self) -> Result<Self, CodecError> {
     let mut new_frame = Self::new()?;
 

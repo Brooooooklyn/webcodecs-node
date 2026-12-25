@@ -87,6 +87,7 @@ This version does what the WebCodecs specification and Chrome do in many places 
 ## Images
 
 - Frames are decoded when you ask for them, not all at once. `frameCount` is there when `tracks.ready` resolves, before any `decode()`, and `reset()` keeps it. A damaged frame fails its own `decode()`, not the track.
+- All decoders of a process together decode as many pictures at the same time as the machine has cores, at least two. In 1.5 every `decode()` started at once, with a thread and the memory for its pixels.
 - `ImageDecodeResult` is a plain object, and no longer an export of the package.
 - AVIF grids give the whole picture, not only the first tile, and the frames of AVIFs have the `colorSpace` that Chrome gives them.
 - JPEG XL animations have timestamps, durations and a repetition count.

@@ -50,8 +50,8 @@ impl JsThread {
     Ok(Arc::new(Self { jobs, wake }))
   }
 
-  /// From any thread, also in a callback of the event loop that may not call JS
-  fn run(&self, job: Job) {
+  /// From any thread
+  pub(super) fn run(&self, job: Job) {
     if let Some(jobs) = self.jobs.lock().as_mut() {
       jobs.push_back(job);
     } else {

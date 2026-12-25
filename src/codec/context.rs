@@ -503,9 +503,7 @@ impl CodecContext {
 impl Drop for CodecContext {
   fn drop(&mut self) {
     unsafe {
-      // avcodec_free_context handles both closing the codec and freeing the context.
-      // Do NOT call avcodec_close separately - it's deprecated and calling both
-      // can cause issues with some codecs (e.g., libaom-av1).
+      // Closes the codec too
       let mut ptr = self.ptr.as_ptr();
       avcodec_free_context(&mut ptr);
     }

@@ -104,13 +104,13 @@ impl InputContainer {
 }
 
 /// Whether a file of ISO base media boxes is an AVIF or HEIF image: it has a `meta` box, but no
-/// movie.
+/// movie. An error when there are too many boxes to tell.
 ///
 /// FFmpeg without our patches makes a track of each picture and tile in it. Some broken images
 /// keep it busy for ever, and others take gigabytes.
 fn is_image(input: &mut impl InputStream) -> io::Result<bool> {
-  // An image has few boxes, and each costs a read of its own
-  const MAX_BOXES: usize = 1000;
+  // Each one costs a read of its own
+  const MAX_BOXES: usize = 10_000;
 
   let size = input.size()?;
   let mut position = 0_u64;
@@ -139,7 +139,11 @@ fn is_image(input: &mut impl InputStream) -> io::Result<bool> {
     }
     position += length;
   }
-  Ok(false)
+  if has_meta {
+    return Ok(true);
+  }
+  let message = format!("The input has more than {MAX_BOXES} boxes before its moov box");
+  Err(io::Error::new(io::ErrorKind::InvalidData, message))
 }
 
 /// Media type for stream identification
@@ -723,6 +727,7 @@ mod tests {
     let ftyp: (&[u8], u32, usize) = (b"ftyp", 16, 8);
     let meta: (&[u8], u32, usize) = (b"meta", 12, 4);
     let moov: (&[u8], u32, usize) = (b"moov", 12, 4);
+    let free: (&[u8], u32, usize) = (b"free", 8, 0);
     // Whose size is in 64 bits
     let mut long = file(&[ftyp, (b"mdat", 1, 12), meta, moov]);
     let mut data = Vec::new();
@@ -744,9 +749,17 @@ mod tests {
       (file(&[]), false),
       (BufferInput::new(b"text".to_vec()), false),
       (BufferInput::new(b"\0\0\0\x08me".to_vec()), false),
-      (file(&vec![meta; 1001]), false),
+      (file(&vec![meta; 10_001]), true),
+      (
+        file(&[&[ftyp][..], &[free; 9_990], &[moov]].concat()),
+        false,
+      ),
     ] {
       assert_eq!(is_image(&mut input).unwrap(), expected);
+    }
+    for last in [meta, moov] {
+      let boxes = [&[ftyp][..], &[free; 10_000], &[last]].concat();
+      assert!(is_image(&mut file(&boxes)).is_err());
     }
   }
 

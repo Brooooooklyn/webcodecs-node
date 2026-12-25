@@ -6,14 +6,13 @@ use super::failure::{
   take_frame_failure,
 };
 use super::jpeg_tries::{JpegRetries, jpeg_try_wanted};
-use super::read::{FrameCall, read_data, reads_every_chunk};
+use super::read::{FrameCall, read, reads_every_chunk};
 use super::state::ImageDecoderInner;
 use super::state::{item_handled, signal_tracks_ready, wait_until};
 use super::stream_reader::{StreamItem, StreamReader};
 use crate::ffi::AVCodecID;
 use futures::future::{Either, select};
 use napi::bindgen_prelude::*;
-use napi::tokio::task::spawn_blocking;
 use parking_lot::Mutex;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -93,11 +92,7 @@ async fn read_all(
           continue;
         }
         if jpeg_try_wanted(&inner, epoch) && retries.run(&inner, epoch) {
-          let decode_inner = inner.clone();
-          let tried = spawn_blocking(move || {
-            read_data(&decode_inner, FrameCall::Arrival(epoch), false, false)
-          })
-          .await;
+          let tried = read(&inner, FrameCall::Arrival(epoch), false, false).await;
           // A rejected metadata closes the decoder here, as for a probe.
           if close_if_metadata_failed(&inner) {
             return Ok(StreamEnd::Aborted(!data_complete.load(Ordering::Acquire)));
@@ -107,7 +102,7 @@ async fn read_all(
           // (ImageDecoderExternal::OnDecodeReady). The decode() that waits applies it on
           // the JS thread (`apply_frame_failure`). Either way the header is fine: the
           // tracks are ready, and the decode() wakes.
-          if matches!(tried, Ok(Ok(()))) || frame_failed(&inner) {
+          if tried.is_ok() || frame_failed(&inner) {
             signal_tracks_ready(&inner);
           }
         }
@@ -137,8 +132,7 @@ async fn read_all(
         // before the error that a decode() has not applied yet comes first: the JS thread
         // decides (`end_with_frame_failure`).
         let pending = begin_terminal_refresh(&inner);
-        let final_inner = inner.clone();
-        let _ = spawn_blocking(move || read_data(&final_inner, FrameCall::Probe, true, true)).await;
+        let _ = read(&inner, FrameCall::Probe, true, true).await;
         // A metadata that this refresh rejects closes the decoder, and `completed` rejects
         // with the error. So does a close on a failure that a decode() made meanwhile,
         // unless the failure was pending: the JS thread decides. A frame failure that the
@@ -174,18 +168,17 @@ async fn read_all(
     let probe = buffered_len >= next_probe_size || every_chunk;
     if probe || arrival.is_some() {
       let call = arrival.map_or(FrameCall::Probe, FrameCall::Arrival);
-      let probe_inner = inner.clone();
-      let tried = spawn_blocking(move || read_data(&probe_inner, call, false, false)).await;
+      let tried = read(&inner, call, false, false).await;
       // A rejected metadata closes the decoder at once. A frame failure does not (see
       // `StreamItem::Decode`): a decode() that waits wakes and applies it.
       if close_if_metadata_failed(&inner) || (every_chunk && closed_on_frame_failure(&inner)) {
         return Ok(StreamEnd::Aborted(!data_complete.load(Ordering::Acquire)));
       }
-      if matches!(tried, Ok(Ok(()))) || frame_failed(&inner) {
+      if tried.is_ok() || frame_failed(&inner) {
         signal_tracks_ready(&inner);
       }
       if probe {
-        next_probe_size = buffered_len.saturating_mul(2).max(next_probe_size * 2);
+        next_probe_size = buffered_len.saturating_mul(2);
       }
     }
   }
@@ -197,8 +190,7 @@ async fn read_all(
   // A JPEG frame failure found before the end that a decode() has not applied yet comes
   // first, as Chrome's failed decode does: the JS thread decides (`end_with_frame_failure`).
   let pending = begin_terminal_refresh(&inner);
-  let final_inner = inner.clone();
-  let _ = spawn_blocking(move || read_data(&final_inner, FrameCall::Probe, true, true)).await;
+  let _ = read(&inner, FrameCall::Probe, true, true).await;
   if close_if_metadata_failed(&inner)
     || closed_on_failure(&inner)
     || (every_chunk && closed_on_frame_failure(&inner))
@@ -258,16 +250,77 @@ pub(super) fn end_with_frame_failure(inner: &Arc<Mutex<ImageDecoderInner>>) -> b
   false
 }
 
+/// On the JS thread, for a collector that ended with an error. After an error of the stream, the
+/// data is complete or the decoder closed. Else the collector panicked, and nobody reads on: the
+/// decoder fails, so that the decode() calls that wait for data reject. Returns whether it did.
+pub(super) fn end_with_panic(inner: &Arc<Mutex<ImageDecoderInner>>) -> bool {
+  let mut guard = inner.lock();
+  if guard.closed || guard.complete.load(Ordering::Acquire) {
+    return false;
+  }
+  guard.metadata_failed = true;
+  guard.close();
+  true
+}
+
 #[cfg(test)]
 mod tests {
-  use super::super::decode::decode_frame;
+  use super::super::decode::{DecodeWork, decode_frame};
   use super::super::failure::apply_frame_failure;
   use super::super::state::ImageDecoderInner;
-  use super::super::testing::{TWELVE_BIT_JPEG, failed_open_jpeg_stream, reset};
-  use super::end_with_frame_failure;
+  use super::super::stream_reader::StreamItem;
+  use super::super::testing::{
+    TWELVE_BIT_JPEG, failed_open_jpeg_stream, poll, reason, reset, stream_of, unread_decoder,
+  };
+  use super::{StreamEnd, collect, end_with_frame_failure, end_with_panic};
+  use crate::ffi::AVCodecID;
+  use napi::tokio::runtime::Builder;
   use parking_lot::Mutex;
   use std::sync::Arc;
   use std::sync::atomic::Ordering;
+
+  const PNG: &[u8] = include_bytes!("../../../__test__/fixtures/test.png");
+
+  #[test]
+  fn a_png_in_many_chunks_is_read_after_each_of_them() {
+    let inner = unread_decoder(b"", AVCodecID::Png, true);
+    let chunks = PNG.chunks(PNG.len().div_ceil(100));
+    assert!(chunks.len() > usize::BITS as usize);
+    let items = chunks.map(|chunk| StreamItem::Chunk(chunk.to_vec().into(), None));
+    let reader = stream_of(&inner, items.chain([StreamItem::End]));
+    let runtime = Builder::new_current_thread().build().unwrap();
+    let end = runtime.block_on(collect(reader, inner.clone(), Some(AVCodecID::Png)));
+    assert!(matches!(end, Ok(StreamEnd::Aborted(false))));
+    let decode = DecodeWork::first(&inner).run();
+    assert_eq!(reason(runtime.block_on(decode)), "ok");
+  }
+
+  #[test]
+  fn a_decode_does_not_wait_for_a_collector_that_panicked() {
+    let runtime = Builder::new_current_thread().build().unwrap();
+    for ready in [false, true] {
+      let inner = unread_decoder(b"", AVCodecID::Png, true);
+      inner.lock().ready = ready;
+      let mut decode = std::pin::pin!(DecodeWork::first(&inner).run());
+      if !ready {
+        assert!(poll(&mut decode).is_pending());
+      }
+      assert!(end_with_panic(&inner));
+      assert_eq!(
+        reason(runtime.block_on(decode)),
+        "Failed to decode frame at index 0"
+      );
+      assert_eq!(
+        reason(inner.lock().settle_ready().unwrap()),
+        "InvalidStateError: Failed to retrieve track metadata."
+      );
+    }
+    // After an error of the stream, there is nothing to do
+    let inner = unread_decoder(PNG, AVCodecID::Png, true);
+    inner.lock().set_complete();
+    assert!(!end_with_panic(&inner));
+    assert!(!inner.lock().closed);
+  }
 
   /// `failed_open_jpeg_stream`, once the JS thread has read the end of the stream (the collector
   /// has not taken it yet)
