@@ -29,6 +29,7 @@
 #include <libavutil/intreadwrite.h>
 #include <libavutil/lfg.h>
 #include <libavutil/opt.h>
+#include <zlib.h>
 
 #define TIMEOUT 60
 
@@ -1036,37 +1037,57 @@ static int64_t seek_input(void *opaque, int64_t offset, int whence) {
 typedef struct Contents {
   int streams;
   int packets;
-  int with_metadata; /* packets with HDR10+ metadata */
+  int with_metadata;  /* packets with HDR10+ metadata */
+  int with_additions; /* packets with a BlockAdditional */
 } Contents;
 
-/* Reads a file to its end. Frees the data. The size of a pipe is not known. */
+/* Returns NULL if FFmpeg refuses the file. The size of a pipe is not known. */
+static AVFormatContext *open_input(const char *format, Input *input,
+                                   int is_pipe) {
+  AVFormatContext *ctx = avformat_alloc_context();
+  AVIOContext *pb =
+      avio_alloc_context(av_malloc(32768), 32768, 0, input, read_input, NULL,
+                         is_pipe ? NULL : seek_input);
+
+  ENSURE(ctx && pb);
+  ctx->pb = pb;
+  if (avformat_open_input(&ctx, NULL, av_find_input_format(format), NULL) < 0) {
+    av_free(pb->buffer);
+    avio_context_free(&pb);
+  }
+  return ctx;
+}
+
+static void close_input(AVFormatContext *ctx) {
+  AVIOContext *pb = ctx->pb;
+
+  avformat_close_input(&ctx);
+  av_free(pb->buffer);
+  avio_context_free(&pb);
+}
+
+/* Reads a file to its end. Frees the data. */
 static Contents demux_input(const char *format, uint8_t *data, int size,
                             int is_pipe) {
   Input input = {data, size, 0};
-  AVFormatContext *ctx = avformat_alloc_context();
+  AVFormatContext *ctx = open_input(format, &input, is_pipe);
   AVPacket *pkt = av_packet_alloc();
   Contents contents = {0};
 
-  ENSURE(ctx && pkt);
-  ctx->pb = avio_alloc_context(av_malloc(32768), 32768, 0, &input, read_input,
-                               NULL, is_pipe ? NULL : seek_input);
-  ENSURE(ctx->pb);
-  ctx->flags |= AVFMT_FLAG_CUSTOM_IO;
-  AVIOContext *pb = ctx->pb;
-  if (avformat_open_input(&ctx, NULL, av_find_input_format(format), NULL) >=
-      0) {
+  ENSURE(pkt);
+  if (ctx) {
     contents.streams = ctx->nb_streams;
     while (av_read_frame(ctx, pkt) >= 0) {
       contents.packets++;
       contents.with_metadata +=
           !!av_packet_get_side_data(pkt, AV_PKT_DATA_DYNAMIC_HDR10_PLUS, NULL);
+      contents.with_additions += !!av_packet_get_side_data(
+          pkt, AV_PKT_DATA_MATROSKA_BLOCKADDITIONAL, NULL);
       av_packet_unref(pkt);
     }
-    avformat_close_input(&ctx);
+    close_input(ctx);
   }
   av_packet_free(&pkt);
-  av_free(pb->buffer);
-  avio_context_free(&pb);
   av_free(data);
   return contents;
 }
@@ -1077,7 +1098,7 @@ static Contents demux(const char *format, uint8_t *data, int size) {
 
 typedef struct Boxes {
   AVIOContext *pb;
-  int64_t start[8];
+  int64_t start[16];
   int depth;
 } Boxes;
 
@@ -1412,6 +1433,563 @@ static void test_block_addition(void) {
   }
 }
 
+/* ---- Matroska -------------------------------------------------------------
+ */
+
+#define CLUSTER 0x1f43b675
+#define CUES 0x1c53bb6b
+#define TAGS 0x1254c367
+#define SIMPLE_BLOCK 0xa3
+#define KEY_FRAME 0x80
+#define FIXED_LACES 4
+
+static void write_id(Boxes *file, unsigned id) {
+  for (int shift = 24; shift >= 0; shift -= 8)
+    if (id >> shift)
+      avio_w8(file->pb, id >> shift & 0xff);
+}
+
+/* The length of an element is unknown until it is closed */
+static void open_element(Boxes *file, unsigned id) {
+  write_id(file, id);
+  file->start[file->depth++] = avio_tell(file->pb);
+  avio_wb64(file->pb, (1LL << 57) - 1);
+}
+
+static void close_element(Boxes *file) {
+  int64_t start = file->start[--file->depth];
+  int64_t end = avio_tell(file->pb);
+
+  avio_seek(file->pb, start, SEEK_SET);
+  avio_wb64(file->pb, 1LL << 56 | (end - start - 8));
+  avio_seek(file->pb, end, SEEK_SET);
+}
+
+static void write_element(Boxes *file, unsigned id, const void *data,
+                          int size) {
+  open_element(file, id);
+  avio_write(file->pb, data, size);
+  close_element(file);
+}
+
+static void write_number(Boxes *file, unsigned id, unsigned value) {
+  open_element(file, id);
+  avio_wb32(file->pb, value);
+  close_element(file);
+}
+
+static void write_zeros(Boxes *file, int size) {
+  static const uint8_t zeros[4096];
+
+  for (; size > 0; size -= sizeof(zeros))
+    avio_write(file->pb, zeros, FFMIN(size, sizeof(zeros)));
+}
+
+/* With zeros as its data */
+static void write_block(Boxes *file, unsigned id, int time, int flags,
+                        int size) {
+  open_element(file, id);
+  avio_w8(file->pb, 0x81); /* the number of the track */
+  avio_wb16(file->pb, time);
+  avio_w8(file->pb, flags);
+  write_zeros(file, size);
+  close_element(file);
+}
+
+/* A cluster with a key frame of 5 bytes */
+static void write_cluster(Boxes *file, int time) {
+  open_element(file, CLUSTER);
+  write_number(file, 0xe7, time);
+  write_block(file, SIMPLE_BLOCK, 0, KEY_FRAME, 5);
+  close_element(file);
+}
+
+typedef struct Track {
+  const char *codec;
+  const uint8_t *description;
+  int description_size;
+  int stripped; /* bytes that all frames start with and do not have */
+  int mappings; /* of BlockAdditions, all empty */
+} Track;
+
+/* Writes the header, in a segment whose length is not known */
+static Boxes start_matroska(Track track) {
+  Boxes file = {0};
+
+  ENSURE(avio_open_dyn_buf(&file.pb) >= 0);
+  open_element(&file, 0x1a45dfa3);
+  write_element(&file, 0x4282, "matroska", 8);
+  close_element(&file);
+  open_element(&file, 0x18538067);
+  open_element(&file, 0x1654ae6b);
+  open_element(&file, 0xae);
+  write_number(&file, 0xd7, 1);
+  write_number(&file, 0x83, track.codec[0] == 'V' ? 1 : 2);
+  write_element(&file, 0x86, track.codec, strlen(track.codec));
+  if (track.description)
+    write_element(&file, 0x63a2, track.description, track.description_size);
+  if (track.stripped) {
+    open_element(&file, 0x6d80);
+    open_element(&file, 0x6240);
+    open_element(&file, 0x5034);
+    write_number(&file, 0x4254, 3);
+    open_element(&file, 0x4255);
+    write_zeros(&file, track.stripped);
+    for (int i = 0; i < 4; i++)
+      close_element(&file);
+  }
+  for (int i = 0; i < track.mappings; i++)
+    write_element(&file, 0x41e4, "", 0);
+  close_element(&file);
+  close_element(&file);
+  return file;
+}
+
+/* A position as the SeekHead and the cues have it */
+static int64_t segment_position(const Boxes *file) {
+  return avio_tell(file->pb) - file->start[0] - 8;
+}
+
+/* Names an element at a position that is not known yet. Returns where to write
+ * it. */
+static int64_t write_seek_head(Boxes *file, unsigned id) {
+  int64_t at;
+
+  open_element(file, 0x114d9b74);
+  open_element(file, 0x4dbb);
+  write_number(file, 0x53ab, id);
+  write_number(file, 0x53ac, 0);
+  at = avio_tell(file->pb) - 4;
+  close_element(file);
+  close_element(file);
+  return at;
+}
+
+static void name_next_element(Boxes *file, int64_t seek_head) {
+  int64_t position = segment_position(file), end = avio_tell(file->pb);
+
+  avio_seek(file->pb, seek_head, SEEK_SET);
+  avio_wb32(file->pb, position);
+  avio_seek(file->pb, end, SEEK_SET);
+}
+
+static Contents demux_matroska(Boxes *file) {
+  uint8_t *data;
+  int size = avio_close_dyn_buf(file->pb, &data);
+
+  return demux("matroska", data, size);
+}
+
+/* Tags in each other, up to ten that differ in the last one. Each has a
+ * language and TagDefault, which wrote all that is in it twice. */
+static void write_tags(Boxes *file, int levels) {
+  open_element(file, TAGS);
+  open_element(file, 0x7373);
+  for (int i = 1; i < levels + 10; i++) {
+    uint8_t name = 'a' + i;
+
+    open_element(file, 0x67c8);
+    write_element(file, 0x45a3, &name, 1);
+    write_element(file, 0x447a, "eng", 3);
+    write_number(file, 0x4484, 1);
+    write_element(file, 0x4487, "value", 5);
+    if (i >= levels)
+      close_element(file);
+  }
+  for (int i = 0; i < levels + 1; i++)
+    close_element(file);
+}
+
+/* A file with tags at its start and, named by the SeekHead, at its end */
+static int demux_tags(int levels_at_start, int levels_at_end) {
+  Boxes file = start_matroska((Track){"V_VP8"});
+  int64_t seek_head = write_seek_head(&file, TAGS);
+
+  write_tags(&file, levels_at_start);
+  for (int i = 0; i < 3; i++)
+    write_cluster(&file, i * 1000);
+  name_next_element(&file, seek_head);
+  write_tags(&file, levels_at_end);
+  return demux_matroska(&file).packets;
+}
+
+/* Tags and chapters could take hours, and nobody asks for them */
+static void test_tags(void) {
+  /* An atom with an ID and a start */
+  uint8_t chapter[] = {0xb6, 0x8d, 0x73, 0xc4, 0x84, 0, 0, 0,
+                       0,    0x91, 0x84, 0,    0,    0, 0};
+  Boxes file;
+
+  current = "matroska";
+  report(demux_tags(1, 1) == 3, "all packets of a file with tags");
+  alarm(TIMEOUT);
+  report(demux_tags(12, 1) == 3, "tags in tags do not take hours");
+  alarm(TIMEOUT);
+  report(demux_tags(1, 12) == 3, "nor do those that the SeekHead names");
+
+  alarm(TIMEOUT);
+  file = start_matroska((Track){"V_VP8"});
+  open_element(&file, 0x1043a770);
+  open_element(&file, 0x45b9);
+  for (int i = 400000; i > 0; i--) {
+    AV_WB32(chapter + 5, i);
+    AV_WB32(chapter + 11, 400000 - i);
+    avio_write(file.pb, chapter, sizeof(chapter));
+  }
+  close_element(&file);
+  close_element(&file);
+  write_cluster(&file, 0);
+  report(demux_matroska(&file).packets == 1,
+         "chapters with IDs that fall do not take minutes");
+}
+
+/* Blocks with laces of a size, and additions to them */
+static Contents demux_laces(Track track, int blocks, int laces, int lace_size,
+                            int additions, int addition_size) {
+  Boxes file = start_matroska(track);
+
+  open_element(&file, CLUSTER);
+  write_number(&file, 0xe7, 0);
+  for (int block = 0; block < blocks; block++) {
+    /* It starts with the number of laces, less one */
+    uint8_t start[] = {0x81, 0, 0, FIXED_LACES, laces - 1};
+
+    open_element(&file, 0xa0);
+    open_element(&file, 0xa1);
+    avio_write(file.pb, start, sizeof(start));
+    write_zeros(&file, laces * lace_size);
+    close_element(&file);
+    open_element(&file, 0x75a1);
+    for (int i = 0; i < additions; i++) {
+      open_element(&file, 0xa6);
+      open_element(&file, 0xa5);
+      write_zeros(&file, addition_size);
+      close_element(&file);
+      close_element(&file);
+    }
+    close_element(&file);
+    close_element(&file);
+  }
+  close_element(&file);
+  return demux_matroska(&file);
+}
+
+/* All packets of a block are allocated before the first one is returned */
+static void test_laces(void) {
+  /* 50000 rows of 100 bytes, which become packets of one byte */
+  uint8_t cook[78] = {[27] = 100, [40] = 0xc3, 0x50, 0, 100, 0, 1};
+  /* One row of 65535 bytes, so that each lace completes a group */
+  uint8_t cook_row[78] = {[27] = 1, [40] = 0, 1, 0xff, 0xff, 0, 1};
+  Contents contents;
+  long before;
+
+  current = "matroska";
+  contents = demux_laces((Track){"A_PCM/INT/LIT"}, 2, 8, 100, 1, 16);
+  report(contents.packets == 16 && contents.with_additions == 16,
+         "each lace has the additions of its block");
+  contents = demux_laces((Track){"V_VP8"}, 1, 1, 5, 1000, 100000);
+  report(contents.packets == 1 && contents.with_additions == 1,
+         "a block without laces can have any additions");
+
+  before = peak_memory();
+  demux_laces((Track){"A_PCM/INT/LIT", .stripped = 9000000}, 1, 256, 1, 0, 0);
+  report(peak_memory() - before < 500,
+         "256 laces with 9 MB of stripped data do not take 2 GB");
+  before = peak_memory();
+  demux_laces((Track){"A_PCM/INT/LIT"}, 1, 256, 1, 1, 9000000);
+  report(peak_memory() - before < 500,
+         "256 laces with an addition of 9 MB do not take 2 GB");
+  before = peak_memory();
+  demux_laces((Track){"A_REAL/COOK", cook, sizeof(cook)}, 250, 200, 100, 0, 0);
+  report(peak_memory() - before < 500,
+         "5 MB of RealAudio do not become 5 million packets at once");
+  contents = demux_laces((Track){"A_REAL/COOK", cook_row, sizeof(cook_row)}, 1,
+                         76, 65535, 0, 0);
+  report(contents.packets == 65535, "nor do they when each lace has a group");
+
+  contents = demux_laces((Track){"A_PCM/INT/LIT"}, 1, 256, 1, 10000, 1);
+  report(contents.packets < 10, "not every lace gets 10000 additions");
+  alarm(TIMEOUT);
+  /* The parser drops empty packets, so that one call reads all blocks */
+  contents = demux_laces((Track){"V_VP8"}, 1000000, 256, 0, 1, 1);
+  report(!contents.packets, "empty laces do not become packets");
+
+  alarm(TIMEOUT);
+  contents =
+      demux_laces((Track){"V_VP8", .mappings = 400000}, 1, 1, 5, 100000, 1);
+  report(contents.packets == 1 && contents.with_additions == 1,
+         "additions are not looked for in any number of mappings");
+}
+
+/* What is longer than the rest of the file */
+static void test_lengths(void) {
+  /* A cluster of an unknown length with a time, and a block of 16 MB */
+  static const uint8_t cluster[] = {0x1f, 0x43, 0xb6, 0x75, 0xff, 0xe7, 0x81,
+                                    0,    0xa3, 0x11, 0,    0,    0};
+  int64_t ends[9]; /* of each packet */
+  int header, size, wrong = 0;
+  Boxes file = start_matroska((Track){"V_VP8"});
+  uint8_t *data;
+
+  current = "matroska";
+  header = avio_tell(file.pb);
+  for (int i = 0; i < FF_ARRAY_ELEMS(ends); i++) {
+    if (i % 3 == 0) {
+      open_element(&file, CLUSTER);
+      write_number(&file, 0xe7, i * 1000);
+    }
+    if (i % 3 == 1) {
+      open_element(&file, 0xa0);
+      write_block(&file, 0xa1, i, 0, 30);
+      open_element(&file, 0x75a1);
+      open_element(&file, 0xa6);
+      write_element(&file, 0xa5, "addition", 8);
+      close_element(&file);
+      close_element(&file);
+      close_element(&file);
+    } else {
+      write_block(&file, SIMPLE_BLOCK, i, KEY_FRAME, 30);
+    }
+    ends[i] = avio_tell(file.pb);
+    /* The length of the second cluster stays unknown */
+    if (i == 5)
+      file.depth--;
+    else if (i % 3 == 2)
+      close_element(&file);
+  }
+  size = avio_close_dyn_buf(file.pb, &data);
+  for (int is_pipe = 0; is_pipe < 2; is_pipe++)
+    for (int part = header + 12; part <= size; part++) {
+      int packets = 0;
+
+      while (packets < FF_ARRAY_ELEMS(ends) && ends[packets] <= part)
+        packets++;
+      wrong += demux_input("matroska", av_memdup(data, part), part, is_pipe)
+                   .packets != packets;
+    }
+  av_free(data);
+  report(!wrong, "a file that is cut off has all packets before that");
+
+  alarm(TIMEOUT);
+  file = start_matroska((Track){"V_VP8"});
+  for (int i = 0; i < 500000; i++)
+    avio_write(file.pb, cluster, sizeof(cluster));
+  demux_matroska(&file);
+  report(1, "blocks that are longer than the file do not take minutes");
+}
+
+/* After an error, the demuxer goes back to the last element that was right */
+static void test_errors(void) {
+  /* An unknown element with a cluster in it */
+  static const uint8_t hidden[] = {0x42, 0x01, 0x88, 0x1f, 0x43, 0xb6,
+                                   0x75, 0xff, 0xe7, 0x81, 0};
+  static const uint8_t wrong[4];
+  const int attachments = 12000;
+  Boxes file = start_matroska((Track){"V_VP8"});
+  long before;
+
+  current = "matroska";
+  for (int i = 0; i < 3; i++) {
+    open_element(&file, CLUSTER);
+    write_number(&file, 0xe7, i * 1000);
+    write_block(&file, SIMPLE_BLOCK, 0, KEY_FRAME, 5);
+    if (i == 1)
+      avio_write(file.pb, wrong, sizeof(wrong));
+    write_block(&file, SIMPLE_BLOCK, 1, 0, 5);
+    close_element(&file);
+  }
+  report(demux_matroska(&file).packets == 5,
+         "an error only costs the rest of its cluster");
+
+  alarm(TIMEOUT);
+  file = start_matroska((Track){"V_VP8"});
+  for (int i = 0; i < 600000; i++)
+    avio_write(file.pb, hidden, sizeof(hidden));
+  avio_write(file.pb, wrong, sizeof(wrong));
+  write_cluster(&file, 0);
+  report(demux_matroska(&file).packets == 1,
+         "one error behind many elements does not take minutes");
+
+  /* The contents of each attachment are all that follow */
+  alarm(TIMEOUT);
+  before = peak_memory();
+  file = start_matroska((Track){"V_VP8"});
+  avio_write(file.pb, wrong, sizeof(wrong));
+  for (int left = attachments * 20; left > 0; left -= 20) {
+    write_id(&file, 0x1941a469);
+    avio_wb32(file.pb, 1 << 28 | (left - 8));
+    write_id(&file, 0x61a7);
+    avio_wb32(file.pb, 1 << 28 | (left - 14));
+    write_id(&file, 0x465c);
+    avio_wb32(file.pb, 1 << 28 | (left - 20));
+  }
+  write_cluster(&file, 0);
+  report(demux_matroska(&file).packets == 1 && peak_memory() - before < 500,
+         "attachments in attachments do not take gigabytes");
+}
+
+/* Elements of a few bytes that take a hundred each, or are read many times */
+static void test_costs(void) {
+  /* An unknown element with the start of the tracks in it */
+  static const uint8_t hidden[] = {0x42, 0x01, 0x85, 0x16,
+                                   0x54, 0xae, 0x6b, 0xff};
+  static const uint8_t encoding[] = {0x62, 0x40, 0x80};
+  static const uint8_t attachment[] = {0x61, 0xa7, 0x80};
+  int64_t positions[50];
+  uint8_t description[20000], *zeros;
+  uLongf description_size = sizeof(description);
+  long before = peak_memory();
+  int packets = 0;
+  Boxes file = start_matroska((Track){"V_VP8"});
+  Contents contents;
+
+  current = "matroska";
+  /* Each start of the tracks is followed by the same list, and by an error */
+  write_id(&file, 0x1654ae6b);
+  avio_w8(file.pb, 0xff);
+  for (int i = 0; i < 900; i++)
+    avio_write(file.pb, hidden, sizeof(hidden));
+  avio_wb16(file.pb, 0xaeff);
+  avio_wb24(file.pb, 0x6d80ff);
+  for (int i = 0; i < 33000; i++)
+    avio_write(file.pb, encoding, sizeof(encoding));
+  avio_w8(file.pb, 0);
+  write_cluster(&file, 0);
+  report(demux_matroska(&file).packets == 1 && peak_memory() - before < 500,
+         "one error behind a list of 100 KB does not take 2 GB");
+
+  /* The SeekHead has many names for the attachments at the end */
+  before = peak_memory();
+  file = start_matroska((Track){"V_VP8"});
+  open_element(&file, 0x114d9b74);
+  for (int i = 0; i < FF_ARRAY_ELEMS(positions); i++) {
+    open_element(&file, 0x4dbb);
+    write_number(&file, 0x53ab, 0x4200 + i);
+    write_number(&file, 0x53ac, 0);
+    positions[i] = avio_tell(file.pb) - 4;
+    close_element(&file);
+  }
+  close_element(&file);
+  write_cluster(&file, 0);
+  for (int i = 0; i < FF_ARRAY_ELEMS(positions); i++)
+    name_next_element(&file, positions[i]);
+  open_element(&file, 0x1941a469);
+  open_element(&file, 0x61a7);
+  write_element(&file, 0x466e, "name", 4);
+  write_element(&file, 0x4660, "image/png", 9);
+  write_element(&file, 0x465c, "image", 5);
+  close_element(&file);
+  for (int i = 0; i < 700000; i++)
+    avio_write(file.pb, attachment, sizeof(attachment));
+  close_element(&file);
+  contents = demux_matroska(&file);
+  report(contents.streams == 2 && peak_memory() - before < 500,
+         "attachments with 50 names in the SeekHead are read once");
+
+  /* Compressed descriptions of 9 MB */
+  before = peak_memory();
+  zeros = av_mallocz(9000000);
+  ENSURE(zeros &&
+         compress(description, &description_size, zeros, 9000000) == Z_OK);
+  av_free(zeros);
+  file = start_matroska((Track){"V_VP8"});
+  open_element(&file, 0x1654ae6b);
+  for (int i = 2; i < 102; i++) {
+    open_element(&file, 0xae);
+    write_number(&file, 0xd7, i);
+    write_number(&file, 0x83, 1);
+    write_element(&file, 0x86, "V_VP8", 5);
+    write_element(&file, 0x63a2, description, description_size);
+    open_element(&file, 0x6d80);
+    open_element(&file, 0x6240);
+    write_number(&file, 0x5032, 2);
+    open_element(&file, 0x5034);
+    write_number(&file, 0x4254, 0);
+    for (int j = 0; j < 4; j++)
+      close_element(&file);
+  }
+  close_element(&file);
+  write_cluster(&file, 0);
+  contents = demux_matroska(&file);
+  report(contents.streams == 101 && contents.packets == 1 &&
+             peak_memory() - before < 500,
+         "1 MB of compressed descriptions does not take 2 GB");
+
+  /* The demuxer does not know the size of a pipe */
+  for (int is_pipe = 0; is_pipe < 2; is_pipe++) {
+    uint8_t *data;
+    int size;
+
+    file = start_matroska((Track){"V_VP8"});
+    open_element(&file, CLUSTER);
+    write_number(&file, 0xe7, 0);
+    write_block(&file, SIMPLE_BLOCK, 0, KEY_FRAME, 50000000);
+    write_block(&file, SIMPLE_BLOCK, 1, 0, 5);
+    close_element(&file);
+    size = avio_close_dyn_buf(file.pb, &data);
+    packets += demux_input("matroska", data, size, is_pipe).packets;
+  }
+  report(packets == 4, "the first frame of a file or pipe can have 50 MB");
+}
+
+static void write_cue(Boxes *file, int time, int64_t position) {
+  /* A time, and the track and position */
+  uint8_t cue[] = {0xbb, 0x91, 0xb3, 0x84, 0,    0, 0, 0, 0xb7, 0x89,
+                   0xf7, 0x81, 1,    0xf1, 0x84, 0, 0, 0, 0};
+
+  AV_WB32(cue + 4, time);
+  AV_WB32(cue + 15, position);
+  avio_write(file->pb, cue, sizeof(cue));
+}
+
+static void test_cues(void) {
+  /* There are two for the fourth cluster, and the last one is right */
+  static const int order[] = {5, 9, 2, 0, 7, -3, 1, 8, 3, 6, 4};
+  int64_t positions[10], seek_head;
+  int right = 0;
+  Boxes file = start_matroska((Track){"A_PCM/INT/LIT"});
+  Input input = {0};
+  AVFormatContext *ctx;
+  AVPacket *pkt = av_packet_alloc();
+
+  current = "matroska";
+  seek_head = write_seek_head(&file, CUES);
+  for (int i = 0; i < FF_ARRAY_ELEMS(positions); i++) {
+    positions[i] = segment_position(&file);
+    write_cluster(&file, i * 1000);
+  }
+  name_next_element(&file, seek_head);
+  open_element(&file, CUES);
+  for (int i = 0; i < FF_ARRAY_ELEMS(order); i++)
+    write_cue(&file, abs(order[i]) * 1000,
+              positions[order[i] < 0 ? 8 : order[i]]);
+  close_element(&file);
+  input.size = avio_close_dyn_buf(file.pb, &input.data);
+  ctx = open_input("matroska", &input, 0);
+  ENSURE(ctx && pkt);
+  for (int i = 0; i < FF_ARRAY_ELEMS(positions); i++)
+    if (av_seek_frame(ctx, 0, i * 1000 + 500, AVSEEK_FLAG_BACKWARD) >= 0 &&
+        av_read_frame(ctx, pkt) >= 0) {
+      right += pkt->pts == i * 1000;
+      av_packet_unref(pkt);
+    }
+  close_input(ctx);
+  av_free(input.data);
+  av_packet_free(&pkt);
+  report(right == FF_ARRAY_ELEMS(positions),
+         "seeks to the right key frames when the cues are not in order");
+
+  alarm(TIMEOUT);
+  file = start_matroska((Track){"V_VP8"});
+  open_element(&file, CUES);
+  for (int i = 500000; i > 0; i--)
+    write_cue(&file, i, 0);
+  close_element(&file);
+  write_cluster(&file, 0);
+  report(demux_matroska(&file).packets == 1,
+         "cues from the end to the start do not take minutes");
+}
+
 int main(void) {
   void (*const tests[])(void) = {
       test_hevc_current_picture,
@@ -1427,6 +2005,12 @@ int main(void) {
       test_fragment_index,
       test_live_alpha,
       test_block_addition,
+      test_tags,
+      test_laces,
+      test_lengths,
+      test_errors,
+      test_costs,
+      test_cues,
       test_x265_files,
       /* The last one, because it can leave a lock behind when it fails */
       test_x265_threads,

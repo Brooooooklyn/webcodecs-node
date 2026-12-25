@@ -70,8 +70,11 @@ Other changes to FFmpeg:
 - `libaom-av1` accepts `cpu-used` up to 11 and decodes 8-bit streams with its 8-bit code, and `librav1e` encodes a key frame
   if `AVFrame.pict_type` requests it.
 - Broken input ends with an error, where a decoder waited for ever or a small file cost gigabytes or minutes: HEVC pictures
-  that refer to themselves, truncated JPEG XL files or ones with a huge Exif box, and MP4 files with broken track IDs, edit
-  lists or indexes.
+  that refer to themselves, truncated JPEG XL files or ones with a huge Exif box, MP4 files with broken track IDs, edit
+  lists or indexes, and Matroska files with huge laces, with cues out of order, with elements that are longer than the
+  file or hold others in the wrong place, or with long lists that are read again and again.
+- The Matroska demuxer skips tags and chapters. Nobody asks for them here, and a file of 1 KB could take hours with them.
+  It reads what the SeekHead names only once. A wrong ID there made all tracks appear twice.
 - The HEVC decoder ignores bits in a PPS that only mean something in the profiles for screen content. Conformance stream
   `PS_A_VIDYO_3` has such bits, and no picture of it was decoded.
 - The MP4 demuxer does not read the images of HEIF and AVIF files, which the addon does itself. It finds only the movie of

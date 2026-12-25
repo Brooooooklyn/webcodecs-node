@@ -1,0 +1,64 @@
+Date: Fri, 25 Dec 2026 14:40:00 +0000
+Subject: avformat/matroskadec: limit how far errors lead back
+
+After an error, the demuxer looks for the next cluster or element of the segment
+from the last good position on, which can be a long way back. When elements hold
+such IDs in their contents, it finds one in each of them, and reads all that
+follows again and again:
+
+- 3 MB of unknown elements with a cluster in each, and one wrong byte at the
+  end, took more than a minute. So did clusters whose BlockGroup claims to be
+  longer than the file.
+- In the header, it also looks into the elements that it could read. After one
+  wrong byte, attachments that each hold the rest of the file were allocated
+  again for every 32 bytes: 1.6 MB took more than 8 GB.
+
+Add up how far it went back. When this exceeds 64 MB and 8 times the position in
+the file, look for the next element from there on. A file with a few errors
+never comes near that. A seek starts from zero, so what follows does not depend
+on what was read before.
+---
+ libavformat/matroskadec.c | 13 +++++++++++--
+ 1 file changed, 11 insertions(+), 2 deletions(-)
+
+diff --git a/libavformat/matroskadec.c b/libavformat/matroskadec.c
+index dd86aff..8e3f71e 100644
+--- a/libavformat/matroskadec.c
++++ b/libavformat/matroskadec.c
+@@ -393,6 +393,7 @@ typedef struct MatroskaDemuxContext {
+     int      num_levels;
+     uint32_t current_id;
+     int64_t  resync_pos;
++    int64_t  read_again;    ///< how far errors led back since the last seek
+     int      unknown_count;
+ 
+     uint64_t time_scale;
+@@ -867,11 +868,17 @@ static int matroska_reset_status(MatroskaDemuxContext *matroska,
+ static int matroska_resync(MatroskaDemuxContext *matroska, int64_t last_pos)
+ {
+     AVIOContext *pb = matroska->ctx->pb;
++    int64_t pos = avio_tell(pb);
+     uint32_t id;
+ 
++    matroska->read_again = av_sat_add64(matroska->read_again, FFMAX(pos - last_pos, 0));
++
+     /* Try to seek to the last position to resync from. If this doesn't work,
+-     * we resync from the earliest position available: The start of the buffer. */
+-    if (last_pos < avio_tell(pb) && avio_seek(pb, last_pos + 1, SEEK_SET) < 0) {
++     * we resync from the earliest position available: The start of the buffer.
++     * Every few bytes can be the start of an element that holds the rest of the
++     * file, so after 64 MB and 8 times the current position only go forward. */
++    if (last_pos < pos && matroska->read_again / 8 <= pos + (8 << 20) &&
++        avio_seek(pb, last_pos + 1, SEEK_SET) < 0) {
+         av_log(matroska->ctx, AV_LOG_WARNING,
+                "Seek to desired resync point failed. Seeking to "
+                "earliest point available instead.\n");
+@@ -4568,6 +4575,8 @@ static int matroska_read_seek(AVFormatContext *s, int stream_index,
+     FFStream *const sti = ffstream(st);
+     int i, index;
+ 
++    matroska->read_again = 0;
++
+     /* Parse the CUES now since we need the index data to seek. */
+     if (matroska->cues_parsing_deferred > 0) {
+         matroska->cues_parsing_deferred = 0;
