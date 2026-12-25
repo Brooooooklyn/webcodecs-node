@@ -3,7 +3,7 @@
 use super::io_buffer::{InputStream, MemoryBuffer, StreamingBuffer};
 use crate::ffi::AVDictionary;
 use crate::ffi::accessors::{
-  fffio_free, fffio_get_error, fffio_get_opaque, fffio_set_seekable, fffmt_get_pb,
+  fffio_free, fffio_get_error, fffio_get_opaque, fffio_is_at_end, fffio_set_seekable, fffmt_get_pb,
   fffmt_set_io_callbacks,
 };
 use crate::ffi::avformat::{
@@ -108,6 +108,11 @@ impl CustomIOContext {
   pub fn error(&self) -> Option<c_int> {
     let code = unsafe { fffio_get_error(self.as_ptr()) };
     (code < 0 && code != AVERROR_EOF).then_some(code)
+  }
+
+  /// Whether a read met the end of the input. What came before it can still be in the buffer.
+  pub fn is_at_end(&self) -> bool {
+    unsafe { fffio_is_at_end(self.as_ptr()) != 0 }
   }
 
   /// Write what FFmpeg still buffers to the target.

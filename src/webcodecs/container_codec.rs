@@ -5,6 +5,7 @@
 //! differs per codec. WebCodecs wants an RFC 6381 string and the description
 //! that the codec's registration defines.
 
+use crate::codec::audio::aac::SAMPLE_RATES;
 use crate::codec::audio::flac_stream_header;
 use crate::codec::demuxer::{StreamColor, StreamInfo};
 use crate::ffi::accessors::ffpixfmt_describe;
@@ -14,6 +15,7 @@ use crate::ffi::{
 };
 use crate::webcodecs::bitstream;
 use crate::webcodecs::bitstream::av1::Av1Config;
+use crate::webcodecs::bitstream::bits::BitReader;
 use crate::webcodecs::bitstream::codec_string::{
   Av1String, AvcString, ColorFields, HevcString, Vp9String,
 };
@@ -203,6 +205,32 @@ fn aac_codec_string(extradata: Option<&[u8]>) -> String {
   format!("mp4a.40.{object_type}")
 }
 
+/// How many samples a frame of AAC has, and at which rate, by its AudioSpecificConfig (ISO/IEC
+/// 14496-3). SBR gives twice as many at twice the rate.
+pub fn aac_frame(config: &[u8]) -> Option<(u32, u32)> {
+  const SBR: u32 = 5;
+  const PS: u32 = 29;
+  let mut reader = BitReader::new(config);
+  let mut object_type = reader.bits(5)?;
+  let sample_rate = |reader: &mut BitReader| match reader.bits(4)? {
+    15 => reader.bits(24),
+    index => SAMPLE_RATES.get(index as usize).copied(),
+  };
+  let rate = sample_rate(&mut reader)?;
+  reader.skip(4); // channels
+  if matches!(object_type, SBR | PS) {
+    sample_rate(&mut reader)?;
+    object_type = reader.bits(5)?;
+  }
+  // Main, LC, SSR and LTP
+  let samples = match (object_type, reader.bit()?) {
+    (1..=4, false) => 1024,
+    (1..=4, true) => 960,
+    _ => return None,
+  };
+  (rate > 0).then_some((samples, rate))
+}
+
 /// What the pixel format of a stream says about its samples.
 struct PixelLayout {
   depth: u8,
@@ -379,6 +407,27 @@ mod tests {
 
   fn codec(codec_id: AVCodecID, extradata: &[u8]) -> String {
     codec_string(&stream(codec_id, Some(extradata)))
+  }
+
+  #[test]
+  fn the_length_of_a_frame_of_aac() {
+    for (config, frame) in [
+      (&[0x12, 0x10][..], Some((1024, 44_100))),
+      // 960 samples
+      (&[0x12, 0x14], Some((960, 44_100))),
+      // A rate of its own
+      (&[0x17, 0x80, 0x5D, 0xC0, 0x10], Some((1024, 48_000))),
+      // HE-AAC, with the rate of its core
+      (&[0x2B, 0x11, 0x88, 0x00], Some((1024, 24_000))),
+      // Low delay
+      (&[0xB9, 0x90], None),
+      // A rate that does not exist
+      (&[0x16, 0x90], None),
+      (&[0x12], None),
+      (&[], None),
+    ] {
+      assert_eq!(aac_frame(config), frame, "{config:x?}");
+    }
   }
 
   #[test]

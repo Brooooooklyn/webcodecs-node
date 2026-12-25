@@ -479,7 +479,8 @@ static const AVRational MARK = { 1000001, 1000000000 };
 /* FFmpeg gives a picture that has no duration in the file that of one at a frame rate, which can be far
  * from right, and does not tell. But without a "real" frame rate, and with a time base above 1 ms, it is
  * always one unit. So this makes the time base such a one, for as long as FFmpeg reads packets: their
- * timestamps are in units, but seeking needs the right one. */
+ * timestamps are in units, but seeking needs the right one. Pictures without a timestamp follow each other
+ * by one unit then. */
 void ffstream_mark_made_up_durations(AVStream* stream) {
     stream->r_frame_rate = (AVRational){ 0, 1 };
     if (stream->time_base.num * 1000LL <= stream->time_base.den) {
@@ -487,43 +488,106 @@ void ffstream_mark_made_up_durations(AVStream* stream) {
     }
 }
 
-/* FFmpeg looks at up to 48 pictures. When another track never comes, it goes on until the ones that do have
- * 5 s, but it cannot tell for marked videos. A track that comes so late says nothing more than its header
- * does, so this many pictures of each are enough. */
-#define MOST_MARKED_PICTURES 50
+/* What FFmpeg reads of a stream when others have not come yet */
+#define ENOUGH_TIME (5 * AV_TIME_BASE)
+/* The pictures that show whether a video is even, see ENOUGH_PICTURES in picture_times.rs */
+#define ENOUGH_PICTURES 20
+/* About as many pictures or packets of audio as there are in that time, when that is not known */
+#define USUAL_PICTURES 150
+#define USUAL_AUDIO_PACKETS 250
+
+typedef struct {
+    int packets;
+    int is_timed;
+    int64_t first;
+    int64_t last;
+} SeenStream;
 
 typedef struct {
     AVFormatContext* ctx;
+    const AVRational* time_bases;
+    SeenStream* streams;
+    int nb_streams;
     int rounds;
-    int marked_pictures;
+    int counts_audio;
 } StreamInfoSearch;
+
+/* When the last picture is shown that FFmpeg read, or decoded if the file only says that. Its parser gets
+ * them, but not for every codec. */
+static int64_t time_of_last_picture(const AVStream* stream) {
+    const AVCodecParserContext* parser = av_stream_get_parser(stream);
+    if (!parser || !(parser->flags & PARSER_FLAG_FETCHED_OFFSET)) {
+        return AV_NOPTS_VALUE;
+    }
+    int64_t pts = parser->cur_frame_pts[parser->cur_frame_start_index];
+    return pts != AV_NOPTS_VALUE ? pts : parser->cur_frame_dts[parser->cur_frame_start_index];
+}
+
+static int has_enough(const StreamInfoSearch* search, int index) {
+    const AVStream* stream = search->ctx->streams[index];
+    const SeenStream* seen = &search->streams[index];
+    if (search->time_bases[index].num == 0) {
+        int is_audio = stream->codecpar->codec_type == AVMEDIA_TYPE_AUDIO;
+        return search->counts_audio && is_audio && seen->packets >= USUAL_AUDIO_PACKETS;
+    }
+    if (!seen->is_timed) {
+        return seen->packets >= USUAL_PICTURES;
+    }
+    int64_t time = av_sat_sub64(seen->last, seen->first);
+    return seen->packets >= ENOUGH_PICTURES
+        && av_rescale_q(time, search->time_bases[index], AV_TIME_BASE_Q) >= ENOUGH_TIME;
+}
 
 static int next_round(void* opaque) {
     StreamInfoSearch* search = opaque;
-    int marked_videos = 0;
+    int is_enough = 0;
     search->rounds++;
-    for (unsigned int i = 0; i < search->ctx->nb_streams; i++) {
+    for (int i = 0; i < search->nb_streams; i++) {
         AVStream* stream = search->ctx->streams[i];
-        if (av_cmp_q(stream->time_base, MARK) != 0) {
+        SeenStream* seen = &search->streams[i];
+        if (!(stream->event_flags & AVSTREAM_EVENT_FLAG_NEW_PACKETS)) {
             continue;
         }
-        marked_videos++;
-        if (stream->event_flags & AVSTREAM_EVENT_FLAG_NEW_PACKETS) {
-            stream->event_flags &= ~AVSTREAM_EVENT_FLAG_NEW_PACKETS;
-            search->marked_pictures++;
+        stream->event_flags &= ~AVSTREAM_EVENT_FLAG_NEW_PACKETS;
+        seen->packets++;
+        int64_t time = time_of_last_picture(stream);
+        if (time != AV_NOPTS_VALUE) {
+            seen->first = seen->is_timed ? FFMIN(seen->first, time) : time;
+            seen->last = seen->is_timed ? FFMAX(seen->last, time) : time;
+            seen->is_timed = 1;
         }
+        is_enough |= has_enough(search, i);
     }
-    return search->marked_pictures > 0 && search->marked_pictures >= marked_videos * MOST_MARKED_PICTURES;
+    return is_enough;
 }
 
 /* avformat_find_stream_info(), and how many packets it keeps for av_read_frame(). Before it reads one, it
- * asks whether to go on. In the last round it finds out that it has enough, or that there are no more. */
-int fffmt_find_stream_info(AVFormatContext* ctx, int* kept) {
-    StreamInfoSearch search = { ctx, 0, 0 };
-    AVIOInterruptCB before = ctx->interrupt_callback;
+ * asks whether to go on. In the last round it finds out that it has enough, or that there are no more.
+ *
+ * `time_bases` has the time base of each stream that is marked, and zero for the others. FFmpeg ends the
+ * search when one stream has 5 s, by the durations of its packets. Those of a marked one do not tell, so
+ * its timestamps count here. In a file with units far below 1 ms, FFmpeg takes them for far too long. So
+ * nothing that it finds may end the search there. */
+int fffmt_find_stream_info(AVFormatContext* ctx, const AVRational* time_bases, int* kept) {
+    int nb_streams = (int)ctx->nb_streams;
+    StreamInfoSearch search = { ctx, time_bases, NULL, nb_streams, 0, 0 };
+    search.streams = av_calloc(FFMAX(nb_streams, 1), sizeof(*search.streams));
+    if (!search.streams) {
+        return AVERROR(ENOMEM);
+    }
+    for (int i = 0; i < nb_streams; i++) {
+        search.counts_audio |= time_bases[i].num > 0 && time_bases[i].num * 1001LL < time_bases[i].den;
+    }
+    AVIOInterruptCB callback = ctx->interrupt_callback;
+    int64_t max_analyze_duration = ctx->max_analyze_duration;
     ctx->interrupt_callback = (AVIOInterruptCB){ next_round, &search };
+    if (search.counts_audio) {
+        ctx->max_analyze_duration = INT64_MAX;
+    }
     int ret = avformat_find_stream_info(ctx, NULL);
-    ctx->interrupt_callback = before;
+    ctx->interrupt_callback = callback;
+    ctx->max_analyze_duration = max_analyze_duration;
+    av_free(search.streams);
     *kept = FFMAX(search.rounds - 1, 0);
     return ret == AVERROR_EXIT ? 0 : ret;
 }
@@ -588,10 +652,9 @@ void ffstream_set_avg_frame_rate(AVStream* stream, int num, int den) {
     stream->avg_frame_rate = (AVRational){ num, den };
 }
 
-/* FFmpeg gives each packet that has no duration that of one picture at its "real" frame rate. When
+/* FFmpeg gives each packet of MP4 that has no duration that of one picture at its "real" frame rate. When
  * pictures come at uneven times, that is the lowest rate whose grid has all these times, down to one unit
- * of the time base, 1 ms in Matroska. Packets have no duration then without that rate, unless the
- * bitstream names another one: see made_up_duration() in demuxer.rs. */
+ * of the time base. Without that rate, such packets have no duration, unless the bitstream names one. */
 void ffstream_drop_uneven_frame_rate(AVStream* stream) {
     double average = av_q2d(stream->avg_frame_rate);
     int is_even = av_q2d(stream->r_frame_rate) <= 1.5 * average;
@@ -833,6 +896,10 @@ void fffio_free(AVIOContext** ctx) {
         av_freep(&(*ctx)->buffer);
     }
     avio_context_free(ctx);
+}
+
+int fffio_is_at_end(const AVIOContext* ctx) {
+    return ctx->eof_reached;
 }
 
 int fffio_get_error(const AVIOContext* ctx) {

@@ -4,8 +4,9 @@
 //! containers. `demuxer_members!` gives each of them its members, over the shared
 //! `DemuxerInner`.
 
-use crate::codec::demuxer::{DemuxerContext, FEW_PICTURES, InputContainer, MediaType, StreamInfo};
+use crate::codec::demuxer::{DemuxerContext, InputContainer, MediaType, StreamInfo};
 use crate::codec::io_buffer::{BufferInput, Cancellable, FileInput, InputStream};
+use crate::codec::picture_times::{ENOUGH_PICTURES, MOST_REORDERED};
 use crate::codec::{CodecError, CodecResult, EncodedData, Packet};
 use crate::ffi::avutil::av_rescale_q;
 use crate::ffi::{AV_NOPTS_VALUE, AVCodecID, AVRational};
@@ -13,7 +14,7 @@ use crate::webcodecs::bitstream::change::LaterDescription;
 use crate::webcodecs::bitstream::h264::Avcc;
 use crate::webcodecs::bitstream::{self, NalFraming, reorder_depth};
 use crate::webcodecs::buffer_source::{self, NewUint8Array};
-use crate::webcodecs::container_codec::{codec_string, description, display_aspect};
+use crate::webcodecs::container_codec::{aac_frame, codec_string, description, display_aspect};
 pub use crate::webcodecs::demuxer_object::DemuxerInit;
 use crate::webcodecs::demuxer_object::{Calls, DemuxerObject, PendingOutput, Rejection, Working};
 use crate::webcodecs::encoded_audio_chunk::{
@@ -214,6 +215,10 @@ const MAX_PENDING_OUTPUTS: usize = 64;
 const READ_AHEAD_PACKETS: usize = 32;
 const READ_AHEAD_BYTES: usize = 1 << 20;
 
+/// What load() reads at most, after what FFmpeg needs, to find a video that starts long after the audio.
+/// These are more than a minute of one track.
+const LATE_VIDEO_PACKETS: usize = 4096;
+
 /// What seek() reads at most to find where the video starts. The packets of the other tracks can come
 /// before it, a second of them in FFmpeg's MP4 demuxer.
 const SEEK_AHEAD_PACKETS: usize = 512;
@@ -372,41 +377,49 @@ impl Source {
   /// durations. FFmpeg has read some already. A pipe can take long for more, but in a file the video can
   /// start long after the audio.
   fn find_even_durations(&mut self) {
-    // Between the last pictures others can still come
-    const ENOUGH: usize = FEW_PICTURES + 16;
+    let mut is_whole = false;
     let videos = self.demuxer.streams().iter().map(|stream| stream.index);
     let videos = videos.filter(|index| self.demuxer.is_without_rate(*index));
     let mut found: HashMap<_, _> = videos.map(|index| (index, 0)).collect();
-    let mut bytes = 0;
+    let (mut packets, mut bytes) = (0, 0);
     loop {
-      let is_free = self.demuxer.has_first_packet();
+      let is_free = self.demuxer.has_first_packet() || self.demuxer.is_at_end();
       let can_go_on = self.can_read_ahead
-        && self.ahead.len() < SEEK_AHEAD_PACKETS
+        && packets < LATE_VIDEO_PACKETS
         && bytes < READ_AHEAD_BYTES
-        && found.values().any(|count| *count < ENOUGH);
+        && found.values().any(|count| *count < ENOUGH_PICTURES);
       if found.is_empty() || !is_free && !can_go_on {
         break;
       }
       let read = self.demuxer.read_packet();
       let packet = match &read {
-        Ok(Some((packet, stream))) => {
-          Some((packet.as_slice().len(), *stream, packet.duration() > 0))
-        }
+        Ok(Some((packet, stream))) => Some((packet.as_slice().len(), *stream)),
         _ => None,
       };
       self.ahead.push_back(read);
-      let Some((size, stream, has_duration)) = packet else {
+      let Some((size, stream)) = packet else {
+        is_whole = true;
         break;
       };
       if !is_free {
+        packets += 1;
         bytes += size;
       }
       if let Some(count) = found.get_mut(&stream) {
-        *count += if has_duration { ENOUGH } else { 1 };
+        *count += 1;
       }
     }
     let first = self.ahead.iter().flatten().flatten();
-    self.demuxer.find_even_durations(first);
+    let reordered = |stream: &StreamInfo| match stream.codec_id {
+      _ if is_whole => None,
+      AVCodecID::Vp8 | AVCodecID::Vp9 | AVCodecID::Av1 => Some(0),
+      codec => {
+        let description = stream.extradata.as_deref();
+        let depth = description.and_then(|data| reorder_depth(codec, data));
+        Some(depth.map_or(MOST_REORDERED, usize::from))
+      }
+    };
+    self.demuxer.find_even_durations(first, reordered);
   }
 
   /// Read up to `count` packets for the calls of `next_chunk` to come. For JS nothing changes: the
@@ -1585,7 +1598,7 @@ fn audio_chunk(packet: Packet, stream: &StreamInfo) -> EncodedAudioChunk {
   EncodedAudioChunk::from(EncodedAudioChunkInner {
     chunk_type: EncodedAudioChunkType::Key,
     timestamp_us: timestamp.saturating_add(priming_rounding(stream)),
-    duration_us: packet_duration(&packet, stream.time_base),
+    duration_us: packet_duration(&packet, stream.time_base).or_else(|| aac_duration(stream)),
     // The timestamp counts it already.
     delay_us: Some(0),
     data: EncodedData::Packet(packet),
@@ -1652,6 +1665,20 @@ fn packet_time(packet: &Packet) -> i64 {
 
 fn packet_duration(packet: &Packet, time_base: (i32, i32)) -> Option<i64> {
   (packet.duration() > 0).then(|| to_microseconds(packet.duration(), time_base))
+}
+
+/// How long a frame of AAC lasts, if the description says it. FFmpeg only knows it when it had one to
+/// decode while it opened the file.
+fn aac_duration(stream: &StreamInfo) -> Option<i64> {
+  if stream.codec_id != AVCodecID::Aac {
+    return None;
+  }
+  let (samples, rate) = aac_frame(stream.extradata.as_deref()?)?;
+  let (num, den) = stream.time_base;
+  // In units, as FFmpeg does it
+  let units =
+    (i64::from(samples) * i64::from(den)).checked_div(i64::from(rate) * i64::from(num))?;
+  (units > 0).then(|| to_microseconds(units, stream.time_base))
 }
 
 #[cfg(test)]

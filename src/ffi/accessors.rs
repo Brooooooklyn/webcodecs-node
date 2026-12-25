@@ -250,7 +250,11 @@ unsafe extern "C" {
   pub fn fffmt_get_nb_streams(ctx: *const AVFormatContext) -> c_uint;
   pub fn fffmt_get_stream(ctx: *mut AVFormatContext, index: c_uint) -> *mut AVStream;
   pub fn fffmt_get_duration(ctx: *const AVFormatContext) -> i64;
-  pub fn fffmt_find_stream_info(ctx: *mut AVFormatContext, kept: *mut c_int) -> c_int;
+  pub fn fffmt_find_stream_info(
+    ctx: *mut AVFormatContext,
+    time_bases: *const AVRational,
+    kept: *mut c_int,
+  ) -> c_int;
   pub fn fffmt_get_key_frame_after(
     ctx: *mut AVFormatContext,
     index: c_uint,
@@ -350,6 +354,7 @@ unsafe extern "C" {
   pub fn fffio_free(ctx: *mut *mut AVIOContext);
   pub fn fffio_get_opaque(ctx: *mut AVIOContext) -> *mut c_void;
   pub fn fffio_get_error(ctx: *const AVIOContext) -> c_int;
+  pub fn fffio_is_at_end(ctx: *const AVIOContext) -> c_int;
   pub fn fffio_set_seekable(ctx: *mut AVIOContext, seekable: c_int);
 }
 

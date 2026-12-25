@@ -1,11 +1,13 @@
 //! AAC-LC framing: ADTS headers
 
+/// The sample rates that have a number in MPEG-4 audio
+pub const SAMPLE_RATES: [u32; 13] = [
+  96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025, 8_000,
+  7_350,
+];
+
 /// The number of a sample rate in MPEG-4 audio, if it has one
 pub fn sample_rate_index(sample_rate: u32) -> Option<u8> {
-  const SAMPLE_RATES: [u32; 13] = [
-    96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025, 8_000,
-    7_350,
-  ];
   let index = SAMPLE_RATES.iter().position(|&rate| rate == sample_rate)?;
   Some(index as u8)
 }

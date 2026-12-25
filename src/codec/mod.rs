@@ -20,6 +20,7 @@ mod mp4_boxes;
 pub mod muxer;
 pub mod packet;
 mod picture_buffer;
+pub mod picture_times;
 pub mod resampler;
 pub mod scaler;
 
