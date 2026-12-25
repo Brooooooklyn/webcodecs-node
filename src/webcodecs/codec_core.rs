@@ -29,7 +29,7 @@ use super::event_target::{
 };
 use super::wake::Wake;
 use super::webidl::no_promise_when_env_ends;
-use crate::codec::Sink;
+use crate::codec::{CodecError, Sink};
 
 /// How long close() waits for the FFmpeg call in progress, while JS stands still, and how long the
 /// worker after a reset() does. A call that hangs is left alone.
@@ -49,8 +49,8 @@ pub(crate) trait CodecWork: Default + 'static {
   /// About how many bytes a codec with this config keeps, for the garbage collector
   fn memory(config: &Self::Config) -> u64;
 
-  /// Finishes all earlier input with the old config and takes the new one, or fails with the
-  /// reason why that is not supported.
+  /// Finishes all earlier input with the old config and takes the new one, or fails: see
+  /// [`unsupported`] and [`not_opened`].
   fn configure(
     &mut self,
     config: std::result::Result<Self::Config, String>,
@@ -69,6 +69,16 @@ pub(crate) trait CodecWork: Default + 'static {
 /// A NotSupportedError for [`CodecWork::configure`].
 pub(crate) fn unsupported(reason: impl std::fmt::Display) -> String {
   format!("NotSupportedError: {reason}")
+}
+
+/// The error of [`CodecWork::configure`] for a codec that does not open. `explain` tells what is
+/// wrong with the config. Too few threads or too little memory is not the fault of the config, and an
+/// application that hears "not supported" does not try again.
+pub(crate) fn not_opened(error: CodecError, explain: impl FnOnce(CodecError) -> String) -> String {
+  if error.is_shortage() {
+    return format!("OperationError: Failed to open the codec: {error}");
+  }
+  unsupported(explain(error))
 }
 
 enum Command<W: CodecWork> {
@@ -488,6 +498,29 @@ impl<W: CodecWork, F: Fn(Wakeups)> Sink<Output> for Outputs<'_, W, F> {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::ffi::FFmpegError;
+  use crate::ffi::error::{AVERROR_EAGAIN, AVERROR_EINVAL, AVERROR_ENOMEM};
+
+  #[test]
+  fn a_shortage_is_no_fault_of_the_config() {
+    let name = |error| {
+      let message = not_opened(error, |_| "the config is wrong".into());
+      message.split_once(':').unwrap().0.to_owned()
+    };
+    let ffmpeg = |code| CodecError::from(FFmpegError::from_code(code));
+    // Of pthread_create()
+    assert_eq!(name(ffmpeg(AVERROR_EAGAIN)), "OperationError");
+    assert_eq!(name(ffmpeg(AVERROR_ENOMEM)), "OperationError");
+    assert_eq!(
+      name(CodecError::AllocationFailed("AVFrame")),
+      "OperationError"
+    );
+    assert_eq!(name(ffmpeg(AVERROR_EINVAL)), "NotSupportedError");
+    assert_eq!(
+      name(CodecError::CodecNotFound("libopus".into())),
+      "NotSupportedError"
+    );
+  }
 
   #[derive(Default)]
   struct Fails;

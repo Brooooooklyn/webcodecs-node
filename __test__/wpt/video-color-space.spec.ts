@@ -95,12 +95,10 @@ for (const transfer of VIDEO_COLOR_SPACE_SETS.transfer) {
 }
 
 test('VideoColorSpace: invalid transfer throws', (t) => {
-  t.throws(
-    () => {
-      new VideoColorSpace({ transfer: 'invalid' as any })
-    },
-    { instanceOf: TypeError },
-  )
+  // The specification has no 'srgb', only 'iec61966-2-1'
+  for (const transfer of ['invalid', 'srgb'] as any[]) {
+    t.throws(() => new VideoColorSpace({ transfer }), { instanceOf: TypeError }, transfer)
+  }
 })
 
 // ============================================================================
@@ -142,7 +140,7 @@ test('VideoColorSpace: toJSON default', (t) => {
 test('VideoColorSpace: toJSON with values', (t) => {
   const colorSpace = new VideoColorSpace({
     primaries: 'bt709',
-    transfer: 'srgb',
+    transfer: 'iec61966-2-1',
     matrix: 'rgb',
     fullRange: true,
   })
@@ -150,7 +148,7 @@ test('VideoColorSpace: toJSON with values', (t) => {
 
   t.deepEqual(json, {
     primaries: 'bt709',
-    transfer: 'srgb',
+    transfer: 'iec61966-2-1',
     matrix: 'rgb',
     fullRange: true,
   })
@@ -221,13 +219,13 @@ test('VideoColorSpace: BT.2020 HDR HLG', (t) => {
 test('VideoColorSpace: sRGB', (t) => {
   const colorSpace = new VideoColorSpace({
     primaries: 'bt709',
-    transfer: 'srgb',
+    transfer: 'iec61966-2-1',
     matrix: 'rgb',
     fullRange: true,
   })
 
   t.is(colorSpace.primaries, 'bt709')
-  t.is(colorSpace.transfer, 'srgb')
+  t.is(colorSpace.transfer, 'iec61966-2-1')
   t.is(colorSpace.matrix, 'rgb')
   t.is(colorSpace.fullRange, true)
 })

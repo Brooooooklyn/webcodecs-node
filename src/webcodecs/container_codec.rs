@@ -516,7 +516,7 @@ mod tests {
     assert_eq!(StreamColor::from_webcodecs(&named), hdr);
 
     let srgb = VideoColorSpaceInit {
-      transfer: Some(VideoTransferCharacteristics::Srgb),
+      transfer: Some(VideoTransferCharacteristics::Iec6196621),
       ..Default::default()
     };
     assert_eq!(StreamColor::from_webcodecs(&srgb).transfer, 13);

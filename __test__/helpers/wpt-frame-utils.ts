@@ -118,7 +118,7 @@ export function createDottedFrame(width: number, height: number, dots: number, t
     // Set explicit colorSpace like browser canvas would provide
     colorSpace: {
       primaries: 'bt709',
-      transfer: 'srgb',
+      transfer: 'iec61966-2-1',
       matrix: 'rgb',
       fullRange: true,
     },
@@ -147,7 +147,7 @@ export function createFrame(width: number, height: number, timestamp: number = 0
     // Set explicit colorSpace like browser canvas would provide
     colorSpace: {
       primaries: 'bt709',
-      transfer: 'srgb',
+      transfer: 'iec61966-2-1',
       matrix: 'rgb',
       fullRange: true,
     },

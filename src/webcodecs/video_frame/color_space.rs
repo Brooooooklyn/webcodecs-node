@@ -40,12 +40,9 @@ pub enum VideoTransferCharacteristics {
   /// SMPTE 170M transfer
   #[napi(value = "smpte170m")]
   Smpte170m,
-  /// IEC 61966-2-1 (sRGB) - technical name
+  /// IEC 61966-2-1 (sRGB)
   #[napi(value = "iec61966-2-1")]
   Iec6196621,
-  /// sRGB transfer (alias for iec61966-2-1)
-  #[napi(value = "srgb")]
-  Srgb,
   /// Linear transfer
   #[napi(value = "linear")]
   Linear,
@@ -275,7 +272,7 @@ impl VideoTransferCharacteristics {
     match self {
       Self::Bt709 => AVColorTransferCharacteristic::Bt709,
       Self::Smpte170m => AVColorTransferCharacteristic::Smpte170m,
-      Self::Iec6196621 | Self::Srgb => AVColorTransferCharacteristic::Iec61966_2_1,
+      Self::Iec6196621 => AVColorTransferCharacteristic::Iec61966_2_1,
       Self::Linear => AVColorTransferCharacteristic::Linear,
       Self::Pq => AVColorTransferCharacteristic::Smpte2084,
       Self::Hlg => AVColorTransferCharacteristic::AribStdB67,

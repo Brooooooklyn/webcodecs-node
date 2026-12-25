@@ -65,6 +65,7 @@ This version does what the WebCodecs specification and Chrome do in many places 
 
 - A YUV frame made without `colorSpace` is BT.709, limited range. It had no colour space, and was converted to RGB as BT.601.
 - `transfer` is respected everywhere: the buffers in the list are detached.
+- `'srgb'` is no `transfer` of a colour space any more, as in the specification and in Chrome: it throws a `TypeError`. Its name is `'iec61966-2-1'`.
 - Overlapping planes in a `layout`, sizes and offsets out of range, and wrong types of arguments are `TypeError`s.
 
 ## Audio
@@ -167,6 +168,7 @@ This version does what the WebCodecs specification and Chrome do in many places 
 - Classes that are called without `new` throw `TypeError`.
 - Objects of another version of the package in the same process are refused. In 1.5 that was undefined behaviour.
 - The types of `@napi-rs/webcodecs/polyfill` need TypeScript 5.8 or newer when a project also uses the `dom` library.
+- In a TypeScript project with the `dom` library, the `colorSpace` of the decoder configs that demuxers and encoders give out has the types of that library. The configs fit the globals and other packages now, but a comparison with `'pq'`, `'hlg'` or `'bt2020'`, which `dom` lacks, has to compare strings: `String(config.colorSpace?.transfer) === 'pq'`.
 - `addEventListener()` takes a boolean as its third argument, honours `signal` and takes objects with `handleEvent()`. Other values than functions, objects, `null` and `undefined` are `TypeError`s.
 - `dispatchEvent()` takes `Event` objects, and returns `false` when a listener called `preventDefault()`.
 - Getters and methods that are called on an object of another class throw `TypeError`.

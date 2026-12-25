@@ -566,6 +566,10 @@ jobs:
           name: test-bindings-${{ matrix.target }}
           options: -e WEBCODECS_LOG=${{ env.WEBCODECS_LOG }} -v ${{ steps.docker.outputs.PNPM_STORE_PATH }}:${{ steps.docker.outputs.PNPM_STORE_PATH }} -v ${{ github.workspace }}:${{ github.workspace }} -w ${{ github.workspace }} --platform ${{ steps.docker.outputs.PLATFORM }}
           args: npm run test
+      # Its Node-API ends an env in another way than the one of Node.js
+      - name: Test bindings on Deno
+        if: ${{ matrix.target == 'x86_64-unknown-linux-gnu' && matrix.node == '26' }}
+        run: npx --yes deno@2.9.10 run --allow-all --unstable-detect-cjs __test__/smoke.mjs
   # The ruleset of main requires this check by its name. Without always() it would be skipped after a
   # failure, and GitHub takes a check that was skipped as passed.
   packages:

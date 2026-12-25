@@ -398,7 +398,7 @@ export type VideoColorPrimaries = 'bt709' | 'bt470bg' | 'smpte170m' | 'bt2020' |
  * Transfer characteristics
  * @see https://w3c.github.io/webcodecs/#enumdef-videotransfercharacteristics
  */
-export type VideoTransferCharacteristics = 'bt709' | 'smpte170m' | 'iec61966-2-1' | 'srgb' | 'linear' | 'pq' | 'hlg'
+export type VideoTransferCharacteristics = 'bt709' | 'smpte170m' | 'iec61966-2-1' | 'linear' | 'pq' | 'hlg'
 
 /**
  * Matrix coefficients

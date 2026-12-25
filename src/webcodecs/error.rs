@@ -135,7 +135,7 @@ pub fn throw_type_error<T>(env: &Env, message: &str) -> Result<T> {
 }
 
 /// Throws a DOMException. The Err it returns stands for the pending exception.
-fn throw_dom_exception<T>(env: &Env, name: DOMExceptionName, message: &str) -> Result<T> {
+pub fn throw_dom_exception<T>(env: &Env, name: DOMExceptionName, message: &str) -> Result<T> {
   env.throw(native_dom_exception(env, name.as_str(), message)?)?;
   Err(dom_exception(name, message))
 }

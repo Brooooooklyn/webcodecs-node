@@ -392,6 +392,30 @@ test('AudioData: copyTo() changes the layout of any sample type, from any frame 
   }
 })
 
+test('AudioData: what it cannot hold is refused by name', (t) => {
+  const init = { format: 'f32', sampleRate: 48000, numberOfChannels: 1, numberOfFrames: 1, timestamp: 0 } as const
+  const make = (changes: Partial<AudioDataInit>) => () =>
+    new AudioData({ ...init, data: new Uint8Array(16), ...changes })
+  // The sizes of the first two are 0 and 4 in 64 bits
+  for (const [numberOfFrames, numberOfChannels, size] of [
+    [2 ** 31, 2 ** 31, '18446744073709551616'],
+    [2 ** 32 - 1, 2 ** 32 - 1, '73786976260478468100'],
+    [2 ** 31, 1, '8589934592'],
+  ] as const) {
+    for (const format of ['f32', 'f32-planar'] as const) {
+      t.throws(make({ numberOfFrames, numberOfChannels, format }), {
+        instanceOf: TypeError,
+        message: `data buffer too small: need ${size} bytes, got 16`,
+      })
+    }
+  }
+  t.throws(make({ sampleRate: 0.5 }), { instanceOf: TypeError, message: 'sampleRate must be at least 1' })
+  t.like(t.throws(make({ sampleRate: 3e9 }), { instanceOf: DOMException }), {
+    name: 'NotSupportedError',
+    message: 'sampleRate must be at most 2147483647',
+  })
+})
+
 test('AudioData: copyTo() of no frames writes nothing', (t) => {
   for (const [type, Samples] of LAYOUTS) {
     const audio = new AudioData({

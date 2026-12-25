@@ -9,7 +9,7 @@ use crate::codec::audio::{
 use crate::codec::{Frame, Sink};
 use crate::webcodecs::audio_config::{ConfigError, fill_encoder_defaults, resolve_encoder};
 use crate::webcodecs::buffer_source::NewUint8Array;
-use crate::webcodecs::codec_core::{Codec, CodecWork, unsupported};
+use crate::webcodecs::codec_core::{Codec, CodecWork, not_opened, unsupported};
 use crate::webcodecs::codec_object::CodecInit;
 use crate::webcodecs::codec_queue::Output;
 use crate::webcodecs::error::{throw_type_error, type_error};
@@ -112,7 +112,7 @@ impl CodecWork for EncoderWork {
     let sample_rate = settings.sample_rate;
     let channels = settings.channels;
     let session = AudioEncoderSession::open(settings.clone())
-      .map_err(|error| unsupported(explain_encoder(&settings, error)))?;
+      .map_err(|error| not_opened(error, |error| explain_encoder(&settings, error)))?;
     self.decoder_config = Some(AudioDecoderConfigOutput {
       codec,
       sample_rate: f64::from(sample_rate),

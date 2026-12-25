@@ -30,6 +30,7 @@ pub use hwframes::{HwFrameContext, download_hw_frame};
 pub use packet::{EncodedData, Packet};
 pub use scaler::{Scaler, ToRgb};
 
+use crate::ffi::error::{AVERROR_EAGAIN, AVERROR_ENOMEM};
 use crate::ffi::{AVCodecID, AVPixelFormat};
 
 /// Takes what a codec gives, one by one as it comes out
@@ -95,6 +96,17 @@ pub enum CodecError {
   /// A container that cannot be read or written, in words for the user
   #[error("{0}")]
   Container(String),
+}
+
+impl CodecError {
+  /// Whether there were too few threads or too little memory, which the next attempt can have
+  pub fn is_shortage(&self) -> bool {
+    match self {
+      Self::Ffmpeg(error) => matches!(error.code, AVERROR_EAGAIN | AVERROR_ENOMEM),
+      Self::AllocationFailed(_) => true,
+      _ => false,
+    }
+  }
 }
 
 pub type CodecResult<T> = Result<T, CodecError>;

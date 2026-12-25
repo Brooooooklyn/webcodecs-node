@@ -3,7 +3,7 @@
 use crate::codec::Sink;
 use crate::ffi::AVCodecID;
 use crate::webcodecs::VideoFrame;
-use crate::webcodecs::codec_core::{CodecWork, unsupported};
+use crate::webcodecs::codec_core::{CodecWork, not_opened, unsupported};
 use crate::webcodecs::codec_queue::Output;
 use crate::webcodecs::external_memory::Reporting;
 
@@ -40,7 +40,7 @@ impl CodecWork for DecoderWork {
     self.flush(outputs)?;
     self.session = None;
     let session = DecoderSession::open(plan.map_err(unsupported)?)
-      .map_err(|error| unsupported(format!("Failed to open decoder: {error}")))?;
+      .map_err(|error| not_opened(error, |error| format!("Failed to open decoder: {error}")))?;
     self.session = Some(session);
     Ok(())
   }

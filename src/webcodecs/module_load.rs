@@ -63,11 +63,19 @@ fn shape_classes(env: &Env, exports: Object) -> Result<()> {
 /// napi-rs calls this before it makes the classes, also when the worker has been terminated by then.
 /// It does not call [`on_module_load`] in that case, but there are functions of ours in the env, which
 /// are objects too.
+///
+/// Deno has no such bug, but another one: a hook that removes itself, as Node-API asks for, is freed a
+/// second time there, and the process aborts.
 unsafe fn keep_env_for_late_finalizers(env: napi::sys::napi_env) -> Result<napi::sys::napi_value> {
   let env = Env::from_raw(env);
-  let _ = env.add_async_cleanup_hook(env.raw() as usize, |env| {
-    let _ = Env::from_raw(env as _).add_async_cleanup_hook((), |()| {});
-  });
+  // Runs no JS, which a terminated worker could not
+  let version = env.get_node_version();
+  let in_deno = version.is_ok_and(|version| version.release == "Deno");
+  if !in_deno {
+    let _ = env.add_async_cleanup_hook(env.raw() as usize, |env| {
+      let _ = Env::from_raw(env as _).add_async_cleanup_hook((), |()| {});
+    });
+  }
   Ok(super::error::undefined(&env))
 }
 

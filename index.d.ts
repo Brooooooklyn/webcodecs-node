@@ -47,6 +47,19 @@ export interface CanvasLike {
   data(): Uint8Array
 }
 
+/**
+ * The colour space in a decoder config that a demuxer or an encoder gives out. Where TypeScript's `dom`
+ * library is in use, this is the type of that library, so that the config fits the `configure()` of the
+ * globals and other packages that are written for browsers. That type has fewer values: `pq`, `hlg`, `bt2020`
+ * and others are missing there, although they come out.
+ */
+export type ColorSpaceOutput = typeof globalThis extends {
+  onmessage: any
+  VideoColorSpace: { prototype: { toJSON(): infer T } }
+}
+  ? T
+  : VideoColorSpaceInit
+
 // ============================================================================
 // EventTarget Types
 // ============================================================================
@@ -1630,7 +1643,7 @@ export interface DemuxerVideoDecoderConfig {
   /** Codec-specific description data (avcC/hvcC) */
   description?: Uint8Array
   /** Colour space, when the container or the bitstream says it */
-  colorSpace?: VideoColorSpaceInit
+  colorSpace?: ColorSpaceOutput
   /**
    * With displayAspectHeight the ratio in which a picture is shown, before it is rotated. Only
    * there when the pixels are not square, or when only the container says that they are.
@@ -2009,7 +2022,7 @@ export interface VideoDecoderConfigOutput {
   /** Coded width */
   codedWidth?: number
   /** Color space information for the video content */
-  colorSpace?: VideoColorSpaceInit
+  colorSpace?: ColorSpaceOutput
   /** Codec description (e.g., avcC for H.264) - Uint8Array per spec */
   description?: Uint8Array
   /** Display aspect height (for non-square pixels) */
@@ -2155,7 +2168,7 @@ export type VideoPixelFormat =
   | 'BGRX'
 
 /** Video transfer characteristics (W3C WebCodecs spec) */
-export type VideoTransferCharacteristics = 'bt709' | 'smpte170m' | 'iec61966-2-1' | 'srgb' | 'linear' | 'pq' | 'hlg'
+export type VideoTransferCharacteristics = 'bt709' | 'smpte170m' | 'iec61966-2-1' | 'linear' | 'pq' | 'hlg'
 
 /** Audio track configuration for WebM muxer */
 export interface WebMAudioTrackConfig {

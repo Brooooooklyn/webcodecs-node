@@ -57,6 +57,7 @@ pub struct VideoDecoderConfigOutput {
   /// Coded width
   pub coded_width: Option<u32>,
   /// Color space information for the video content
+  #[napi(ts_type = "ColorSpaceOutput")]
   pub color_space: Option<VideoColorSpaceInit>,
   /// Codec description (e.g., avcC for H.264) - Uint8Array per spec
   #[napi(ts_type = "Uint8Array")]

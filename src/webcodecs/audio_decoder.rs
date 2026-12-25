@@ -8,7 +8,7 @@ use crate::codec::audio::{
   AudioDecoderSession, AudioDecoderSettings, DecodedAudio, explain_decoder,
 };
 use crate::webcodecs::audio_config::{ConfigError, check_decoder, resolve_decoder};
-use crate::webcodecs::codec_core::{Codec, CodecWork, unsupported};
+use crate::webcodecs::codec_core::{Codec, CodecWork, not_opened, unsupported};
 use crate::webcodecs::codec_object::CodecInit;
 use crate::webcodecs::codec_queue::Output;
 use crate::webcodecs::encoded_audio_chunk::{EncodedAudioChunkInner, EncodedAudioChunkType};
@@ -51,7 +51,7 @@ impl CodecWork for DecoderWork {
     self.session = None;
     let settings = settings.map_err(unsupported)?;
     let session = AudioDecoderSession::open(&settings)
-      .map_err(|error| unsupported(explain_decoder(&settings, error)))?;
+      .map_err(|error| not_opened(error, |error| explain_decoder(&settings, error)))?;
     self.session = Some(session);
     Ok(())
   }

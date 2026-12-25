@@ -6,7 +6,10 @@
 use crate::codec::Frame;
 use crate::ffi::AVSampleFormat;
 use crate::webcodecs::buffer_source::{self, BufferSource, TransferList};
-use crate::webcodecs::error::{native_range_error, throw_invalid_state_error, throw_type_error};
+use crate::webcodecs::error::{
+  DOMExceptionName, native_range_error, throw_dom_exception, throw_invalid_state_error,
+  throw_type_error,
+};
 use crate::webcodecs::external_memory::{ExternalMemory, KeepsMemory};
 use crate::webcodecs::webidl::{
   Dictionary, FromDictionary, check_new, dictionary_arguments, enforced_long_long,
@@ -179,8 +182,9 @@ struct CopyPlan {
 }
 
 impl CopyPlan {
-  fn byte_size(&self) -> usize {
-    self.element_count * self.dest_format.bytes_per_sample()
+  /// Can be more than the memory of a 32-bit process: 8 bits can become 32.
+  fn byte_size(&self) -> u64 {
+    self.element_count as u64 * self.dest_format.bytes_per_sample() as u64
   }
 }
 
@@ -365,10 +369,13 @@ impl AudioData {
   #[napi(catch_unwind, constructor)]
   pub fn new(env: Env, this: This, init: AudioDataInit) -> Result<Self> {
     check_new::<Self>(&env, &this)?;
-    // The frame keeps the rate as an integer: a rate that is negative, not a
-    // number or below 1 would be stored as 0
-    if !(1.0..=i32::MAX as f64).contains(&init.sample_rate) {
-      return throw_type_error(&env, "sampleRate must be greater than 0");
+    // The frame keeps the rate as an integer, in which a lower one would be 0
+    if init.sample_rate < 1.0 {
+      return throw_type_error(&env, "sampleRate must be at least 1");
+    }
+    if init.sample_rate > f64::from(i32::MAX) {
+      let message = format!("sampleRate must be at most {}", i32::MAX);
+      return throw_dom_exception(&env, DOMExceptionName::NotSupportedError, &message);
     }
     if init.number_of_frames == 0 {
       return throw_type_error(&env, "numberOfFrames must be greater than 0");
@@ -377,11 +384,10 @@ impl AudioData {
       return throw_type_error(&env, "numberOfChannels must be greater than 0");
     }
 
-    let channels = init.number_of_channels as usize;
-    let channel_size = init.number_of_frames as usize * init.format.bytes_per_sample();
-    let size = channel_size * channels;
+    let channel_size = u128::from(init.number_of_frames) * init.format.bytes_per_sample() as u128;
+    let size = channel_size * u128::from(init.number_of_channels);
     let samples = init.data.locate()?;
-    if samples.len() < size {
+    if (samples.len() as u128) < size {
       let message = format!(
         "data buffer too small: need {size} bytes, got {}",
         samples.len()
@@ -395,7 +401,13 @@ impl AudioData {
       init.sample_rate as u32,
       init.format.to_av_format(),
     )
-    .map_err(|e| Error::from_reason(format!("Failed to create frame: {}", e)))?;
+    .or_else(|error| {
+      let message = format!(
+        "Failed to create an AudioData with {} frames and {} channels: {error}",
+        init.number_of_frames, init.number_of_channels
+      );
+      throw_dom_exception(&env, DOMExceptionName::OperationError, &message)
+    })?;
 
     // One channel after the other, or all of them in one plane
     let plane_size = if init.format.is_planar() {
@@ -404,6 +416,8 @@ impl AudioData {
       size
     };
     samples.read(|data| {
+      // Both are at most the length of the data
+      let (size, plane_size) = (size as usize, plane_size as usize);
       for (plane, samples) in data[..size].chunks_exact(plane_size).enumerate() {
         if let Some(target) = frame.audio_channel_data_mut(plane) {
           target.copy_from_slice(samples);
@@ -515,11 +529,10 @@ impl AudioData {
   pub fn allocation_size(&self, env: Env, options: AudioDataCopyToOptions) -> Result<u32> {
     let frame = self.open_frame(&env)?;
     let plan = compute_copy_plan(&env, self.format, &frame, &options)?;
-    u32::try_from(plan.byte_size()).map_err(|_| {
-      Error::new(
-        Status::InvalidArg,
-        "RangeError: allocation size does not fit in u32",
-      )
+    let size = plan.byte_size();
+    u32::try_from(size).map_err(|_| {
+      let message = format!("allocationSize() is at most {}, not {size}", u32::MAX);
+      native_range_error(&env, &message)
     })
   }
 
@@ -550,13 +563,14 @@ impl AudioData {
     // The destination must hold element_count samples in the destination
     // format — not the source format's byte size (RangeError per W3C spec)
     let copy_size = plan.byte_size();
-    if destination.len() < copy_size {
+    if (destination.len() as u64) < copy_size {
       let message = format!(
         "destination buffer too small: need {copy_size} bytes, got {}",
         destination.len()
       );
       return Err(native_range_error(&env, &message));
     }
+    let copy_size = copy_size as usize;
 
     let write_samples = |dest: &mut [u8]| {
       let plane = |channel: usize| {

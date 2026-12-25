@@ -33,6 +33,8 @@ function createTestEncoder() {
   return { encoder, chunks, errors }
 }
 
+const durations = (chunks: EncodedAudioChunk[]) => chunks.map((chunk) => chunk.duration)
+
 function createFlacTestEncoder() {
   const chunks: EncodedAudioChunk[] = []
   const decoderConfigs: NonNullable<EncodedAudioChunkMetadata['decoderConfig']>[] = []
@@ -197,7 +199,7 @@ test('AudioEncoder: configure() with invalid codec triggers error callback', asy
 // ============================================================================
 
 test('AudioEncoder: encode() single frame', async (t) => {
-  const { encoder, chunks } = createTestEncoder()
+  const { encoder, chunks, errors } = createTestEncoder()
 
   encoder.configure({
     codec: 'opus',
@@ -212,12 +214,11 @@ test('AudioEncoder: encode() single frame', async (t) => {
   encoder.encode(audio)
   audio.close()
 
-  // Flush to get output
   await encoder.flush()
 
-  // We should have at least one chunk after flush
-  t.true(chunks.length >= 0, 'Encoder should produce chunks or buffer them')
-
+  t.deepEqual(errors, [])
+  // The encoder delay takes a second packet
+  t.deepEqual(durations(chunks), [20_000, 20_000])
   for (const chunk of chunks) {
     t.is(chunk.type, 'key')
     t.true(chunk.byteLength > 0)
@@ -281,7 +282,7 @@ test('AudioEncoder: mixed input formats recreate and bypass resamplers correctly
 })
 
 test('AudioEncoder: encode() with AAC', async (t) => {
-  const { encoder, chunks } = createTestEncoder()
+  const { encoder, chunks, errors } = createTestEncoder()
 
   encoder.configure({
     codec: 'mp4a.40.2',
@@ -295,7 +296,6 @@ test('AudioEncoder: encode() with AAC', async (t) => {
   encoder.encode(audio)
   audio.close()
 
-  // Need to encode more frames to get output (AAC buffers)
   for (let i = 1; i < 5; i++) {
     const frame = generateSineTone(440, 1024, 2, 48000, 'f32', i * 21333)
     encoder.encode(frame)
@@ -304,8 +304,9 @@ test('AudioEncoder: encode() with AAC', async (t) => {
 
   await encoder.flush()
 
-  // AAC may need more data before producing output
-  t.true(chunks.length >= 0)
+  t.deepEqual(errors, [])
+  // One more than the inputs, for the encoder delay
+  t.deepEqual(durations(chunks), Array(6).fill(21_333))
 
   encoder.close()
 })
@@ -689,7 +690,7 @@ test('AudioEncoder.isConfigSupported: invalid codec not supported', async (t) =>
 // ============================================================================
 
 test('AudioEncoder: encode with 44.1kHz sample rate', async (t) => {
-  const { encoder } = createTestEncoder()
+  const { encoder, chunks, errors } = createTestEncoder()
 
   encoder.configure({
     codec: 'mp3', // MP3 commonly uses 44.1kHz
@@ -703,7 +704,6 @@ test('AudioEncoder: encode with 44.1kHz sample rate', async (t) => {
   encoder.encode(audio)
   audio.close()
 
-  // Encode more to get output
   for (let i = 1; i < 10; i++) {
     const frame = generateSineTone(440, 1152, 2, 44100, 'f32', i * 26122) // ~1152/44100 seconds
     encoder.encode(frame)
@@ -712,8 +712,10 @@ test('AudioEncoder: encode with 44.1kHz sample rate', async (t) => {
 
   await encoder.flush()
 
+  t.deepEqual(errors, [])
+  t.deepEqual(durations(chunks), Array(11).fill(26_122))
+
   encoder.close()
-  t.pass()
 })
 
 // ============================================================================

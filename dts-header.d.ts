@@ -47,6 +47,19 @@ export interface CanvasLike {
   data(): Uint8Array
 }
 
+/**
+ * The colour space in a decoder config that a demuxer or an encoder gives out. Where TypeScript's `dom`
+ * library is in use, this is the type of that library, so that the config fits the `configure()` of the
+ * globals and other packages that are written for browsers. That type has fewer values: `pq`, `hlg`, `bt2020`
+ * and others are missing there, although they come out.
+ */
+export type ColorSpaceOutput = typeof globalThis extends {
+  onmessage: any
+  VideoColorSpace: { prototype: { toJSON(): infer T } }
+}
+  ? T
+  : VideoColorSpaceInit
+
 // ============================================================================
 // EventTarget Types
 // ============================================================================

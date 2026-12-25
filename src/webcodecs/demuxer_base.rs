@@ -153,6 +153,7 @@ pub struct DemuxerVideoDecoderConfig {
   #[napi(ts_type = "Uint8Array")]
   pub description: Option<NewUint8Array>,
   /// Colour space, when the container or the bitstream says it
+  #[napi(ts_type = "ColorSpaceOutput")]
   pub color_space: Option<VideoColorSpaceInit>,
   /// With displayAspectHeight the ratio in which a picture is shown, before it is rotated. Only
   /// there when the pixels are not square, or when only the container says that they are.

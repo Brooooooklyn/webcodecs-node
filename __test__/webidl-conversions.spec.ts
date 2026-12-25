@@ -114,12 +114,6 @@ const deviations: { why: string; tables: string[]; values: string[]; outcome: st
     outcome: "'1'",
   },
   {
-    why: 'Chrome has another error for a sample rate that is too high.',
-    tables: ['AudioData.sampleRate'],
-    values: ['2^31', '2^32 - 1', '2^32', '2^32 + 4', '2^53 - 1', '2^53'],
-    outcome: 'TypeError',
-  },
-  {
     why: 'Reference buffers, an extension of Chrome, are not there.',
     tables: ['VideoEncoder.encode(): the order'],
     values: ['undefined'],

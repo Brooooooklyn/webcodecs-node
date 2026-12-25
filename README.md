@@ -511,7 +511,7 @@ The hardware encoders and decoders of Linux and Windows are written against FFmp
 
 ### Latency Mode
 
-- `latencyMode: 'quality'` (the default) takes more time for better pictures at the same rate: about 3 times the CPU time of `'realtime'` for VP9, several times for VP8, 1.4 times for H.264 in Main and High profile, and hardly more in Baseline. H.265 also looks ahead and uses B-frames, so its chunks come some frames later. The chunks of the other codecs come right after their frames.
+- `latencyMode: 'quality'` (the default) takes more time for better pictures at the same rate: about 3 times the CPU time of `'realtime'` for VP9, several times for VP8, 1.4 times for H.264 in Main and High profile, and hardly more in Baseline. H.265 also looks ahead and uses B-frames, so its chunks come some frames later, and in the order in which they are decoded: their timestamps go back at times. The muxers of this package and mediabunny expect that. For libraries that need rising timestamps, such as mp4-muxer and @remotion/webcodecs, use `'realtime'`. The chunks of the other codecs come right after their frames, in the order of the timestamps.
 - `latencyMode: 'realtime'` is for live video: every chunk comes right after its frame, for every codec but [AV1 on Windows x64](#platform-support), and there are no key frames but the first one and those that you ask for.
 
 A player can only seek to key frames. In quality mode there is one at least every 250 frames, every 128 for VP8, but none for AV1. Ask for more with `encode(frame, { keyFrame: true })`.
@@ -724,6 +724,11 @@ The classes are those of the [W3C WebCodecs specification](https://w3c.github.io
 `Mp4Demuxer`, `WebMDemuxer`, `MkvDemuxer`, `Mp4Muxer`, `WebMMuxer`, `MkvMuxer` and the hardware functions belong to this package. [index.d.ts](index.d.ts) and [standard.d.ts](standard.d.ts) document them.
 
 `import '@napi-rs/webcodecs/polyfill'` defines the W3C classes as globals where they are missing, and declares their types, with and without TypeScript's `dom` library. With `dom`, these types need TypeScript 5.8 or newer; before that, import the classes from the package. Type aliases such as `VideoPixelFormat` have to be imported from the package.
+
+The `dom` library lacks many pixel formats, such as those with 10 and 12 bits, and `bt2020`, `smpte432`, `linear`, `pq` and `hlg` of colour spaces. In a project that uses it, this matters for code that takes its types from there, such as other muxers:
+
+- The decoder configs of demuxers and encoders fit. Their `colorSpace` has the types of `dom`, so compare its values as strings: `String(config.colorSpace?.transfer) === 'pq'`.
+- A `VideoFrame` that is imported from the package has all formats in its type, and does not fit. Use the global class of the polyfill, or pass `frame as globalThis.VideoFrame`.
 
 ## Development
 

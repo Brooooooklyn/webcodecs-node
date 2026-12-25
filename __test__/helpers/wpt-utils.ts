@@ -240,7 +240,7 @@ export function makeAudioData(
  */
 export const VIDEO_COLOR_SPACE_SETS = {
   primaries: ['bt709', 'bt470bg', 'smpte170m', 'bt2020', 'smpte432'] as const,
-  transfer: ['bt709', 'smpte170m', 'iec61966-2-1', 'srgb', 'linear', 'pq', 'hlg'] as const,
+  transfer: ['bt709', 'smpte170m', 'iec61966-2-1', 'linear', 'pq', 'hlg'] as const,
   matrix: ['rgb', 'bt709', 'bt470bg', 'smpte170m', 'bt2020-ncl'] as const,
   fullRange: [true, false] as const,
 }

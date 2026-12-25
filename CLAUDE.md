@@ -131,7 +131,7 @@ Chunks, descriptions and files are hostile. Parsers in `bitstream/` and the imag
 
 ### Errors
 
-`DOMException`s with the names of the specification, `TypeError`s for wrong arguments, both made in `error.rs`. The text names the option at fault and what it may be. A configuration that is valid but not supported is `NotSupportedError` through the error callback, after the outputs of earlier work.
+`DOMException`s with the names of the specification, `TypeError`s for wrong arguments, both made in `error.rs`. The text names the option at fault and what it may be. A configuration that is valid but not supported is `NotSupportedError` through the error callback, after the outputs of earlier work. Too few threads or too little memory for a codec is an `OperationError` there (`not_opened()`), because the next attempt can succeed.
 
 ## Threads
 

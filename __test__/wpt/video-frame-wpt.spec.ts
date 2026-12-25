@@ -690,14 +690,14 @@ test('VideoFrame: explicit colorSpace', (t) => {
     timestamp: 0,
     colorSpace: {
       primaries: 'bt709',
-      transfer: 'srgb',
+      transfer: 'iec61966-2-1',
       matrix: 'rgb',
       fullRange: true,
     },
   })
 
   t.is(frame.colorSpace.primaries, 'bt709')
-  t.is(frame.colorSpace.transfer, 'srgb')
+  t.is(frame.colorSpace.transfer, 'iec61966-2-1')
   t.is(frame.colorSpace.matrix, 'rgb')
   t.is(frame.colorSpace.fullRange, true)
 

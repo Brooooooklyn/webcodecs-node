@@ -3,7 +3,12 @@
  * lib.dom.d.ts and without it (`tsconfig.*.json` here), and polyfill.d.ts with it. It never runs.
  */
 
+import * as webcodecs from '../../index.js'
+import { Mp4Demuxer, Mp4Muxer } from '../../index.js'
+
 import '../../polyfill.js'
+
+type EncodedVideoChunkOutputCallback = (chunk: EncodedVideoChunk, metadata?: EncodedVideoChunkMetadata) => void
 
 export function encode(source: Uint8Array, output: (chunk: EncodedVideoChunk) => void) {
   const config: VideoEncoderConfig = { codec: 'avc1.42001f', width: 320, height: 240, avc: { format: 'annexb' } }
@@ -49,6 +54,19 @@ export async function image(init: ImageDecoderInit): Promise<number> {
   const colors: VideoColorSpace = image.colorSpace
   const rect: DOMRectReadOnly | null = image.visibleRect
   return (track?.frameCount ?? 0) + (rect?.width ?? 0) + (colors.fullRange ? 1 : 0)
+}
+
+/** What the package gives out goes into the globals and into functions for them, such as those of other muxers. */
+export async function remux(file: Uint8Array, output: EncodedVideoChunkOutputCallback) {
+  const muxer = new Mp4Muxer()
+  const encoder = new VideoEncoder({ output: (chunk, metadata) => muxer.addVideoChunk(chunk, metadata), error() {} })
+  const decoder = new VideoDecoder({ output: (frame) => encoder.encode(frame), error() {} })
+  const demuxer = new Mp4Demuxer({ videoOutput: (chunk) => decoder.decode(chunk), error() {} })
+  await demuxer.loadBuffer(file)
+  if (demuxer.videoDecoderConfig) decoder.configure(demuxer.videoDecoderConfig)
+  const audioDecoder = new AudioDecoder({ output: (data) => data.close(), error() {} })
+  if (demuxer.audioDecoderConfig) audioDecoder.configure(demuxer.audioDecoderConfig)
+  return new webcodecs.VideoEncoder({ output, error() {} })
 }
 
 /** Every other name has its members. An unknown one is an error, also where lib.dom.d.ts is missing. */
