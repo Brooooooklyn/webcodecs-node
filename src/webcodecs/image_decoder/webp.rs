@@ -204,7 +204,7 @@ impl ImageFrames for WebpStill {
       frame.set_colorspace(AVColorSpace::Smpte170m);
     }
     let profile = self.demux.icc_profile(work.data());
-    tag_colors(&mut frame, icc::colors(profile, false));
+    tag_colors(&mut frame, icc::colors(profile, |space| space == b"RGB "));
     work.only_frame(DecodedFrame::new(frame, format, None))
   }
 }

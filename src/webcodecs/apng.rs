@@ -25,6 +25,7 @@
 //! Frames are unpremultiplied BGRA.
 
 use super::animation::{Dispose, FrameLink, Rect, Rows, SkiaFrames};
+use crate::webcodecs::icc::{self, Colors, SRGB};
 use crate::webcodecs::image_hints::{ImageHeader, PixelHint};
 use crate::webcodecs::orientation::Orientation;
 use std::collections::HashMap;
@@ -85,6 +86,8 @@ pub(crate) struct PngLayout {
   pub(crate) height: u32,
   /// What the header says about alpha and pixels (see `image_hints`)
   pub(crate) header: ImageHeader,
+  /// The data of the iCCP chunk, from here to there. A profile that can be used counts, not `colors`.
+  pub(crate) profile: Option<(usize, usize)>,
   pub(crate) colors: PngColors,
   /// From the first eXIf chunk before the image data
   pub(crate) orientation: Orientation,
@@ -93,19 +96,16 @@ pub(crate) struct PngLayout {
   /// IHDR's data
   ihdr: [u8; 13],
   /// The chunks before the image data that a still PNG of one frame keeps: PLTE, the tRNS the
-  /// png crate takes, and the colour chunks that FFmpeg reads for `PngColors::Chunks`
+  /// png crate takes, and the colour chunks that FFmpeg reads for `colors`
   kept: Vec<(usize, usize)>,
 }
 
-/// Where the colours of a PNG come from. Like in Chrome: cICP, else iCCP, else sRGB, else gAMA and
-/// cHRM, of each the first one.
+/// What the chunks of a PNG say about its colours, other than iCCP. Like in Chrome: cICP, else an
+/// iCCP with a profile that can be used, else sRGB, else gAMA and cHRM.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PngColors {
-  /// No chunk says anything else
-  Srgb,
-  /// The data of the iCCP chunk: from here to there
-  Profile(usize, usize),
-  /// The chunks that are kept say it
+  Known(Colors),
+  /// The gAMA and cHRM chunks that are kept say it
   Chunks,
   /// A gAMA chunk says how light the samples are, and nothing which primaries they have: sRGB's
   Gamma,
@@ -302,12 +302,13 @@ pub(crate) fn parse_with(data: &[u8], memo: &mut CrcMemo) -> PngParse {
           return PngParse::Bad;
         };
         if layout.is_none() {
-          let colors = png_colors(data, &mut kept, iccp);
+          let (profile, colors) = png_colors(data, &mut kept, iccp);
           let made = make_layout(info, trns, actl, fctl, &kept);
           let Some(mut made) = made else {
             return PngParse::Bad;
           };
           made.0.orientation = orientation.unwrap_or_default();
+          made.0.profile = profile;
           made.0.colors = colors;
           raw_count = made.1;
           layout = Some(made.0);
@@ -534,38 +535,65 @@ fn chunk_length_rule(kind: &[u8; 4], length: u32) -> Rule {
   }
 }
 
-/// Where the colours come from. Leaves in `kept` only the colour chunks that say them.
+/// Where the profile is that counts, and what the other chunks say. Leaves in `kept` only the colour
+/// chunks that FFmpeg has to read.
 fn png_colors(
   data: &[u8],
   kept: &mut Vec<(usize, usize)>,
   iccp: Option<(usize, usize)>,
-) -> PngColors {
-  let first = |kind: &[u8; 4]| {
+) -> (Option<(usize, usize)>, PngColors) {
+  // The first one with values that the png crate takes
+  let find = |kind: &[u8; 4], takes: fn(&[u8]) -> bool| {
     let mut chunks = kept.iter().map(|&(at, end)| (at, &data[at + 4..end - 4]));
-    chunks.find(|(_, chunk)| chunk.starts_with(kind))
+    chunks.find_map(|(at, chunk)| {
+      let values = chunk.strip_prefix(kind)?;
+      takes(values).then_some((at, values))
+    })
   };
-  let (cicp, srgb) = (first(b"cICP"), first(b"sRGB"));
-  let (gamma, primaries) = (first(b"gAMA"), first(b"cHRM"));
-  // Chrome ignores cICP for samples in the limited range, and primaries without a gamma
-  let (colors, chunks) = if let Some((at, _)) = cicp.filter(|(_, chunk)| chunk[7] == 1) {
-    (PngColors::Chunks, [Some(at), None])
-  } else if let Some((from, to)) = iccp {
-    (PngColors::Profile(from, to), [None; 2])
-  } else if let (None, Some((gamma_at, gamma))) = (srgb, gamma) {
-    match primaries {
-      Some((at, _)) => (PngColors::Chunks, [Some(gamma_at), Some(at)]),
-      // 1 / 2.2
-      None if gamma[4..] == 45455u32.to_be_bytes() => (PngColors::Srgb, [None; 2]),
-      None => (PngColors::Gamma, [Some(gamma_at), None]),
-    }
+  let gamma = find(b"gAMA", |gamma| gamma != [0; 4]);
+  let primaries = find(b"cHRM", |_| true);
+  let cicp = find(b"cICP", |_| true).and_then(|(_, codes)| icc::cicp(*codes.first_chunk()?));
+  let profile = iccp.filter(|_| cicp.is_none());
+  let colors = if let Some(colors) = cicp {
+    PngColors::Known(colors)
+  } else if find(b"sRGB", |intent| intent[0] < 4).is_some() {
+    PngColors::Known(SRGB)
   } else {
-    (PngColors::Srgb, [None; 2])
+    match (gamma, primaries) {
+      (Some(_), Some((_, points))) if are_primaries(points) => PngColors::Chunks,
+      // libpng's threshold for the gamma of sRGB, 1 / 2.2: 5 %
+      (Some((_, gamma)), None) if !(43182..=47727).contains(&numbers(gamma)[0]) => PngColors::Gamma,
+      // Chrome ignores primaries without a gamma
+      _ => PngColors::Known(SRGB),
+    }
   };
+  let chunks = [gamma, primaries].map(|chunk| chunk.map(|(at, _)| at));
   kept.retain(|&(at, _)| match data[at + 4..].first_chunk() {
-    Some(b"cICP" | b"sRGB" | b"gAMA" | b"cHRM") => chunks.contains(&Some(at)),
+    Some(b"cICP" | b"sRGB" | b"gAMA" | b"cHRM") => {
+      !matches!(colors, PngColors::Known(_)) && chunks.contains(&Some(at))
+    }
     _ => true,
   });
-  colors
+  (profile, colors)
+}
+
+/// Whether a cHRM chunk has colours with a matrix to XYZ (skcms_PrimariesToXYZD50)
+fn are_primaries(points: &[u8]) -> bool {
+  let points = numbers(points);
+  let &[_, white_y, rx, ry, gx, gy, bx, by] = points.as_slice() else {
+    return false;
+  };
+  // The area of their triangle
+  let area = (gx - rx) * (by - ry) - (bx - rx) * (gy - ry);
+  white_y != 0 && area != 0 && points.iter().all(|&point| point <= 100_000)
+}
+
+/// Those of 32 bits in the data of a chunk
+fn numbers(data: &[u8]) -> Vec<i64> {
+  let numbers = data.as_chunks().0.iter();
+  numbers
+    .map(|bytes| u32::from_be_bytes(*bytes).into())
+    .collect()
 }
 
 /// The png crate's parse_ihdr
@@ -722,7 +750,8 @@ fn make_layout(
     width: info.width,
     height: info.height,
     header,
-    colors: PngColors::Srgb,
+    profile: None,
+    colors: PngColors::Known(SRGB),
     orientation: Orientation::default(),
     repetition,
     frames: Vec::new(),

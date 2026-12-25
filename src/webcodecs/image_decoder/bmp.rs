@@ -48,6 +48,7 @@ fn draw(bmp: &BmpDecoder) -> Option<Frame> {
   bmp.decode(frame.plane_data_mut(0)?, stride).ok()?;
   frame.set_pts(0);
   tag_rgb(&mut frame);
-  tag_colors(&mut frame, icc::colors(bmp.profile(), false));
+  // Chrome looks at the kind of profile for all formats but this one
+  tag_colors(&mut frame, icc::colors(bmp.profile(), |_| true));
   Some(frame)
 }

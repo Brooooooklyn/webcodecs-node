@@ -1125,7 +1125,7 @@ struct SampleEntry<'a> {
 /// that it cannot use, which is sRGB here.
 fn profile_colors(icc: &[u8], config: &[u8]) -> Colors {
   let is_monochrome = config.get(2).is_some_and(|flags| flags & 0x10 != 0);
-  icc::colors(Some(icc), is_monochrome)
+  icc::colors(Some(icc), icc::rgb_or_gray(is_monochrome))
 }
 
 fn parse_moov(mut r: Reader) -> Option<Vec<Track>> {

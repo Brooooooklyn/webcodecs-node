@@ -60,7 +60,7 @@ struct PngFrames {
   links: Vec<FrameLink>,
   timestamps: Vec<i64>,
   /// Read once, for all frames
-  profile_colors: OnceLock<Colors>,
+  profile_colors: OnceLock<Option<Colors>>,
 }
 
 impl ImageFrames for PngFrames {
@@ -107,15 +107,17 @@ impl PngFrames {
     };
     frame.set_pts(self.timestamps[i]);
     tag_rgb(&mut frame);
-    match layout.colors {
-      PngColors::Srgb => tag_colors(&mut frame, icc::SRGB),
-      PngColors::Profile(from, to) => {
-        let colors = self.profile_colors.get_or_init(|| {
-          let profile = icc::from_iccp(&work.data()[from..to]);
-          icc::colors(profile.as_deref(), layout.is_gray())
-        });
-        tag_colors(&mut frame, *colors);
-      }
+    let profile = self.profile_colors.get_or_init(|| {
+      let (from, to) = layout.profile?;
+      let profile = icc::from_iccp(&work.data()[from..to])?;
+      icc::read(&profile, |space| match space {
+        b"CMYK" => false,
+        b"GRAY" => layout.is_gray(),
+        _ => true,
+      })
+    });
+    match profile.map_or(layout.colors, PngColors::Known) {
+      PngColors::Known(colors) => tag_colors(&mut frame, colors),
       PngColors::Gamma => frame.set_color_primaries(AVColorPrimaries::Bt709),
       PngColors::Chunks => {}
     }

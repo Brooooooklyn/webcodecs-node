@@ -29,6 +29,9 @@ export const CURVES = {
     Buffer.from('para\0\0\0\0\0\x03\0\0', 'latin1'),
     ...[2.4, 1 / 1.055, 0.055 / 1.055, 1 / 12.92, 0.04045].map(fixed),
   ]),
+  /** (ax + b)^g, and 0 below */
+  power: (g: number, a: number, b: number) =>
+    Buffer.concat([Buffer.from('para\0\0\0\0\0\x01\0\0', 'latin1'), ...[g, a, b].map(fixed)]),
   linear: Buffer.concat([Buffer.from('curv\0\0\0\0'), be32(0)]),
   gamma: (gamma: number) => Buffer.concat([Buffer.from('curv\0\0\0\0'), be32(1), be16(Math.round(gamma * 256))]),
   table: (toLinear: (x: number) => number, count = 1024) =>
@@ -39,31 +42,38 @@ export const CURVES = {
     ]),
 }
 
+/** An 'A2B0' or 'B2A0' tag: a table for whole colours, with two points for each input */
+export function colorTable(type = 'mft1', inputs = 3): Buffer {
+  const size = 256 * inputs + 2 ** inputs * 3 + 256 * 3
+  return Buffer.concat([Buffer.from(`${type}\0\0\0\0`), Buffer.from([inputs, 3, 2, 0]), Buffer.alloc(36 + size)])
+}
+
 export interface ProfileOptions {
   primaries?: number[]
-  /** For red, green and blue, or one for all, or for gray */
-  curves?: Buffer | Buffer[]
+  /** For red, green and blue, or one for all, or for gray. null: none */
+  curves?: Buffer | Buffer[] | null
   space?: 'RGB ' | 'GRAY' | 'CMYK'
+  /** The connection space */
+  connection?: string
   version?: number
   /** The bytes of a 'cicp' tag */
   cicp?: number[]
+  /** More tags: names and contents */
+  more?: (readonly [string, Buffer])[]
 }
 
 export function iccProfile(options: ProfileOptions = {}): Buffer {
-  const { primaries, curves = CURVES.srgb, space = 'RGB ', version = 4, cicp } = options
-  const tags: [string, Buffer][] = []
+  const { primaries, curves = CURVES.srgb, space = 'RGB ', connection = 'XYZ ', version = 4, cicp, more = [] } = options
+  const tags = [...more]
   if (primaries) {
     for (const [i, name] of ['rXYZ', 'gXYZ', 'bXYZ'].entries()) {
       const xyz = primaries.slice(i * 3, i * 3 + 3)
       tags.push([name, Buffer.concat([Buffer.from('XYZ \0\0\0\0'), ...xyz.map(fixed)])])
     }
   }
-  if (space === 'GRAY') {
-    tags.push(['kTRC', [curves].flat()[0]])
-  } else {
-    for (const [i, name] of ['rTRC', 'gTRC', 'bTRC'].entries()) {
-      tags.push([name, Array.isArray(curves) ? curves[i] : curves])
-    }
+  const curveTags = space === 'GRAY' ? ['kTRC'] : ['rTRC', 'gTRC', 'bTRC']
+  for (const [i, name] of curves ? curveTags.entries() : []) {
+    tags.push([name, Array.isArray(curves) ? curves[i] : curves!])
   }
   if (cicp) tags.push(['cicp', Buffer.concat([Buffer.from('cicp\0\0\0\0'), Buffer.from(cicp)])])
   const table: Buffer[] = [be32(tags.length)]
@@ -78,7 +88,7 @@ export function iccProfile(options: ProfileOptions = {}): Buffer {
   const header = Buffer.alloc(128)
   be32(offset).copy(header, 0)
   header[8] = version
-  header.write(`mntr${space}XYZ `, 12)
+  header.write(`mntr${space}${connection}`, 12)
   header.write('acsp', 36)
   Buffer.concat(D50.map(fixed)).copy(header, 68)
   return Buffer.concat([header, ...table, ...contents])

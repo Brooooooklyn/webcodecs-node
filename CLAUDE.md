@@ -187,7 +187,7 @@ The modules `ffi`, `codec` and `webcodecs` are private, so rustc finds unused co
 - The threads of a decoder are set when it is opened, for 1080p as long as no size is known. Each frame thread more is one more frame that FFmpeg holds back, so `session.rs` waits for those that are more than the size of the pictures needs (`limit_delay()`). For more threads it opens the decoder again, but only at a key frame, after the old one gave all its frames, and where no parameter set gets lost (`follow_picture_size()`, `follow_in_band_sps()`). If that fails, the old one goes on.
 - Colours: a complete `colorSpace` in the config, else the stream, else BT.709 limited range.
 - VP8/VP9 alpha is a second stream (`alphaSideData`), decoded when its picture comes out.
-- Images: ported rules name the Chrome or library file that they follow. Frames are decoded on demand; at most 64 MiB of them are kept. An ICC profile only names the colours of a frame (`icc.rs`); Chrome also converts pixels where no name fits.
+- Images: ported rules name the Chrome or library file that they follow. Frames are decoded on demand; at most 64 MiB of them are kept. An ICC profile only names the colours of a frame (`icc.rs`), by the rules of skcms and Skia; Chrome also converts pixels where no name fits.
 
 ## Containers: what is not obvious
 

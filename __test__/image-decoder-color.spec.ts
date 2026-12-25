@@ -13,6 +13,7 @@ import { ImageDecoder, VideoEncoder, type VideoFrame } from '../index.js'
 import {
   avifWithProfile,
   bmpWithProfile,
+  colorTable,
   CURVES,
   iccProfile,
   jpegWithProfile,
@@ -147,17 +148,38 @@ test('ImageDecoder: the colour chunks of a PNG count like in Chrome', async (t) 
   const noStandard = chunk(31270, 32900, 70000, 28000, 20000, 65000, 15000, 5000)
   const profile = iccProfile({ primaries: PRIMARIES.bt2020, curves: CURVES.linear })
   const gamma = (value: number) => ['gAMA', chunk(value)] as [string, number[]]
+  // One that Chrome's reader refuses, one that is no profile for RGB, and one that does not inflate
+  const refused = iccp(iccProfile({ primaries: PRIMARIES.bt2020, version: 5 }))
+  const cmyk = iccp(iccProfile({ primaries: PRIMARIES.bt2020, space: 'CMYK' }))
+  const damaged: [string, number[]] = ['iCCP', [0x61, 0, 0, 1, 2, 3, 4]]
+  const linearP3: [string, number[]][] = [gamma(100000), ['cHRM', p3]]
   const cases: [string, [string, number[]][], string][] = [
     ['a gamma', [gamma(55556)], 'bt709  rgb true'],
     ['a gamma of 1', [gamma(100000)], 'bt709 linear rgb true'],
+    // Within 5 % of 1 / 2.2
+    ['a gamma that is rounded down', [gamma(45454)], SRGB],
+    ['the least gamma of sRGB', [gamma(43182)], SRGB],
+    ['a smaller one', [gamma(43181)], 'bt709  rgb true'],
+    ['the largest gamma of sRGB', [gamma(47727)], SRGB],
+    ['a larger one', [gamma(47728)], 'bt709  rgb true'],
+    ['a gamma of 0 and another', [gamma(0), gamma(100000)], 'bt709 linear rgb true'],
     ['primaries and a gamma', [gamma(45455), ['cHRM', p3]], 'smpte432  rgb true'],
     ['primaries without a gamma', [['cHRM', p3]], SRGB],
     ['primaries of no standard', [gamma(45455), ['cHRM', noStandard]], '  rgb true'],
+    ['primaries that are all one point', [gamma(100000), ['cHRM', chunk(0, 0, 0, 0, 0, 0, 0, 0)]], SRGB],
+    ['sRGB with no such intent', [['sRGB', [4]], ...linearP3], 'smpte432 linear rgb true'],
+    ['a profile that does not inflate', [damaged, ...linearP3], 'smpte432 linear rgb true'],
+    ['a profile that is refused', [refused, ...linearP3], 'smpte432 linear rgb true'],
+    ['a profile that is refused, and sRGB', [refused, ['sRGB', [0]], ...linearP3], SRGB],
+    ['a profile for CMYK', [cmyk, ...linearP3], SRGB],
+    ['a profile of 5 MiB', [iccp(Buffer.concat([profile, Buffer.alloc(5 << 20)]))], 'bt2020 linear rgb true'],
     ['sRGB and primaries', [['sRGB', [0]], gamma(45455), ['cHRM', p3]], SRGB],
     ['a profile, sRGB and a gamma', [iccp(profile), ['sRGB', [0]], gamma(45455)], 'bt2020 linear rgb true'],
     ['cICP and a profile', [['cICP', [12, 13, 0, 1]], iccp(profile)], 'smpte432 iec61966-2-1 rgb true'],
     ['cICP for the limited range', [['cICP', [9, 16, 0, 0]]], SRGB],
     ['cICP for the limited range and a profile', [['cICP', [9, 16, 0, 0]], iccp(profile)], 'bt2020 linear rgb true'],
+    ['cICP with codes that Chrome does not know', [['cICP', [9, 9, 0, 1]], ...linearP3], 'smpte432 linear rgb true'],
+    ['cICP with the primaries of SMPTE 240M', [['cICP', [7, 13, 0, 1]]], 'smpte170m iec61966-2-1 rgb true'],
     ['the first of two gammas', [gamma(100000), gamma(55556)], 'bt709 linear rgb true'],
   ]
   for (const [name, extra, expected] of cases) {
@@ -182,6 +204,7 @@ test('ImageDecoder: the ICC profile of an image names its colours like in Chrome
   // As in the first profiles for sRGB
   const rounded = bt709.map((value, i) => value + [0.001, 0.0004, 0, -0.0001, 0, 0, -0.0003, 0, 0][i])
   const mixed = [CURVES.srgb, CURVES.table(srgbToLinear), CURVES.srgb]
+  const nearP3 = (difference: number) => [smpte432[0] + difference, ...smpte432.slice(1)]
   for (const [name, options, expected] of [
     ['sRGB', { primaries: bt709 }, 'bt709 iec61966-2-1'],
     ['sRGB with tables', { primaries: rounded, curves: CURVES.table(srgbToLinear), version: 2 }, 'bt709 iec61966-2-1'],
@@ -191,6 +214,11 @@ test('ImageDecoder: the ICC profile of an image names its colours like in Chrome
       { primaries: smpte432, curves: mixed },
       'smpte432 iec61966-2-1',
     ],
+    ['almost Display P3', { primaries: nearP3(0.0009) }, 'smpte432 iec61966-2-1'],
+    ['nearly Display P3', { primaries: nearP3(0.0012) }, ' iec61966-2-1'],
+    ['Display P3 with a table', { primaries: smpte432, more: [['A2B0', colorTable()]] }, 'smpte432 iec61966-2-1'],
+    // Chrome converts these pixels to sRGB
+    ['only a table', { curves: null, more: [['A2B0', colorTable()]] }, ' '],
     ['BT.2020 with gamma 2.4', { primaries: bt2020, curves: CURVES.gamma(2.4) }, 'bt2020 '],
     ['linear sRGB', { primaries: bt709, curves: CURVES.linear }, 'bt709 linear'],
     ['linear sRGB as gamma 1', { primaries: bt709, curves: CURVES.gamma(1) }, 'bt709 linear'],
@@ -211,14 +239,16 @@ test('ImageDecoder: a curve without a name is not called sRGB', async (t) => {
   }
 })
 
+// Chrome fails such an AVIF
 test('ImageDecoder: an ICC profile that is damaged, or not for the image, leaves it at sRGB', async (t) => {
   const p3 = iccProfile({ primaries: PRIMARIES.smpte432 })
+  const p3With = (options: ProfileOptions) => iccProfile({ primaries: PRIMARIES.smpte432, ...options })
   const changed = (at: number, value: number) => {
     const profile = Buffer.from(p3)
     profile[at] = value
     return profile
   }
-  for (const [name, profile] of [
+  for (const [name, profile, inBmp = 'bt709'] of [
     ['four bytes', Buffer.alloc(4)],
     ['one cut short', p3.subarray(0, -8)],
     ['one of version 5', iccProfile({ primaries: PRIMARIES.smpte432, version: 5 })],
@@ -226,11 +256,24 @@ test('ImageDecoder: an ICC profile that is damaged, or not for the image, leaves
     ['a tag outside of it', changed(128 + 4 + 4, 0xff)],
     ['more tags than fit', changed(128, 0xff)],
     ['one without primaries', iccProfile()],
-    ['one for gray', iccProfile({ space: 'GRAY' })],
-    ['one for CMYK', iccProfile({ space: 'CMYK', primaries: PRIMARIES.smpte432 })],
-  ] as const) {
+    ['one for no connection space', p3With({ connection: 'Luv ' })],
+    ['a table that is cut short', p3With({ more: [['A2B0', colorTable().subarray(0, -1)]] })],
+    ['a second table that is cut short', p3With({ more: [['A2B1', colorTable().subarray(0, -1)]] })],
+    ['a table from the light that is cut short', p3With({ more: [['B2A0', colorTable().subarray(0, -1)]] })],
+    ['a table of no type', p3With({ more: [['A2B0', colorTable('mft3')]] })],
+    ['a table for five colours', p3With({ more: [['A2B0', colorTable('mft1', 5)]] })],
+    ['a curve without a slope', p3With({ curves: CURVES.power(2.2, 0, 0) })],
+    ['a curve that falls', p3With({ curves: CURVES.power(2.2, -1, 1) })],
+    ['a curve below zero', p3With({ curves: CURVES.power(-2.2, 1, 0) })],
+    ['a short tag with codes', p3With({ cicp: [9, 16, 0] })],
+    ['only codes', iccProfile({ curves: null, cicp: [9, 16, 0, 1] })],
+    ['one for gray', iccProfile({ space: 'GRAY' }), ''],
+    ['one for CMYK', p3With({ space: 'CMYK' }), 'smpte432'],
+  ] as [string, Buffer, string?][]) {
     for (const [type, data, rest] of withProfile(profile)) {
-      t.is(label(await decode(data, type)), `bt709 iec61966-2-1 ${rest}`, `${type} with ${name}`)
+      // Chrome does not look what that of a BMP is for
+      const primaries = type === 'image/bmp' ? inBmp : 'bt709'
+      t.is(label(await decode(data, type)), `${primaries} iec61966-2-1 ${rest}`, `${type} with ${name}`)
     }
   }
 })
