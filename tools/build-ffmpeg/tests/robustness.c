@@ -370,6 +370,72 @@ static void test_x265_threads(void) {
   }
 }
 
+#define PASS_FILES 3
+
+/* What x265 writes in a first pass, each under another name until the end */
+static const char *const pass_files[PASS_FILES] = {"stats", "stats.cutree",
+                                                   "analysis"};
+
+static int count_files(const char *suffix, const char *content) {
+  int count = 0;
+
+  for (int i = 0; i < PASS_FILES; i++) {
+    char name[64], start[16] = {0};
+    FILE *file;
+
+    snprintf(name, sizeof(name), "%s%s", pass_files[i], suffix);
+    file = fopen(name, "rb");
+    if (!file)
+      continue;
+    ENSURE(fread(start, 1, sizeof(start) - 1, file) || feof(file));
+    fclose(file);
+    count += !content || !strcmp(start, content);
+  }
+  return count;
+}
+
+static int open_first_pass(const char *more_params) {
+  AVCodecContext *enc = new_picture_encoder("libx265", 0);
+  char params[256];
+  int ret;
+
+  snprintf(params, sizeof(params),
+           "log-level=none:pools=none:frame-threads=1:pass=1:stats=stats:"
+           "cutree=1:analysis-save=analysis:analysis-save-reuse-level=2%s",
+           more_params);
+  av_opt_set(enc->priv_data, "preset", "ultrafast", 0);
+  av_opt_set(enc->priv_data, "x265-params", params, 0);
+  ret = avcodec_open2(enc, NULL, NULL);
+  avcodec_free_context(&enc);
+  return ret >= 0;
+}
+
+/* An encoder that did not open put its empty files in the place of those of an
+ * earlier encode */
+static void test_x265_files(void) {
+  char directory[] = "/tmp/robustness-XXXXXX";
+
+  current = "libx265";
+  ENSURE(mkdtemp(directory) && !chdir(directory));
+  for (int i = 0; i < PASS_FILES; i++) {
+    FILE *file = fopen(pass_files[i], "wb");
+
+    ENSURE(file && fputs("earlier", file) >= 0 && !fclose(file));
+  }
+  /* This is an error after it has opened its own files */
+  ENSURE(!open_first_pass(":lambda-file=missing"));
+  report(count_files("", "earlier") == PASS_FILES,
+         "keeps the files of an earlier encode when it does not open");
+  report(!count_files(".temp", NULL), "removes its temporary files");
+  ENSURE(open_first_pass(""));
+  report(count_files("", NULL) == PASS_FILES && !count_files("", "earlier"),
+         "replaces the files of an earlier encode");
+  for (int i = 0; i < PASS_FILES; i++)
+    remove(pass_files[i]);
+  ENSURE(!chdir("/"));
+  rmdir(directory);
+}
+
 typedef enum Message {
   HDR10_PLUS_PADDED,
   HDR10_PLUS_TOO_LONG,
@@ -1161,6 +1227,7 @@ int main(void) {
       test_images,
       test_fragment_index,
       test_live_alpha,
+      test_x265_files,
       /* The last one, because it can leave a lock behind when it fails */
       test_x265_threads,
   };

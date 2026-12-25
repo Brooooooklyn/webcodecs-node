@@ -90,7 +90,8 @@ Changes to x265:
 - Pictures that are one CTU wide get their right border. Without it they were predicted from memory that nothing had written,
   and got worse with every picture.
 - The encoder does not open when the system refuses it a thread. It waited for ever, and FFmpeg held a lock meanwhile that most
-  other encoders need as well.
+  other encoders and the decoders of Opus and JPEG XL need as well. An encoder that does not open frees what it has, and
+  keeps the stats and analysis files of an earlier encode.
 
 The release `ffmpeg-n9.0.2-webcodecs2` has the patches for FFmpeg up to `0020` and those for x265 up to `0003`. The later ones
 wait for the next release.
