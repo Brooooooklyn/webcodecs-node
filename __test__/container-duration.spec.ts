@@ -4,9 +4,10 @@
 
 import { execFileSync } from 'node:child_process'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { writeFile } from 'node:fs/promises'
+import { open, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { setTimeout } from 'node:timers/promises'
 
 import test, { type ExecutionContext } from 'ava'
 
@@ -54,8 +55,15 @@ function mux(muxer: Mp4Muxer | MkvMuxer, { video, audio }: { video?: EncodedVide
     const { codec, sampleRate, numberOfChannels } = audio[0].metadata!.decoderConfig!
     muxer.addAudioTrack({ codec, sampleRate, numberOfChannels })
   }
-  for (const { chunk, metadata } of video ?? []) muxer.addVideoChunk(chunk, metadata)
-  for (const { chunk, metadata } of audio ?? []) muxer.addAudioChunk(chunk, metadata)
+  // The chunks come in the order of time
+  let next = 0
+  for (const { chunk, metadata } of video ?? []) {
+    for (; audio && next < audio.length && audio[next].chunk.timestamp < chunk.timestamp; next++) {
+      muxer.addAudioChunk(audio[next].chunk, audio[next].metadata)
+    }
+    muxer.addVideoChunk(chunk, metadata)
+  }
+  for (const { chunk, metadata } of audio?.slice(next) ?? []) muxer.addAudioChunk(chunk, metadata)
   const file = muxer.finalize()
   muxer.close()
   return file
@@ -311,11 +319,18 @@ test('MP4: chunks of VP9 have the durations of the file', async (t) => {
     expected.push(...Array.from({ length: count }, () => duration * 1000))
   }
   t.true(new Set(expected).size > 3)
-  const { video } = await demuxAll(Mp4Demuxer, file)
-  t.deepEqual(
-    video.map(({ duration }) => duration),
-    expected,
-  )
+  // The same pictures in three fragments, each with an index of its own
+  const segments = fixture('duration/vp9-dash.mp4')
+  // With something at the end, no index ends where the file does. FFmpeg reads all fragments first then.
+  const goesOn = Buffer.concat([segments, box('free', Buffer.alloc(8))])
+  for (const [name, source] of Object.entries({ file, segments, goesOn })) {
+    const { video } = await demuxAll(Mp4Demuxer, source)
+    t.deepEqual(
+      video.map(({ duration }) => duration),
+      expected,
+      name,
+    )
+  }
 })
 
 test('MP4: chunks of VP9 have the same durations after a seek', async (t) => {
@@ -374,7 +389,7 @@ test('Matroska: the file has a duration, and a track none', async (t) => {
 })
 
 for (const codec of [H264, 'hvc1.1.6.L93.B0']) {
-  test(`Matroska: chunks of ${codec} without durations do not get them from the bitstream`, async (t) => {
+  test(`Matroska: chunks of ${codec} without durations only get them if they come at an even rate`, async (t) => {
     // It names 25 pictures per second. The pictures come at that rate, and then at any.
     const even = Array.from({ length: 30 }, (_, i) => i * 40_000)
     const uneven = even.map((time, i) => time + Math.floor(i / 3) * 160_000)
@@ -395,39 +410,50 @@ for (const codec of [H264, 'hvc1.1.6.L93.B0']) {
   })
 }
 
-test('Matroska: a chunk has the same duration however it is read', async (t) => {
-  // One picture is missing near the end
-  const times = Array.from({ length: 80 }, (_, i) => (i < 70 ? i : i + 1) * 40_000)
-  const even = times.map((_, i) => i * 40_000)
-  const video = await encodeVideo(
-    { codec: H264, framerate: 25, latencyMode: 'realtime' },
-    { timestamps: even, keyFrames: [0, 40] },
-  )
-  let durations: (number | null)[] = []
-  const demuxer = new MkvDemuxer({
-    videoOutput: ({ duration }) => void durations.push(duration),
-    error: (e) => t.fail(e.message),
+// The bitstream of VP8 names no rate
+for (const codec of [H264, 'vp8']) {
+  test(`Matroska: a chunk of ${codec} has the same duration however it is read`, async (t) => {
+    // One picture is missing near the end
+    const times = Array.from({ length: 80 }, (_, i) => (i < 70 ? i : i + 1) * 40_000)
+    const even = times.map((_, i) => i * 40_000)
+    const video = await encodeVideo(
+      { codec, framerate: 25, latencyMode: 'realtime' },
+      { timestamps: even, keyFrames: [0, 40] },
+    )
+    let durations: (number | null)[] = []
+    const demuxer = new MkvDemuxer({
+      videoOutput: ({ duration }) => void durations.push(duration),
+      error: (e) => t.fail(e.message),
+    })
+    await demuxer.loadBuffer(mux(new MkvMuxer(), { video: retimed(video, times) }))
+    await demuxer.demuxAsync()
+    t.deepEqual(
+      durations,
+      times.map(() => 40_000),
+    )
+    for (const count of [undefined, 1, 7]) {
+      durations = []
+      demuxer.seek(0)
+      while (demuxer.state !== 'ended') await demuxer.demuxAsync(count)
+      t.deepEqual(
+        durations,
+        times.map(() => 40_000),
+        `${count} at once`,
+      )
+    }
+    demuxer.close()
   })
-  await demuxer.loadBuffer(mux(new MkvMuxer(), { video: retimed(video, times) }))
-  await demuxer.demuxAsync()
-  const first = durations
-  t.is(first.length, times.length)
-  for (const count of [undefined, 1, 7]) {
-    durations = []
-    demuxer.seek(0)
-    while (demuxer.state !== 'ended') await demuxer.demuxAsync(count)
-    t.deepEqual(durations, first, `${count} at once`)
-  }
-  demuxer.close()
-})
+}
 
 for (const codec of [H264, HEVC]) {
-  testPipe(`Matroska: chunks of ${codec} have durations if they come at the rate that it names`, async (t) => {
+  testPipe(`Matroska: chunks of ${codec} have durations if they come at an even rate`, async (t) => {
     const video = await encodeVideo(
       { codec, framerate: 25, latencyMode: 'realtime' },
       { timestamps: Array.from({ length: 60 }, (_, i) => i * 40_000) },
     )
-    const audio = repeated(await encodeAudio({ codec: 'opus' }), 0, 1_500_000)
+    const opus = await encodeAudio({ codec: 'opus' })
+    const audio = repeated(opus, 0, 1_500_000)
+    const speech = repeated(opus, 0, 10_000_000)
     const at = (time: (i: number) => number) =>
       retimed(
         video,
@@ -437,11 +463,14 @@ for (const codec of [H264, HEVC]) {
     try {
       for (const [name, media, expected] of [
         ['even', { video: at((i) => i * 40_000) }, 40_000],
-        ['slower', { video: at((i) => i * 100_000) }, null],
+        ['slower', { video: at((i) => i * 100_000) }, 100_000],
         ['uneven', { video: at((i) => i * 70_000 + ((i * 7) % 5) * 10_000) }, null],
         // More packets of audio than are needed of the video
         ['late', { video: at((i) => 1_000_000 + i * 40_000), audio }, 40_000],
-        ['late and slower', { video: at((i) => 1_000_000 + i * 100_000), audio }, null],
+        ['late and slower', { video: at((i) => 1_000_000 + i * 100_000), audio }, 100_000],
+        // FFmpeg stops to look after 5 s, with only a few pictures or without any
+        ['slides', { video: at((i) => i * 1_000_000 + (i % 3) * 200_000), audio: speech }, null],
+        ['much later', { video: at((i) => 6_000_000 + i * 100_000), audio: speech }, 100_000],
       ] as const) {
         const file = mux(new MkvMuxer(), media)
         const pipe = join(directory, name)
@@ -451,7 +480,9 @@ for (const codec of [H264, HEVC]) {
           const result = await demuxAll(MkvDemuxer, source)
           const durations = new Set(result.video.map(({ duration }) => duration))
           t.is(result.video.length, 60)
-          t.deepEqual([...durations], [expected], `${name}, ${source === pipe ? 'pipe' : 'buffer'}`)
+          // More is not read of a pipe, which can pause there
+          const isUnknown = source === pipe && name === 'much later'
+          t.deepEqual([...durations], [isUnknown ? null : expected], `${name}, ${source === pipe ? 'pipe' : 'buffer'}`)
         }
         await writing
       }
@@ -460,3 +491,35 @@ for (const codec of [H264, HEVC]) {
     }
   })
 }
+
+testPipe('Matroska: load() does not wait for more of a pipe than FFmpeg needs', async (t) => {
+  // One picture per second, as in a recording of slides
+  const times = Array.from({ length: 20 }, (_, i) => i * 1_000_000)
+  const video = await encodeVideo({ codec: H264, framerate: 25, latencyMode: 'realtime' }, { timestamps: times })
+  const audio = repeated(await encodeAudio({ codec: 'opus' }), 0, 20_000_000)
+  const file = Buffer.from(mux(new MkvMuxer(), { video, audio }))
+  const pause = file.indexOf(chunkData(video[7].chunk))
+  t.true(pause > 0)
+  const directory = mkdtempSync(join(tmpdir(), 'webcodecs-'))
+  try {
+    const path = join(directory, 'pipe')
+    execFileSync('mkfifo', [path])
+    let count = 0
+    const demuxer = new MkvDemuxer({ videoOutput: () => void count++, error: (e) => t.fail(e.message) })
+    const loading = demuxer.load(path)
+    const pipe = await open(path, 'w')
+    await pipe.writeFile(file.subarray(0, pause))
+    const stop = new AbortController()
+    const late = setTimeout(20_000, 'waits', { signal: stop.signal }).catch(() => {})
+    t.is(await Promise.race([loading, late]), undefined)
+    stop.abort()
+    const writing = pipe.writeFile(file.subarray(pause)).then(() => pipe.close())
+    await loading
+    await demuxer.demuxAsync()
+    await writing
+    t.is(count, times.length)
+    demuxer.close()
+  } finally {
+    rmSync(directory, { recursive: true })
+  }
+})

@@ -235,22 +235,6 @@ unsafe extern "C" {
   /// Frees the context and all its contents and sets *s to NULL.
   pub fn avformat_close_input(s: *mut *mut AVFormatContext);
 
-  /// Read packets of a media file to get stream information
-  ///
-  /// This is useful for file formats with no headers such as MPEG.
-  ///
-  /// # Arguments
-  /// * `ic` - Format context
-  /// * `options` - Per-stream options (can be NULL)
-  ///
-  /// # Returns
-  /// * >= 0 on success
-  /// * AVERROR_xxx on failure
-  pub fn avformat_find_stream_info(
-    ic: *mut AVFormatContext,
-    options: *mut *mut AVDictionary,
-  ) -> c_int;
-
   /// Return the next frame of a stream
   ///
   /// # Arguments

@@ -36,14 +36,22 @@ pub enum Contents {
   Movie(Movie),
 }
 
+/// Fragments behind an index that ends where the file does. FFmpeg does not read on there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LateFragments {
+  /// The position of the index
+  pub index: u64,
+  /// The position of the last fragment, if it is the only one behind the index
+  pub single: Option<u64>,
+}
+
 /// What a movie says of its timing
 #[derive(Debug, Default)]
 pub struct Movie {
   /// Whether samples can come in fragments after the header
   pub is_fragmented: bool,
-  /// Where an index is that lists the fragments up to the last one, if there is one. FFmpeg reads those
-  /// before it when it opens the file, and each of the others only when it gets there.
-  pub index_start: Option<u64>,
+  /// The fragments that FFmpeg reads only when it gets there, and not when it opens the file
+  pub late_fragments: Option<LateFragments>,
   /// Units of a second for the durations of edits. 0 when it is not known.
   time_scale: i32,
   tracks: Vec<Track>,
@@ -111,7 +119,7 @@ impl Movie {
     };
     if track.is_empty() {
       // FFmpeg gives it the end of the index
-      return self.index_start.map(|_| 0);
+      return self.late_fragments.map(|_| 0);
     }
     if self.time_scale == 0 && !track.edits.is_empty() {
       return None;
@@ -424,15 +432,21 @@ fn read_last_fragments(
   let mut has_skipped = false;
   let mut fragments: Vec<Range<u64>> = Vec::new();
   // Each track can have an index of all fragments before the first one, and each fragment one of its own.
-  // Where they are, and where the fragments in them end.
+  // Where those are with which FFmpeg may stop to read, and where the fragments in them end.
   let mut indexes = Vec::new();
   let mut last_parts = None;
   for _ in 0..MAX_FRAGMENT_BOXES {
     let Some((kind, content)) = box_at(input, position, range.end)? else {
-      if let Some(last) = fragments.last() {
-        let is_whole = |(_, end): &&(u64, u64)| last.start < *end;
-        movie.index_start = indexes.iter().find(is_whole).map(|(start, _)| *start);
-      }
+      movie.late_fragments = find_whole_index(input, &indexes, range.end)?.map(|index| {
+        let mut late = fragments.iter().rev().take_while(|late| late.start > index);
+        let single = late
+          .next()
+          .filter(|_| late.next().is_none() && !has_skipped);
+        LateFragments {
+          index,
+          single: single.map(|last| last.start),
+        }
+      });
       while let Some(fragment) = fragments.pop()
         && !movie.tracks.iter().all(Track::is_end_sure)
       {
@@ -449,10 +463,13 @@ fn read_last_fragments(
       b"sidx" => {
         let start = content.start;
         let index = read_content(input, content, MAX_LIST_SIZE)?;
-        if let Some(parts) = parse_index(&index, position) {
-          indexes.push((start, parts.end));
+        if let Some(index) = parse_index(&index, position) {
+          if index.is_next && movie.tracks.iter().any(|track| track.id == index.track) {
+            indexes.push((start, index.end));
+          }
           if fragments.is_empty() {
-            last_parts = Some(last_parts.map_or(parts.start, |start: u64| start.min(parts.start)));
+            let start = index.last_parts;
+            last_parts = Some(last_parts.map_or(start, |other: u64| other.min(start)));
           }
         }
       }
@@ -469,15 +486,44 @@ fn read_last_fragments(
   Err(io::ErrorKind::InvalidData.into())
 }
 
-/// Where the last fragments in a `sidx` box are, or `None` if it is damaged. The box ends at
-/// `position`.
-fn parse_index(content: &[u8], position: u64) -> Option<Range<u64>> {
-  let is_long = *content.first()? == 1;
+/// The first of these indexes (its position, and where its fragments end) with which FFmpeg stops to read:
+/// one that ends where the file does, or where the box starts whose size the last bytes of the file say.
+fn find_whole_index(
+  input: &mut BufReader<impl Read + Seek>,
+  indexes: &[(u64, u64)],
+  size: u64,
+) -> io::Result<Option<u64>> {
+  if indexes.is_empty() {
+    return Ok(None);
+  }
+  let last = read_content(input, size.saturating_sub(4)..size, 4)?;
+  let before_mfra = u32_at(&last, 0).and_then(|length| size.checked_sub(length.into()));
+  let is_whole = |(_, end): &&(u64, u64)| *end == size || Some(*end) == before_mfra;
+  Ok(indexes.iter().find(is_whole).map(|(start, _)| *start))
+}
+
+/// What a `sidx` box says of the fragments behind it
+struct Index {
+  track: u32,
+  /// Whether they start right behind the box
+  is_next: bool,
+  /// Where the last ones start
+  last_parts: u64,
+  end: u64,
+}
+
+/// `None` if the box is damaged. It ends at `position`.
+fn parse_index(content: &[u8], position: u64) -> Option<Index> {
+  let is_long = match content.first()? {
+    0 => false,
+    1 => true,
+    _ => return None,
+  };
   let distance = time_at(content, if is_long { 20 } else { 16 })?;
   let list = if is_long { 32 } else { 24 };
   let count = usize::from(u16::from_be_bytes(*content.get(list - 2..)?.first_chunk()?));
-  let mut start = position.checked_add(distance.try_into().ok()?)?;
-  let mut end = start;
+  let mut last_parts = position.checked_add(distance.try_into().ok()?)?;
+  let mut end = last_parts;
   for (i, entry) in content
     .get(list..)?
     .as_chunks::<12>()
@@ -488,12 +534,17 @@ fn parse_index(content: &[u8], position: u64) -> Option<Range<u64>> {
   {
     // Each can have as little as one picture
     if i + MOST_REORDERED < count {
-      start = end;
+      last_parts = end;
     }
     // The highest bit says what the entry is about
     end = end.checked_add((u32_at(entry, 0)? & 0x7FFF_FFFF).into())?;
   }
-  Some(start..end)
+  Some(Index {
+    track: u32_at(content, 4)?,
+    is_next: distance == 0,
+    last_parts,
+    end,
+  })
 }
 
 /// The boxes in `range`, without those after damage and more than there can be in a real file
@@ -922,31 +973,43 @@ mod tests {
     }
     let sizes: Vec<_> = fragments.iter().map(Vec::len).collect();
     let sum: usize = sizes.iter().sum();
-    let no_index = Vec::new();
-    for (index, is_whole) in [
-      (no_index, false),
-      (index(0, &sizes), true),
+    let whole = index(0, &sizes);
+    let mut of_other_track = whole.clone();
+    of_other_track[15] = 9;
+    let size_of_mfra = mp4_box(b"mfra", &[&fields(0, &[16])]);
+    let no_box = Vec::new();
+    // With the position of the index that counts
+    for (index, end, whole_at) in [
+      (no_box.clone(), &no_box, None),
+      (whole.clone(), &no_box, Some(0)),
       // That of one track before that of another
       (
-        [index(index(0, &sizes).len(), &sizes), index(0, &sizes)].concat(),
-        true,
+        [index(whole.len(), &sizes), whole.clone()].concat(),
+        &no_box,
+        Some(whole.len()),
       ),
-      // Damaged ones
-      (index(0, &[sum - 100, 100]), true),
-      (index(0, &sizes[..sizes.len() - 1]), false),
-      (index(usize::MAX, &sizes), true),
-      (index(0, &[0x7FFF_FFFF; 40]), true),
-      (mp4_box(b"sidx", &[&[1; 20]]), false),
+      // FFmpeg does not stop to read with these
+      (whole.clone(), &size_of_mfra, Some(0)),
+      (whole.clone(), &mp4_box(b"free", &[]), None),
+      (of_other_track, &no_box, None),
+      (index(0, &[sum - 100, 100]), &no_box, Some(0)),
+      (index(0, &sizes[..sizes.len() - 1]), &no_box, None),
+      (index(usize::MAX, &sizes), &no_box, None),
+      (index(0, &[0x7FFF_FFFF; 40]), &no_box, None),
+      (mp4_box(b"sidx", &[&[1; 20]]), &no_box, None),
     ] {
-      let movie = read_file(&[&header, &index, &fragments.concat()]);
+      let movie = read_file(&[&header, &index, &fragments.concat(), end]);
       assert!(movie.is_fragmented);
-      let start = BEFORE_MOOV + header.len() + 8;
-      assert_eq!(movie.index_start, is_whole.then_some(start as u64));
+      let late = whole_at.map(|start| LateFragments {
+        index: (BEFORE_MOOV + header.len() + start + 8) as u64,
+        single: None,
+      });
+      assert_eq!(movie.late_fragments, late);
       let end = |id, duration| movie.end_of_track(id, AVRational::new(1, 1000), true, duration);
       // The one before the last picture ends last. The index can be that of a shorter track.
       assert_eq!(
         [1, 2, 3].map(|id| end(id, 500)),
-        [Some(1000 + 2400), Some(500), is_whole.then_some(0)]
+        [Some(1000 + 2400), Some(500), late.map(|_| 0)]
       );
       // The time of a fragment is damaged
       assert_eq!(end(1, 10_000), Some(1000 + 2400));
@@ -958,8 +1021,13 @@ mod tests {
     let last = indexed.last().map_or(0, Vec::len);
     let indexed = indexed.concat();
     let movie = read_file(&[&header, &indexed]);
-    let start = BEFORE_MOOV + header.len() + indexed.len() - last + 8;
-    assert_eq!(movie.index_start, Some(start as u64));
+    let start = (BEFORE_MOOV + header.len() + indexed.len() - last + 8) as u64;
+    let after_index = index(0, &[0]).len() as u64;
+    let late = LateFragments {
+      index: start,
+      single: Some(start + after_index),
+    };
+    assert_eq!(movie.late_fragments, Some(late));
     let ends = [1, 2].map(|id| movie.end_of_track(id, AVRational::new(1, 1000), true, 2400));
     assert_eq!(ends, [Some(1000 + 2400), Some(500)]);
     // FFmpeg knows when a fragment starts that does not say it

@@ -5,7 +5,7 @@
 use super::CodecError;
 use super::avio_context::{CustomIOContext, restrict_io};
 use super::io_buffer::{InputStream, Rereadable};
-use super::mp4_boxes::{self, Contents, Movie};
+use super::mp4_boxes::{self, Contents, LateFragments, Movie};
 use crate::ffi::accessors::{
   ffcodecpar_get_channels, ffcodecpar_get_codec_id, ffcodecpar_get_codec_tag,
   ffcodecpar_get_codec_type, ffcodecpar_get_color_primaries, ffcodecpar_get_color_range,
@@ -13,17 +13,17 @@ use crate::ffi::accessors::{
   ffcodecpar_get_extradata, ffcodecpar_get_extradata_size, ffcodecpar_get_format,
   ffcodecpar_get_framerate, ffcodecpar_get_height, ffcodecpar_get_initial_padding,
   ffcodecpar_get_level, ffcodecpar_get_profile, ffcodecpar_get_sample_aspect_ratio,
-  ffcodecpar_get_sample_rate, ffcodecpar_get_width, fffmt_get_duration, fffmt_get_index_size,
-  fffmt_get_key_frame_after, fffmt_get_nb_streams, fffmt_get_stream, fffmt_set_pb,
-  ffstream_drop_uneven_frame_rate, ffstream_get_avg_frame_rate, ffstream_get_codecpar,
-  ffstream_get_disposition, ffstream_get_duration, ffstream_get_id, ffstream_get_index,
-  ffstream_get_start_time, ffstream_get_time_base, ffstream_get_time_to_next,
-  ffstream_use_coded_frame_rate,
+  ffcodecpar_get_sample_rate, ffcodecpar_get_width, fffmt_find_stream_info, fffmt_get_duration,
+  fffmt_get_index_size, fffmt_get_key_frame_after, fffmt_get_nb_streams, fffmt_get_stream,
+  fffmt_set_pb, ffstream_drop_uneven_frame_rate, ffstream_get_avg_frame_rate,
+  ffstream_get_codecpar, ffstream_get_disposition, ffstream_get_duration, ffstream_get_id,
+  ffstream_get_index, ffstream_get_real_frame_rate, ffstream_get_start_time,
+  ffstream_get_time_base, ffstream_get_time_to_next, ffstream_use_coded_frame_rate,
 };
 use crate::ffi::avformat::{
   AVFormatContext, AVStream, av_find_input_format, av_guess_sample_aspect_ratio, av_read_frame,
-  av_seek_frame, avformat_alloc_context, avformat_close_input, avformat_find_stream_info,
-  avformat_free_context, avformat_open_input, disposition, media_type, seek_flag,
+  av_seek_frame, avformat_alloc_context, avformat_close_input, avformat_free_context,
+  avformat_open_input, disposition, media_type, seek_flag,
 };
 use crate::ffi::avutil::{av_opt_set, av_rescale_q};
 use crate::ffi::error::{AVERROR_EOF, AVERROR_INVALIDDATA};
@@ -31,7 +31,7 @@ use crate::ffi::{
   AV_NOPTS_VALUE, AVCodecID, AVColorPrimaries, AVColorRange, AVColorSpace,
   AVColorTransferCharacteristic, AVPixelFormat, AVRational, FFmpegError, pkt_flag,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::CStr;
 use std::os::raw::c_int;
 use std::ptr::{self, NonNull};
@@ -48,6 +48,11 @@ pub enum InputContainer {
   /// Matroska and its subset WebM
   Matroska,
 }
+
+/// With so many pictures at an even distance, it is that of the whole video
+pub const FEW_PICTURES: usize = 8;
+/// More do not say more
+pub const MANY_PICTURES: usize = 32;
 
 /// Decoders that `avformat_find_stream_info` may run to learn what a container
 /// does not say. The rest of FFmpeg's decoders never see the input.
@@ -223,15 +228,20 @@ pub struct DemuxerContext {
   streams: Vec<StreamInfo>,
   /// When the media end, in microseconds from zero
   duration: Option<i64>,
-  /// The position in an MP4 file from which on FFmpeg reads fragments only when it gets there
-  late_fragments: Option<u64>,
-  /// The durations by stream that are not in the file, and wrong as far as is known. See
-  /// `made_up_duration()`.
+  /// The fragments of an MP4 file that FFmpeg reads only when it gets there
+  late_fragments: Option<LateFragments>,
+  /// The durations by stream that are not in the file, see `made_up_duration()`
   made_up_durations: HashMap<i32, i64>,
+  /// The videos whose bitstream may name a rate, but of which FFmpeg has not seen a picture. It makes
+  /// up durations from the first one on.
+  unseen_videos: HashSet<i32>,
   /// What `index_size()` was after opening
   first_index_size: i64,
-  /// How often opening read from the input
-  first_reads: usize,
+  /// How many of the packets are left that FFmpeg read when it opened the file
+  first_packets: usize,
+  /// The durations by stream of pictures that come at even times. Of a video that names no rate, FFmpeg
+  /// only gives them to the packets after the first ones.
+  even_durations: HashMap<i32, i64>,
 }
 
 impl DemuxerContext {
@@ -312,10 +322,12 @@ impl DemuxerContext {
       container,
       streams: Vec::new(),
       duration: None,
-      late_fragments: movie.index_start,
+      late_fragments: movie.late_fragments,
       made_up_durations: HashMap::new(),
+      unseen_videos: HashSet::new(),
       first_index_size: 0,
-      first_reads: 0,
+      first_packets: 0,
+      even_durations: HashMap::new(),
     };
     demuxer.parse_streams();
     // avformat_find_stream_info() fills in guesses for what the file does not say
@@ -333,7 +345,9 @@ impl DemuxerContext {
     if demuxer.streams.iter().filter(is_media).count() > MAX_PROBED_TRACKS {
       unsafe { set_option(ctx, c"codec_whitelist", c"none")? };
     }
-    let ret = unsafe { avformat_find_stream_info(ctx, ptr::null_mut()) };
+    let mut kept = 0;
+    let ret = unsafe { fffmt_find_stream_info(ctx, &mut kept) };
+    demuxer.first_packets = kept as usize;
     if ret < 0 {
       return Err(FFmpegError::from_code(ret).into());
     }
@@ -349,12 +363,15 @@ impl DemuxerContext {
       // SAFETY: the stream belongs to the context
       let of_context = stream_at(stream.index as u32);
       if container == InputContainer::Matroska {
-        if declared.frame_rate.0 == 0
-          && let Some(duration) = unsafe { made_up_duration(of_context, stream) }
-        {
-          // SAFETY: as above
+        if declared.frame_rate.0 != 0 {
+          continue;
+        }
+        // SAFETY: as above
+        if let Some(duration) = unsafe { made_up_duration(of_context, stream) } {
           demuxer.made_up_durations.insert(stream.index, duration);
           unsafe { ffstream_use_coded_frame_rate(of_context) };
+        } else if matches!(stream.codec_id, AVCodecID::H264 | AVCodecID::Hevc) {
+          demuxer.unseen_videos.insert(stream.index);
         }
         continue;
       }
@@ -379,8 +396,17 @@ impl DemuxerContext {
       // SAFETY: the stream belongs to the context
       unsafe { ffstream_drop_uneven_frame_rate(stream_at(index)) };
     }
+    demuxer.even_durations = demuxer
+      .streams
+      .iter()
+      .filter(|stream| !demuxer.made_up_durations.contains_key(&stream.index))
+      .filter_map(|stream| {
+        // SAFETY: as above
+        let duration = unsafe { duration_at_real_rate(stream_at(stream.index as u32), stream) };
+        Some((stream.index, duration?))
+      })
+      .collect();
     demuxer.first_index_size = demuxer.index_size();
-    demuxer.first_reads = demuxer.io.reads();
     Ok(demuxer)
   }
 
@@ -542,7 +568,10 @@ impl DemuxerContext {
   pub fn read_packet(&mut self) -> Result<Option<(super::Packet, i32)>, CodecError> {
     let mut packet = super::Packet::new()?;
 
+    let mut is_first;
     let ret = loop {
+      is_first = self.has_first_packet();
+      self.first_packets = self.first_packets.saturating_sub(1);
       let ret = unsafe { av_read_frame(self.ptr.as_ptr(), packet.as_mut_ptr()) };
       if ret < 0 || packet.flags() & pkt_flag::CORRUPT == 0 {
         break ret;
@@ -563,7 +592,14 @@ impl DemuxerContext {
     }
 
     let stream_index = packet.stream_index();
-    self.restore_duration(&mut packet);
+    if self.unseen_videos.remove(&stream_index) && !is_first && packet.duration() > 0 {
+      self
+        .made_up_durations
+        .insert(stream_index, packet.duration());
+    }
+    if self.container == InputContainer::IsoBmff {
+      self.restore_duration(&mut packet);
+    }
     Ok(Some((packet, stream_index)))
   }
 
@@ -573,20 +609,20 @@ impl DemuxerContext {
     let Some(info) = self.get_stream(packet.stream_index()) else {
       return;
     };
-    if self.container != InputContainer::IsoBmff
-      || !matches!(info.codec_id, AVCodecID::Vp8 | AVCodecID::Vp9)
-    {
+    if !matches!(info.codec_id, AVCodecID::Vp8 | AVCodecID::Vp9) {
       return;
     }
-    // The last one lasts until the end of the track. If FFmpeg reads the fragments one after the
-    // other, the last one that it knows is only that of a fragment.
-    let end = info.duration.filter(|_| self.late_fragments.is_none());
-    let known = self.late_fragments.map_or(i64::MAX, |start| start as i64);
+    // The last one lasts until the end of the track
+    let end = info.duration.unwrap_or(AV_NOPTS_VALUE);
+    let late = self.late_fragments;
+    let known = late.map_or(i64::MAX, |late| late.index as i64);
+    let whole = late.and_then(|late| late.single);
+    let whole = whole.map_or(i64::MAX, |start| start as i64);
     // SAFETY: the stream belongs to the context. These codecs do not reorder pictures, so the time in
     // the index is that of the packet.
     let duration = unsafe {
       let stream = fffmt_get_stream(self.ptr.as_ptr(), info.index as u32);
-      ffstream_get_time_to_next(stream, packet.dts(), known, end.unwrap_or(AV_NOPTS_VALUE))
+      ffstream_get_time_to_next(stream, packet.dts(), known, whole, end)
     };
     if duration > 0 {
       packet.set_duration(duration);
@@ -595,37 +631,46 @@ impl DemuxerContext {
 
   /// The streams for which FFmpeg makes up durations that can be wrong
   pub fn streams_with_made_up_durations(&self) -> impl Iterator<Item = i32> {
-    self.made_up_durations.keys().copied()
+    let known = self.made_up_durations.keys();
+    known.chain(&self.unseen_videos).copied()
   }
 
-  /// Whether all packets so far were in memory after opening, where FFmpeg looks at the first ones
-  pub fn is_at_first_packets(&mut self) -> bool {
-    self.io.reads() == self.first_reads
+  /// Whether FFmpeg has read the next packet already, when it opened the file
+  pub fn has_first_packet(&self) -> bool {
+    self.first_packets > 0
   }
 
-  /// Find out from the first packets of the file whether pictures come at the rate from which FFmpeg
-  /// makes up durations. Then these are right.
-  pub fn compare_made_up_durations<'a>(
+  /// Find out from the first packets of the file whether the pictures come at the rate from which FFmpeg
+  /// makes up durations, or at another one, or at uneven times.
+  pub fn check_made_up_durations<'a>(
     &mut self,
     packets: impl Iterator<Item = &'a (super::Packet, i32)>,
   ) {
     let mut times: HashMap<i32, Vec<i64>> = HashMap::new();
-    // FFmpeg makes the decode times from those of the pictures, in order. The first ones can be missing.
-    for (packet, stream_index) in packets.filter(|(packet, _)| packet.dts() != AV_NOPTS_VALUE) {
-      times.entry(*stream_index).or_default().push(packet.dts());
+    for (packet, stream_index) in packets.filter(|(packet, _)| packet.pts() != AV_NOPTS_VALUE) {
+      let times = times.entry(*stream_index).or_default();
+      if times.len() < MANY_PICTURES {
+        times.push(packet.pts());
+      }
     }
-    self.made_up_durations.retain(|stream_index, duration| {
-      let times = times.get(stream_index).map_or(&[][..], |times| times);
-      // Timestamps are rounded
-      let most = (*duration / 8).max(1).unsigned_abs();
-      let fits = |times: &[i64; 2]| times[1].saturating_sub(times[0]).abs_diff(*duration) <= most;
-      !times.array_windows().all(fits)
-    });
+    for (stream_index, duration) in &self.made_up_durations {
+      if let Some(times) = times.get(stream_index)
+        && let Some(distance) = even_distance(times, *duration)
+      {
+        self.even_durations.insert(*stream_index, distance);
+      }
+    }
   }
 
-  /// Whether the duration of a packet is not in the file, and most likely wrong
-  pub fn is_duration_made_up(&self, packet: &super::Packet) -> bool {
-    self.made_up_durations.get(&packet.stream_index()) == Some(&packet.duration())
+  /// Give a packet of a Matroska video the duration that its pictures have, or none if they come at
+  /// uneven times. Only a duration that is in the file stays.
+  pub fn correct_duration(&self, packet: &mut super::Packet) {
+    let stream_index = packet.stream_index();
+    let made_up = self.made_up_durations.get(&stream_index).copied();
+    if packet.duration() == 0 || Some(packet.duration()) == made_up {
+      let even = self.even_durations.get(&stream_index);
+      packet.set_duration(even.copied().unwrap_or(0));
+    }
   }
 
   /// Seek to the last keyframe at or before `timestamp`, which is in the time base of the stream, or
@@ -700,6 +745,22 @@ impl DemuxerContext {
 unsafe fn made_up_duration(stream: *mut AVStream, info: &StreamInfo) -> Option<i64> {
   let (mut num, mut den) = (0, 0);
   unsafe { ffcodecpar_get_framerate(ffstream_get_codecpar(stream), &mut num, &mut den) };
+  duration_at_rate(info, num, den)
+}
+
+/// The duration of a picture at the rate that FFmpeg found in the first timestamps, see
+/// `ffstream_drop_uneven_frame_rate()`
+///
+/// # Safety
+/// `stream` must be valid.
+unsafe fn duration_at_real_rate(stream: *mut AVStream, info: &StreamInfo) -> Option<i64> {
+  let (mut num, mut den) = (0, 0);
+  unsafe { ffstream_get_real_frame_rate(stream, &mut num, &mut den) };
+  duration_at_rate(info, num, den)
+}
+
+/// In the time base of the stream, if that is a video
+fn duration_at_rate(info: &StreamInfo, num: i32, den: i32) -> Option<i64> {
   if info.media_type != MediaType::Video || num < 1 || den < 1 {
     return None;
   }
@@ -707,6 +768,35 @@ unsafe fn made_up_duration(stream: *mut AVStream, info: &StreamInfo) -> Option<i
   // Rounded as FFmpeg does it
   let duration = (i64::from(info.time_base.1) * i64::from(den)).checked_div(units)?;
   (duration > 0).then_some(duration)
+}
+
+/// The distance at which pictures with these timestamps, in decode order, follow each other: the
+/// expected one if it fits, else another one if there are enough to trust it
+fn even_distance(times: &[i64], expected: i64) -> Option<i64> {
+  // How many pictures a later one can be shown before
+  let reordered =
+    |(i, time): (usize, &i64)| times[..i].iter().filter(|other| *other > time).count();
+  let reordered = times.iter().enumerate().map(reordered).max()?;
+  let mut in_order = times.to_vec();
+  in_order.sort_unstable();
+  // Between the last ones others can still come
+  in_order.truncate(times.len() - reordered);
+  let fits = |distance: i64| {
+    // Timestamps are rounded
+    let most = (distance / 8).max(1).unsigned_abs();
+    let fits = |times: &[i64; 2]| times[1].saturating_sub(times[0]).abs_diff(distance) <= most;
+    in_order.array_windows().all(fits)
+  };
+  if in_order.len() > 1 && fits(expected) {
+    return Some(expected);
+  }
+  let (first, [.., last]) = in_order.split_first()? else {
+    return None;
+  };
+  let distances = in_order.len() - 1;
+  let average = last.saturating_sub(*first) as f64 / distances as f64;
+  let distance = average.round() as i64;
+  (in_order.len() >= FEW_PICTURES && distance > 0 && fits(distance)).then_some(distance)
 }
 
 /// When the last track of a movie ends, in microseconds from zero.
@@ -772,6 +862,39 @@ mod tests {
     AudioStreamConfig, ContainerFormat, Layout, MuxerContext, MuxerOutput,
   };
   use crate::ffi::AVSampleFormat;
+
+  #[test]
+  fn timestamps_show_the_distance_of_pictures() {
+    for (times, expected) in [
+      (&[0, 40, 80, 120][..], true),
+      // Rounded to units
+      (&[0, 42, 83, 125], true),
+      (&[0, 40, 120], false),
+      (&[0, 1000, 2000, 3000], false),
+      // Not enough
+      (&[], false),
+      (&[0], false),
+      // In front of the last ones, others can still come
+      (&[0, 120, 40, 80, 240], true),
+      (&[0, 160, 80, 40, 120, 320, 240], true),
+      (&[0, 300, 100, 200, 600], false),
+      (&[0, 160], false),
+      (&[i64::MIN, i64::MAX], false),
+    ] {
+      let expected = expected.then_some(40);
+      assert_eq!(even_distance(times, 40), expected, "{times:?}");
+    }
+    // Enough of them show another one
+    let times = |distance: f64| Vec::from_iter((0..8).map(|i| (f64::from(i) * distance) as i64));
+    assert_eq!(even_distance(&times(100.0), 40), Some(100));
+    assert_eq!(even_distance(&times(1001.0 / 30.0), 40), Some(33));
+    assert_eq!(even_distance(&times(100.0)[..7], 40), None);
+    assert_eq!(even_distance(&[0; 9], 40), None);
+    assert_eq!(
+      even_distance(&[i64::MIN, 0, 0, 0, 0, 0, 0, 0, i64::MAX], 40),
+      None
+    );
+  }
 
   #[test]
   fn a_seek_needs_a_stream_of_the_file() {

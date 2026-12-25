@@ -473,6 +473,23 @@ int64_t fffmt_get_duration(const AVFormatContext* ctx) {
     return ctx->duration;
 }
 
+static int count_round(void* rounds) {
+    ++*(int*)rounds;
+    return 0;
+}
+
+/* avformat_find_stream_info(), and how many packets it keeps for av_read_frame(). Before it reads one, it
+ * asks whether to go on. In the last round it finds out that it has enough, or that there are no more. */
+int fffmt_find_stream_info(AVFormatContext* ctx, int* kept) {
+    int rounds = 0;
+    AVIOInterruptCB before = ctx->interrupt_callback;
+    ctx->interrupt_callback = (AVIOInterruptCB){ count_round, &rounds };
+    int ret = avformat_find_stream_info(ctx, NULL);
+    ctx->interrupt_callback = before;
+    *kept = FFMAX(rounds - 1, 0);
+    return ret;
+}
+
 /* The decode time of the first key frame after `timestamp` in the index of the demuxer. Returns 0
  * if there is none. */
 int fffmt_get_key_frame_after(AVFormatContext* ctx, unsigned int index, int64_t timestamp,
@@ -551,6 +568,11 @@ void ffstream_use_coded_frame_rate(AVStream* stream) {
     stream->r_frame_rate = stream->codecpar->framerate;
 }
 
+void ffstream_get_real_frame_rate(const AVStream* stream, int* num, int* den) {
+    *num = stream->r_frame_rate.num;
+    *den = stream->r_frame_rate.den;
+}
+
 // The shape of a pixel. FFmpeg refuses to write a file when the stream and its parameters differ.
 void ffstream_set_sample_aspect_ratio(AVStream* stream, int num, int den) {
     stream->sample_aspect_ratio = (AVRational){ num, den };
@@ -575,21 +597,26 @@ int64_t ffstream_get_duration(const AVStream* stream) {
 }
 
 /* How long after the packet with this decode time the next one comes in the index of the demuxer.
- * Returns 0 if it is not known. `end` is when the last one ends, or AV_NOPTS_VALUE if there can be more
- * packets than in the index. From the position `known` on, some can be missing between two of them, but
- * not if these are behind each other in the file. */
-int64_t ffstream_get_time_to_next(AVStream* stream, int64_t timestamp, int64_t known, int64_t end) {
+ * Returns 0 if it is not known. `end` is when the last one ends, or AV_NOPTS_VALUE.
+ *
+ * From the position `known` on, packets can be missing in the index, also between two of them, but not if
+ * these are behind each other in the file. Nothing is missing any more when it has one from `whole` on. */
+int64_t ffstream_get_time_to_next(AVStream* stream, int64_t timestamp, int64_t known, int64_t whole, int64_t end) {
     int index = av_index_search_timestamp(stream, timestamp, AVSEEK_FLAG_ANY | AVSEEK_FLAG_BACKWARD);
     const AVIndexEntry* entry = avformat_index_get_entry(stream, index);
     const AVIndexEntry* next = avformat_index_get_entry(stream, index + 1);
     if (!entry || entry->timestamp != timestamp) {
         return 0;
     }
+    const AVIndexEntry* last = avformat_index_get_entry(stream, avformat_index_get_entries_count(stream) - 1);
+    if (last->pos >= whole) {
+        known = INT64_MAX;
+    }
     if (next) {
         int is_next = FFMAX(entry->pos, next->pos) < known || next->pos == entry->pos + entry->size;
-        end = is_next ? next->timestamp : AV_NOPTS_VALUE;
+        return is_next ? av_sat_sub64(next->timestamp, timestamp) : 0;
     }
-    return end == AV_NOPTS_VALUE ? 0 : av_sat_sub64(end, timestamp);
+    return known == INT64_MAX && end != AV_NOPTS_VALUE ? av_sat_sub64(end, timestamp) : 0;
 }
 
 /* ============================================================================
