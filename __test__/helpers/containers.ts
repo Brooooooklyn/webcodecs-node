@@ -145,7 +145,14 @@ export interface MatroskaTrack {
 
 interface MatroskaCluster {
   time: number | bigint
-  blocks: { track: number; time?: number; data: Uint8Array }[]
+  blocks: {
+    track: number
+    time?: number
+    data: Uint8Array
+    isDelta?: boolean
+    /** Like the time, in units of the timestamp scale */
+    duration?: number
+  }[]
 }
 
 /** A Matroska file made by hand, valid only as far as its parts are. */
@@ -166,10 +173,14 @@ export function matroska(tracks: MatroskaTrack[], clusters: MatroskaCluster[], t
     element(
       0x1f43b675,
       uintElement(0xe7, time),
-      ...blocks.map(({ track, time: relative = 0, data }) => {
-        const start = Buffer.from([0x80 | track, 0, 0, 0x80])
+      ...blocks.map(({ track, time: relative = 0, data, isDelta = false, duration }) => {
+        const start = Buffer.from([0x80 | track, 0, 0, isDelta ? 0 : 0x80])
         start.writeInt16BE(relative, 1)
-        return element(0xa3, start, data)
+        if (duration === undefined) return element(0xa3, start, data)
+        start[3] = 0
+        // What a block refers to makes it a delta
+        const reference = isDelta ? [element(0xfb, Buffer.from([0xff]))] : []
+        return element(0xa0, element(0xa1, start, data), uintElement(0x9b, duration), ...reference)
       }),
     ),
   )

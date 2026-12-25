@@ -12,7 +12,19 @@ import { setTimeout } from 'node:timers/promises'
 import test, { type ExecutionContext } from 'ava'
 
 import { EncodedAudioChunk, EncodedVideoChunk, MkvDemuxer, MkvMuxer, Mp4Demuxer, Mp4Muxer } from '../index.js'
-import { box, boxes, chunkData, type Demuxed, demuxAll, findBox, replaceBox } from './helpers/containers.js'
+import {
+  box,
+  boxes,
+  chunkData,
+  type Demuxed,
+  demuxAll,
+  element,
+  findBox,
+  matroska,
+  type MatroskaTrack,
+  replaceBox,
+  uintElement,
+} from './helpers/containers.js'
 import { type EncodedAudio, encodeAudio, type EncodedVideo, encodeVideo, HEIGHT, WIDTH } from './helpers/media.js'
 
 const fixture = (name: string) => readFileSync(join(import.meta.dirname, 'fixtures', name))
@@ -494,11 +506,18 @@ for (const codec of [H264, HEVC]) {
 
 testPipe('Matroska: load() does not wait for more of a pipe than FFmpeg needs', async (t) => {
   // One picture per second, as in a recording of slides
-  const times = Array.from({ length: 20 }, (_, i) => i * 1_000_000)
+  const times = Array.from({ length: 70 }, (_, i) => i * 1_000_000)
   const video = await encodeVideo({ codec: H264, framerate: 25, latencyMode: 'realtime' }, { timestamps: times })
-  const audio = repeated(await encodeAudio({ codec: 'opus' }), 0, 20_000_000)
-  const file = Buffer.from(mux(new MkvMuxer(), { video, audio }))
-  const pause = file.indexOf(chunkData(video[7].chunk))
+  const slides = { codec: 'V_MPEG4/ISO/AVC', video }
+  const pictures = times.map((time) => ({ time: time / 1000 }))
+  await loadsBefore(t, video, 7, matroskaOf(slides, pictures, { audioUntil: 70_000 }))
+  // The other track never comes
+  await loadsBefore(t, video, 51, matroskaOf(slides, pictures, { audioUntil: 0 }))
+})
+
+/** Load `file` from a pipe that pauses before a picture */
+async function loadsBefore(t: ExecutionContext, video: EncodedVideo, picture: number, file: Buffer): Promise<void> {
+  const pause = file.indexOf(chunkData(video[picture].chunk))
   t.true(pause > 0)
   const directory = mkdtempSync(join(tmpdir(), 'webcodecs-'))
   try {
@@ -517,9 +536,159 @@ testPipe('Matroska: load() does not wait for more of a pipe than FFmpeg needs', 
     await loading
     await demuxer.demuxAsync()
     await writing
-    t.is(count, times.length)
+    t.is(count, video.length)
     demuxer.close()
   } finally {
     rmSync(directory, { recursive: true })
+  }
+}
+
+/** A file with a cluster for each picture, in milliseconds. FFmpeg's muxer writes no durations without a rate. */
+function matroskaOf(
+  { codec, video }: { codec: string; video: EncodedVideo },
+  pictures: { time: number; duration?: number }[],
+  { audioUntil, unitsPerMs = 1 }: { audioUntil?: number; unitsPerMs?: number } = {},
+): Buffer {
+  const { description } = video[0].metadata!.decoderConfig!
+  const size = element(0xe0, uintElement(0xb0, WIDTH), uintElement(0xba, HEIGHT))
+  const tracks: MatroskaTrack[] = [
+    {
+      number: 1,
+      type: 'video',
+      codec,
+      private: description as Uint8Array | undefined,
+      extra: [size],
+    },
+  ]
+  const opusHead = Buffer.from('OpusHead\x01\x01\0\0\x80\xbb\0\0\0\0\0', 'latin1')
+  if (audioUntil !== undefined) tracks.push({ number: 2, type: 'audio', codec: 'A_OPUS', private: opusHead })
+  const clusters = [
+    ...pictures.map(({ time, duration }, i) => {
+      const { chunk } = video[i]
+      const units = duration && duration * unitsPerMs
+      const block = { track: 1, data: chunkData(chunk), isDelta: chunk.type === 'delta', duration: units }
+      return { time: time * unitsPerMs, blocks: [block] }
+    }),
+    // Packets of 20 ms, which hold nothing
+    ...Array.from({ length: (audioUntil ?? 0) / 20 }, (_, i) => ({
+      time: i * 20 * unitsPerMs,
+      blocks: [{ track: 2, data: Buffer.from([0xf8, 0xff, 0xfe]) }],
+    })),
+  ]
+  clusters.sort((a, b) => a.time - b.time)
+  return matroska(tracks, clusters, 1_000_000 / unitsPerMs)
+}
+
+const pictureCount = 90
+const encodedH264 = encodeVideo(
+  { codec: H264, framerate: 25, latencyMode: 'realtime' },
+  { timestamps: Array.from({ length: pictureCount }, (_, i) => i * 40_000), keyFrames: [0, 60] },
+)
+const encodedVp9 = encodeVideo(
+  { codec: 'vp09.00.10.08', framerate: 25, latencyMode: 'realtime' },
+  { timestamps: Array.from({ length: pictureCount }, (_, i) => i * 40_000), keyFrames: [0, 60] },
+)
+/** Every third picture lasts longer than one at the rate that the bitstream names */
+const uneven = (start: number) => {
+  let time = start
+  return Array.from({ length: pictureCount }, (_, i) => {
+    const picture = { time, duration: i % 3 === 0 ? 200 : 40 }
+    time += picture.duration
+    return picture
+  })
+}
+
+test('Matroska: the durations of the file stay', async (t) => {
+  const video = { codec: 'V_MPEG4/ISO/AVC', video: await encodedH264 }
+  // FFmpeg has seen no picture after load() when 7 s of audio come first, and load() reads up to 10 s ahead
+  for (const start of [0, 7000, 30_000]) {
+    const all = uneven(start)
+    // The recordings of browsers have only the durations of the last pictures in their clusters
+    const some = all.map(({ time, duration }, i) => (i % 5 === 4 ? { time, duration } : { time }))
+    for (const [name, pictures] of Object.entries({ all, some })) {
+      for (const unitsPerMs of [1, 1000]) {
+        const message = `${name} from ${start} ms, ${unitsPerMs} units`
+        const expected = new Map(
+          pictures.map(({ time, duration = null }) => [time * 1000, duration && duration * 1000]),
+        )
+        const file = matroskaOf(video, pictures, { audioUntil: start || undefined, unitsPerMs })
+        const { video: found } = await demuxAll(MkvDemuxer, file)
+        t.deepEqual(new Map(found.map(({ timestamp, duration }) => [timestamp, duration])), expected, message)
+
+        const later: EncodedVideoChunk[] = []
+        const demuxer = new MkvDemuxer({
+          videoOutput: (chunk) => void later.push(chunk),
+          error: (e) => t.fail(e.message),
+        })
+        await demuxer.loadBuffer(file)
+        demuxer.seek(pictures[60].time * 1000)
+        await demuxer.demuxAsync()
+        t.is(later.length, 30, message)
+        for (const { timestamp, duration } of later) t.is(duration, expected.get(timestamp)!, message)
+        demuxer.close()
+      }
+    }
+  }
+})
+
+testPipe('Matroska: the durations of the file stay when it comes through a pipe', async (t) => {
+  const video = { codec: 'V_MPEG4/ISO/AVC', video: await encodedH264 }
+  const directory = mkdtempSync(join(tmpdir(), 'webcodecs-'))
+  try {
+    for (const start of [0, 7000]) {
+      const pictures = uneven(start)
+      const pipe = join(directory, `${start}`)
+      execFileSync('mkfifo', [pipe])
+      const writing = writeFile(pipe, matroskaOf(video, pictures, { audioUntil: start || undefined }))
+      const { video: found } = await demuxAll(MkvDemuxer, pipe)
+      await writing
+      t.deepEqual(
+        found.map(({ duration }) => duration),
+        pictures.map(({ duration }) => duration * 1000),
+        `from ${start} ms`,
+      )
+    }
+  } finally {
+    rmSync(directory, { recursive: true })
+  }
+})
+
+test('Matroska: a few pictures only have durations if all of them come at an even rate', async (t) => {
+  // Neither bitstream names the rate of these pictures
+  for (const [codec, video] of [
+    ['V_MPEG4/ISO/AVC', await encodedH264],
+    ['V_VP9', await encodedVp9],
+  ] as const) {
+    for (const [distances, expected] of [
+      [Array.from({ length: 4 }, () => 100), 100_000],
+      [[42, 41, 42, 42, 41, 42], 42_000],
+      [[97, 102, 79, 122, 87, 83, 104, 120, 92], null],
+      [[100, 100, 100, 100, 100, 500, 500], null],
+      [[2000, ...Array.from({ length: 60 }, () => 100)], null],
+      // FFmpeg has read them all
+      [[...Array.from({ length: 33 }, () => 100), ...Array.from({ length: 7 }, () => 500)], null],
+    ] as const) {
+      let time = 0
+      const pictures = [0, ...distances].map((distance) => ({ time: (time += distance) }))
+      const { video: found } = await demuxAll(MkvDemuxer, matroskaOf({ codec, video }, pictures))
+      t.is(found.length, pictures.length)
+      t.deepEqual([...new Set(found.map(({ duration }) => duration))], [expected], `${codec}: ${distances.join()}`)
+    }
+  }
+})
+
+test('Matroska: the level of VP9 follows the times of the pictures', async (t) => {
+  const video = { codec: 'V_VP9', video: await encodedVp9 }
+  // 829440 samples per second are the limit of the lowest level
+  const most = Math.floor(829_440 / (WIDTH * HEIGHT))
+  for (const [rate, level] of [
+    [25, '10'],
+    [Math.min(most * 2, 1000), '11'],
+  ] as const) {
+    const pictures = Array.from({ length: pictureCount }, (_, i) => ({ time: Math.round((i * 1000) / rate) }))
+    const demuxer = new MkvDemuxer({ error: (e) => t.fail(e.message) })
+    await demuxer.loadBuffer(matroskaOf(video, pictures))
+    t.is(demuxer.videoDecoderConfig?.codec, `vp09.00.${level}.08`, `${rate} pictures per second`)
+    demuxer.close()
   }
 })

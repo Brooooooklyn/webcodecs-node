@@ -4,9 +4,7 @@
 //! containers. `demuxer_members!` gives each of them its members, over the shared
 //! `DemuxerInner`.
 
-use crate::codec::demuxer::{
-  DemuxerContext, FEW_PICTURES, InputContainer, MANY_PICTURES, MediaType, StreamInfo,
-};
+use crate::codec::demuxer::{DemuxerContext, FEW_PICTURES, InputContainer, MediaType, StreamInfo};
 use crate::codec::io_buffer::{BufferInput, Cancellable, FileInput, InputStream};
 use crate::codec::{CodecError, CodecResult, EncodedData, Packet};
 use crate::ffi::avutil::av_rescale_q;
@@ -366,40 +364,49 @@ impl Source {
       keeps_dts: false,
       ahead: VecDeque::new(),
     };
-    source.check_made_up_durations();
+    source.find_even_durations();
     Ok(source)
   }
 
-  /// See whether the first pictures come at the rate from which FFmpeg makes up durations. It has read
-  /// some already. A pipe can take long for more, but in a file the video can start long after the audio.
-  fn check_made_up_durations(&mut self) {
-    let streams = self.demuxer.streams_with_made_up_durations();
-    let mut found: HashMap<_, _> = streams.map(|index| (index, 0)).collect();
+  /// See whether the first pictures come at even times, in a video of which the file leaves out the
+  /// durations. FFmpeg has read some already. A pipe can take long for more, but in a file the video can
+  /// start long after the audio.
+  fn find_even_durations(&mut self) {
+    // Between the last pictures others can still come
+    const ENOUGH: usize = FEW_PICTURES + 16;
+    let videos = self.demuxer.streams().iter().map(|stream| stream.index);
+    let videos = videos.filter(|index| self.demuxer.is_without_rate(*index));
+    let mut found: HashMap<_, _> = videos.map(|index| (index, 0)).collect();
     let mut bytes = 0;
     loop {
       let is_free = self.demuxer.has_first_packet();
-      let enough = if is_free { MANY_PICTURES } else { FEW_PICTURES };
-      let can_go_on = is_free
-        || self.can_read_ahead && self.ahead.len() < SEEK_AHEAD_PACKETS && bytes < READ_AHEAD_BYTES;
-      if !can_go_on || found.values().all(|count| *count >= enough) {
+      let can_go_on = self.can_read_ahead
+        && self.ahead.len() < SEEK_AHEAD_PACKETS
+        && bytes < READ_AHEAD_BYTES
+        && found.values().any(|count| *count < ENOUGH);
+      if found.is_empty() || !is_free && !can_go_on {
         break;
       }
       let read = self.demuxer.read_packet();
       let packet = match &read {
-        Ok(Some((packet, stream))) => Some((packet.as_slice().len(), *stream)),
+        Ok(Some((packet, stream))) => {
+          Some((packet.as_slice().len(), *stream, packet.duration() > 0))
+        }
         _ => None,
       };
       self.ahead.push_back(read);
-      let Some((size, stream)) = packet else { break };
+      let Some((size, stream, has_duration)) = packet else {
+        break;
+      };
       if !is_free {
         bytes += size;
       }
       if let Some(count) = found.get_mut(&stream) {
-        *count += 1;
+        *count += if has_duration { ENOUGH } else { 1 };
       }
     }
     let first = self.ahead.iter().flatten().flatten();
-    self.demuxer.check_made_up_durations(first);
+    self.demuxer.find_even_durations(first);
   }
 
   /// Read up to `count` packets for the calls of `next_chunk` to come. For JS nothing changes: the
@@ -490,7 +497,7 @@ impl Source {
         if let Some(change) = change {
           fit_decoder_config(&mut packet, change)?;
         }
-        self.demuxer.correct_duration(&mut packet);
+        self.demuxer.complete_duration(&mut packet);
         return Ok(Some(DemuxerChunk::Video(video_chunk(
           packet,
           stream.time_base,

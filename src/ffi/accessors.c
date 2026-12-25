@@ -473,21 +473,59 @@ int64_t fffmt_get_duration(const AVFormatContext* ctx) {
     return ctx->duration;
 }
 
-static int count_round(void* rounds) {
-    ++*(int*)rounds;
-    return 0;
+/* Just above 1 ms, which is what almost every Matroska file has */
+static const AVRational MARK = { 1000001, 1000000000 };
+
+/* FFmpeg gives a picture that has no duration in the file that of one at a frame rate, which can be far
+ * from right, and does not tell. But without a "real" frame rate, and with a time base above 1 ms, it is
+ * always one unit. So this makes the time base such a one, for as long as FFmpeg reads packets: their
+ * timestamps are in units, but seeking needs the right one. */
+void ffstream_mark_made_up_durations(AVStream* stream) {
+    stream->r_frame_rate = (AVRational){ 0, 1 };
+    if (stream->time_base.num * 1000LL <= stream->time_base.den) {
+        stream->time_base = MARK;
+    }
+}
+
+/* FFmpeg looks at up to 48 pictures. When another track never comes, it goes on until the ones that do have
+ * 5 s, but it cannot tell for marked videos. A track that comes so late says nothing more than its header
+ * does, so this many pictures of each are enough. */
+#define MOST_MARKED_PICTURES 50
+
+typedef struct {
+    AVFormatContext* ctx;
+    int rounds;
+    int marked_pictures;
+} StreamInfoSearch;
+
+static int next_round(void* opaque) {
+    StreamInfoSearch* search = opaque;
+    int marked_videos = 0;
+    search->rounds++;
+    for (unsigned int i = 0; i < search->ctx->nb_streams; i++) {
+        AVStream* stream = search->ctx->streams[i];
+        if (av_cmp_q(stream->time_base, MARK) != 0) {
+            continue;
+        }
+        marked_videos++;
+        if (stream->event_flags & AVSTREAM_EVENT_FLAG_NEW_PACKETS) {
+            stream->event_flags &= ~AVSTREAM_EVENT_FLAG_NEW_PACKETS;
+            search->marked_pictures++;
+        }
+    }
+    return search->marked_pictures > 0 && search->marked_pictures >= marked_videos * MOST_MARKED_PICTURES;
 }
 
 /* avformat_find_stream_info(), and how many packets it keeps for av_read_frame(). Before it reads one, it
  * asks whether to go on. In the last round it finds out that it has enough, or that there are no more. */
 int fffmt_find_stream_info(AVFormatContext* ctx, int* kept) {
-    int rounds = 0;
+    StreamInfoSearch search = { ctx, 0, 0 };
     AVIOInterruptCB before = ctx->interrupt_callback;
-    ctx->interrupt_callback = (AVIOInterruptCB){ count_round, &rounds };
+    ctx->interrupt_callback = (AVIOInterruptCB){ next_round, &search };
     int ret = avformat_find_stream_info(ctx, NULL);
     ctx->interrupt_callback = before;
-    *kept = FFMAX(rounds - 1, 0);
-    return ret;
+    *kept = FFMAX(search.rounds - 1, 0);
+    return ret == AVERROR_EXIT ? 0 : ret;
 }
 
 /* The decode time of the first key frame after `timestamp` in the index of the demuxer. Returns 0
@@ -560,12 +598,6 @@ void ffstream_drop_uneven_frame_rate(AVStream* stream) {
     if (stream->codecpar->codec_type == AVMEDIA_TYPE_VIDEO && !is_even) {
         stream->r_frame_rate = (AVRational){ 0, 1 };
     }
-}
-
-// FFmpeg makes up the durations of the first packets from the rate in the bitstream. For some codecs it
-// takes the "real" rate for the later ones.
-void ffstream_use_coded_frame_rate(AVStream* stream) {
-    stream->r_frame_rate = stream->codecpar->framerate;
 }
 
 void ffstream_get_real_frame_rate(const AVStream* stream, int* num, int* den) {

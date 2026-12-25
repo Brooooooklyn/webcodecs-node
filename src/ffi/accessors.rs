@@ -271,7 +271,7 @@ unsafe extern "C" {
   pub fn ffstream_get_avg_frame_rate(stream: *const AVStream, num: *mut c_int, den: *mut c_int);
   pub fn ffstream_set_avg_frame_rate(stream: *mut AVStream, num: c_int, den: c_int);
   pub fn ffstream_drop_uneven_frame_rate(stream: *mut AVStream);
-  pub fn ffstream_use_coded_frame_rate(stream: *mut AVStream);
+  pub fn ffstream_mark_made_up_durations(stream: *mut AVStream);
   pub fn ffstream_get_real_frame_rate(stream: *const AVStream, num: *mut c_int, den: *mut c_int);
   pub fn ffstream_set_sample_aspect_ratio(stream: *mut AVStream, num: c_int, den: c_int);
   pub fn ffstream_get_disposition(stream: *const AVStream) -> c_int;
