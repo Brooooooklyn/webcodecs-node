@@ -29,6 +29,11 @@ pub fn layer(nal: &[u8]) -> u8 {
   }
 }
 
+/// Whether this is a sequence parameter set of the pictures, not of their alpha plane or the like.
+pub fn is_base_sps(nal: &[u8]) -> bool {
+  nal_type(nal) == NAL_SPS && layer(nal) == 0
+}
+
 /// An HEVCDecoderConfigurationRecord (ISO/IEC 14496-15, 8.3.3.1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hvcc<'a> {
@@ -87,6 +92,8 @@ pub struct HevcSps {
   chroma_format_idc: u8,
   luma_depth_minus8: u8,
   chroma_depth_minus8: u8,
+  /// Coded size in pixels (before cropping)
+  pub size: (u32, u32),
   /// Pictures that can precede a picture in decoding order and follow it in output order. `None`
   /// when the set ends early.
   pub reorder_depth: Option<u8>,
@@ -117,8 +124,7 @@ impl HevcSps {
     if chroma_format_idc == 3 {
       let _separate_colour_plane_flag = reader.bit()?;
     }
-    let _width = reader.ue()?;
-    let _height = reader.ue()?;
+    let size = (reader.ue()?, reader.ue()?);
     if reader.bit()? {
       for _ in 0..4 {
         let _conformance_window = reader.ue()?;
@@ -132,6 +138,7 @@ impl HevcSps {
       chroma_format_idc,
       luma_depth_minus8: depth_minus8()?,
       chroma_depth_minus8: depth_minus8()?,
+      size,
       reorder_depth: num_reorder_pics(&mut reader, sub_layers_minus1),
     })
   }

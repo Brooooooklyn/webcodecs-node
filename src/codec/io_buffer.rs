@@ -187,8 +187,8 @@ const BLOCK: usize = if cfg!(test) { 1 << 12 } else { 32 << 20 };
 
 /// The bytes a muxer has written, and a position in them.
 ///
-/// They are in blocks, so that a large file never needs its size twice: not when it grows, and not
-/// when it goes to JS, which frees one block after the other.
+/// They are in blocks, so that a large file never takes its size twice of the memory of the computer:
+/// not when it grows, and not when it goes to JS, which frees one block after the other.
 ///
 /// Clones share the bytes but not the position: a muxer that moves its own
 /// data (MP4 `faststart`) reads through a second one while it writes.
@@ -240,6 +240,11 @@ impl MemoryBuffer {
       blocks: Arc::clone(&self.blocks),
       position: 0,
     }
+  }
+
+  /// The number of bytes
+  pub fn len(&self) -> usize {
+    length_of(&self.blocks.lock())
   }
 
   /// Take the bytes, in blocks, and leave the buffer empty.
@@ -295,7 +300,7 @@ impl Seek for MemoryBuffer {
 
 impl InputStream for MemoryBuffer {
   fn size(&mut self) -> io::Result<u64> {
-    Ok(length_of(&self.blocks.lock()) as u64)
+    Ok(self.len() as u64)
   }
 }
 
@@ -303,8 +308,18 @@ impl InputStream for MemoryBuffer {
 // Streaming output
 // ============================================================================
 
+/// The size of all blocks of a [`StreamingBuffer`] but the last one
+const STREAMING_BLOCK: usize = if cfg!(test) { 8 } else { 1 << 20 };
+
+/// What was written and not read
+#[derive(Default)]
 struct StreamingState {
-  buffer: VecDeque<u8>,
+  /// They go as they are read, so that a reader that was slow once does not cost memory for ever.
+  blocks: VecDeque<Vec<u8>>,
+  /// How much of the first block was read
+  read: usize,
+  /// The bytes that are left
+  length: usize,
   finished: bool,
 }
 
@@ -322,10 +337,7 @@ pub struct StreamingBuffer {
 impl StreamingBuffer {
   pub fn new(chunk_size: usize) -> Self {
     Self {
-      state: Arc::new(Mutex::new(StreamingState {
-        buffer: VecDeque::new(),
-        finished: false,
-      })),
+      state: Arc::default(),
       chunk_size: chunk_size.max(1),
     }
   }
@@ -335,33 +347,71 @@ impl StreamingBuffer {
     self.state.lock().finished = true;
   }
 
-  /// The next chunk: `None` when there is no data yet, an empty chunk when
-  /// everything was read after `finish`.
-  pub fn read_available(&self) -> Option<Vec<u8>> {
+  /// The bytes that nobody read
+  pub fn len(&self) -> usize {
+    self.state.lock().length
+  }
+
+  /// The size of the next chunk: `None` when there is no data yet, 0 when everything was read after
+  /// `finish`.
+  pub fn next_chunk(&self) -> Option<usize> {
+    let state = self.state.lock();
+    (state.length > 0 || state.finished).then(|| state.length.min(self.chunk_size))
+  }
+
+  /// Take as many bytes as `chunk` has. There must be so many.
+  pub fn read_exact(&self, chunk: &mut [u8]) {
     let mut state = self.state.lock();
-    if state.buffer.is_empty() && !state.finished {
-      return None;
+    state.length -= chunk.len();
+    let mut rest = chunk;
+    while !rest.is_empty() {
+      let unread = &state.blocks[0][state.read..];
+      let count = unread.len().min(rest.len());
+      let (now, later) = rest.split_at_mut(count);
+      now.copy_from_slice(&unread[..count]);
+      rest = later;
+      state.read += count;
+      if state.read == state.blocks[0].len() {
+        state.blocks.pop_front();
+        state.read = 0;
+      }
     }
-    let count = state.buffer.len().min(self.chunk_size);
-    Some(state.buffer.drain(..count).collect())
   }
 
   /// Whether everything was written and read.
   pub fn is_eof(&self) -> bool {
-    let state = self.state.lock();
-    state.finished && state.buffer.is_empty()
+    self.next_chunk() == Some(0)
   }
 }
 
+/// Writes up to the end of a block at once
 impl Write for StreamingBuffer {
   fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-    let mut state = self.state.lock();
-    state
-      .buffer
-      .try_reserve(buf.len())
-      .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
-    state.buffer.extend(buf);
-    Ok(buf.len())
+    if buf.is_empty() {
+      return Ok(0);
+    }
+    let too_large = |_| io::Error::from(io::ErrorKind::OutOfMemory);
+    let state = &mut *self.state.lock();
+    let last = state.blocks.back_mut();
+    let count = match last.filter(|block| block.len() < STREAMING_BLOCK) {
+      Some(block) => {
+        let count = buf.len().min(STREAMING_BLOCK - block.len());
+        block.try_reserve(count).map_err(too_large)?;
+        block.extend_from_slice(&buf[..count]);
+        count
+      }
+      None => {
+        let count = buf.len().min(STREAMING_BLOCK);
+        let mut block = Vec::new();
+        block.try_reserve(count).map_err(too_large)?;
+        block.extend_from_slice(&buf[..count]);
+        state.blocks.try_reserve(1).map_err(too_large)?;
+        state.blocks.push_back(block);
+        count
+      }
+    };
+    state.length += count;
+    Ok(count)
   }
 
   fn flush(&mut self) -> io::Result<()> {
@@ -455,16 +505,44 @@ mod tests {
     assert!(!error.to_string().is_empty());
   }
 
+  fn next_chunk(buffer: &StreamingBuffer) -> Option<Vec<u8>> {
+    let mut chunk = vec![0; buffer.next_chunk()?];
+    buffer.read_exact(&mut chunk);
+    Some(chunk)
+  }
+
   #[test]
   fn streaming_buffer_reads_chunks_until_eof() {
     let mut buffer = StreamingBuffer::new(8);
-    assert_eq!(buffer.read_available(), None);
+    assert_eq!(next_chunk(&buffer), None);
     buffer.write_all(b"123456789ABC").unwrap();
-    assert_eq!(buffer.read_available().unwrap(), b"12345678");
+    assert_eq!(buffer.len(), 12);
+    assert_eq!(next_chunk(&buffer).unwrap(), b"12345678");
     buffer.finish();
     assert!(!buffer.is_eof());
-    assert_eq!(buffer.read_available().unwrap(), b"9ABC");
+    assert_eq!(next_chunk(&buffer).unwrap(), b"9ABC");
     assert!(buffer.is_eof());
-    assert_eq!(buffer.read_available(), Some(Vec::new()));
+    assert_eq!(next_chunk(&buffer), Some(Vec::new()));
+  }
+
+  #[test]
+  fn streaming_buffer_keeps_only_what_was_not_read() {
+    let bytes: Vec<u8> = (0..10 * STREAMING_BLOCK).map(|i| i as u8).collect();
+    for step in [1, 3, STREAMING_BLOCK, bytes.len()] {
+      let mut buffer = StreamingBuffer::new(5);
+      let mut read = Vec::new();
+      for part in bytes.chunks(step) {
+        buffer.write_all(part).unwrap();
+        // A reader that is slower than the muxer
+        read.extend(next_chunk(&buffer).unwrap_or_default());
+      }
+      while let Some(chunk) = next_chunk(&buffer) {
+        read.extend(chunk);
+        let state = buffer.state.lock();
+        assert!(state.blocks.len() <= state.length.div_ceil(STREAMING_BLOCK) + 1);
+      }
+      assert!(read == bytes, "step {step}");
+      assert!(buffer.state.lock().blocks.is_empty());
+    }
   }
 }

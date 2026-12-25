@@ -8,9 +8,10 @@ use crate::webcodecs::after_task::after_task;
 use crate::webcodecs::buffer_source::Uint8ArrayCopy;
 use crate::webcodecs::closure::{Call, function};
 use crate::webcodecs::error::{DOMExceptionName, dom_exception};
+use crate::webcodecs::js_ref::JsRef;
 use napi::bindgen_prelude::*;
+use napi::sys;
 use napi::tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
-use napi::{check_status, sys};
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Weak};
@@ -80,30 +81,10 @@ pub(super) struct ReaderRefs {
 
 /// A reference to what a stream failed with. Like the other references of `ReaderRefs`, only the JS
 /// thread drops it.
-pub(super) struct ErrorRef {
-  env: sys::napi_env,
-  reference: sys::napi_ref,
-}
+pub(super) struct ErrorRef(JsRef);
 
 // SAFETY: see `ReaderRefs`
 unsafe impl Send for ErrorRef {}
-
-impl ErrorRef {
-  fn new(env: &Env, error: Unknown) -> Result<Self> {
-    let env = env.raw();
-    let mut reference = std::ptr::null_mut();
-    // SAFETY: on the JS thread, with a value of its env
-    check_status!(unsafe { sys::napi_create_reference(env, error.raw(), 1, &mut reference) })?;
-    Ok(Self { env, reference })
-  }
-}
-
-impl Drop for ErrorRef {
-  fn drop(&mut self) {
-    // SAFETY: on the JS thread while the env lives, and nobody else has it
-    unsafe { sys::napi_delete_reference(self.env, self.reference) };
-  }
-}
 
 impl ReaderRefs {
   /// To drop them once the lock is free
@@ -141,12 +122,9 @@ pub(super) fn release_refs(refs: &Mutex<ReaderRefs>) {
 }
 
 /// On the JS thread, in the collector's callback: what the stream failed with, if it did
-pub(super) fn take_error(env: &Env, refs: &Mutex<ReaderRefs>) -> Option<sys::napi_value> {
-  let error = refs.lock().error.take()?;
-  let mut value = std::ptr::null_mut();
-  // SAFETY: on the JS thread, with its env
-  let status = unsafe { sys::napi_get_reference_value(env.raw(), error.reference, &mut value) };
-  (status == sys::Status::napi_ok && !value.is_null()).then_some(value)
+pub(super) fn take_error(refs: &Mutex<ReaderRefs>) -> Option<sys::napi_value> {
+  let ErrorRef(error) = refs.lock().error.take()?;
+  error.get()
 }
 
 /// On the JS thread: like Chrome, a decoder that closes cancels its stream. Runs the source's
@@ -453,7 +431,7 @@ impl JsReader {
         if let Ok(reason) = &reason {
           let mut refs = js.refs.lock();
           if refs.read.is_some() {
-            refs.error = ErrorRef::new(ctx.env, *reason).ok();
+            refs.error = JsRef::strong(ctx.env, reason.raw()).ok().map(ErrorRef);
           }
         }
         let message = reason.map_or_else(

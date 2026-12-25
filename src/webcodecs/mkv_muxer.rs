@@ -127,7 +127,7 @@ impl From<MkvAudioTrackConfig> for AudioTrackConfig {
 /// Usage:
 /// ```javascript
 /// const muxer = new MkvMuxer();
-/// muxer.addVideoTrack({ codec: 'avc1.42001E', width: 1920, height: 1080 });
+/// muxer.addVideoTrack({ codec: 'avc1.420028', width: 1920, height: 1080 });
 /// muxer.addAudioTrack({ codec: 'opus', sampleRate: 48000, numberOfChannels: 2 });
 ///
 /// // Add the chunks of a VideoEncoder and an AudioEncoder as they are, with their metadata

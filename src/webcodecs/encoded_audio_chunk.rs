@@ -225,23 +225,23 @@ pub enum OpusApplication {
 #[napi(object, object_from_js = false)]
 #[derive(Debug, Clone, Default)]
 pub struct OpusEncoderConfig {
-  /// Bitstream format (default: "opus")
-  pub format: Option<OpusBitstreamFormat>,
-  /// Signal type hint (default: "auto")
-  pub signal: Option<OpusSignal>,
   /// Application mode (default: "audio")
   pub application: Option<OpusApplication>,
+  /// Encoder complexity 0-10 (default: 5 mobile, 9 desktop)
+  pub complexity: Option<u32>,
+  /// Bitstream format (default: "opus")
+  pub format: Option<OpusBitstreamFormat>,
   /// Frame duration in microseconds (default: 20000)
   /// Note: W3C spec uses unsigned long long, but NAPI-RS uses f64 for JS compatibility
   pub frame_duration: Option<f64>,
-  /// Encoder complexity 0-10 (default: 5 mobile, 9 desktop)
-  pub complexity: Option<u32>,
   /// Expected packet loss percentage 0-100 (default: 0)
   pub packetlossperc: Option<u32>,
-  /// Enable in-band FEC (default: false)
-  pub useinbandfec: Option<bool>,
+  /// Signal type hint (default: "auto")
+  pub signal: Option<OpusSignal>,
   /// Enable DTX (default: false)
   pub usedtx: Option<bool>,
+  /// Enable in-band FEC (default: false)
+  pub useinbandfec: Option<bool>,
 }
 
 /// AAC bitstream format (W3C WebCodecs AAC Registration)
@@ -412,14 +412,14 @@ impl ToNapiValue for AudioEncoderConfig {
     let env_wrapper = Env::from_raw(env);
     let mut obj = Object::new(&env_wrapper)?;
 
-    obj.set("codec", val.codec)?;
-    obj.set("sampleRate", val.sample_rate)?;
-    obj.set("numberOfChannels", val.number_of_channels)?;
+    set_member(&mut obj, "aac", val.aac)?;
     set_member(&mut obj, "bitrate", val.bitrate)?;
     obj.set("bitrateMode", val.bitrate_mode)?;
-    set_member(&mut obj, "opus", val.opus)?;
-    set_member(&mut obj, "aac", val.aac)?;
+    obj.set("codec", val.codec)?;
     set_member(&mut obj, "flac", val.flac)?;
+    obj.set("numberOfChannels", val.number_of_channels)?;
+    set_member(&mut obj, "opus", val.opus)?;
+    obj.set("sampleRate", val.sample_rate)?;
 
     unsafe { Object::to_napi_value(env, obj) }
   }
@@ -431,15 +431,15 @@ impl ToNapiValue for AudioDecoderConfig {
     let mut obj = Object::new(&env_wrapper)?;
 
     obj.set("codec", val.codec)?;
-    obj.set("sampleRate", val.sample_rate)?;
-    obj.set("numberOfChannels", val.number_of_channels)?;
     if let Some(description) = val.description {
       // A copy, as an ArrayBuffer (like Chrome), never the caller's buffer.
-      let description = new_array_buffer(env, vec![description])?;
+      let description = new_array_buffer(env, &description)?;
       obj.set("description", unsafe {
         Unknown::from_raw_unchecked(env, description)
       })?;
     }
+    obj.set("numberOfChannels", val.number_of_channels)?;
+    obj.set("sampleRate", val.sample_rate)?;
 
     unsafe { Object::to_napi_value(env, obj) }
   }
@@ -448,17 +448,17 @@ impl ToNapiValue for AudioDecoderConfig {
 /// Audio encoder support information
 #[napi(object)]
 pub struct AudioEncoderSupport {
-  /// Whether the configuration is supported
-  pub supported: bool,
   /// The configuration that was tested
   pub config: AudioEncoderConfig,
+  /// Whether the configuration is supported
+  pub supported: bool,
 }
 
 /// Audio decoder support information
 #[napi(object)]
 pub struct AudioDecoderSupport {
-  /// Whether the configuration is supported
-  pub supported: bool,
   /// The configuration that was tested
   pub config: AudioDecoderConfig,
+  /// Whether the configuration is supported
+  pub supported: bool,
 }

@@ -6,16 +6,16 @@ use napi::bindgen_prelude::*;
 use napi::sys;
 use napi::threadsafe_function::UnknownReturnValue;
 
-use super::event_target::{HolderRef, anchor_callback, link_holder, release_callback, upgrade_ref};
+use super::event_target::{HolderRef, anchor_callback, link_holder, release_callback};
+use super::js_ref::JsRef;
 
 pub(crate) type Callback = FunctionRef<Unknown<'static>, UnknownReturnValue>;
 
-/// Only the JS thread uses it.
+#[derive(Default)]
 pub(crate) struct Callbacks {
-  env: sys::napi_env,
   holder: HolderRef,
   /// With their ids
-  refs: Vec<(u64, usize)>,
+  refs: Vec<(u64, JsRef)>,
 }
 
 impl Callbacks {
@@ -25,12 +25,7 @@ impl Callbacks {
     owner: &Object,
     callbacks: impl IntoIterator<Item = (u64, &'a Callback)>,
   ) -> Result<Self> {
-    // It owns each ref at once: every call can fail when the env ends.
-    let mut all = Self {
-      env: env.raw(),
-      holder: HolderRef::default(),
-      refs: Vec::new(),
-    };
+    let mut all = Self::default();
     let anchor = all.holder.prepare_codec_callbacks(env)?;
     let holder = anchor.as_ref().map(|anchor| anchor.holder);
     for (id, callback) in callbacks {
@@ -44,26 +39,16 @@ impl Callbacks {
     Ok(all)
   }
 
-  pub(crate) fn get(&self, env: &Env, id: u64) -> Option<sys::napi_value> {
-    let callback = self.refs.iter().find(|callback| callback.0 == id)?.1;
-    Some(upgrade_ref(env, callback).ok()??.raw())
+  pub(crate) fn get(&self, id: u64) -> Option<sys::napi_value> {
+    let (_, callback) = self.refs.iter().find(|callback| callback.0 == id)?;
+    callback.get()
   }
 
   /// None of them runs any more.
-  pub(crate) fn release(mut self, env: &Env) {
-    let holder = self.holder.get(env);
-    for (id, callback) in self.refs.drain(..) {
+  pub(crate) fn release(self, env: &Env) {
+    let holder = self.holder.get();
+    for (id, callback) in self.refs {
       release_callback(env, holder, id, callback);
     }
-  }
-}
-
-/// Only the refs: this can run in a finalizer, which must not touch JS objects.
-impl Drop for Callbacks {
-  fn drop(&mut self) {
-    for (_, callback) in &self.refs {
-      unsafe { sys::napi_delete_reference(self.env, *callback as sys::napi_ref) };
-    }
-    self.holder.clear(self.env);
   }
 }

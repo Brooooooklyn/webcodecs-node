@@ -35,6 +35,7 @@ src/
 │   ├── buffer_source.rs  # Reads and writes ArrayBuffers and views safely
 │   ├── error.rs, event_target.rs
 │   ├── intrinsics.rs     # Values of the engine that are looked up at the load, and freed with the env
+│   ├── js_ref.rs         # JsRef, the owner of a reference to a JS value
 │   ├── external_memory.rs # What V8 knows of native memory; report it for every object that keeps much.
 │   │                     # Codecs count with an estimate (CodecWork::memory()) and have a limit of their own
 │   ├── codec_core.rs     # What the four codec classes share, see "Threads"
@@ -46,7 +47,7 @@ src/
 │   ├── bitstream/        # Codec strings, avcC/hvcC/av1C, parameter sets, NAL units, key frames
 │   ├── decoded_frame.rs  # Which WebCodecs format a decoded AVFrame becomes
 │   ├── image_decoder/    # ImageDecoder, one file per topic and format
-│   ├── orientation.rs, apng.rs, webp.rs, gif_decoder.rs, bmp_decoder.rs, avif.rs, avif_rgb.rs, jxl.rs, animation.rs
+│   ├── icc.rs, orientation.rs, apng.rs, webp.rs, gif_decoder.rs, bmp_decoder.rs, avif.rs, avif_rgb.rs, jxl.rs, animation.rs
 │   │                     # Image containers as Chrome reads and draws them
 │   ├── muxer_base.rs, muxer_config.rs, muxer_track.rs, muxer_extradata.rs, container_codec.rs
 │   ├── demuxer_base.rs   # {mp4,webm,mkv}_{muxer,demuxer}.rs only name their containers
@@ -90,7 +91,7 @@ Known failures (`test.failing`) are listed in the output of ava: differences fro
 
 ## FFmpeg
 
-Static linking only. `build.rs` takes, in this order: `FFMPEG_DIR`, `ffmpeg-<target>/` in the repository, the pinned release archive (tag and SHA-256 of all 9 targets and of the source archive are in `build.rs`), pkg-config, common paths.
+Static linking only. `build.rs` takes, in this order: `FFMPEG_DIR`, `ffmpeg-<target>/` in the repository, the pinned release archive (tag and SHA-256 of all 9 targets and of the source archive are in `build.rs`). A download that fails stops the build; only with `FFMPEG_SKIP_DOWNLOAD=1` it looks for another FFmpeg with pkg-config and in common paths.
 
 - **Patches**: `tools/build-ffmpeg/patches/{ffmpeg,x265}`. They add private options to the encoder wrappers (temporal layers, a quantizer per frame, live rate changes) and fix hangs and crashes on broken files.
 - **The code has to work with archives with and without the patches.** So capabilities are asked at run time (`codec/encoder/backend.rs`, `av_opt_find()`), never assumed. Tests ask `__test__/helpers/ffmpeg-archive.ts` what to expect, so that a feature that goes missing fails a test.
@@ -106,7 +107,7 @@ Static linking only. `build.rs` takes, in this order: `FFMPEG_DIR`, `ffmpeg-<tar
 - The notices of the Rust crates are made from `Cargo.lock` when the packages are prepared (`tools/rust-notices.mjs`). It fails for a crate without a license file.
 - A library that is new, updated or linked in another way needs its license and the notices in its file headers in `licenses/` (with `manifest.json`) and in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), and its revision in `tools/build-ffmpeg/sources.json`.
 - Code that is ported from another project keeps the notice of that project at the top of the file.
-- The publish job uploads the source archive of the version first, and stops if it cannot be downloaded without credentials.
+- The job `Release` in CI uploads the source archive of the version first, and stops if it cannot be downloaded without credentials.
 
 ## Rules for the code
 
@@ -115,9 +116,9 @@ Static linking only. `build.rs` takes, in this order: `FFMPEG_DIR`, `ffmpeg-<tar
 - Every argument and every dictionary goes through `webidl.rs`: `FromDictionary` for dictionaries, `Instance` for objects of our classes. Members are read once, in the order of WebIDL (alphabetical). `__test__/webidl-conversions.spec.ts` compares with Chrome.
 - JS code runs in getters, `valueOf()`, in `webidl::check_new()` (`Symbol.hasInstance`), and **whenever a promise is made or settled** (`then`, `constructor`). Hold no lock there, look up buffers after the last getter, and start work that others wait for before the promise is made. `__test__/reentrancy.spec.ts` calls every method from inside every other.
 - `worker.terminate()` can interrupt that code. A method that then returns an `Err` without a pending exception makes V8 forget it, and an endless loop in the worker never ends. So methods that make a promise go through `webidl::promise()` or `no_promise_when_env_ends()`, constructors that make a threadsafe function or call JS through `error::construct()`, and `error::error_value()` makes the errors (`error::unless_env_ends()` tells more). `Function::call()` of napi-rs takes the exception away, `apply()` leaves it.
-- Buffers of JS are only touched through `buffer_source.rs`: inputs are copied at once, outputs are written before control returns to JS. New ones are made by `NewUint8Array` and `new_array_buffer()`, in memory of V8. JS can move a buffer to another thread, which would then have memory that Node.js frees with our env.
+- Buffers of JS are only touched through `buffer_source.rs`: inputs are copied at once, outputs are written before control returns to JS. New ones are made by `NewUint8Array`, `uint8_array_of()` and `new_array_buffer()`, in memory of V8. Nothing calls `napi_create_arraybuffer()`, which ends the process when V8 gets no memory. JS can move a buffer to another thread, which would then have memory that Node.js frees with our env.
 - Every `#[napi]` function has `catch_unwind` (a unit test in `lib.rs` checks it), because a panic that leaves one ends the process. Every constructor calls `webidl::check_new()`, or throws `illegal_constructor()`.
-- **A thread can have several envs, and an object can outlive the one that made it.** Every load of the `.node` file into a thread makes an env, and the classes of one load take the objects of another (they have the same type tags). So state per env is a map with the env as key, that a cleanup hook clears, and nothing keeps an env to use it after that. Values of the engine that are needed later go into `intrinsics.rs`. Every `napi_ref` has to be deleted, because Node.js does not do it at the end of an env. The package can also be there as two files, each with `static`s of its own, so an object keeps a function pointer to the file that has something to do for it later (`ExternalMemory`, `CloseObservers`). `__test__/constructors.spec.ts` loads the package twice, and a copy of the file.
+- **A thread can have several envs, and an object can outlive the one that made it.** Every load of the `.node` file into a thread makes an env, and the classes of one load take the objects of another (they have the same type tags). So state per env is a map with the env as key, that a cleanup hook clears, and nothing keeps an env to use it after that. Values of the engine that are needed later go into `intrinsics.rs`. Every `napi_ref` has to be deleted once, because Node.js does not do it at the end of an env. So it belongs to a `JsRef` or to `intrinsics.rs`. The package can also be there as two files, each with `static`s of its own, so an object keeps a function pointer to the file that has something to do for it later (`ExternalMemory`, `CloseObservers`). `__test__/constructors.spec.ts` loads the package twice, and a copy of the file.
 - **No `#[napi(async_iterator)]`**: the functions of its iterators have a raw pointer to the object, which nothing keeps alive. `class_shape.js` makes the iterators of the demuxers.
 - Native objects have type tags with the version of the package: `build.ts` copies it from `package.json` into `Cargo.toml`.
 
@@ -181,7 +182,7 @@ The modules `ffi`, `codec` and `webcodecs` are private, so rustc finds unused co
 - A chunk is one access unit. H.264 without announced reordering is held back as far as the level allows, unless `optimizeForLatency` is set.
 - Colours: a complete `colorSpace` in the config, else the stream, else BT.709 limited range.
 - VP8/VP9 alpha is a second stream (`alphaSideData`), decoded when its picture comes out.
-- Images: ported rules name the Chrome or library file that they follow. Frames are decoded on demand; at most 64 MiB of them are kept.
+- Images: ported rules name the Chrome or library file that they follow. Frames are decoded on demand; at most 64 MiB of them are kept. An ICC profile only names the colours of a frame (`icc.rs`); Chrome also converts pixels where no name fits.
 
 ## Containers: what is not obvious
 
@@ -193,6 +194,7 @@ The modules `ffi`, `codec` and `webcodecs` are private, so rustc finds unused co
 - Rotation, flip and aspect ratio come from the `decoderConfig` of the first chunk (`Display` in `muxer_track.rs`) and go into the display matrix and the sample aspect ratio. Demuxers leave out what a `VideoFrame` cannot be shown with. The ratio of a container is about the size that the container gives, before the cropping of the bitstream.
 - Encoder delay of audio: files start at a negative time, as an edit list (MP4) or `CodecDelay` (Matroska).
 - States: muxer `configuring -> muxing -> finalized -> closed`, demuxer `unloaded -> ready -> demuxing -> ended -> closed`. `failed` is reached from any state in which FFmpeg is called, keeps the first error, and only `close()` leaves it.
+- FFmpeg marks H.264 pictures of intra slices as key frames, whatever the file says, guesses a duration from the bit rate, and gives a packet that the file ends in as if it were whole. `Demuxer::read_packet()`, `ffstream_get_end()` and `is_key_frame()` in `demuxer_base.rs` correct these.
 - Demuxers only accept their own container (`Mp4Demuxer` refuses AVIF and HEIF) and never open URLs or other files (`container-security.spec.ts`).
 
 ## Logging

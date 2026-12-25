@@ -378,7 +378,7 @@ test('ImageDecoder: reset clears cache', async (t) => {
   decoder.close()
 })
 
-test('ImageDecoder: reset after close throws', async (t) => {
+test('ImageDecoder: reset after close does nothing', async (t) => {
   const pngData = loadFixture('four-colors.png')
   if (!pngData) {
     t.pass('PNG fixture not available')
@@ -392,13 +392,8 @@ test('ImageDecoder: reset after close throws', async (t) => {
 
   decoder.close()
 
-  try {
-    decoder.reset()
-    t.fail('reset should throw InvalidStateError')
-  } catch (error) {
-    t.true(error instanceof DOMException, 'reset error should be DOMException')
-    t.is((error as DOMException).name, 'InvalidStateError')
-  }
+  t.notThrows(() => decoder.reset())
+  t.true(decoder.closed)
 })
 
 // ============================================================================

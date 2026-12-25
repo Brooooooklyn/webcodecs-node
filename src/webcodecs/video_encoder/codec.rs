@@ -180,8 +180,10 @@ fn select_av1(av1: Av1String) -> Option<CodecSelection> {
     Some((true, true, _)) => Chroma::Yuv420,
     Some((true, false, _)) => Chroma::Yuv422,
     Some(_) => Chroma::Yuv444,
-    None if profile == 0 => Chroma::Yuv420,
     None if profile == 1 => Chroma::Yuv444,
+    // The registration of `av01` has 110 (4:2:0) as the default, which 8 and 10 bits rule out in
+    // profile 2
+    None if profile == 0 || bit_depth == 12 => Chroma::Yuv420,
     None => Chroma::Yuv422,
   };
   let valid = match (profile, bit_depth) {
@@ -241,6 +243,7 @@ mod tests {
       ("av01.0.04M.08.0.112.09.16.09.0", (0, Some(4), 8, Yuv420)),
       ("av01.1.04H.08.0.000", (1, Some(4), 8, Yuv444)),
       ("av01.2.04M.10", (2, Some(4), 10, Yuv422)),
+      ("av01.2.04M.12", (2, Some(4), 12, Yuv420)),
       ("av01.2.04M.12.0.000", (2, Some(4), 12, Yuv444)),
     ] {
       assert_eq!(format(codec), Some(expected), "{codec}");

@@ -22,9 +22,10 @@ permissions: {}
       - .editorconfig
       - docs/**
   pull_request: null
+# Only for pull requests: a push to main while a release is on its way must not stop that in the middle.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   lint:
     name: Lint
@@ -241,12 +242,10 @@ jobs:
           - host: ubuntu-latest
             target: aarch64-unknown-linux-musl
             build: pnpm build --target aarch64-unknown-linux-musl -x
-    name: stable - ${{ matrix.settings.target }} - node@24
+    name: stable - ${{ matrix.settings.target }}
     runs-on: ${{ matrix.settings.host }}
     timeout-minutes: 60
     permissions:
-      id-token: write
-      attestations: write
       contents: read
     steps:
       - uses: actions/checkout@v7
@@ -272,7 +271,8 @@ jobs:
             ~/.napi-rs
             .cargo-cache
             target/
-          key: ${{ matrix.settings.target }}-cargo-${{ matrix.settings.host }}
+          key: ${{ matrix.settings.target }}-cargo-${{ matrix.settings.host }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ matrix.settings.target }}-cargo-${{ matrix.settings.host }}-
       - uses: mlugg/setup-zig@v2
         if: ${{ contains(matrix.settings.target, 'musl') }}
         with:
@@ -333,12 +333,6 @@ jobs:
         shell: bash
         env:
           GITHUB_TOKEN: ${{ github.token }}
-      # Fork pull requests get no id-token: write, so attestation cannot run there.
-      - name: Attest build provenance
-        uses: actions/attest-build-provenance@v4
-        if: github.event.pull_request.head.repo.fork != true
-        with:
-          subject-path: '*.node'
       - name: Upload artifact
         uses: actions/upload-artifact@v7
         with:
@@ -349,12 +343,10 @@ jobs:
   # Build armv7 separately using debian:bullseye container with GCC cross-toolchain
   # This matches the FFmpeg build environment exactly (ffmpeg-build.yml)
   build-armv7:
-    name: stable - armv7-unknown-linux-gnueabihf - node@24
+    name: stable - armv7-unknown-linux-gnueabihf
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
-      id-token: write
-      attestations: write
       contents: read
     container:
       image: debian:11
@@ -417,13 +409,6 @@ jobs:
       # No test runs on armv7, and the official Node hides the missing dependency.
       - name: Check that the addon depends on libstdc++
         run: arm-linux-gnueabihf-readelf -d webcodecs.linux-arm-gnueabihf.node | grep 'NEEDED.*libstdc++'
-
-      # Fork pull requests get no id-token: write, so attestation cannot run there.
-      - name: Attest build provenance
-        uses: actions/attest-build-provenance@v4
-        if: github.event.pull_request.head.repo.fork != true
-        with:
-          subject-path: '*.node'
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7
@@ -581,12 +566,12 @@ jobs:
           name: test-bindings-${{ matrix.target }}
           options: -e WEBCODECS_LOG=${{ env.WEBCODECS_LOG }} -v ${{ steps.docker.outputs.PNPM_STORE_PATH }}:${{ steps.docker.outputs.PNPM_STORE_PATH }} -v ${{ github.workspace }}:${{ github.workspace }} -w ${{ github.workspace }} --platform ${{ steps.docker.outputs.PLATFORM }}
           args: npm run test
-  publish:
+  # The ruleset of main requires this check by its name. Without always() it would be skipped after a
+  # failure, and GitHub takes a check that was skipped as passed.
+  packages:
     name: Publish
+    if: always()
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
-      id-token: write
     needs:
       - lint
       - pixel-simd
@@ -595,49 +580,47 @@ jobs:
       - test-macOS-windows-binding
       - test-linux-binding
     steps:
+      - name: All other jobs passed
+        run: jq -e 'all(.result == "success")' <<< "$JOBS"
+        env:
+          JOBS: ${{ toJSON(needs) }}
       - uses: actions/checkout@v7
-      - name: setup pnpm
-        uses: pnpm/action-setup@v6
-      - name: Setup node
-        uses: actions/setup-node@v7
+      - uses: ./.github/actions/packages
+
+  # npm takes a package from every job of this workflow that has `id-token: write`, so no job of a pull
+  # request may have it: that runs the scripts of dependencies that nobody has looked at yet.
+  release:
+    name: Release
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      attestations: write
+      contents: write
+      id-token: write
+    needs: packages
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/packages
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v4
         with:
-          node-version: 26
-          cache: pnpm
-      - name: Install dependencies
-        run: pnpm install
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-      - name: Download all artifacts
-        uses: actions/download-artifact@v8
-        with:
-          path: artifacts
-      - name: create npm dirs
-        run: pnpm napi create-npm-dirs
-      - name: Move artifacts
-        run: pnpm artifacts
-      # Fails if Cargo.lock does not fit, or if a binary is missing
-      - name: Collect the source of the binaries
-        run: node tools/source-archive/addon.mjs npm release-source
-      - name: Prepare license notices for every npm package
-        run: pnpm licenses:prepare
-      - name: Check packed license files
-        run: |
-          npm install -g npm
-          pnpm licenses:check
-      - name: List packages
-        run: ls -R ./npm
-        shell: bash
+          subject-path: npm/*/*.node
+      # The commit of `npm version`, also when it was merged as a pull request. Other commits can have
+      # a version number at the start of a line too.
       - name: Look for a release
         id: release
         run: |
-          if git log -1 --pretty=%B | grep "^v\?[0-9]\+\.[0-9]\+\.[0-9]\+$";
-          then
-            echo "tag=latest" >> "$GITHUB_OUTPUT"
-          elif git log -1 --pretty=%B | grep "^v\?[0-9]\+\.[0-9]\+\.[0-9]\+";
-          then
+          version=$(node -p 'require("./package.json").version')
+          subject=$(git log -1 --pretty=%s)
+          if [[ ! $subject =~ ^v?([0-9]+\.[0-9]+\.[0-9]+[^ ]*)(\ \(#[0-9]+\))?$ ]]; then
+            echo "Not a release, skipping publish"
+          elif [[ ${BASH_REMATCH[1]} != "$version" ]]; then
+            echo "::error::The commit is about version ${BASH_REMATCH[1]}, but package.json has $version"
+            exit 1
+          elif [[ $version == *-* ]]; then
             echo "tag=next" >> "$GITHUB_OUTPUT"
           else
-            echo "Not a release, skipping publish"
+            echo "tag=latest" >> "$GITHUB_OUTPUT"
           fi
       # The GPL asks for the source of the binaries, so it has to be there first
       - name: Publish the source

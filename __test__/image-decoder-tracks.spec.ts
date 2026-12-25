@@ -121,9 +121,16 @@ test('ImageTrackList: empty when there is no image', async (t) => {
 
 test('ImageDecoder: a type that is not supported rejects ready and decode()', async (t) => {
   const error = 'NotSupportedError: Unsupported image type: image/tiff'
-  const stream = new ReadableStream<Uint8Array>({ start: (controller) => controller.enqueue(new Uint8Array(4)) })
+  let reads = 0
+  const stream = new ReadableStream<Uint8Array>({ pull: () => void reads++ }, { highWaterMark: 0 })
   for (const data of [new Uint8Array(4), stream]) {
     const decoder = new ImageDecoder({ type: 'image/tiff', data })
+    const isBuffer = data !== stream
+    // A stream stays as it is: nothing could decode it
+    t.is(await outcome(decoder.completed), isBuffer ? 'resolved' : error)
+    t.is(decoder.complete, isBuffer)
+    t.false(stream.locked)
+    t.is(reads, 0)
     t.is(await outcome(decoder.tracks.ready), error)
     t.is(await decodes(decoder), error)
     t.is(decoder.tracks.length, 0)

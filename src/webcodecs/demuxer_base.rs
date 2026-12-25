@@ -10,7 +10,8 @@ use crate::codec::{CodecError, CodecResult, EncodedData, Packet};
 use crate::ffi::avutil::av_rescale_q;
 use crate::ffi::{AV_NOPTS_VALUE, AVCodecID, AVRational};
 use crate::webcodecs::bitstream::change::LaterDescription;
-use crate::webcodecs::bitstream::reorder_depth;
+use crate::webcodecs::bitstream::h264::Avcc;
+use crate::webcodecs::bitstream::{self, NalFraming, reorder_depth};
 use crate::webcodecs::buffer_source::{self, NewUint8Array};
 use crate::webcodecs::container_codec::{codec_string, description, display_aspect};
 pub use crate::webcodecs::demuxer_object::DemuxerInit;
@@ -31,7 +32,6 @@ use futures::stream::{FuturesUnordered, StreamExt};
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
 use parking_lot::Mutex;
-use std::any::Any;
 use std::collections::{HashMap, VecDeque};
 use std::ops::Deref;
 use std::pin::pin;
@@ -40,6 +40,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
+use tokio::sync::oneshot::error::TryRecvError;
 use tokio::sync::{oneshot, watch};
 
 // ============================================================================
@@ -121,11 +122,12 @@ fn closed_while_loading_error() -> Error {
 pub struct DemuxerTrackInfo {
   /// Track index
   pub index: i32,
-  /// Track type ("video" or "audio")
+  /// Track type. Chunks only come from the video and audio tracks.
+  #[napi(ts_type = "'video' | 'audio' | 'subtitle' | 'data'")]
   pub track_type: String,
   /// Codec string (WebCodecs format)
   pub codec: String,
-  /// Duration in microseconds
+  /// When the track ends, in microseconds from zero, if the file says it
   pub duration: Option<i64>,
   /// Coded width (video only, and only when it is known)
   pub coded_width: Option<u32>,
@@ -435,6 +437,9 @@ impl Source {
         let change = self.new_descriptions.get(&stream_index);
         let change = change.map(|change| change.as_ref().map_err(failed));
         let change = change.transpose()?;
+        if packet.is_key() && !is_key_frame(&packet, stream, change) {
+          packet.clear_key();
+        }
         if packet.is_key() {
           let record = change.map(LaterDescription::record);
           let record = record.or(stream.extradata.as_deref());
@@ -747,7 +752,7 @@ impl DemuxerInner {
     self.status.lock().streams.iter().map(track_info).collect()
   }
 
-  /// Get container duration in microseconds
+  /// When the media ends, in microseconds from zero. `null` when the file does not say it.
   pub fn duration(&self) -> Option<i64> {
     self.status.lock().duration
   }
@@ -959,17 +964,36 @@ impl DemuxerInner {
     result
   }
 
+  /// Whether a task that `in_order` started is not over yet
+  fn is_task_waiting(&self) -> bool {
+    let mut last_task = self.last_task.lock();
+    // One that said that it is over must not be asked again
+    last_task.take_if(|over| over.try_recv() == Err(TryRecvError::Closed));
+    last_task.is_some()
+  }
+
   /// Read a chunk for the async iterator. Calls get their chunks in the order in
   /// which they are made, though each one reads on some other thread.
   pub fn next_chunk(
     self: &Arc<Self>,
   ) -> impl Future<Output = Result<Option<DemuxerChunk>>> + Send + 'static {
     // Start before napi-rs makes the promise: JS can run there, and its seek() waits for this read.
-    let chunk = self.in_order(|inner| inner.read_chunk(0));
+    let ready = (!self.is_task_waiting())
+      .then(|| self.take_chunk())
+      .flatten();
+    let chunk = match ready {
+      Some(chunk) => Either::Left(chunk),
+      None => Either::Right(self.in_order(|inner| inner.read_chunk(READ_AHEAD_PACKETS))),
+    };
     // No chunk after close(), nor when the runtime ends with the env
     async {
-      let chunk = chunk.await.ok().flatten();
-      chunk.unwrap_or_else(|| Err(closed_error()))
+      match chunk {
+        Either::Left(chunk) => chunk.map(Some),
+        Either::Right(chunk) => {
+          let chunk = chunk.await.ok().flatten();
+          chunk.unwrap_or_else(|| Err(closed_error()))
+        }
+      }
     }
   }
 
@@ -1222,7 +1246,7 @@ macro_rules! demuxer_members {
         self.inner.tracks()
       }
 
-      /// Get container duration in microseconds
+      /// When the media ends, in microseconds from zero. `null` when the file does not say it.
       #[napi(catch_unwind, getter)]
       pub fn duration(&self) -> Option<i64> {
         self.inner.duration()
@@ -1318,7 +1342,7 @@ macro_rules! demuxer_members {
       ///
       /// After an error of FFmpeg it is `"failed"`: `demux()`, `demuxAsync()`, `seek()` and the
       /// async iterator report that error again, and only `close()` is of use.
-      #[napi(catch_unwind, getter)]
+      #[napi(catch_unwind, getter, ts_return_type = "DemuxerState")]
       pub fn state(&self) -> String {
         self.inner.state_string().to_string()
       }
@@ -1331,16 +1355,6 @@ pub(crate) use demuxer_members;
 // ============================================================================
 // Helper Functions
 // ============================================================================
-
-pub(crate) fn panic_payload_message(payload: &(dyn Any + Send)) -> String {
-  if let Some(message) = payload.downcast_ref::<&str>() {
-    (*message).to_string()
-  } else if let Some(message) = payload.downcast_ref::<String>() {
-    message.clone()
-  } else {
-    "unknown panic payload".to_string()
-  }
-}
 
 /// What JavaScript sees of a stream.
 fn track_info(stream: &StreamInfo) -> DemuxerTrackInfo {
@@ -1390,6 +1404,24 @@ fn fit_decoder_config(packet: &mut Packet, change: &LaterDescription) -> Result<
 /// later than its presentation. A muxer finds better times without these.
 fn leaves_room(key: &Packet, codec_id: AVCodecID, description: Option<&[u8]>) -> bool {
   key.dts() < key.pts() || description.and_then(|record| reorder_depth(codec_id, record)) == Some(0)
+}
+
+/// Whether decoding can start at a packet that FFmpeg marks as a key frame.
+///
+/// For H.264 with one reference frame, FFmpeg marks every picture of intra slices, whatever the
+/// container says. The pictures after it can still refer to some before it.
+fn is_key_frame(packet: &Packet, stream: &StreamInfo, change: Option<&LaterDescription>) -> bool {
+  let (codec, data) = (stream.codec_id, packet.as_slice());
+  if codec != AVCodecID::H264 {
+    return true;
+  }
+  let first = || Some(Avcc::parse(stream.extradata.as_deref()?)?.length_size);
+  let length_size = change
+    .and_then(LaterDescription::length_size)
+    .or_else(first);
+  let framing = length_size.map_or(NalFraming::AnnexB, NalFraming::LengthPrefixed);
+  let framing = bitstream::stream_framing(codec, data, framing);
+  bitstream::is_key_frame(codec, data, framing)
 }
 
 fn video_chunk(packet: Packet, time_base: (i32, i32), keeps_dts: bool) -> EncodedVideoChunk {

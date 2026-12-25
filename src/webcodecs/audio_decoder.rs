@@ -169,7 +169,7 @@ impl AudioDecoder {
     getter,
     ts_return_type = "((event: Event) => unknown) | null"
   )]
-  pub fn get_ondequeue(&self, env: &Env) -> Result<Option<Unknown<'static>>> {
+  pub fn get_ondequeue(&self, env: &Env) -> Option<Unknown<'static>> {
     self.codec.ondequeue(env)
   }
 

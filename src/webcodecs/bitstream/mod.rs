@@ -117,6 +117,24 @@ fn first_slice_starts_picture(codec: AVCodecID, nals: &[&[u8]]) -> bool {
   }
 }
 
+/// The coded size of the pictures that a key chunk starts, where its headers say it. `nals`: its NAL
+/// units, or those of a description. Not for H.264, see [`h264_in_band_sps`].
+pub fn picture_size(codec: AVCodecID, data: &[u8], nals: &[&[u8]]) -> Option<(u32, u32)> {
+  match codec {
+    AVCodecID::Vp8 => vpx::vp8_size(data),
+    AVCodecID::Vp9 => vpx::vp9_size(data),
+    AVCodecID::Av1 => av1::max_frame_sizes(data).next().flatten(),
+    AVCodecID::Hevc => {
+      let sets = nals.iter().filter(|nal| hevc::is_base_sps(nal));
+      sets
+        .filter_map(|nal| hevc::HevcSps::parse(nal))
+        .map(|sps| sps.size)
+        .next()
+    }
+    _ => None,
+  }
+}
+
 /// Frames a chunk displays: none for a VP8, VP9 or AV1 frame that is only a reference, several for
 /// some VP9 superframes, else one. An AV1 chunk has one temporal unit here.
 pub fn display_event_count(codec: AVCodecID, data: &[u8]) -> u32 {
@@ -181,11 +199,8 @@ pub fn reorder_depth(codec: AVCodecID, extradata: &[u8]) -> Option<u8> {
       parsed.map(|sps| sps.reorder_depth).collect()
     }
     AVCodecID::Hevc => {
-      let of_base = |nal: &&&[u8]| hevc::nal_type(nal) == hevc::NAL_SPS && hevc::layer(nal) == 0;
-      let parsed = sets
-        .iter()
-        .filter(of_base)
-        .filter_map(|nal| hevc::HevcSps::parse(nal));
+      let sets = sets.iter().filter(|nal| hevc::is_base_sps(nal));
+      let parsed = sets.filter_map(|nal| hevc::HevcSps::parse(nal));
       parsed.map(|sps| sps.reorder_depth).collect()
     }
     _ => Vec::new(),

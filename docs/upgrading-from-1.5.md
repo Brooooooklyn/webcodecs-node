@@ -92,9 +92,10 @@ This version does what the WebCodecs specification and Chrome do in many places 
 - AVIF files whose properties for turning and cropping are malformed are refused, as in Chrome.
 - `tracks` is empty until `tracks.ready` resolves, and again after `close()`. An animated AVIF has two tracks, and `selectedIndex` is 1 for its animation.
 - `preferAnimation: false` keeps all frames of a GIF or a JPEG XL. It only chooses between the tracks of an AVIF.
-- Images without colour information are labelled sRGB. `colorSpaceConversion: 'none'` keeps the matrix and range of YUV frames.
+- Images without colour information are labelled sRGB, and others by what they say, also with an ICC profile. The pixels are not converted. `colorSpaceConversion: 'none'` keeps the matrix and range of YUV frames.
 - A JPEG never gets smaller than 1/8 of its size, however small `desiredWidth` and `desiredHeight` are.
-- `completed` rejects when the stream fails. For a type that is not supported, `tracks.ready` and `decode()` reject with `NotSupportedError` without waiting for the data.
+- `completed` rejects when the stream fails. For a type that is not supported, `tracks.ready` and `decode()` reject with `NotSupportedError` at once, and a stream is not read.
+- `reset()` on a closed decoder does nothing.
 - Small files that declare gigantic pictures fail at once, with the limits of Chrome.
 - `close()` cancels a `ReadableStream` that has not ended. `decode()`, `completed` and `tracks.ready` that are pending then reject with `AbortError`.
 - A decoder that fails on its data cancels the stream too.
@@ -114,7 +115,10 @@ This version does what the WebCodecs specification and Chrome do in many places 
 - `seek()` throws when a read of the input takes longer than a second. In a file without an index it reads up to the target, as in 1.5, and your program waits for that time.
 - Video configs have `rotation`, `flip`, `displayAspectWidth` and `displayAspectHeight` when the file has them, so the frames of an upright phone video have `displayWidth` and `displayHeight` swapped. Draw them with their `rotation`, or leave these members out of the decoder's config for the result of 1.5.
 - `codedWidth` and `codedHeight` are missing when the size of a track is not known, and optional in the types. They were 0.
-- G.711 tracks are named `ulaw` and `alaw`; their codec was `none`.
+- G.711 tracks are named `ulaw` and `alaw`; their codec was `none`. AC-3 is `ac-3` and E-AC-3 is `ec-3`, not `ac3` and `eac3`.
+- `duration` is `null`, and missing in the `tracks`, when the file does not say it, as in a live recording. It was a guess that could be far off. When nothing in an MP4 starts at zero, the time before that counts too, as it did for WebM and MKV.
+- H.264 pictures that decoding cannot start from are `'delta'` chunks, also when they refer to no other picture, as x264 makes them where a scene changes.
+- A file that ends in the middle of a chunk gives the chunks before it, not that part.
 - The errors of `load()` name the file and say what is wrong with it: `Failed to open './video.mp4': ...`, `The input is not an MP4 file`.
 - A demuxer that is not referenced any more is collected, also without `close()`.
 
@@ -165,7 +169,7 @@ This version does what the WebCodecs specification and Chrome do in many places 
 - `dispatchEvent()` takes `Event` objects, and returns `false` when a listener called `preventDefault()`.
 - Getters and methods that are called on an object of another class throw `TypeError`.
 - `Object.prototype.toString.call(frame)` gives `[object VideoFrame]`, and so on for all classes.
-- The garbage collector knows how much memory frames, `AudioData`, chunks, codecs, demuxers and image decoders keep. It frees the ones that nobody closed sooner.
+- The garbage collector knows how much memory frames, `AudioData`, chunks, codecs, muxers, demuxers and image decoders keep. It frees the ones that nobody closed sooner.
 - Encoding needs less memory. On Linux with glibc, the memory of closed frames goes back to the system.
 - The log goes to stderr instead of stdout. A `WEBCODECS_LOG` that does not parse is reported and ignored; it ended the process. An empty one is no log; it logged errors. `ffmpeg=debug` and `ffmpeg=trace` show the finer messages of FFmpeg, which never came.
 - `isConfigSupported()`, `ImageDecoder.decode()` and `ImageDecoder.isTypeSupported()` reject for every wrong argument; some made them throw.

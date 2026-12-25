@@ -47,6 +47,21 @@ unsafe extern "C" fn yuv_matrix_row(
   }
 }
 
+/// How [`Scaler::copy_rect_to_rgb`] makes 8-bit RGB with alpha of a picture
+#[derive(Debug, Clone, Copy)]
+pub struct ToRgb {
+  /// AVCOL_* primaries, trc, matrix and range, -1 for the one that the picture has
+  pub tags: [i32; 4],
+  /// Display P3 instead of sRGB
+  pub to_p3: bool,
+  /// BGRA instead of RGBA
+  pub to_bgr: bool,
+  /// The target is the format of the VideoFrame. With `from_x`, that picks Chrome's alpha handling.
+  pub same_format: bool,
+  /// The VideoFrame is RGBX or BGRX
+  pub from_x: bool,
+}
+
 /// Safe wrapper around SwsContext for pixel format conversion and scaling
 pub struct Scaler {
   ptr: NonNull<SwsContext>,
@@ -59,23 +74,22 @@ pub struct Scaler {
 }
 
 impl Scaler {
-  /// Convert the rect (x, y, w, h) of `src` to 8-bit RGBA or BGRA rows `stride` bytes apart
-  /// in `dst`, using AVCOL_* `tags` [primaries, trc, matrix, range] (-1 = the frame's own).
-  /// `same_format`: the target is the VideoFrame's own format. `src_x`: the VideoFrame is
-  /// RGBX/BGRX. Together they pick Chrome's alpha handling.
-  #[allow(clippy::too_many_arguments)]
+  /// Convert the rect (x, y, w, h) of `src` to rows `stride` bytes apart in `dst`.
   pub fn copy_rect_to_rgb(
     src: &Frame,
     rect: (u32, u32, u32, u32),
-    tags: [i32; 4],
-    target_p3: bool,
-    bgr: bool,
-    same_format: bool,
-    src_x: bool,
+    conversion: ToRgb,
     dst: &mut [u8],
     stride: usize,
   ) -> CodecResult<()> {
     let (x, y, w, h) = rect;
+    let ToRgb {
+      tags: [primaries, transfer, matrix, range],
+      to_p3,
+      to_bgr,
+      same_format,
+      from_x,
+    } = conversion;
     let end = (h as usize)
       .checked_sub(1)
       .and_then(|rows| rows.checked_mul(stride))
@@ -92,14 +106,14 @@ impl Scaler {
         y as i32,
         w as i32,
         h as i32,
-        tags[0],
-        tags[1],
-        tags[2],
-        tags[3],
-        target_p3 as i32,
-        bgr as i32,
-        same_format as i32,
-        src_x as i32,
+        primaries,
+        transfer,
+        matrix,
+        range,
+        to_p3.into(),
+        to_bgr.into(),
+        same_format.into(),
+        from_x.into(),
         yuv_matrix_row,
         dst.as_mut_ptr(),
         stride as isize,
@@ -389,19 +403,23 @@ mod tests {
     frame
   }
 
+  const TO_RGBA: ToRgb = ToRgb {
+    tags: BT709_LIMITED,
+    to_p3: false,
+    to_bgr: false,
+    same_format: false,
+    from_x: false,
+  };
+
   #[test]
   fn copy_rect_to_rgb_limited_white_black() {
     let frame = white_black_i420();
-    for bgr in [false, true] {
+    for to_bgr in [false, true] {
       let mut dst = [0u8; 4 * 4 * 2];
       Scaler::copy_rect_to_rgb(
         &frame,
         (0, 0, 4, 2),
-        BT709_LIMITED,
-        false,
-        bgr,
-        false,
-        false,
+        ToRgb { to_bgr, ..TO_RGBA },
         &mut dst,
         16,
       )
@@ -440,18 +458,7 @@ mod tests {
       let copy = |rect: (u32, u32, u32, u32)| {
         let stride = 4 * rect.2 as usize;
         let mut dst = vec![0; stride * rect.3 as usize];
-        Scaler::copy_rect_to_rgb(
-          &frame,
-          rect,
-          BT709_LIMITED,
-          false,
-          false,
-          false,
-          false,
-          &mut dst,
-          stride,
-        )
-        .unwrap();
+        Scaler::copy_rect_to_rgb(&frame, rect, TO_RGBA, &mut dst, stride).unwrap();
         dst
       };
       let whole = copy((0, 0, SIZE.0 as u32, SIZE.1 as u32));
@@ -471,19 +478,7 @@ mod tests {
   #[test]
   fn copy_rect_to_rgb_rejects_out_of_bounds() {
     let frame = white_black_i420();
-    let copy = |rect, dst: &mut [u8]| {
-      Scaler::copy_rect_to_rgb(
-        &frame,
-        rect,
-        BT709_LIMITED,
-        false,
-        false,
-        false,
-        false,
-        dst,
-        8,
-      )
-    };
+    let copy = |rect, dst: &mut [u8]| Scaler::copy_rect_to_rgb(&frame, rect, TO_RGBA, dst, 8);
     let mut dst = [0u8; 2 * 4 * 2];
     // x + width runs past the 4-pixel-wide frame
     assert!(copy((3, 0, 2, 2), &mut dst).is_err());

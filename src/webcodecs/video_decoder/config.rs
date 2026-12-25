@@ -6,7 +6,7 @@ use crate::ffi::{AVCodecID, AVHWDeviceType};
 use crate::webcodecs::bitstream::h264::{Avcc, H264Sps};
 use crate::webcodecs::bitstream::hevc::{Hvcc, check_picture_parameter_sets};
 use crate::webcodecs::bitstream::nal::has_start_code;
-use crate::webcodecs::bitstream::{CodecString, NalFraming, description_nals};
+use crate::webcodecs::bitstream::{CodecString, NalFraming, description_nals, picture_size};
 use crate::webcodecs::{HardwareAcceleration, VideoDecoderConfig, VideoFrame, VideoPixelFormat};
 use napi::bindgen_prelude::Result;
 
@@ -102,7 +102,11 @@ pub(super) struct DecoderPlan {
   pub(super) description: Option<Vec<u8>>,
   /// H.264: what the SPS in the description says.
   pub(super) sps: Option<H264Sps>,
+  /// In the config
   pub(super) coded_size: Option<(u32, u32)>,
+  /// What the stream says when the config has none: the description at first, then the key chunk
+  /// that decoding starts at. H.264 has it in the `sps`.
+  pub(super) stream_size: Option<(u32, u32)>,
   pub(super) low_delay: bool,
   /// The hardware to try before software, best first.
   pub(super) hardware: &'static [AVHWDeviceType],
@@ -152,9 +156,11 @@ impl DecoderPlan {
         _ => {}
       }
     }
+    let mut stream_size = None;
     if codec == AVCodecID::Hevc {
       let nals = description_nals(codec, description.as_deref().unwrap_or_default());
       check_picture_parameter_sets(&nals)?;
+      stream_size = picture_size(codec, &[], &nals);
     }
 
     Ok(Self {
@@ -163,6 +169,7 @@ impl DecoderPlan {
       description,
       sps,
       coded_size,
+      stream_size,
       low_delay: config.optimize_for_latency.unwrap_or(false),
       // Only for those who ask for it, like the hardware encoders that nobody has validated.
       hardware: match config.hardware_acceleration {

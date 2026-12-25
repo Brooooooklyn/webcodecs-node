@@ -9,9 +9,10 @@
 use std::env;
 use std::fmt::Write as _;
 use std::fs;
-use std::io::Read;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 
@@ -144,12 +145,11 @@ fn get_ffmpeg_dir(target_os: &str, target_arch: &str, target_env: &str) -> PathB
   }
 
   // 3. Try downloading from GitHub Releases (preferred over system packages)
-  // This ensures consistent builds with libaom instead of system FFmpeg (which may use SVT-AV1)
-  if let Some(downloaded) = download_ffmpeg_from_release(target_os, target_arch, target_env) {
+  if let Some(downloaded) = download_ffmpeg_from_release(&target_triple) {
     return downloaded;
   }
 
-  // 4. Fall back to pkg-config on Unix systems (for local development without release)
+  // 4. pkg-config on Unix systems
   #[cfg(unix)]
   {
     if let Ok(output) = Command::new("pkg-config")
@@ -201,8 +201,8 @@ fn get_ffmpeg_dir(target_os: &str, target_arch: &str, target_env: &str) -> PathB
      Options:\n\
      1. Set FFMPEG_DIR environment variable to point to FFmpeg installation\n\
      2. Place pre-built FFmpeg in ./ffmpeg-{} directory\n\
-     3. Run 'Build FFmpeg Static' workflow to create a GitHub release\n\
-     4. Install FFmpeg via package manager (e.g., brew install ffmpeg)\n\
+     3. Do not set FFMPEG_SKIP_DOWNLOAD, if there is a release for this target\n\
+     4. Install FFmpeg 9 via package manager (e.g., brew install ffmpeg)\n\
      \n\
      Download from: https://github.com/{}/releases",
     target_os, target_arch, target_triple, repo
@@ -237,97 +237,36 @@ fn get_target_triple(target_os: &str, target_arch: &str, target_env: &str) -> St
   .to_string()
 }
 
-/// Download FFmpeg from GitHub Releases (Linux, Windows, and macOS)
-fn download_ffmpeg_from_release(
-  target_os: &str,
-  target_arch: &str,
-  target_env: &str,
-) -> Option<PathBuf> {
-  // Skip if FFMPEG_SKIP_DOWNLOAD is set
-  if env::var("FFMPEG_SKIP_DOWNLOAD").unwrap_or_default() == "1" {
+/// The pinned FFmpeg release, or the one that `FFMPEG_RELEASE_TAG` names. `None` if there is none for
+/// this target, or if nobody wants it. When it cannot be had for another reason, the build stops: an
+/// FFmpeg of the system has other codecs and none of our patches, so it has to be asked for.
+fn download_ffmpeg_from_release(target: &str) -> Option<PathBuf> {
+  if env::var("FFMPEG_SKIP_DOWNLOAD").unwrap_or_default() == "1" || target == "unknown" {
     return None;
   }
 
-  // Map to Rust target triple and determine archive format
-  let (target, is_windows) = match target_os {
-    "linux" => {
-      let t = match (target_arch, target_env) {
-        ("x86_64", "gnu") => "x86_64-unknown-linux-gnu",
-        ("x86_64", "musl") => "x86_64-unknown-linux-musl",
-        ("aarch64", "gnu") => "aarch64-unknown-linux-gnu",
-        ("aarch64", "musl") => "aarch64-unknown-linux-musl",
-        // For armv7-unknown-linux-gnueabihf, CARGO_CFG_TARGET_ENV is "gnu" (not "gnueabihf")
-        ("arm", "gnu") => "armv7-unknown-linux-gnueabihf",
-        _ => return None,
-      };
-      (t, false)
-    }
-    "windows" => {
-      let t = match target_arch {
-        "x86_64" => "x86_64-pc-windows-msvc",
-        "aarch64" => "aarch64-pc-windows-msvc",
-        _ => return None,
-      };
-      (t, true)
-    }
-    "macos" => {
-      let t = match target_arch {
-        "x86_64" => "x86_64-apple-darwin",
-        "aarch64" => "aarch64-apple-darwin",
-        _ => return None,
-      };
-      (t, false)
-    }
-    _ => return None,
-  };
-
+  let is_windows = target.contains("windows");
+  let extension = if is_windows { "zip" } else { "tar.gz" };
+  let archive_name = format!("ffmpeg-{target}.{extension}");
   let repo =
     env::var("FFMPEG_GITHUB_REPO").unwrap_or_else(|_| DEFAULT_FFMPEG_GITHUB_REPO.to_string());
-
-  // Determine release tag
   let release_tag =
     env::var("FFMPEG_RELEASE_TAG").unwrap_or_else(|_| DEFAULT_FFMPEG_RELEASE_TAG.to_string());
+  let expected_sha256 = expected_ffmpeg_archive_sha256(&repo, &release_tag, &archive_name);
 
-  let (archive_ext, archive_name) = if is_windows {
-    ("zip", format!("ffmpeg-{}.zip", target))
-  } else {
-    ("tar.gz", format!("ffmpeg-{}.tar.gz", target))
-  };
-
-  let expected_sha256 = match expected_ffmpeg_archive_sha256(&repo, &release_tag, &archive_name) {
-    Some(value) => value,
-    None => {
-      println!(
-        "cargo:warning=No trusted SHA-256 digest for {}/{}/{}. Set FFMPEG_ARCHIVE_SHA256 when testing a custom release.",
-        repo, release_tag, archive_name
-      );
-      return None;
-    }
-  };
-
-  let download_url = format!(
-    "https://github.com/{}/releases/download/{}/{}",
-    repo, release_tag, archive_name
-  );
-
-  // Download to OUT_DIR
   let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
   let ffmpeg_dir = out_dir.join("ffmpeg");
-  let archive_path = out_dir.join(&archive_name);
   let release_marker = ffmpeg_dir.join(".release-tag");
-  let release_marker_value = format!("{}\nsha256:{}", release_tag, expected_sha256);
-
-  // Skip if already extracted - check for platform-specific library
-  let lib_check = if is_windows {
-    ffmpeg_dir.join("lib").join("avcodec.lib")
+  let release_marker_value = format!("{release_tag}\nsha256:{expected_sha256}");
+  let library = if is_windows {
+    "lib/avcodec.lib"
   } else {
-    ffmpeg_dir.join("lib").join("libavcodec.a")
+    "lib/libavcodec.a"
   };
-
-  let cached_release_matches = fs::read_to_string(&release_marker)
-    .map(|cached| cached.trim() == release_marker_value)
-    .unwrap_or(false);
-  if lib_check.exists() && cached_release_matches {
+  let is_cached = fs::read_to_string(&release_marker)
+    .is_ok_and(|cached| cached.trim() == release_marker_value)
+    && ffmpeg_dir.join(library).exists();
+  if is_cached {
     println!(
       "cargo:warning=Using cached FFmpeg at {}",
       ffmpeg_dir.display()
@@ -335,79 +274,59 @@ fn download_ffmpeg_from_release(
     return Some(ffmpeg_dir);
   }
 
-  if ffmpeg_dir.exists()
-    && let Err(error) = fs::remove_dir_all(&ffmpeg_dir)
-  {
-    println!(
-      "cargo:warning=Failed to clear stale FFmpeg cache at {}: {}",
-      ffmpeg_dir.display(),
-      error
-    );
-    return None;
-  }
-
-  println!("cargo:warning=Downloading FFmpeg from {}", download_url);
-
-  // Download using curl (available on all CI runners)
-  let status = Command::new("curl")
-    .args(["-L", "-f", "-o"])
-    .arg(&archive_path)
-    .arg(&download_url)
-    .status();
-
-  match status {
-    Ok(s) if s.success() => {}
-    _ => {
-      println!(
-        "cargo:warning=Failed to download FFmpeg from {}",
-        download_url
-      );
-      return None;
-    }
-  }
-
-  let actual_sha256 = match sha256_file(&archive_path) {
-    Ok(value) => value,
-    Err(error) => {
-      println!(
-        "cargo:warning=Failed to hash downloaded FFmpeg archive {}: {}",
-        archive_path.display(),
-        error
-      );
-      let _ = fs::remove_file(&archive_path);
-      return None;
-    }
-  };
-  if actual_sha256 != expected_sha256 {
+  let url = format!("https://github.com/{repo}/releases/download/{release_tag}/{archive_name}");
+  println!("cargo:warning=Downloading FFmpeg from {url}");
+  let archive_path = out_dir.join(&archive_name);
+  let give_up = |reason: String| -> ! {
     let _ = fs::remove_file(&archive_path);
     panic!(
-      "FFmpeg archive checksum mismatch for {}: expected {}, got {}",
-      archive_name, expected_sha256, actual_sha256
+      "No FFmpeg from {url}: {reason}\n\
+       \n\
+       Try again, or download it and set FFMPEG_DIR to the directory that it unpacks to.\n\
+       FFMPEG_SKIP_DOWNLOAD=1 takes the FFmpeg 9 of the system, which may lack codecs and patches."
+    )
+  };
+
+  // Not `--retry`, which gives up when the connection breaks. Every system that this builds on has curl.
+  let mut waits = [2, 4, 8].into_iter();
+  loop {
+    let curl = Command::new("curl")
+      .args(["--location", "--fail", "--show-error", "--silent"])
+      .args(["--connect-timeout", "30", "--output"])
+      .arg(&archive_path)
+      .arg(&url)
+      .status();
+    match (curl, waits.next()) {
+      (Ok(status), _) if status.success() => break,
+      (Ok(_), Some(seconds)) => std::thread::sleep(Duration::from_secs(seconds)),
+      (Ok(status), None) => give_up(format!("curl ended with {status}")),
+      (Err(error), _) => give_up(format!("curl does not run: {error}")),
+    }
+  }
+  match sha256_file(&archive_path) {
+    Ok(actual) if actual == expected_sha256 => {}
+    Ok(actual) => give_up(format!("its SHA-256 is {actual} and not {expected_sha256}")),
+    Err(error) => give_up(format!("it cannot be read: {error}")),
+  }
+
+  // What is there is of another release, or not complete.
+  let emptied = match fs::remove_dir_all(&ffmpeg_dir) {
+    Err(error) if error.kind() != ErrorKind::NotFound => Err(error),
+    _ => fs::create_dir_all(&ffmpeg_dir),
+  };
+  if let Err(error) = emptied {
+    give_up(format!("{} is not empty: {error}", ffmpeg_dir.display()));
+  }
+  let unpacked = if is_windows {
+    let command = format!(
+      "Expand-Archive -Path '{}' -DestinationPath '{}' -Force",
+      archive_path.display(),
+      ffmpeg_dir.display()
     );
-  }
-
-  // Create extraction directory
-  if let Err(e) = fs::create_dir_all(&ffmpeg_dir) {
-    println!("cargo:warning=Failed to create directory: {}", e);
-    return None;
-  }
-
-  // Extract archive based on format
-  let extract_status = if is_windows {
-    // Use PowerShell to extract zip on Windows
     Command::new("powershell")
-      .args([
-        "-NoProfile",
-        "-Command",
-        &format!(
-          "Expand-Archive -Path '{}' -DestinationPath '{}' -Force",
-          archive_path.display(),
-          ffmpeg_dir.display()
-        ),
-      ])
+      .args(["-NoProfile", "-Command", &command])
       .status()
   } else {
-    // Use tar for Linux
     Command::new("tar")
       .arg("xzf")
       .arg(&archive_path)
@@ -415,52 +334,37 @@ fn download_ffmpeg_from_release(
       .arg(&ffmpeg_dir)
       .status()
   };
-
-  match extract_status {
-    Ok(s) if s.success() => {
-      if let Err(error) = fs::write(&release_marker, &release_marker_value) {
-        println!(
-          "cargo:warning=Failed to write FFmpeg release marker: {}",
-          error
-        );
-        return None;
-      }
-      // Clean up archive
-      let _ = fs::remove_file(&archive_path);
-      println!("cargo:warning=FFmpeg extracted to {}", ffmpeg_dir.display());
-      Some(ffmpeg_dir)
-    }
-    _ => {
-      println!(
-        "cargo:warning=Failed to extract FFmpeg {} archive",
-        archive_ext
-      );
-      None
-    }
+  match unpacked {
+    Ok(status) if status.success() => {}
+    Ok(status) => give_up(format!("unpacking it ended with {status}")),
+    Err(error) => give_up(format!("nothing unpacks it: {error}")),
   }
+  if let Err(error) = fs::write(&release_marker, &release_marker_value) {
+    give_up(format!("{} is not writable: {error}", ffmpeg_dir.display()));
+  }
+  let _ = fs::remove_file(&archive_path);
+  println!("cargo:warning=FFmpeg extracted to {}", ffmpeg_dir.display());
+  Some(ffmpeg_dir)
 }
 
-fn expected_ffmpeg_archive_sha256(
-  repo: &str,
-  release_tag: &str,
-  archive_name: &str,
-) -> Option<String> {
+/// The digest of an archive of the pinned release. For any other the digest has to be given.
+fn expected_ffmpeg_archive_sha256(repo: &str, release_tag: &str, archive_name: &str) -> String {
   if let Ok(value) = env::var("FFMPEG_ARCHIVE_SHA256") {
     let normalized = value.trim().to_ascii_lowercase();
     if normalized.len() == 64 && normalized.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-      return Some(normalized);
+      return normalized;
     }
-    println!("cargo:warning=FFMPEG_ARCHIVE_SHA256 must contain exactly 64 hexadecimal digits");
-    return None;
+    panic!("FFMPEG_ARCHIVE_SHA256 must contain exactly 64 hexadecimal digits");
   }
-
-  if repo != DEFAULT_FFMPEG_GITHUB_REPO || release_tag != DEFAULT_FFMPEG_RELEASE_TAG {
-    return None;
-  }
-
+  let is_pinned = repo == DEFAULT_FFMPEG_GITHUB_REPO && release_tag == DEFAULT_FFMPEG_RELEASE_TAG;
   DEFAULT_FFMPEG_ARCHIVE_SHA256
     .iter()
-    .find_map(|(name, digest)| (*name == archive_name).then(|| (*digest).to_string()))
+    .find_map(|(name, digest)| (is_pinned && *name == archive_name).then(|| digest.to_string()))
+    .unwrap_or_else(|| {
+      panic!(
+        "Set FFMPEG_ARCHIVE_SHA256 to the digest of {archive_name} in {repo}, release {release_tag}"
+      )
+    })
 }
 
 fn sha256_file(path: &Path) -> std::io::Result<String> {

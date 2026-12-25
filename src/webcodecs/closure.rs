@@ -10,8 +10,7 @@ use std::ptr;
 use napi::bindgen_prelude::*;
 use napi::{JsError, check_status, sys};
 
-use super::demuxer_base::panic_payload_message;
-use super::error::{failed, undefined, unless_env_ends};
+use super::error::{failed, panic_payload_message, undefined, unless_env_ends};
 
 /// One call of the function
 pub(crate) struct Call<'a> {

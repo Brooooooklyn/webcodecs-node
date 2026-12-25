@@ -16,6 +16,7 @@ pub mod picture_buffer;
 pub mod swresample;
 pub mod swscale;
 pub mod types;
+pub mod zlib;
 
 pub use error::{FFmpegError, check_error};
 pub use types::*;

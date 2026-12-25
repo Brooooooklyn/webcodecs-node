@@ -132,6 +132,7 @@ c_enum! {
     Mp3 = 86017,      // MPEG Audio Layer 3
     Aac = 86018,      // Advanced Audio Coding
     Ac3 = 86019,      // Dolby AC-3
+    Eac3 = 86056,     // Dolby Digital Plus, only named here
     Vorbis = 86021,   // Vorbis
     Flac = 86028,     // Free Lossless Audio Codec
     Opus = 86076,     // Opus
@@ -475,6 +476,8 @@ pub mod pkt_flag {
   use std::os::raw::c_int;
 
   pub const KEY: c_int = 0x0001;
+  /// Not all of the data could be read
+  pub const CORRUPT: c_int = 0x0002;
 }
 
 /// Packet side data types

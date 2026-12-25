@@ -248,6 +248,10 @@ pub(crate) fn avif_frame(
     }
     transfer => transfer,
   });
+  if let Some((primaries, transfer)) = image.profile {
+    color.set_color_primaries(primaries);
+    color.set_color_trc(transfer);
+  }
   color.set_color_range(color_range(full_range));
   let gray = describe(color.format_raw())?.nb_components == 1;
   if image.color.len() == 1 && alpha.is_none() && !gray && !matches!(matrix, 16 | 17) {

@@ -47,6 +47,8 @@ pub fn codec_string(stream: &StreamInfo) -> String {
     AVCodecID::Mp3 => "mp3".to_string(),
     AVCodecID::Flac => "flac".to_string(),
     AVCodecID::Vorbis => "vorbis".to_string(),
+    AVCodecID::Ac3 => "ac-3".to_string(),
+    AVCodecID::Eac3 => "ec-3".to_string(),
     AVCodecID::PcmU8 => "pcm-u8".to_string(),
     AVCodecID::PcmS16le => "pcm-s16".to_string(),
     AVCodecID::PcmS24le => "pcm-s24".to_string(),

@@ -9,9 +9,11 @@ use crate::codec::io_buffer::StreamingBuffer;
 use crate::codec::muxer::{ContainerFormat, Layout, MuxerContext, MuxerOutput};
 use crate::codec::{CodecError, Packet};
 use crate::ffi::pkt_flag;
+use crate::webcodecs::buffer_source::uint8_array_of;
 use crate::webcodecs::encoded_audio_chunk::EncodedAudioChunk;
 use crate::webcodecs::encoded_video_chunk::{EncodedVideoChunk, EncodedVideoChunkType};
 use crate::webcodecs::error::{codec_error, failed};
+use crate::webcodecs::external_memory::{ExternalMemory, Keeper};
 use crate::webcodecs::muxer_config::{
   AudioTrackConfig, EncodedAudioChunkMetadataJs, EncodedVideoChunkMetadataJs, MuxerOptions,
   VideoTrackConfig, audio_codec_id, check_audio_config, video_codec_id,
@@ -54,6 +56,25 @@ fn block_additional(alpha: &[u8]) -> Cow<'_, [u8]> {
   }
 }
 
+/// Packets that came before the header could be written. It needs the first chunk of every track: that
+/// brings the description, and shows how the track starts.
+#[derive(Default)]
+struct Waiting {
+  packets: Vec<Ready>,
+  /// Of their data
+  bytes: usize,
+}
+
+impl Waiting {
+  fn extend(&mut self, ready: Vec<Ready>) {
+    self.bytes += ready
+      .iter()
+      .map(|ready| ready.packet.as_slice().len())
+      .sum::<usize>();
+    self.packets.extend(ready);
+  }
+}
+
 /// Internal state of a muxer
 pub struct MuxerInner {
   target: Target,
@@ -64,12 +85,12 @@ pub struct MuxerInner {
   streaming: Option<StreamingBuffer>,
   video: Option<VideoTrack>,
   audio: Option<AudioTrack>,
-  /// Packets that came before the header could be written. It needs the first chunk of every
-  /// track: that brings the description, and shows how the track starts.
-  waiting: Vec<Ready>,
+  waiting: Waiting,
   header_written: bool,
   /// The track that got the last packets, and the time of the first of them
   alone: Option<(TrackKind, i64)>,
+  /// What V8 knows of the output that JS did not get yet
+  memory: ExternalMemory,
 }
 
 impl MuxerInner {
@@ -106,9 +127,10 @@ impl MuxerInner {
       state: MuxerState::ConfiguringTracks,
       video: None,
       audio: None,
-      waiting: Vec::new(),
+      waiting: Waiting::default(),
       header_written: false,
       alone: None,
+      memory: ExternalMemory::default(),
     })
   }
 
@@ -256,7 +278,11 @@ impl MuxerInner {
     if !self.is_streaming() || self.header_written {
       return Ok(());
     }
-    let oldest = self.waiting.first().map_or(timestamp, |ready| ready.time);
+    let oldest = self
+      .waiting
+      .packets
+      .first()
+      .map_or(timestamp, |ready| ready.time);
     match self.undescribed() {
       Some(missing) if missing != kind && timestamp.saturating_sub(oldest) > MAX_WAIT => {
         Err(failed(format!(
@@ -279,7 +305,8 @@ impl MuxerInner {
     self.waiting.extend(ready);
     // One track may go far ahead, and the other never come. But a header that lacks a
     // description is of no use.
-    let waits_long = match (self.waiting.first(), self.waiting.last()) {
+    let packets = &self.waiting.packets;
+    let waits_long = match (packets.first(), packets.last()) {
       (Some(oldest), Some(newest)) => newest.time.saturating_sub(oldest.time) > MAX_WAIT,
       _ => false,
     };
@@ -339,7 +366,7 @@ impl MuxerInner {
       )));
     }
     let waiting = std::mem::take(&mut self.waiting);
-    self.write_all(waiting)
+    self.write_all(waiting.packets)
   }
 
   fn write_header(&mut self) -> std::result::Result<(), CodecError> {
@@ -360,6 +387,7 @@ impl MuxerInner {
           .is_some_and(|video| !video.track.has_chunks)
           || self
             .waiting
+            .packets
             .iter()
             .any(|ready| ready.kind == TrackKind::Video && ready.packet.pts() < 0),
       },
@@ -372,7 +400,11 @@ impl MuxerInner {
     // When the first packet of each track is decoded, or will be
     let mut starts = Vec::new();
     let first = |kind: TrackKind| {
-      let packets = self.waiting.iter().filter(move |ready| ready.kind == kind);
+      let packets = self
+        .waiting
+        .packets
+        .iter()
+        .filter(move |ready| ready.kind == kind);
       packets.map(|ready| ready.packet.dts()).min()
     };
     let invalid = |error: Error| CodecError::InvalidConfig(error.reason.clone());
@@ -406,7 +438,7 @@ impl MuxerInner {
     let shift = if target.is_mp4() {
       0
     } else {
-      let times = self.waiting.iter();
+      let times = self.waiting.packets.iter();
       let first = times
         .map(|ready| ready.packet.pts().saturating_add(offset(ready.kind)))
         .min();
@@ -481,9 +513,10 @@ impl MuxerInner {
     Ok(())
   }
 
-  /// Remember why the output is beyond repair. What is written already can still be read.
+  /// Remember why the output is beyond repair. What a streaming muxer has written can still be read.
   fn fail(&mut self, reason: String) -> Error {
-    self.waiting.clear();
+    self.waiting = Waiting::default();
+    self.muxer.take_buffer();
     self.state = MuxerState::Failed(reason.clone());
     failed(reason)
   }
@@ -495,7 +528,7 @@ impl MuxerInner {
     let Some(kind) = self.undescribed() else {
       return Ok(());
     };
-    if self.waiting.is_empty() {
+    if self.waiting.packets.is_empty() {
       return Err(failed("Cannot finalize: no chunk was added"));
     }
     tracing::warn!(
@@ -523,7 +556,7 @@ impl MuxerInner {
     if !self.header_written {
       // Without a stream nobody reads it before the end, and more chunks tell more
       let is_holding = self.tracks().any(|track| track.times.is_holding());
-      if self.waiting.is_empty() || is_holding {
+      if self.waiting.packets.is_empty() || is_holding {
         return Ok(());
       }
       if let Some(kind) = self.undescribed() {
@@ -546,14 +579,28 @@ impl MuxerInner {
     flushed.map_err(|error| self.fail(format!("Failed to flush: {error}")))
   }
 
-  /// Finalize the muxer and return the buffer data
-  ///
-  /// For buffer mode: returns the complete muxed data, in blocks
-  /// For streaming mode: signals EOF and returns an empty Vec (use read() to get remaining data)
-  pub fn finalize(&mut self) -> Result<Vec<Vec<u8>>> {
+  /// Write the end of the file and return it, or an empty array in streaming mode: read() has the rest.
+  pub fn finalize<'env>(&mut self, env: &'env Env) -> Result<Unknown<'env>> {
+    self.finish()?;
+    let length = self.muxer.buffer_len();
+    // The blocks are only taken once there is an array, so that finalize() can try it again
+    uint8_array_of(env, length, |mut file| {
+      for block in self.muxer.take_buffer().into_iter().flatten() {
+        let (now, later) = file.split_at_mut(block.len());
+        now.copy_from_slice(&block);
+        file = later;
+      }
+    })
+  }
+
+  fn finish(&mut self) -> Result<()> {
     self.check_alive()?;
     if self.state == MuxerState::Finalized {
-      return Err(failed("Muxer already finalized"));
+      return match self.muxer.buffer_len() {
+        0 => Err(failed("Muxer already finalized")),
+        // There was no memory for the array
+        _ => Ok(()),
+      };
     }
     if self.video.is_none() && self.audio.is_none() {
       return Err(failed("No tracks added to muxer"));
@@ -572,14 +619,9 @@ impl MuxerInner {
     }
     self.state = MuxerState::Finalized;
     if let Some(streaming) = &self.streaming {
-      // The rest is there for read()
       streaming.finish();
-      return Ok(Vec::new());
     }
-    self
-      .muxer
-      .take_buffer()
-      .ok_or_else(|| failed("Failed to get output buffer"))
+    Ok(())
   }
 
   fn streaming(&self) -> Result<&StreamingBuffer> {
@@ -594,13 +636,24 @@ impl MuxerInner {
   }
 
   /// Read available data from streaming buffer (for streaming mode)
-  pub fn read_streaming(&self) -> Result<Option<Vec<u8>>> {
-    let data = self.streaming()?.read_available();
-    if data.is_none() {
+  pub fn read_streaming<'env>(&self, env: &'env Env) -> Result<Option<Unknown<'env>>> {
+    let streaming = self.streaming()?;
+    let Some(length) = streaming.next_chunk() else {
       // Nothing comes after a failure, which must not look like the end of the file
       self.check_alive()?;
-    }
-    Ok(data)
+      return Ok(None);
+    };
+    uint8_array_of(env, length, |chunk| streaming.read_exact(chunk)).map(Some)
+  }
+
+  /// Tell V8 what a muxer keeps that nobody closes.
+  fn report_memory(&mut self) {
+    let written = match &self.streaming {
+      Some(streaming) => streaming.len(),
+      None => self.muxer.buffer_len(),
+    };
+    let bytes = written + self.waiting.bytes;
+    self.memory.update(Keeper::Open, bytes);
   }
 
   /// Check if streaming is finished (EOF reached)
@@ -636,7 +689,10 @@ pub fn with_muxer<T>(
   f: impl FnOnce(&mut MuxerInner) -> Result<T>,
 ) -> Result<T> {
   let mut guard = lock_muxer(muxer)?;
-  f(guard.as_mut().ok_or_else(|| failed("Muxer is closed"))?)
+  let muxer = guard.as_mut().ok_or_else(|| failed("Muxer is closed"))?;
+  let result = f(muxer);
+  muxer.report_memory();
+  result
 }
 
 /// The members of a muxer class. The class itself is `struct $class { inner:
@@ -718,9 +774,8 @@ macro_rules! muxer_members {
       /// After calling this, no more chunks can be added.
       /// In streaming mode the result is empty, and `read()` returns the rest.
       #[napi(catch_unwind, ts_return_type = "Uint8Array")]
-      pub fn finalize(&self) -> Result<$crate::webcodecs::buffer_source::NewUint8Array> {
-        with_muxer(&self.inner, MuxerInner::finalize)
-          .map($crate::webcodecs::buffer_source::NewUint8Array::from_blocks)
+      pub fn finalize<'env>(&self, env: &'env Env) -> Result<Unknown<'env>> {
+        with_muxer(&self.inner, |muxer| muxer.finalize(env))
       }
 
       /// Read available data from streaming buffer (streaming mode only)
@@ -729,9 +784,8 @@ macro_rules! muxer_members {
       /// Returns empty Uint8Array when streaming is finished. After a failure, returns what
       /// was written before it, then throws the error of the failure.
       #[napi(catch_unwind, ts_return_type = "Uint8Array | null")]
-      pub fn read(&self) -> Result<Option<$crate::webcodecs::buffer_source::NewUint8Array>> {
-        let data = with_muxer(&self.inner, |muxer| muxer.read_streaming())?;
-        Ok(data.map(Into::into))
+      pub fn read<'env>(&self, env: &'env Env) -> Result<Option<Unknown<'env>>> {
+        with_muxer(&self.inner, |muxer| muxer.read_streaming(env))
       }
 
       /// Check if muxer is in streaming mode
@@ -759,7 +813,7 @@ macro_rules! muxer_members {
       /// The current state of the muxer: 'configuring', 'muxing', 'finalized', 'closed', or
       /// 'failed' after an error that broke the file. All methods except close() then throw
       /// this error. Other errors only refuse a chunk, and the muxer goes on.
-      #[napi(catch_unwind, getter)]
+      #[napi(catch_unwind, getter, ts_return_type = "MuxerState")]
       pub fn state(&self) -> Result<String> {
         let state = match lock_muxer(&self.inner)?.as_ref() {
           Some(muxer) => muxer.state_string(),

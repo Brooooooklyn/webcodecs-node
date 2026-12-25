@@ -35,7 +35,6 @@ unsafe extern "C" {
   ///
   /// # Returns
   /// 0 on success, negative AVERROR code on failure
-  #[allow(clippy::too_many_arguments)]
   pub fn swr_alloc_set_opts2(
     ps: *mut *mut SwrContext,
     out_ch_layout: *const AVChannelLayout,

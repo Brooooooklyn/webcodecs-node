@@ -15,7 +15,7 @@
 //!   fresh Uint8Array views. The engine handles mixed-width worker accesses;
 //!   Rust never dereferences a shared-memory pointer.
 //!
-//! New buffers for JS come from here too, see [`new_array_buffer`].
+//! New buffers for JS come from here too, see [`new_uint8_array`].
 
 use std::ops::Range;
 use std::ptr;
@@ -79,9 +79,18 @@ impl RawBufferSource {
     is_detached_array_buffer(self.env, self.buffer)
   }
 
-  /// Copies the bytes into native memory.
+  /// Copies the bytes into native memory, or fails with a `RangeError` when there is none, like the
+  /// engine. Rust would end the process.
   pub(crate) fn to_vec(&self) -> Result<Vec<u8>> {
-    self.read(|bytes| Ok(bytes.to_vec()))
+    self.read(|bytes| {
+      let mut copy = Vec::new();
+      copy.try_reserve_exact(bytes.len()).map_err(|_| {
+        let message = format!("No memory for a copy of {} bytes", bytes.len());
+        native_range_error(&Env::from_raw(self.env), &message)
+      })?;
+      copy.extend_from_slice(bytes);
+      Ok(copy)
+    })
   }
 
   /// Calls `read` with the bytes: in place for an ordinary buffer, a copy for
@@ -100,29 +109,11 @@ impl RawBufferSource {
 
   fn read_shared<T>(&self, read: impl FnOnce(&[u8]) -> Result<T>) -> Result<T> {
     let source = create_uint8_view(self.env, self.buffer, self.byte_offset, self.len)?;
-    let mut native_buffer = ptr::null_mut();
-    check_status!(unsafe {
-      sys::napi_create_arraybuffer(self.env, self.len, ptr::null_mut(), &mut native_buffer)
-    })?;
-    let target = create_uint8_view(self.env, native_buffer, 0, self.len)?;
-    typed_array_set(self.env, target, source)?;
-
-    // Locate the ordinary destination only after the engine copy. No worker
-    // can access it, and no pointer is live across the intrinsic call.
-    let mut data = ptr::null_mut();
-    let mut len = 0usize;
-    check_status!(unsafe {
-      sys::napi_get_arraybuffer_info(self.env, native_buffer, &mut data, &mut len)
-    })?;
-    if len != self.len || data.is_null() {
-      return Err(Error::new(
-        Status::InvalidArg,
-        "Shared buffer copy destination was detached",
-      ));
-    }
-    // SAFETY: this is the ordinary ArrayBuffer created above, `len` is its
-    // engine-reported size, and no JS runs until `read` returns.
-    read(unsafe { std::slice::from_raw_parts(data.cast::<u8>(), len) })
+    let copy = new_uint8_array(self.env, self.len)?;
+    typed_array_set(self.env, copy.value, source)?;
+    // SAFETY: only this function knows the new array, so it still has its `len` bytes, and no JS runs
+    // until `read` returns.
+    read(unsafe { std::slice::from_raw_parts(copy.data, self.len) })
   }
 
   /// Copies native bytes into the destination without writing past them.
@@ -132,17 +123,11 @@ impl RawBufferSource {
       return Ok(());
     }
     if self.shared {
-      let mut native_buffer = ptr::null_mut();
-      let mut data = ptr::null_mut();
-      check_status!(unsafe {
-        sys::napi_create_arraybuffer(self.env, source.len(), &mut data, &mut native_buffer)
-      })?;
-      // SAFETY: the new ordinary ArrayBuffer has source.len() bytes, and no
-      // JS runs between obtaining its pointer and initializing them.
-      unsafe { ptr::copy_nonoverlapping(source.as_ptr(), data.cast::<u8>(), source.len()) };
-      let native_source = create_uint8_view(self.env, native_buffer, 0, source.len())?;
+      let copy = new_uint8_array(self.env, source.len())?;
+      // SAFETY: the new array has source.len() bytes, and JS does not know it.
+      unsafe { ptr::copy_nonoverlapping(source.as_ptr(), copy.data, source.len()) };
       let target = create_uint8_view(self.env, self.buffer, self.byte_offset, source.len())?;
-      return typed_array_set(self.env, target, native_source);
+      return typed_array_set(self.env, target, copy.value);
     }
     // SAFETY: the destination is valid until JS runs again, and all callers
     // provide native source storage that does not overlap the destination.
@@ -189,16 +174,11 @@ impl RawBufferSource {
       return write(&mut []);
     }
     assert!(len <= self.len);
-    let mut data = ptr::null_mut();
-    let mut temporary = ptr::null_mut();
-    check_status!(unsafe {
-      sys::napi_create_arraybuffer(self.env, len, &mut data, &mut temporary)
-    })?;
-    // SAFETY: a new ArrayBuffer holds `len` zeroed bytes, and no JS runs until
-    // `write` returns.
-    write(unsafe { std::slice::from_raw_parts_mut(data.cast::<u8>(), len) })?;
+    let temporary = new_uint8_array(self.env, len)?;
+    // SAFETY: the new array has `len` zeroed bytes, and no JS runs until `write` returns.
+    write(unsafe { std::slice::from_raw_parts_mut(temporary.data, len) })?;
     for range in ranges() {
-      let source = create_uint8_view(self.env, temporary, range.start, range.len())?;
+      let source = create_uint8_view(self.env, temporary.buffer, range.start, range.len())?;
       let offset = self.byte_offset + range.start;
       let target = create_uint8_view(self.env, self.buffer, offset, range.len())?;
       typed_array_set(self.env, target, source)?;
@@ -254,18 +234,33 @@ fn create_uint8_view(
   byte_offset: usize,
   len: usize,
 ) -> Result<sys::napi_value> {
+  construct_uint8_array(env, &[buffer, number(env, byte_offset)?, number(env, len)?])
+}
+
+fn number(env: sys::napi_env, value: usize) -> Result<sys::napi_value> {
+  let mut number = ptr::null_mut();
+  check_status!(unsafe { sys::napi_create_double(env, value as f64, &mut number) })?;
+  Ok(number)
+}
+
+/// Calls the constructor that was there at the load. That runs no code of the page.
+fn construct_uint8_array(
+  env: sys::napi_env,
+  arguments: &[sys::napi_value],
+) -> Result<sys::napi_value> {
   let constructor = intrinsics::get(env, Intrinsic::Uint8Array)
     .ok_or_else(|| Error::from_reason("Uint8Array constructor intrinsic is unavailable"))?;
-  let mut offset = ptr::null_mut();
-  let mut length = ptr::null_mut();
-  check_status!(unsafe { sys::napi_create_double(env, byte_offset as f64, &mut offset) })?;
-  check_status!(unsafe { sys::napi_create_double(env, len as f64, &mut length) })?;
-  let args = [buffer, offset, length];
-  let mut view = ptr::null_mut();
+  let mut array = ptr::null_mut();
   check_status!(unsafe {
-    sys::napi_new_instance(env, constructor, args.len(), args.as_ptr(), &mut view)
+    sys::napi_new_instance(
+      env,
+      constructor,
+      arguments.len(),
+      arguments.as_ptr(),
+      &mut array,
+    )
   })?;
-  Ok(view)
+  Ok(array)
 }
 
 /// Captures Uint8Array.prototype.set before page code can use the module.
@@ -617,68 +612,85 @@ impl ToNapiValue for Uint8ArrayCopy {
   }
 }
 
-/// Bytes that JS gets as a `Uint8Array` of its own (see [`new_array_buffer`]).
+/// Bytes that JS gets as a `Uint8Array` of its own (see [`new_uint8_array`]).
 #[derive(Debug, Clone, Default)]
-pub struct NewUint8Array(Vec<Vec<u8>>);
-
-impl NewUint8Array {
-  /// The bytes of all blocks, one after the other
-  pub(crate) fn from_blocks(blocks: Vec<Vec<u8>>) -> Self {
-    Self(blocks)
-  }
-}
+pub struct NewUint8Array(Vec<u8>);
 
 impl<T: Into<Vec<u8>>> From<T> for NewUint8Array {
   fn from(bytes: T) -> Self {
-    Self(vec![bytes.into()])
+    Self(bytes.into())
   }
 }
 
 impl ToNapiValue for NewUint8Array {
-  unsafe fn to_napi_value(env: sys::napi_env, Self(blocks): Self) -> Result<sys::napi_value> {
-    let length = blocks.iter().map(Vec::len).sum();
-    let buffer = new_array_buffer(env, blocks)?;
-    let mut array = ptr::null_mut();
-    let kind = sys::TypedarrayType::uint8_array;
-    check_status!(unsafe {
-      sys::napi_create_typedarray(env, kind, length, buffer, 0, &mut array)
-    })?;
-    Ok(array)
+  unsafe fn to_napi_value(env: sys::napi_env, Self(bytes): Self) -> Result<sys::napi_value> {
+    let env = Env::from_raw(env);
+    uint8_array_of(&env, bytes.len(), |array| array.copy_from_slice(&bytes))
+      .map(|array| array.raw())
   }
 }
 
-/// An `ArrayBuffer` with a copy of the bytes of all blocks, in memory of V8. Each block is freed as
-/// soon as it is copied.
+/// A `Uint8Array` of `length` bytes that `write` fills. `write` must not run JS.
+pub(crate) fn uint8_array_of(
+  env: &Env,
+  length: usize,
+  write: impl FnOnce(&mut [u8]),
+) -> Result<Unknown<'_>> {
+  let array = new_uint8_array(env.raw(), length)?;
+  if length > 0 {
+    // SAFETY: the new array has `length` zeroed bytes, and JS does not know it.
+    write(unsafe { std::slice::from_raw_parts_mut(array.data, length) });
+  }
+  // SAFETY: a value of the current handle scope
+  Ok(unsafe { Unknown::from_raw_unchecked(env.raw(), array.value) })
+}
+
+/// An `ArrayBuffer` with a copy of `bytes` (see [`new_uint8_array`]).
+pub(crate) fn new_array_buffer(env: sys::napi_env, bytes: &[u8]) -> Result<sys::napi_value> {
+  let array = new_uint8_array(env, bytes.len())?;
+  if !bytes.is_empty() {
+    // SAFETY: the new array has as many bytes, and JS does not know it.
+    unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), array.data, bytes.len()) };
+  }
+  Ok(array.buffer)
+}
+
+struct NewArray {
+  value: sys::napi_value,
+  /// All of its `ArrayBuffer`
+  buffer: sys::napi_value,
+  /// Where its zeros are, until JS gets the array. Can be null for an empty one
+  data: *mut u8,
+}
+
+/// Does `new Uint8Array(length)`, so its memory is that of V8. When there is none, V8 collects garbage
+/// and tries again, and else throws a `RangeError`. It ends the process if it is to make an
+/// `ArrayBuffer` through Node-API.
 ///
-/// It cannot be memory of ours, as in a `Uint8Array` or `ArrayBuffer` that napi-rs makes: Node.js
+/// The memory cannot be ours, as in a `Uint8Array` or `ArrayBuffer` that napi-rs makes: Node.js
 /// frees that when the env ends, but `ArrayBuffer.prototype.transfer()` and byte streams can move it
 /// to a buffer of another thread before. napi-rs also loses it when Node-API does not take it, as
 /// after `worker.terminate()`.
-pub(crate) fn new_array_buffer(
-  env: sys::napi_env,
-  blocks: Vec<Vec<u8>>,
-) -> Result<sys::napi_value> {
-  let length = blocks.iter().map(Vec::len).sum();
-  // V8 ends the process when it does not get the memory, so ask for it first
-  let mut memory = Vec::<u8>::new();
-  if memory.try_reserve_exact(length).is_err() {
-    let message = format!("No memory for {length} bytes");
-    return Err(native_range_error(&Env::from_raw(env), &message));
-  }
-  // `black_box`, so that the compiler does not leave this out
-  drop(std::hint::black_box(memory));
-  let mut data = ptr::null_mut();
-  let mut buffer = ptr::null_mut();
-  check_status!(unsafe { sys::napi_create_arraybuffer(env, length, &mut data, &mut buffer) })?;
-  let mut data = data.cast::<u8>();
-  for block in blocks.into_iter().filter(|block| !block.is_empty()) {
-    // SAFETY: the new buffer has room for all blocks, and JS does not know it yet.
-    unsafe {
-      ptr::copy_nonoverlapping(block.as_ptr(), data, block.len());
-      data = data.add(block.len());
-    }
-  }
-  Ok(buffer)
+fn new_uint8_array(env: sys::napi_env, length: usize) -> Result<NewArray> {
+  let value = construct_uint8_array(env, &[number(env, length)?])?;
+  let (mut data, mut buffer) = (ptr::null_mut(), ptr::null_mut());
+  let (no_kind, no_length, no_offset) = (ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
+  check_status!(unsafe {
+    sys::napi_get_typedarray_info(
+      env,
+      value,
+      no_kind,
+      no_length,
+      &mut data,
+      &mut buffer,
+      no_offset,
+    )
+  })?;
+  Ok(NewArray {
+    value,
+    buffer,
+    data: data.cast(),
+  })
 }
 
 #[cfg(test)]

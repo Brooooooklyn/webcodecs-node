@@ -19,6 +19,7 @@ import {
   type DemuxerClass,
   box,
   boxes,
+  chunkData,
   demuxAll,
   element,
   findBox,
@@ -234,13 +235,24 @@ test('mutated files give chunks or an error', async (t) => {
 test('files cut short give chunks or an error', async (t) => {
   for (const { name, Demuxer, data } of await samples()) {
     const whole = await demuxAll(Demuxer, data)
+    const known = new Set(
+      [...whole.video, ...whole.audio].map((chunk) => Buffer.from(chunkData(chunk)).toString('latin1')),
+    )
     for (let i = 0; i < 40; i++) {
       const cut = data.subarray(0, Math.floor((data.length * i) / 40))
       const demuxer = new Demuxer({ error: () => {} })
       let count = 0
       try {
         await demuxer.loadBuffer(cut)
-        for await (const _ of demuxer) count++
+        for await (const { videoChunk, audioChunk } of demuxer) {
+          const chunk = (videoChunk ?? audioChunk)!
+          count++
+          // None with its end missing
+          t.true(
+            known.has(Buffer.from(chunkData(chunk)).toString('latin1')),
+            `${name} at ${cut.length}: chunk ${count}`,
+          )
+        }
       } catch (error) {
         t.is((error as Error & { code?: string }).code, 'GenericFailure', `${name} at ${cut.length}`)
       }
@@ -307,6 +319,14 @@ test('tracks without parameters', async (t) => {
   const unknown = await demuxAll(MkvDemuxer, file({ number: 1, type: 'video', codec: 'V_NOTHING' }))
   t.deepEqual(unknown.videoConfig, { codec: 'none' })
   t.deepEqual(unknown.tracks, [{ index: 0, trackType: 'video', codec: 'none' }])
+
+  for (const [id, codec] of [
+    ['A_AC3', 'ac-3'],
+    ['A_EAC3', 'ec-3'],
+  ]) {
+    const { tracks } = await demuxAll(MkvDemuxer, file({ number: 1, type: 'audio', codec: id }))
+    t.like(tracks[0], { trackType: 'audio', codec })
+  }
 
   // Without its avcC, the length of the NAL unit lengths is not known
   const h264: MatroskaTrack = { ...VP8, codec: 'V_MPEG4/ISO/AVC' }

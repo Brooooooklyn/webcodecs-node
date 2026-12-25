@@ -3,15 +3,16 @@
 use super::ffmpeg::decode_still;
 use super::frame_cache::DecodedFrame;
 use super::frames::{Base, Drawn, ImageFrames, Outcome, Work, decode_drawn, timestamps};
-use super::pixels::{bgra_format, canvas, rows, tag_rgb, tag_srgb};
+use super::pixels::{bgra_format, canvas, rows, tag_colors, tag_rgb};
 use super::read::{Read, Unread, one_track};
 use super::tracks::ImageTrackData;
 use crate::codec::Frame;
 use crate::ffi::{AVCodecID, AVColorSpace};
 use crate::webcodecs::animation::FrameLink;
 use crate::webcodecs::decoded_frame::{DecodedSource, decoded_frame_format};
+use crate::webcodecs::icc;
 use crate::webcodecs::image_hints::PixelHint;
-use crate::webcodecs::webp::{self, ALPHA_FLAG, ANIMATION_FLAG, Demux, DemuxState, ICCP_FLAG};
+use crate::webcodecs::webp::{self, ALPHA_FLAG, ANIMATION_FLAG, Demux, DemuxState};
 
 /// What Blink's WEBPImageDecoder keeps between two reads of the data (UpdateDemuxer)
 #[derive(Debug, Default)]
@@ -192,9 +193,8 @@ impl ImageFrames for WebpStill {
       // BT.470BG's is the same, and Chrome gives it this name
       frame.set_colorspace(AVColorSpace::Smpte170m);
     }
-    if self.header.flags & ICCP_FLAG == 0 {
-      tag_srgb(&mut frame);
-    }
+    let profile = self.demux.icc_profile(work.data());
+    tag_colors(&mut frame, icc::colors(profile, false));
     work.only_frame(DecodedFrame::new(frame, format, None))
   }
 }
@@ -245,9 +245,8 @@ impl WebpAnimation {
     let mut frame = self.compose(i, base, &picture)?;
     frame.set_pts(self.timestamps[i]);
     tag_rgb(&mut frame);
-    if self.demux.flags & ICCP_FLAG == 0 {
-      tag_srgb(&mut frame);
-    }
+    // Chrome does not use the profile of an animation
+    tag_colors(&mut frame, icc::SRGB);
     let duration = i64::from(info.duration) * 1000;
     let format = bgra_format(self.links[i].has_alpha);
     Some(DecodedFrame::new(frame, format, Some(duration)))

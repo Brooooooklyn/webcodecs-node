@@ -424,21 +424,21 @@ impl ToNapiValue for VideoEncoderConfig {
     let env_wrapper = Env::from_raw(env);
     let mut obj = Object::new(&env_wrapper)?;
 
-    obj.set("codec", val.codec)?;
-    obj.set("width", val.width)?;
-    obj.set("height", val.height)?;
-    set_member(&mut obj, "displayWidth", val.display_width)?;
-    set_member(&mut obj, "displayHeight", val.display_height)?;
+    obj.set("alpha", val.alpha)?;
+    set_member(&mut obj, "avc", val.avc)?;
     set_member(&mut obj, "bitrate", val.bitrate)?;
+    obj.set("bitrateMode", val.bitrate_mode)?;
+    obj.set("codec", val.codec)?;
+    set_member(&mut obj, "contentHint", val.content_hint)?;
+    set_member(&mut obj, "displayHeight", val.display_height)?;
+    set_member(&mut obj, "displayWidth", val.display_width)?;
     set_member(&mut obj, "framerate", val.framerate)?;
     obj.set("hardwareAcceleration", val.hardware_acceleration)?;
-    obj.set("latencyMode", val.latency_mode)?;
-    obj.set("bitrateMode", val.bitrate_mode)?;
-    obj.set("alpha", val.alpha)?;
-    set_member(&mut obj, "scalabilityMode", val.scalability_mode)?;
-    set_member(&mut obj, "contentHint", val.content_hint)?;
-    set_member(&mut obj, "avc", val.avc)?;
+    obj.set("height", val.height)?;
     set_member(&mut obj, "hevc", val.hevc)?;
+    obj.set("latencyMode", val.latency_mode)?;
+    set_member(&mut obj, "scalabilityMode", val.scalability_mode)?;
+    obj.set("width", val.width)?;
 
     unsafe { Object::to_napi_value(env, obj) }
   }
@@ -450,22 +450,22 @@ impl ToNapiValue for VideoDecoderConfig {
     let mut obj = Object::new(&env_wrapper)?;
 
     obj.set("codec", val.codec)?;
-    set_member(&mut obj, "codedWidth", val.coded_width)?;
     set_member(&mut obj, "codedHeight", val.coded_height)?;
-    set_member(&mut obj, "displayAspectWidth", val.display_aspect_width)?;
-    set_member(&mut obj, "displayAspectHeight", val.display_aspect_height)?;
+    set_member(&mut obj, "codedWidth", val.coded_width)?;
     set_member(&mut obj, "colorSpace", val.color_space)?;
-    obj.set("hardwareAcceleration", val.hardware_acceleration)?;
-    set_member(&mut obj, "optimizeForLatency", val.optimize_for_latency)?;
     if let Some(description) = val.description {
       // A copy, as an ArrayBuffer (like Chrome), never the caller's buffer.
-      let description = new_array_buffer(env, vec![description])?;
+      let description = new_array_buffer(env, &description)?;
       obj.set("description", unsafe {
         Unknown::from_raw_unchecked(env, description)
       })?;
     }
-    obj.set("rotation", val.rotation)?;
+    set_member(&mut obj, "displayAspectHeight", val.display_aspect_height)?;
+    set_member(&mut obj, "displayAspectWidth", val.display_aspect_width)?;
     obj.set("flip", val.flip)?;
+    obj.set("hardwareAcceleration", val.hardware_acceleration)?;
+    set_member(&mut obj, "optimizeForLatency", val.optimize_for_latency)?;
+    obj.set("rotation", val.rotation)?;
 
     unsafe { Object::to_napi_value(env, obj) }
   }

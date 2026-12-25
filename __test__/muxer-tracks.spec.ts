@@ -28,11 +28,13 @@ import {
   Mp4Demuxer,
   Mp4Muxer,
   type VideoColorSpaceInit,
+  type VideoDecoderConfig,
   WebMDemuxer,
   WebMMuxer,
 } from '../index.js'
 import { boxes, chunkData, demuxAll, element, findBox, matroska, uintElement } from './helpers/containers.js'
 import { hasPatchedEncoders } from './helpers/ffmpeg-archive.js'
+import { h264Stream } from './helpers/h264-stream.js'
 import { decodeAudio, decodeVideo, encodeAudio, encodeVideo, HEIGHT, WIDTH } from './helpers/media.js'
 
 const fixture = (name: string) => readFileSync(join(import.meta.dirname, 'fixtures', name))
@@ -631,6 +633,47 @@ for (const { name, Muxer, Demuxer, options, codec } of [
     demuxer.close()
     // Cues are the index of Matroska
     if (Demuxer !== Mp4Demuxer) t.true(Buffer.from(file).includes(Buffer.from([0x1c, 0x53, 0xbb, 0x6b])))
+  })
+}
+
+for (const { name, Muxer, Demuxer, options } of LAYOUTS) {
+  test(`${name}: H.264 pictures of intra slices alone are no key frames`, async (t) => {
+    // As x264 makes them at a scene cut. The first of the pictures is an IDR picture.
+    const chunks = h264Stream([0, 2, 4, 6], { refs: 1 })
+    let decoderConfig: VideoDecoderConfig | undefined
+    // The second time from the chunks of the first file
+    for (let round = 0; round < 2; round++) {
+      const muxer = new Muxer(options)
+      muxer.addVideoTrack({ codec: 'avc1.4d001e', width: 16, height: 16 })
+      for (const chunk of chunks) muxer.addVideoChunk(chunk, { decoderConfig })
+      const { video, videoConfig } = await demuxAll(Demuxer, muxer.finalize())
+      decoderConfig = videoConfig!
+      muxer.close()
+      t.deepEqual(
+        video.map((chunk) => chunk.type),
+        ['key', 'delta', 'delta', 'delta'],
+      )
+      t.is((await decodeVideo(videoConfig!, video)).length, 4)
+      chunks.splice(0, 4, ...video)
+    }
+  })
+
+  test(`${name}: the duration of a video that starts late ends with its last picture`, async (t) => {
+    if ('live' in options) return t.pass('Has no duration')
+    for (const start of [0, 20_000, 3_000_000, 3_600_000_000]) {
+      const times = Array.from({ length: 10 }, (_, i) => start + i * 40_000)
+      const muxer = new Muxer(options)
+      muxer.addVideoTrack({ codec: H264, ...size })
+      for (const { chunk, metadata } of await encodeVideo({ codec: H264 }, { timestamps: times })) {
+        muxer.addVideoChunk(chunk, metadata)
+      }
+      const { duration, tracks } = await demuxAll(Demuxer, muxer.finalize())
+      muxer.close()
+      const end = start / 1000 + 400
+      t.is(Math.round(duration! / 1000), end)
+      // Matroska has only one for the whole file
+      if (Muxer === Mp4Muxer) t.is(Math.round(tracks[0].duration! / 1000), end)
+    }
   })
 }
 

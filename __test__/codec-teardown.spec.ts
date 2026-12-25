@@ -1123,7 +1123,7 @@ test.serial('buffered outputs precede a throwing DOMException replacement and th
   }
 })
 
-// Node runs at most 999 calls of one ThreadsafeFunction before it moves on to the
+// Node runs at most 999 calls of one threadsafe function before it moves on to the
 // next, so an error that takes another way to JS than the outputs would overtake
 // them. Chrome: all outputs, then the error.
 test('outputs queued behind more than 999 others still reach JS before the error callback', async (t) => {

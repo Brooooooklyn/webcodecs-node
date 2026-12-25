@@ -115,7 +115,7 @@ impl VideoEncoder {
     getter,
     ts_return_type = "((event: Event) => unknown) | null"
   )]
-  pub fn get_ondequeue(&self, env: &Env) -> Result<Option<Unknown<'static>>> {
+  pub fn get_ondequeue(&self, env: &Env) -> Option<Unknown<'static>> {
     self.codec.ondequeue(env)
   }
 
@@ -249,7 +249,7 @@ impl VideoEncoder {
   /// Check if a configuration is supported
   /// Returns a Promise that resolves with support information
   ///
-  /// W3C WebCodecs spec: Throws TypeError for invalid configs,
+  /// W3C WebCodecs spec: Rejects with TypeError for invalid configs,
   /// returns { supported: false } for valid but unsupported configs.
   #[napi(
     catch_unwind,

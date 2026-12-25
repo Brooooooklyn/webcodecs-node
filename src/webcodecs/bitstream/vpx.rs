@@ -1,8 +1,16 @@
 //! VP8 and VP9 frames.
 
+use super::bits::BitReader;
+
 /// RFC 6386, 9.1: bit 0 of the frame tag is 0 for a key frame, whose tag has a start code after it.
 pub(super) fn is_vp8_key_frame(data: &[u8]) -> bool {
   data.len() >= 10 && data[0] & 1 == 0 && data[3..6] == [0x9d, 0x01, 0x2a]
+}
+
+/// The size in a key frame. The two bits above each side are the scaling.
+pub(super) fn vp8_size(data: &[u8]) -> Option<(u32, u32)> {
+  let side = |at: usize| u32::from(u16::from_le_bytes([data[at], data[at + 1]]) & 0x3fff);
+  is_vp8_key_frame(data).then(|| (side(6), side(8)))
 }
 
 /// Bit 4 of the frame tag is show_frame.
@@ -16,6 +24,31 @@ pub(super) fn is_vp9_key_frame(data: &[u8]) -> bool {
     None => data,
   };
   Vp9Header::parse(first).is_some_and(|header| !header.show_existing && header.key)
+}
+
+/// The size in a key frame (VP9 specification, 6.2, 6.2.2 and 6.2.3)
+pub(super) fn vp9_size(data: &[u8]) -> Option<(u32, u32)> {
+  const SRGB: u32 = 7;
+  if !is_vp9_key_frame(data) {
+    return None;
+  }
+  // The first frame of a superframe is at the start
+  let mut reader = BitReader::new(data);
+  let _frame_marker = reader.bits(2)?;
+  let profile = u32::from(reader.bit()?) | u32::from(reader.bit()?) << 1;
+  // The bit after the profile, show_existing_frame, frame_type, show_frame, error_resilient_mode
+  // and the sync code
+  reader.skip(usize::from(profile == 3) + 4 + 24);
+  // ten_or_twelve_bit
+  reader.skip(usize::from(profile >= 2));
+  let has_subsampling = profile & 1 == 1;
+  if reader.bits(3)? != SRGB {
+    // The range, then subsampling_x, subsampling_y and a reserved bit
+    reader.skip(1 + 3 * usize::from(has_subsampling));
+  } else {
+    reader.skip(usize::from(has_subsampling));
+  }
+  Some((reader.bits(16)? + 1, reader.bits(16)? + 1))
 }
 
 /// The start of a VP9 uncompressed header (VP9 specification, 6.2).
@@ -100,6 +133,57 @@ mod tests {
     assert_eq!(vp8_display_count(&[0x10, 0, 0]), 1);
     assert_eq!(vp8_display_count(&[0x01, 0, 0]), 0);
     assert_eq!(vp8_display_count(&[]), 1);
+  }
+
+  #[test]
+  fn sizes() {
+    let key = |size: &[u8]| [&[0x10, 0, 0, 0x9d, 0x01, 0x2a], size].concat();
+    // 320x240, the second time with scaling bits
+    assert_eq!(vp8_size(&key(&[0x40, 1, 0xf0, 0])), Some((320, 240)));
+    assert_eq!(vp8_size(&key(&[0x40, 0x41, 0xf0, 0x80])), Some((320, 240)));
+    assert_eq!(vp8_size(&key(&[0x40, 1, 0xf0])), None);
+
+    // The start of a header, then a size of 320x240 and the end of the header
+    let header = |start: &[(u32, u32)]| {
+      let size = [(319, 16), (239, 16), (0, 8)];
+      let start = [(2, 2)].iter().chain(start).chain(&size);
+      let mut bits: Vec<bool> = Vec::new();
+      for &(value, count) in start {
+        bits.extend((0..count).rev().map(|bit| value >> bit & 1 == 1));
+      }
+      let byte = |bits: &[bool; 8]| bits.iter().fold(0, |byte, &bit| byte << 1 | u8::from(bit));
+      bits.as_chunks::<8>().0.iter().map(byte).collect::<Vec<u8>>()
+    };
+    const SYNC: (u32, u32) = (0x49_83_42, 24);
+    for start in [
+      // Profile 0, a shown key frame, BT.709 and its range
+      &[(0, 2), (0b0010, 4), SYNC, (2, 3), (0, 1)][..],
+      // Profile 1, 4:4:4
+      &[(0b10, 2), (0b0010, 4), SYNC, (2, 3), (0, 1), (0, 3)],
+      // Profile 1, RGB
+      &[(0b10, 2), (0b0010, 4), SYNC, (7, 3), (0, 1)],
+      // Profile 2, 10 bits
+      &[(0b01, 2), (0b0010, 4), SYNC, (0, 1), (2, 3), (0, 1)],
+      // Profile 3, 12 bits, 4:2:2
+      &[
+        (0b11, 2),
+        (0, 1),
+        (0b0010, 4),
+        SYNC,
+        (1, 1),
+        (2, 3),
+        (0, 1),
+        (0b100, 3),
+      ],
+    ] {
+      let frame = header(start);
+      assert_eq!(vp9_size(&frame), Some((320, 240)), "{start:?}");
+      for length in 0..frame.len() - 2 {
+        assert_eq!(vp9_size(&frame[..length]), None);
+      }
+    }
+    // Not a key frame
+    assert_eq!(vp9_size(&header(&[(0, 2), (0b0110, 4), SYNC])), None);
   }
 
   #[test]

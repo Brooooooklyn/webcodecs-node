@@ -8,6 +8,7 @@ use crate::ffi::{
 };
 use crate::webcodecs::VideoPixelFormat;
 use crate::webcodecs::animation::Rows;
+use crate::webcodecs::icc::Colors;
 use std::sync::Arc;
 
 /// The rows of a BGRA frame, `stride` bytes apart
@@ -55,10 +56,10 @@ pub(super) fn tag_rgb(frame: &mut Frame) {
   frame.set_color_range(AVColorRange::Jpeg);
 }
 
-/// Tag a frame of a file that says nothing about its colours: like in Chrome, they are sRGB
-pub(super) fn tag_srgb(frame: &mut Frame) {
-  frame.set_color_primaries(AVColorPrimaries::Bt709);
-  frame.set_color_trc(AVColorTransferCharacteristic::Iec61966_2_1);
+/// Tag a frame with the colours of its file, which are sRGB when it says nothing about them
+pub(super) fn tag_colors(frame: &mut Frame, (primaries, transfer): Colors) {
+  frame.set_color_primaries(primaries);
+  frame.set_color_trc(transfer);
 }
 
 /// A YUV frame without the colours that its file gives it. Its samples mean nothing without matrix

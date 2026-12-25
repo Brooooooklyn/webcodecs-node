@@ -114,7 +114,7 @@ test('AudioDecoder: configure() with FLAC codec requires description', async (t)
     numberOfChannels: 2,
   })
 
-  // Wait for error callback to be called (it's async via ThreadsafeFunction)
+  // Wait for error callback to be called (it is a task of its own)
   // Use polling with timeout for slower platforms (armv7, etc.)
   // Wait for BOTH decoder to close AND error callback to fire
   const maxWait = 500

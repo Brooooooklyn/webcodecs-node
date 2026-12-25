@@ -3,7 +3,7 @@
  * hint it sees no reason to collect them: each is a few words to it.
  */
 
-import { execFile } from 'node:child_process'
+import { execFile, spawnSync } from 'node:child_process'
 import { promisify } from 'node:util'
 
 import test from 'ava'
@@ -39,6 +39,17 @@ test('demuxers that nobody closed are collected with the files that they hold', 
   const { peak } = await probe<{ peak: number }>('loaded', '1200')
   t.true(peak < 700, `${peak} of 1200 MB in use`)
 })
+
+for (const [way, what] of [
+  ['buffer', 'the files that they hold'],
+  ['streaming', 'the output that nobody read'],
+  ['waiting', 'the chunks that wait for the header'],
+]) {
+  test(`muxers that nobody closed are collected with ${what}`, async (t) => {
+    const { peak } = await probe<{ peak: number }>('muxers', way!, '1200')
+    t.true(peak < 700, `${peak} of 1200 MB in use`)
+  })
+}
 
 test('image decoders that nobody closed are collected with their files and frames', async (t) => {
   const { peak } = await probe<{ peak: number }>('images', '1200')
@@ -76,6 +87,29 @@ for (const format of ['I420', 'RGBA']) {
     t.true(underAsan || left < 300, `${left} MB in use after 4 encoders were closed`)
   })
 }
+
+testLinux('a streaming muxer that was read late does not keep the memory that it needed', async (t) => {
+  const { read, left } = await probe<{ read: number; left: number }>('stalled')
+  t.true(read > 200 * 2 ** 20)
+  t.true(underAsan || left < 100, `${left} MB more in use after ${read >> 20} MB were read`)
+})
+
+// AddressSanitizer reserves far more address space than any limit, and an emulator would get the limit too.
+const canLimit = ['x64', 'arm64'].includes(process.arch) && !spawnSync('prlimit', ['--version']).error
+const testLimited = canLimit && !underAsan ? testLinux : test.skip
+
+testLimited('without memory for a copy, methods throw a RangeError as new Uint8Array() does', async (t) => {
+  type Result = { errors: Record<string, string>; state: string; length: number }
+  const { errors, state, length } = await probe<Result>('exhausted')
+  for (const [what, name] of Object.entries(errors)) t.is(name, 'RangeError', what)
+  t.is(state, 'finalized')
+  t.true(length > 200 * 2 ** 20, 'finalize() returns the file once there is memory')
+})
+
+testLimited('finalize() lets V8 collect garbage when there is no memory for the file', async (t) => {
+  const { count } = await probe<{ count: string }>('files', '8')
+  t.is(count, '8')
+})
 
 test('a program that opens and closes the same few frames causes no full collections', async (t) => {
   const { batches, major } = await probe<{ batches: number; major: number }>('batches')

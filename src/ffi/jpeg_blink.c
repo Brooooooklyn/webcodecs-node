@@ -18,8 +18,8 @@
  * Chrome gives other bytes for:
  * - an ICC profile that Chrome applies at decode time with skcms (BGRX): a CMYK profile on a
  *   CMYK or YCCK file, or an RGB or gray profile that Skia cannot hold exactly (a table TRC).
- *   ICC profiles are ignored here. Other RGB profiles change only Chrome's color tags, which
- *   are always sRGB here.
+ *   Other profiles change only Chrome's color tags. ICC profiles are ignored here: the tags are
+ *   sRGB, and the caller sets those of the profile (webcodecs/icc.rs).
  *
  * This file is a C rewrite of the decode parts of Blink's jpeg_image_decoder.cc at Chrome
  * 155.0.8059.79, changed in 2026 to decode from one buffer into an AVFrame. That file's notice

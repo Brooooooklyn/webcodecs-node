@@ -21,6 +21,7 @@ pub struct VideoFrameInit {
   /// Duration in microseconds (optional)
   pub duration: Option<i64>,
   /// Alpha handling: "keep" (default) or "discard"
+  #[napi(ts_type = "AlphaOption")]
   pub alpha: Option<String>,
   /// Visible rect (optional)
   pub visible_rect: Option<DOMRectInit>,

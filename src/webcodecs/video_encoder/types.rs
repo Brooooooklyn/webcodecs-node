@@ -52,23 +52,23 @@ pub struct EncodedVideoChunkMetadata {
 pub struct VideoDecoderConfigOutput {
   /// Codec string
   pub codec: String,
-  /// Coded width
-  pub coded_width: Option<u32>,
   /// Coded height
   pub coded_height: Option<u32>,
+  /// Coded width
+  pub coded_width: Option<u32>,
+  /// Color space information for the video content
+  pub color_space: Option<VideoColorSpaceInit>,
   /// Codec description (e.g., avcC for H.264) - Uint8Array per spec
   #[napi(ts_type = "Uint8Array")]
   pub description: Option<NewUint8Array>,
-  /// Color space information for the video content
-  pub color_space: Option<VideoColorSpaceInit>,
-  /// Display aspect width (for non-square pixels)
-  pub display_aspect_width: Option<u32>,
   /// Display aspect height (for non-square pixels)
   pub display_aspect_height: Option<u32>,
-  /// Rotation in degrees clockwise (0, 90, 180, 270) per W3C spec
-  pub rotation: Option<f64>,
+  /// Display aspect width (for non-square pixels)
+  pub display_aspect_width: Option<u32>,
   /// Horizontal flip per W3C spec
   pub flip: Option<bool>,
+  /// Rotation in degrees clockwise (0, 90, 180, 270) per W3C spec
+  pub rotation: Option<f64>,
 }
 
 /// AVC (H.264) encode options (W3C WebCodecs AVC Registration)
@@ -163,8 +163,8 @@ impl VideoEncoderEncodeOptions {
 #[napi(object)]
 #[derive(Debug, Clone)]
 pub struct VideoEncoderSupport {
-  /// Whether the configuration is supported
-  pub supported: bool,
   /// The configuration that was checked
   pub config: VideoEncoderConfig,
+  /// Whether the configuration is supported
+  pub supported: bool,
 }

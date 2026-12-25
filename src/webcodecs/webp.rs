@@ -48,7 +48,7 @@ const MAX_IMAGE_AREA: u64 = 1 << 32;
 
 pub(crate) const ALPHA_FLAG: u32 = 0x10;
 pub(crate) const ANIMATION_FLAG: u32 = 0x02;
-pub(crate) const ICCP_FLAG: u32 = 0x20;
+const ICCP_FLAG: u32 = 0x20;
 const EXIF_FLAG: u32 = 0x08;
 const XMP_FLAG: u32 = 0x04;
 const ALL_VALID_FLAGS: u32 = ALPHA_FLAG | ANIMATION_FLAG | ICCP_FLAG | EXIF_FLAG | XMP_FLAG;
@@ -321,8 +321,18 @@ pub(crate) struct Demux {
   pub(crate) canvas_height: i64,
   pub(crate) loop_count: u32,
   pub(crate) frames: Vec<DemuxFrame>,
+  /// The data of the first ICCP chunk
+  icc_profile: Option<Span>,
   /// No RIFF header: a raw VP8 or VP8L bitstream (CreateRawImageDemuxer)
   pub(crate) raw: bool,
+}
+
+impl Demux {
+  /// The ICC profile of a still image. Like Chrome, one without the flag for it does not count.
+  pub(crate) fn icc_profile<'a>(&self, data: &'a [u8]) -> Option<&'a [u8]> {
+    let (at, size) = self.icc_profile.filter(|_| self.flags & ICCP_FLAG != 0)?;
+    data.get(at..)?.get(..size)
+  }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -416,6 +426,7 @@ pub(crate) fn demux(data: &[u8]) -> (Option<Demux>, DemuxState) {
             canvas_height: i64::from(f.height),
             loop_count: 1,
             frames: vec![frame],
+            icc_profile: None,
             raw: true,
           };
           (Some(demux), DemuxState::Done)
@@ -435,6 +446,7 @@ pub(crate) fn demux(data: &[u8]) -> (Option<Demux>, DemuxState) {
     canvas_height: -1,
     loop_count: 1,
     frames: Vec::new(),
+    icc_profile: None,
     raw: false,
   };
   let tag = le32(&data[mem.start..]);
@@ -666,6 +678,9 @@ fn parse_vp8x_chunks(demux: &mut Demux, mem: &mut Mem) -> Parse {
     }
     if skip {
       if padded as usize <= mem.data_size() {
+        if tag == ICCP && demux.icc_profile.is_none() {
+          demux.icc_profile = Some((mem.start, chunk_size as usize));
+        }
         mem.start += padded as usize;
       } else {
         status = Parse::NeedMore;
@@ -1259,6 +1274,7 @@ mod tests {
       canvas_height: 10,
       loop_count: 0,
       frames,
+      icc_profile: None,
       raw: false,
     };
     // opaque and covering: independent; the frame before disposes to the background over the

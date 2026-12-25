@@ -24,8 +24,7 @@ use napi::{check_status, sys};
 use parking_lot::Mutex;
 
 use super::codec_object::report;
-use super::demuxer_base::panic_payload_message;
-use super::error::{error_value, failed, take_pending_exception};
+use super::error::{error_value, failed, panic_payload_message, take_pending_exception};
 
 pub(crate) struct Wake(Arc<Function>);
 

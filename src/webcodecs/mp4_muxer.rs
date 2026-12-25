@@ -164,7 +164,7 @@ impl From<Mp4AudioTrackConfig> for AudioTrackConfig {
 /// Usage:
 /// ```javascript
 /// const muxer = new Mp4Muxer({ fastStart: true });
-/// muxer.addVideoTrack({ codec: 'avc1.42001E', width: 1920, height: 1080 });
+/// muxer.addVideoTrack({ codec: 'avc1.420028', width: 1920, height: 1080 });
 /// muxer.addAudioTrack({ codec: 'mp4a.40.2', sampleRate: 48000, numberOfChannels: 2 });
 ///
 /// // Add the chunks of a VideoEncoder and an AudioEncoder as they are, with their metadata

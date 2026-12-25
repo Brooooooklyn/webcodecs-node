@@ -33,17 +33,32 @@ pub struct EncodedAudioChunkMetadata {
 }
 
 /// Decoder configuration output (for passing to decoder)
-#[napi(object, object_from_js = false)]
+#[napi(object, object_from_js = false, object_to_js = false)]
 pub struct AudioDecoderConfigOutput {
   /// Codec string
   pub codec: String,
-  /// Sample rate - W3C spec uses float
-  pub sample_rate: f64,
-  /// Number of channels
-  pub number_of_channels: u32,
   /// Codec description (e.g., AudioSpecificConfig for AAC) - Uint8Array per spec
   #[napi(ts_type = "Uint8Array")]
   pub description: Option<NewUint8Array>,
+  /// Number of channels
+  pub number_of_channels: u32,
+  /// Sample rate - W3C spec uses float
+  pub sample_rate: f64,
+}
+
+/// By hand for the order of the members, which napi-rs changes: optional ones last
+impl ToNapiValue for AudioDecoderConfigOutput {
+  unsafe fn to_napi_value(env: napi::sys::napi_env, config: Self) -> Result<napi::sys::napi_value> {
+    let mut object = Object::new(&Env::from_raw(env))?;
+    object.set("codec", config.codec)?;
+    if let Some(description) = config.description {
+      object.set("description", description)?;
+    }
+    object.set("numberOfChannels", config.number_of_channels)?;
+    object.set("sampleRate", config.sample_rate)?;
+    // SAFETY: the object is of this env
+    unsafe { Object::to_napi_value(env, object) }
+  }
 }
 
 /// Encode options for audio
@@ -211,7 +226,7 @@ impl AudioEncoder {
     getter,
     ts_return_type = "((event: Event) => unknown) | null"
   )]
-  pub fn get_ondequeue(&self, env: &Env) -> Result<Option<Unknown<'static>>> {
+  pub fn get_ondequeue(&self, env: &Env) -> Option<Unknown<'static>> {
     self.codec.ondequeue(env)
   }
 

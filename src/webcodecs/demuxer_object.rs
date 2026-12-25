@@ -6,7 +6,6 @@
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::VecDeque;
-use std::ptr;
 use std::rc::Rc;
 use std::sync::{Arc, Weak};
 
@@ -21,6 +20,7 @@ use super::codec_object::{call, report, thrown_value};
 use super::demuxer_base::{DemuxerChunk, DemuxerInner};
 use super::error::{error_value, failed, type_error};
 use super::external_memory::{ExternalMemory, Reporting};
+use super::js_ref::JsRef;
 use super::wake::Wake;
 use super::webidl::{Dictionary, FromDictionary, dictionary_arguments, nullable};
 
@@ -137,9 +137,8 @@ impl Calls {
 
 /// Only the JS thread uses it.
 pub(crate) struct DemuxerObject {
-  env: sys::napi_env,
   /// The demuxer itself. A weak ref, and strong while there is a `Working`
-  demuxer: sys::napi_ref,
+  demuxer: JsRef,
   /// None once closed, so that a closed demuxer that is still referenced keeps nothing else alive
   callbacks: RefCell<Option<Callbacks>>,
   tasks: Tasks,
@@ -153,12 +152,9 @@ impl DemuxerObject {
   /// `demuxer` is the object under construction. Runs no user JS, unless `WeakMap` was replaced
   /// before the module loaded.
   pub(crate) fn new(env: &Env, demuxer: Object, init: DemuxerInit) -> Result<(Rc<Self>, Calls)> {
-    let mut weak = ptr::null_mut();
-    check_status!(unsafe { sys::napi_create_reference(env.raw(), demuxer.raw(), 0, &mut weak) })?;
     let tasks = Tasks::new(Mutex::new(Some(VecDeque::new())));
     let object = Rc::new(Self {
-      env: env.raw(),
-      demuxer: weak,
+      demuxer: JsRef::weak(env, demuxer.raw())?,
       callbacks: RefCell::default(),
       tasks: tasks.clone(),
       input: Cell::default(),
@@ -187,7 +183,7 @@ impl DemuxerObject {
 
   /// Keep the demuxer alive until the result is dropped.
   pub(crate) fn work(&self, calls: Arc<Calls>) -> Working {
-    unsafe { sys::napi_reference_ref(self.env, self.demuxer, ptr::null_mut()) };
+    self.demuxer.hold();
     Working(calls)
   }
 
@@ -206,8 +202,8 @@ impl DemuxerObject {
     }
   }
 
-  fn callback(&self, env: &Env, id: u64) -> Option<sys::napi_value> {
-    self.callbacks.borrow().as_ref()?.get(env, id)
+  fn callback(&self, id: u64) -> Option<sys::napi_value> {
+    self.callbacks.borrow().as_ref()?.get(id)
   }
 
   /// One task per wakeup: each callback is a task of its own to JS, with its microtasks.
@@ -247,15 +243,13 @@ impl DemuxerObject {
         }
       }
       Some(Task::Error(reason, done)) => {
-        if let Some(callback) = self.callback(env, ERROR) {
+        if let Some(callback) = self.callback(ERROR) {
           let error = error_value(env, failed(reason));
           call(env, callback, &[error]);
         }
         let _ = done.send(());
       }
-      Some(Task::Rest) => {
-        unsafe { sys::napi_reference_unref(env.raw(), self.demuxer, ptr::null_mut()) };
-      }
+      Some(Task::Rest) => self.demuxer.let_go(),
       None => {}
     }
   }
@@ -267,7 +261,7 @@ impl DemuxerObject {
     };
     let output_error =
       move |reason: &str| failed(format!("{kind} output callback failed: {reason}"));
-    let Some(callback) = self.callback(env, id) else {
+    let Some(callback) = self.callback(id) else {
       return Ok(None);
     };
     let chunk = unsafe {
@@ -313,7 +307,7 @@ impl DemuxerObject {
   }
 }
 
-/// Only the refs: this can run in a finalizer, which must not touch JS objects.
+/// This can run in a finalizer, which must not touch JS objects.
 impl Drop for DemuxerObject {
   fn drop(&mut self) {
     // Whoever waits for an answer gets none
@@ -323,6 +317,5 @@ impl Drop for DemuxerObject {
     if let Some(inner) = self.inner.get().and_then(Weak::upgrade) {
       inner.close();
     }
-    unsafe { sys::napi_delete_reference(self.env, self.demuxer) };
   }
 }

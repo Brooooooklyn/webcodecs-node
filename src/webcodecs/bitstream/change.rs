@@ -101,6 +101,16 @@ impl LaterDescription {
     &self.record
   }
 
+  /// Bytes per length of a NAL unit in the chunks as they are in the file, if it is known
+  pub fn length_size(&self) -> Option<u8> {
+    match self.chunks {
+      Chunks::Nals {
+        from_length_size, ..
+      } => Some(from_length_size),
+      Chunks::Fine | Chunks::Av1(_) => None,
+    }
+  }
+
   /// The data of a chunk that is right by this description, for the decoder with the first one: a
   /// key chunk has the parameter sets in it, and the lengths of NAL units are as long as the
   /// decoder expects. `None` when the chunk is fine as it is.

@@ -21,6 +21,7 @@ use super::codec_queue::{Output, Wakeups};
 use super::error::{error_value, take_pending_exception, type_error};
 use super::event_target::{DispatchedEvent, EventListeners, dispatch};
 use super::external_memory::{ExternalMemory, Keeper};
+use super::js_ref::JsRef;
 use super::wake::Wake;
 use super::webidl::{Dictionary, FromDictionary, dictionary_arguments};
 
@@ -53,10 +54,9 @@ const ERROR: u64 = 1;
 
 /// Only the JS thread uses it.
 pub(crate) struct CodecObject {
-  env: sys::napi_env,
   /// The codec itself. A weak ref, and strong while the codec has work: JS may drop a codec right
   /// after its last encode() or decode() and still gets the outputs.
-  codec: sys::napi_ref,
+  codec: JsRef,
   /// Changed by the codec's methods and, when an error closes the codec, right before the error
   /// callback runs. The worker never changes it.
   state: Cell<CodecState>,
@@ -80,11 +80,8 @@ impl CodecObject {
   /// `codec` is the object under construction. Runs no user JS, unless `WeakMap` was replaced
   /// before the module loaded.
   pub(crate) fn new(env: &Env, codec: Object, init: CodecInit) -> Result<Rc<Self>> {
-    let mut weak = ptr::null_mut();
-    check_status!(unsafe { sys::napi_create_reference(env.raw(), codec.raw(), 0, &mut weak) })?;
     let object = Rc::new(Self {
-      env: env.raw(),
-      codec: weak,
+      codec: JsRef::weak(env, codec.raw())?,
       state: Cell::new(CodecState::Unconfigured),
       callbacks: RefCell::default(),
       listeners: EventListeners::default(),
@@ -117,12 +114,7 @@ impl CodecObject {
 
   /// JS may drop the codec. Also when it goes away the codec is still the target of its events.
   pub(crate) fn codec<'env>(&self, env: &'env Env) -> Option<Object<'env>> {
-    let mut value = ptr::null_mut();
-    let status = unsafe { sys::napi_get_reference_value(env.raw(), self.codec, &mut value) };
-    if status != sys::Status::napi_ok || value.is_null() {
-      return None;
-    }
-    unsafe { Object::from_napi_value(env.raw(), value) }.ok()
+    Some(Object::from_raw(env.raw(), self.codec.get()?))
   }
 
   /// close() or an error closed the codec for good. Returns its error callback; neither callback
@@ -130,7 +122,7 @@ impl CodecObject {
   pub(crate) fn close(&self, env: &Env) -> Option<sys::napi_value> {
     self.state.set(CodecState::Closed);
     let callbacks = self.callbacks.take()?;
-    let error = callbacks.get(env, ERROR);
+    let error = callbacks.get(ERROR);
     callbacks.release(env);
     error
   }
@@ -138,7 +130,7 @@ impl CodecObject {
   /// Hand an output to JS.
   pub(crate) fn output(&self, env: &Env, output: Output) {
     let callbacks = self.callbacks.borrow();
-    let callback = callbacks.as_ref().and_then(|all| all.get(env, OUTPUT));
+    let callback = callbacks.as_ref().and_then(|all| all.get(OUTPUT));
     drop(callbacks);
     let Some(callback) = callback else {
       return;
@@ -210,24 +202,14 @@ impl CodecObject {
     if self.busy.replace(busy) == busy {
       return;
     }
-    unsafe {
-      if busy {
-        sys::napi_reference_ref(env.raw(), self.codec, ptr::null_mut());
-      } else {
-        sys::napi_reference_unref(env.raw(), self.codec, ptr::null_mut());
-      }
+    if busy {
+      self.codec.hold();
+    } else {
+      self.codec.let_go();
     }
     if let Some(wake) = self.wake.get().and_then(Weak::upgrade) {
       wake.keep_loop_alive(env, busy);
     }
-  }
-}
-
-/// Only the refs: this can run in a finalizer, which must not touch JS objects.
-impl Drop for CodecObject {
-  fn drop(&mut self) {
-    unsafe { sys::napi_delete_reference(self.env, self.codec) };
-    self.listeners.delete_refs(self.env);
   }
 }
 

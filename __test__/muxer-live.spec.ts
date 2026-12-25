@@ -52,6 +52,27 @@ const LAYOUTS = [
   },
 ] as const
 
+for (const [Muxer, Demuxer] of [
+  [MkvMuxer, MkvDemuxer],
+  [WebMMuxer, WebMDemuxer],
+] as const) {
+  test(`${Muxer.name}: a live file has no duration, not one that is guessed`, async (t) => {
+    // FFmpeg would compute it from the size and the bit rate of the audio
+    const muxer = new Muxer({ live: true })
+    muxer.addVideoTrack({ codec: 'vp8', ...size })
+    muxer.addAudioTrack({ codec: 'vorbis', ...stereo })
+    for (const { chunk, metadata } of await encodeVideo({ codec: 'vp8' })) muxer.addVideoChunk(chunk, metadata)
+    for (const { chunk, metadata } of await encodeAudio({ codec: 'vorbis' })) muxer.addAudioChunk(chunk, metadata)
+    const { duration, tracks } = await demuxAll(Demuxer, muxer.finalize())
+    muxer.close()
+    t.is(duration, null)
+    t.deepEqual(
+      tracks.map((track) => track.duration),
+      [undefined, undefined],
+    )
+  })
+}
+
 type AnyMuxer = Mp4Muxer | WebMMuxer | MkvMuxer
 
 const size = { width: WIDTH, height: HEIGHT }

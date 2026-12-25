@@ -6,6 +6,8 @@
 //! and [`error_as_dom_exception`] makes the value for an error callback or a promise. The `throw_*`
 //! helpers do both steps at once.
 
+use std::any::Any;
+
 use crate::codec::CodecError;
 use napi::bindgen_prelude::*;
 
@@ -46,6 +48,17 @@ impl DOMExceptionName {
 /// An error without a name, which JS gets as a plain Error
 pub fn failed(message: impl Into<String>) -> Error {
   Error::from_reason(message.into())
+}
+
+/// What a panic says
+pub(crate) fn panic_payload_message(payload: &(dyn Any + Send)) -> String {
+  if let Some(message) = payload.downcast_ref::<&str>() {
+    (*message).to_string()
+  } else if let Some(message) = payload.downcast_ref::<String>() {
+    message.clone()
+  } else {
+    "unknown panic payload".to_string()
+  }
 }
 
 pub fn codec_error(error: CodecError) -> Error {

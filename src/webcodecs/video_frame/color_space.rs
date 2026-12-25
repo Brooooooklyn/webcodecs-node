@@ -114,10 +114,10 @@ impl ToNapiValue for VideoColorSpaceInit {
   unsafe fn to_napi_value(env: napi::sys::napi_env, val: Self) -> Result<napi::sys::napi_value> {
     let mut object = Object::new(&Env::from_raw(env))?;
     // The members of the WebIDL dictionary default to null, so an unknown one is null, not absent.
+    object.set("fullRange", val.full_range)?;
+    object.set("matrix", val.matrix)?;
     object.set("primaries", val.primaries)?;
     object.set("transfer", val.transfer)?;
-    object.set("matrix", val.matrix)?;
-    object.set("fullRange", val.full_range)?;
     Ok(object.raw())
   }
 }

@@ -225,10 +225,14 @@ for (const [name, codec] of Object.entries(videoCodecs)) {
 
   test(`${name}: a small video is held back by one frame at most`, async (t) => {
     const video = await encodeVideo(codec, 12)
-    const { held, timestamps, errors } = await outputsPerChunk(video, false, (i) => i)
-    t.deepEqual(errors, [])
-    t.true(Math.max(...held) <= 1, `held ${held.join()}`)
-    t.deepEqual(timestamps, ms(0, 12))
+    // Without a size in the config, the first key frame says it
+    const { codedWidth: _, codedHeight: __, ...withoutSize } = video.config
+    for (const config of [video.config, withoutSize]) {
+      const { held, timestamps, errors } = await outputsPerChunk({ ...video, config }, false, (i) => i)
+      t.deepEqual(errors, [])
+      t.true(Math.max(...held) <= 1, `held ${held.join()}`)
+      t.deepEqual(timestamps, ms(0, 12))
+    }
   })
 }
 

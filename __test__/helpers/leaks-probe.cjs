@@ -216,6 +216,9 @@ else {
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500)
       const [encoder] = kept.filter((object) => object instanceof lib.VideoEncoder)
       const event = new Event('dequeue')
+      // An exception that nobody gets to see
+      encoder.addEventListener('failure', () => keep(undefined).x)
+      encoder.dispatchEvent('failure')
       parentPort.postMessage('done')
       while (true) encoder.dispatchEvent(event)
     })

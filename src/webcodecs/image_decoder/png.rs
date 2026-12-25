@@ -3,16 +3,18 @@
 use super::ffmpeg::decode_still;
 use super::frame_cache::DecodedFrame;
 use super::frames::{Base, Drawn, ImageFrames, Outcome, Work, decode_drawn, timestamps};
-use super::pixels::{bgra_format, canvas, rows, tag_rgb, tag_srgb};
+use super::pixels::{bgra_format, canvas, rows, tag_colors, tag_rgb};
 use super::read::{Read, Unread, one_track};
 use super::tracks::ImageTrackData;
 use crate::codec::Frame;
-use crate::ffi::{AVCodecID, AVPixelFormat};
+use crate::ffi::{AVCodecID, AVColorPrimaries, AVPixelFormat};
 use crate::webcodecs::animation::{FrameLink, Rect};
 use crate::webcodecs::apng::{
-  Blend, CrcMemo, DataState, PngLayout, PngParse, Repetition, parse_with,
+  Blend, CrcMemo, DataState, PngColors, PngLayout, PngParse, Repetition, parse_with,
 };
 use crate::webcodecs::decoded_frame::{DecodedSource, decoded_frame_format};
+use crate::webcodecs::icc::{self, Colors};
+use std::sync::OnceLock;
 
 /// Read a PNG like Chrome (see `apng`). `crc`: the CRC checks that the reads before made.
 pub(super) fn read_png(
@@ -47,6 +49,7 @@ pub(super) fn read_png(
         .map(|f| i64::from(f.duration_ms) * 1000),
     ),
     layout,
+    profile_colors: OnceLock::new(),
   };
   let track = ImageTrackData::new(frames.links.len(), repetition);
   Ok(one_track(track, frames))
@@ -56,6 +59,8 @@ struct PngFrames {
   layout: PngLayout,
   links: Vec<FrameLink>,
   timestamps: Vec<i64>,
+  /// Read once, for all frames
+  profile_colors: OnceLock<Colors>,
 }
 
 impl ImageFrames for PngFrames {
@@ -100,8 +105,17 @@ impl PngFrames {
     };
     frame.set_pts(self.timestamps[i]);
     tag_rgb(&mut frame);
-    if layout.srgb {
-      tag_srgb(&mut frame);
+    match layout.colors {
+      PngColors::Srgb => tag_colors(&mut frame, icc::SRGB),
+      PngColors::Profile(from, to) => {
+        let colors = self.profile_colors.get_or_init(|| {
+          let profile = icc::from_iccp(&work.data()[from..to]);
+          icc::colors(profile.as_deref(), layout.is_gray())
+        });
+        tag_colors(&mut frame, *colors);
+      }
+      PngColors::Gamma => frame.set_color_primaries(AVColorPrimaries::Bt709),
+      PngColors::Chunks => {}
     }
     let duration =
       (layout.repetition != Repetition::None).then(|| i64::from(info.duration_ms) * 1000);

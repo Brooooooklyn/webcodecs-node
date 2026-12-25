@@ -619,7 +619,7 @@ test.serial('VideoEncoder: HEVC alpha encoding fails with hardware acceleration'
     hardwareAcceleration: 'prefer-hardware',
   })
 
-  // Wait for error callback (async due to ThreadsafeFunctionCallMode::NonBlocking).
+  // Wait for error callback (it is a task of its own).
   // Poll rather than budget a fixed 100ms, which a loaded CI runner can overshoot.
   await waitFor(() => errors.length >= 1, 'hardware HEVC alpha error to be reported')
 

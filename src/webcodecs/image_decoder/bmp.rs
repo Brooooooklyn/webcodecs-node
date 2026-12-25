@@ -2,11 +2,12 @@
 
 use super::frame_cache::DecodedFrame;
 use super::frames::{ImageFrames, Outcome, Work};
-use super::pixels::{bgra_format, canvas, frame_fits, tag_rgb, tag_srgb};
+use super::pixels::{bgra_format, canvas, frame_fits, tag_colors, tag_rgb};
 use super::read::{Read, Unread, one_track};
 use super::tracks::ImageTrackData;
 use crate::codec::Frame;
 use crate::webcodecs::bmp_decoder::{self, BmpDecoder};
+use crate::webcodecs::icc;
 
 pub(super) fn read_bmp(data: &[u8], data_complete: bool) -> Result<Read, Unread> {
   match BmpDecoder::new(data) {
@@ -47,8 +48,6 @@ fn draw(bmp: &BmpDecoder) -> Option<Frame> {
   bmp.decode(frame.plane_data_mut(0)?, stride).ok()?;
   frame.set_pts(0);
   tag_rgb(&mut frame);
-  if !bmp.has_profile() {
-    tag_srgb(&mut frame);
-  }
+  tag_colors(&mut frame, icc::colors(bmp.profile(), false));
   Some(frame)
 }

@@ -1446,6 +1446,36 @@ test('VideoEncoder: nested exception backstops yield to recovery microtasks', (t
   t.is(output.trim(), 'report:initial,recovery,report:nested')
 })
 
+// The page can replace `queueMicrotask`, and JS can throw anything.
+const REPORTED: [name: string, thrown: string, queueMicrotask: string, reported: string[]][] = [
+  ['an object', "new Error('boom')", 'native', ['boom']],
+  ['a string', "'boom'", 'native', ['boom']],
+  ['undefined', 'undefined', 'native', ['undefined']],
+  ['a queueMicrotask that throws', "new Error('boom')", "() => { throw new Error('own') }", ['own', 'boom']],
+  ['one that calls at once', "new Error('boom')", '(callback) => callback()', ['boom']],
+  ['one that calls twice', "new Error('boom')", '(callback) => { native(callback); native(callback) }', ['boom']],
+  ['one that never calls', "new Error('boom')", '() => {}', ['boom']],
+  ['none', "new Error('boom')", 'undefined', ['boom']],
+]
+
+for (const [name, thrown, queueMicrotask, reported] of REPORTED) {
+  test(`VideoEncoder: an exception of a listener is reported once: ${name}`, (t) => {
+    const script = `
+      const { VideoEncoder } = require('./index.js');
+      const log = [];
+      process.on('uncaughtException', (error) => log.push(error?.message ?? String(error)));
+      const encoder = new VideoEncoder({ output() {}, error() {} });
+      encoder.addEventListener('dequeue', () => { throw ${thrown} });
+      const native = globalThis.queueMicrotask;
+      globalThis.queueMicrotask = ${queueMicrotask};
+      encoder.dispatchEvent('dequeue');
+      setTimeout(() => { console.log(JSON.stringify(log)) }, 100);
+    `
+    const output = execFileSync(process.execPath, ['-e', script], { encoding: 'utf8', timeout: 60_000 })
+    t.deepEqual(JSON.parse(output), reported)
+  })
+}
+
 test('VideoEncoder: queued dequeue event survives codec GC', (t) => {
   // The dispatch payload carries a strong state reference, so a dequeue event
   // queued by the worker is still delivered even if the codec wrapper is

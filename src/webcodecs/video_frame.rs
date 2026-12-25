@@ -298,9 +298,9 @@ impl VideoFrame {
   /// flip false, codedRect and visibleRect null, every colorSpace field becomes null,
   /// and callbacks registered with registerVideoFrameCloseObserver run synchronously.
   #[napi(catch_unwind)]
-  pub fn close(&self) -> Result<()> {
+  pub fn close(&self) {
     *self.inner.lock() = None;
-    self.close_observers.notify()
+    self.close_observers.notify();
   }
 
   // ========================================================================

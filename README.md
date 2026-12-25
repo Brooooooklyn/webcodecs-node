@@ -29,7 +29,7 @@ yarn add @napi-rs/webcodecs
 bun add @napi-rs/webcodecs
 ```
 
-To make `VideoFrame`s from a canvas, install `@napi-rs/canvas` as well.
+It needs Node.js `^22.20 || ^24.12 || >=25`. To make `VideoFrame`s from a canvas, install `@napi-rs/canvas` as well.
 
 ## Quick Start
 
@@ -600,7 +600,7 @@ encoder.close()
 try {
   encoder.configure({ codec: 'vp8', width: 640, height: 480 })
 } catch (e) {
-  console.log(e instanceof DOMException, e.name) // true 'InvalidStateError'
+  console.log(e instanceof DOMException && e.name) // 'InvalidStateError'
 }
 ```
 
@@ -634,11 +634,11 @@ frame.close()
 
 **Supported conversions:**
 
-| Source Format                | Target Format          | Status               |
-| ---------------------------- | ---------------------- | -------------------- |
-| I420, I422, I444, NV12, NV21 | RGBA, RGBX, BGRA, BGRX | ✅                   |
-| RGBA, RGBX, BGRA, BGRX       | RGBA, RGBX, BGRA, BGRX | ✅                   |
-| RGBA, RGBX, BGRA, BGRX       | I420, I422, I444, NV12 | ❌ NotSupportedError |
+| Source Format                                                       | Target Format          | Status               |
+| ------------------------------------------------------------------- | ---------------------- | -------------------- |
+| I420, I422 and I444 (with alpha and 10 or 12 bits, too), NV12, NV21 | RGBA, RGBX, BGRA, BGRX | ✅                   |
+| RGBA, RGBX, BGRA, BGRX                                              | RGBA, RGBX, BGRA, BGRX | ✅                   |
+| RGBA, RGBX, BGRA, BGRX                                              | any YUV format         | ❌ NotSupportedError |
 
 Per WPT `videoFrame-copyTo-rgb.any.js`, RGB-to-YUV conversion throws `NotSupportedError`.
 
@@ -650,11 +650,13 @@ Custom layouts with overflow-inducing values (e.g., `offset: 2³²-2`) throw `Ty
 
 ImageDecoder supports all W3C spec options:
 
-| Option                 | Status | Notes                                                                                                                                                                        |
-| ---------------------- | ------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `desiredWidth/Height`  | ✅     | Like Chrome: scales JPEG only, to M/8 of its size; other formats stay full size                                                                                              |
-| `preferAnimation`      | ✅     | For AVIF only: whether its animation or its still picture is selected at first                                                                                               |
-| `colorSpaceConversion` | ✅     | `"default"`: frames have the colour space that the file names, or sRGB. `"none"`: YUV frames have only their matrix and range, RGB frames nothing. ICC profiles are not read |
+| Option                 | Status | Notes                                                                                                                                             |
+| ---------------------- | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `desiredWidth/Height`  | ✅     | Like Chrome: scales JPEG only, to M/8 of its size; other formats stay full size                                                                   |
+| `preferAnimation`      | ✅     | For AVIF only: whether its animation or its still picture is selected at first                                                                    |
+| `colorSpaceConversion` | ✅     | `"default"`: frames have the colour space that the file names, or sRGB. `"none"`: YUV frames have only their matrix and range, RGB frames nothing |
+
+**Note:** The pixels are never converted to another colour space. An ICC profile gives the frame its `primaries` and `transfer` if they have a name, as with sRGB, Display P3 or BT.2020, and `null` for what has none, as with Adobe RGB. Profiles that are damaged, that consist of tables for whole colours, or that are for CMYK are not used, and the frame is sRGB.
 
 **Note:** `desiredWidth` and `desiredHeight` follow Chrome, not the spec. A missing one, or a 0, is no error: the desired size is then ignored. Chrome decodes a JPEG at M/8 of its size (rounded up), where M = ⌊8 × √(desired area / image area)⌋, at least 1 and at most 8. A JPEG scaled this way is BGRX. Like Chrome, libjpeg-turbo scales the JPEG while it decodes it.
 
@@ -727,7 +729,9 @@ The classes are those of the [W3C WebCodecs specification](https://w3c.github.io
 You need:
 
 - Rust (latest stable)
-- Node.js 22.20 or newer, and pnpm
+- Node.js `^22.20 || ^24.12 || >=25`, and pnpm
+- on Linux with glibc, a C++ compiler and libc++: `apt-get install g++ libc++-dev libc++abi-dev` (on arm64 also
+  `libclang-rt-18-dev`)
 - NASM 2.15.05 or newer, for x86_64 builds (libjpeg-turbo's SIMD code): `brew install nasm`,
   `apt-get install nasm` (Ubuntu 22.04 or Debian 11 and newer) or `choco install nasm` (then
   add `C:\Program Files\NASM` to `PATH`), or set `NASM` to its path
@@ -741,7 +745,7 @@ cargo clippy
 cargo test --lib
 ```
 
-The build downloads a pinned FFmpeg 9.0 release. If you opt out of that download or set `FFMPEG_DIR`, the FFmpeg headers and libraries must be from FFmpeg 9.x; FFmpeg 8.x installations are rejected. [tools/build-ffmpeg](tools/build-ffmpeg/README.md) builds the archives of the release, with our patches.
+The build downloads a pinned FFmpeg 9.0 release, and stops when it cannot. If you opt out of that download (`FFMPEG_SKIP_DOWNLOAD=1`) or set `FFMPEG_DIR`, the FFmpeg headers and libraries must be from FFmpeg 9.x; FFmpeg 8.x installations are rejected. [tools/build-ffmpeg](tools/build-ffmpeg/README.md) builds the archives of the release, with our patches.
 
 ## License
 

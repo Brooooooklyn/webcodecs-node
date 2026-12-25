@@ -9,19 +9,21 @@ use napi::Env;
 use napi::bindgen_prelude::*;
 use napi::check_status;
 use napi::sys;
-use std::cell::{RefCell, RefMut};
+use std::cell::{Cell, RefCell, RefMut};
 use std::collections::HashMap;
 use std::ptr;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::after_task::after_task_with_napi;
 use super::closure::{Call, function};
-use super::codec_object::thrown_value;
+use super::codec_object::{report, thrown_value};
 use super::error::{
-  invalid_state_error, new_event, take_pending_exception, throw_as_native_error, type_error,
+  failed, invalid_state_error, new_event, take_pending_exception, throw_as_native_error, type_error,
 };
 use super::intrinsics::{self, Intrinsic};
+use super::js_ref::JsRef;
 use super::webidl::{
   Dictionary, FromDictionary, boolean, dictionary_arguments, is_dictionary, string,
 };
@@ -182,7 +184,7 @@ impl FromDictionary<'_> for EventListenerOptions {
 
 dictionary_arguments!(AddEventListenerOptions, EventListenerOptions);
 
-/// A registered event listener. `callback` is a WEAK napi_ref — the JS
+/// A registered event listener. `callback` is a weak reference: the JS
 /// callback is kept alive by the per-env anchor store (see [`anchor_store`]),
 /// so the codec→listener edge never roots the listener and a retained-event
 /// cycle stays collectable.
@@ -191,11 +193,11 @@ struct EventListenerEntry {
   once: bool,
   /// DOM capture flag — part of listener identity for add/remove matching.
   capture: bool,
-  callback: usize,
+  callback: JsRef,
   /// The AbortSignal of the registration, with an id of its own and held like the callback. The
   /// signal learns nothing of the listener, which would stay on it: whether it is aborted is read
   /// where that shows, before a listener is called and when one is added.
-  signal: Option<(u64, usize)>,
+  signal: Option<(u64, JsRef)>,
 }
 
 /// The event listeners of a codec.
@@ -213,11 +215,11 @@ struct Registry {
   /// The codec's anchor holder (see [`anchor_store`]).
   holder: HolderRef,
   next_listener_id: u64,
-  /// The ondequeue event handler property value (weak napi_ref, kept alive by
+  /// The ondequeue event handler property value (a weak reference, kept alive by
   /// the anchor store like ordinary listeners), plus its registration-order
   /// id — an event handler participates in listener ordering, so assigning it
   /// after addEventListener must run it after earlier registrations.
-  ondequeue: Option<usize>,
+  ondequeue: Option<JsRef>,
   ondequeue_id: u64,
 }
 
@@ -241,7 +243,7 @@ impl EventListeners {
       && let Err(error) = link_holder(env, codec.raw(), anchor)
     {
       // It would not keep callbacks alive: the next registration makes a new one.
-      self.0.borrow_mut().holder.clear(env.raw());
+      self.0.borrow_mut().holder.clear();
       return Err(error);
     }
     Ok((self.0.borrow_mut(), anchor.map(|anchor| anchor.holder)))
@@ -281,11 +283,7 @@ impl EventListeners {
       Ok::<_, Error>((id, anchor_callback(env, holder, id, value)?))
     };
     let signal = signal.map(|signal| anchor(signal.raw())).transpose()?;
-    let (id, callback) = anchor(callback.raw()).inspect_err(|_| {
-      if let Some((_, signal)) = signal {
-        unsafe { sys::napi_delete_reference(env.raw(), signal as sys::napi_ref) };
-      }
-    })?;
+    let (id, callback) = anchor(callback.raw())?;
     registry
       .listeners
       .entry(event_type)
@@ -346,7 +344,7 @@ impl EventListeners {
   ) -> Result<()> {
     let Some(handler) = handler else {
       let mut registry = self.0.borrow_mut();
-      let holder = registry.holder.get(env);
+      let holder = registry.holder.get();
       if let Some(old) = registry.ondequeue.take() {
         release_callback(env, holder, registry.ondequeue_id, old);
       }
@@ -367,31 +365,17 @@ impl EventListeners {
   }
 
   /// The codec's `ondequeue` getter
-  pub(crate) fn ondequeue(&self, env: &Env) -> Result<Option<Unknown<'static>>> {
-    let handler = self.0.borrow().ondequeue;
-    handler.map_or(Ok(None), |handler| upgrade_ref(env, handler))
-  }
-
-  /// The codec goes away. Runs in a finalizer, so it touches no JS object.
-  pub(crate) fn delete_refs(&mut self, env: sys::napi_env) {
-    let mut registry = self.0.take();
-    let listeners = registry.listeners.values().flatten();
-    let refs = listeners.flat_map(|listener| {
-      let signal = listener.signal.map(|(_, signal)| signal);
-      [Some(listener.callback), signal].into_iter().flatten()
-    });
-    for value in refs.chain(registry.ondequeue) {
-      unsafe { sys::napi_delete_reference(env, value as sys::napi_ref) };
-    }
-    registry.holder.clear(env);
+  pub(crate) fn ondequeue(&self, env: &Env) -> Option<Unknown<'static>> {
+    let handler = self.0.borrow().ondequeue.as_ref()?.get()?;
+    Some(unsafe { Unknown::from_raw_unchecked(env.raw(), handler) })
   }
 }
 
 impl EventListenerEntry {
   /// Runs no JS.
   fn signal(&self, env: &Env) -> Option<Object<'static>> {
-    let signal = upgrade_ref(env, self.signal?.1).ok()??;
-    Some(Object::from_raw(env.raw(), signal.raw()))
+    let (_, signal) = self.signal.as_ref()?;
+    Some(Object::from_raw(env.raw(), signal.get()?))
   }
 }
 
@@ -417,15 +401,15 @@ impl Registry {
     let listeners = self.listeners.get(event_type)?;
     listeners.iter().position(|listener| {
       listener.capture == capture
-        && upgrade_ref(env, listener.callback)
-          .ok()
-          .flatten()
-          .is_some_and(|registered| env.strict_equals(registered, callback).unwrap_or(false))
+        && listener
+          .callback
+          .get()
+          .is_some_and(|registered| is_same(env, registered, callback.raw()))
     })
   }
 
   fn remove(&mut self, env: &Env, event_type: &str, index: usize) {
-    let holder = self.holder.get(env);
+    let holder = self.holder.get();
     let Some(listeners) = self.listeners.get_mut(event_type) else {
       return;
     };
@@ -452,7 +436,7 @@ impl Registry {
     if !item.is_ondequeue {
       self.remove_id(env, event_type, item.id);
     } else if let Some(handler) = self.ondequeue.take() {
-      release_callback(env, self.holder.get(env), item.id, handler);
+      release_callback(env, self.holder.get(), item.id, handler);
     }
   }
 
@@ -466,13 +450,14 @@ impl Registry {
 
   /// The callback of a snapshot item, unless it was removed since. For the ondequeue slot this is
   /// the current handler: an earlier listener may have replaced it in place.
-  fn current(&self, event_type: &str, item: &DispatchItem) -> Option<usize> {
+  fn current(&self, event_type: &str, item: &DispatchItem) -> Option<&JsRef> {
     if item.is_ondequeue {
-      return self.ondequeue.filter(|_| self.ondequeue_id == item.id);
+      let handler = self.ondequeue.as_ref();
+      return handler.filter(|_| self.ondequeue_id == item.id);
     }
     let listeners = self.listeners.get(event_type)?;
     let listener = listeners.iter().find(|listener| listener.id == item.id)?;
-    Some(listener.callback)
+    Some(&listener.callback)
   }
 }
 
@@ -549,11 +534,8 @@ pub(crate) fn dispatch(
   }
 
   // The getters are real functions installed via Object.defineProperty —
-  // with_getter_closure ties the Rust closure's lifetime to the EVENT (its
-  // finalizer lives on the target object), so an accessor extracted via
-  // getOwnPropertyDescriptor would call freed memory after the event is
-  // collected. create_function_from_closure anchors the closure on the
-  // function itself, which keeps extracted accessors safe.
+  // `closure::function()` ties the closure to the function itself, so an accessor that somebody
+  // extracted works also after the event is collected.
   for name in ["target", "currentTarget"] {
     let flag = in_dispatch.clone();
     let Ok(getter_fn) = function(env, name, move |ctx: Call| -> Result<Unknown> {
@@ -671,13 +653,13 @@ pub(crate) fn dispatch(
       Some(Ok(false)) | None => {}
     }
     // DOM: skip listeners removed between snapshot and invocation.
-    let Some(callback) = listeners.0.borrow().current(event_type, item) else {
+    let registry = listeners.0.borrow();
+    let Some(callback) = registry.current(event_type, item) else {
       continue;
     };
-    // Upgrade BEFORE the once-removal below deletes the ref handle — the
-    // upgraded local handle stays valid until this handle scope ends, while
-    // the deleted ref would be unusable.
-    let func = upgrade_ref(env, callback).ok().flatten();
+    // The local handle outlives the removal of a "once" listener below.
+    let func = callback.get();
+    drop(registry);
     // DOM spec: remove "once" listeners before invoking so a re-entrant
     // dispatchEvent inside the listener cannot observe it again. A weak ref is
     // empty only if code that ran before this module loaded intercepted the
@@ -690,6 +672,7 @@ pub(crate) fn dispatch(
       // would poison every subsequent napi call. DOM reports listener
       // exceptions and continues dispatch, so clear it now and report each
       // one after dispatch completes.
+      let func = unsafe { Unknown::from_raw_unchecked(env.raw(), func) };
       if let Err(error) = call_listener(env, func, item.is_ondequeue, codec_obj, event_obj) {
         thrown.push(thrown_value(env, error));
       }
@@ -756,77 +739,53 @@ fn call_listener(
   })
 }
 
-/// Report one listener exception as an uncaught error via the microtask queue, with a native
-/// backstop when the page scheduler does not run it. Falls back to reporting inline without
-/// leaving a pending exception.
-pub(crate) fn report_exception(env: &Env, exc: sys::napi_value) {
-  let mut exc_ref = ptr::null_mut();
-  let env_raw = env.raw();
-  // A page-provided queueMicrotask can invoke the reporter synchronously, retain it, or invoke it
-  // more than once. The first reporter invocation, native backstop or fallback cleanup claims
-  // exc_ref; later reporters and backstops are no-ops, and fallback must not repeat that deletion.
-  let consumed = Arc::new(AtomicBool::new(false));
-  let reporter_consumed = consumed.clone();
-  let reported =
-    unsafe { sys::napi_create_reference(env_raw, exc, 1, &mut exc_ref) == sys::Status::napi_ok }
-      && function(env, "reportListenerException", move |_| {
-        if reporter_consumed.swap(true, Ordering::AcqRel) {
-          return Ok(());
-        }
-        unsafe {
-          let mut v = ptr::null_mut();
-          sys::napi_get_reference_value(env_raw, exc_ref, &mut v);
-          sys::napi_delete_reference(env_raw, exc_ref);
-          if !v.is_null() {
-            sys::napi_throw(env_raw, v);
-          }
-        }
-        Ok(())
-      })
-      .and_then(|reporter| {
-        let global = env.get_global()?;
-        let qm =
-          global.get_named_property::<Function<Function<(), ()>, Unknown>>("queueMicrotask")?;
-        qm.call(reporter).map(|_| ())
-      })
-      .is_ok();
-  let backstop_consumed = consumed.clone();
-  let backstop_scheduled = reported
-    && !exc_ref.is_null()
-    && after_task_with_napi(
-      env,
-      Box::new(move || {
-        // queueMicrotask returned normally but need not have queued its argument. Report from the
-        // native task queue unless the page's reporter claimed the exception in a microtask first.
-        if backstop_consumed.swap(true, Ordering::AcqRel) {
-          return;
-        }
-        unsafe {
-          let mut value = ptr::null_mut();
-          sys::napi_get_reference_value(env_raw, exc_ref, &mut value);
-          sys::napi_delete_reference(env_raw, exc_ref);
-          if !value.is_null() {
-            sys::napi_fatal_exception(env_raw, value);
-          }
-        }
-      }),
-    );
-  if !reported || !backstop_scheduled {
-    // Claim and release the reference before reporting either exception: napi_fatal_exception can
-    // synchronously run a page's uncaught-exception handler, which can invoke a retained reporter.
-    if !consumed.swap(true, Ordering::AcqRel) && !exc_ref.is_null() {
-      unsafe { sys::napi_delete_reference(env_raw, exc_ref) };
-    }
-    // A failed queueMicrotask lookup or call can leave its own exception
-    // pending. Clear and report it before the callback exception so both are
-    // surfaced without poisoning the error gate.
-    if let Ok(Some(scheduling_exception)) = take_pending_exception(env)
-      && scheduling_exception.raw() != exc
-    {
-      unsafe { sys::napi_fatal_exception(env_raw, scheduling_exception.raw()) };
-    }
-    unsafe { sys::napi_fatal_exception(env_raw, exc) };
+/// Report an exception of a listener as an uncaught error: in a microtask, so that every one of them
+/// is reported while the caller goes on.
+///
+/// The page can replace `queueMicrotask`: by one that calls the reporter at once, more than once or
+/// never. So a task of ours follows, and whoever comes first takes the exception.
+pub(crate) fn report_exception(env: &Env, exception: sys::napi_value) {
+  // There are only references to objects, and JS can throw anything.
+  let Ok(reference) = JsRef::strong(env, exception) else {
+    return report(env, exception);
+  };
+  let waiting = Rc::new(Cell::new(Some(reference)));
+  let in_task = waiting.clone();
+  let scheduled = report_in_microtask(env, waiting.clone()).and_then(|()| {
+    let raw_env = env.raw();
+    let task = move || {
+      if let Some(exception) = in_task.take().and_then(|exception| exception.get()) {
+        report(&Env::from_raw(raw_env), exception);
+      }
+    };
+    after_task_with_napi(env, Box::new(task))
+      .then_some(())
+      .ok_or_else(|| failed("No task"))
+  });
+  if scheduled.is_ok() {
+    return;
   }
+  // Before anything is reported: that can run code of the page, which can have kept the reporter.
+  drop(waiting.take());
+  // The page's own `queueMicrotask` threw. That can be this exception, if it called the reporter.
+  if let Ok(Some(thrown)) = take_pending_exception(env)
+    && !is_same(env, thrown.raw(), exception)
+  {
+    report(env, thrown.raw());
+  }
+  report(env, exception);
+}
+
+fn report_in_microtask(env: &Env, waiting: Rc<Cell<Option<JsRef>>>) -> Result<()> {
+  let reporter = function(env, "reportListenerException", move |call| {
+    if let Some(exception) = waiting.take().and_then(|exception| exception.get()) {
+      unsafe { sys::napi_throw(call.env.raw(), exception) };
+    }
+    Ok(())
+  })?;
+  let global = env.get_global()?;
+  let queue = global.get_named_property::<Function<Function<(), ()>, Unknown>>("queueMicrotask")?;
+  queue.apply(global, reporter).map(|_| ())
 }
 
 /// Relax a JS value's scope lifetime to 'static. Only used for values that are
@@ -878,45 +837,40 @@ fn sym_prop(env: &Env, this: sys::napi_value) -> Result<Unknown<'static>> {
   Ok(as_static(unsafe { Unknown::from_napi_value(env_raw, v)? }))
 }
 
-/// Upgrade a weak napi_ref to a value; `None` if it has been emptied by GC.
-pub(crate) fn upgrade_ref(env: &Env, refr: usize) -> Result<Option<Unknown<'static>>> {
-  let mut v = ptr::null_mut();
-  check_status!(unsafe {
-    sys::napi_get_reference_value(env.raw(), refr as sys::napi_ref, &mut v)
-  })?;
-  if v.is_null() {
-    return Ok(None);
-  }
-  Ok(Some(as_static(unsafe {
-    Unknown::from_napi_value(env.raw(), v)?
-  })))
+/// `a === b`. Runs no JS.
+fn is_same(env: &Env, a: sys::napi_value, b: sys::napi_value) -> bool {
+  let mut same = false;
+  let status = unsafe { sys::napi_strict_equals(env.raw(), a, b, &mut same) };
+  status == sys::Status::napi_ok && same
 }
 
 /// Keep `fn_raw` alive through `holder` (see [`anchor_store`]) and return a
-/// weak napi_ref for invoking it. Without a holder (no store), falls back to a
-/// strong ref so the callback stays callable, trading collectability for
+/// weak reference for invoking it. Without a holder (no store), falls back to a
+/// strong one so the callback stays callable, trading collectability for
 /// correctness on that path. JS thread; runs no JS.
 pub(crate) fn anchor_callback(
   env: &Env,
   holder: Option<sys::napi_value>,
   id: u64,
   fn_raw: sys::napi_value,
-) -> Result<usize> {
-  if let Some(holder) = holder {
-    define_value(env, holder, anchor_key(env, id)?, fn_raw)?;
-  }
-  let mut r = ptr::null_mut();
-  check_status!(unsafe {
-    sys::napi_create_reference(env.raw(), fn_raw, u32::from(holder.is_none()), &mut r)
-  })?;
-  Ok(r as usize)
+) -> Result<JsRef> {
+  let Some(holder) = holder else {
+    return JsRef::strong(env, fn_raw);
+  };
+  define_value(env, holder, anchor_key(env, id)?, fn_raw)?;
+  JsRef::weak(env, fn_raw)
 }
 
-/// Release one registered callback: delete its napi_ref handle and drop its
+/// Release one registered callback: delete its reference and drop its
 /// entry from the owner's holder. JS thread; runs no JS.
-pub(crate) fn release_callback(env: &Env, holder: Option<sys::napi_value>, id: u64, refr: usize) {
-  unsafe { sys::napi_delete_reference(env.raw(), refr as sys::napi_ref) };
-  // A missing entry only keeps the callback alive until the owner is collected.
+pub(crate) fn release_callback(
+  env: &Env,
+  holder: Option<sys::napi_value>,
+  id: u64,
+  callback: JsRef,
+) {
+  drop(callback);
+  // An entry that stays only keeps the callback alive until the owner is collected.
   if let Some(holder) = holder
     && let Ok(key) = anchor_key(env, id)
   {
@@ -986,7 +940,7 @@ fn create_anchor_store(env: &Env) -> Result<()> {
 ///
 /// The WeakMap and the intrinsic `WeakMap.prototype.set` are captured when the
 /// module loads in each env (main thread or worker_thread; each load of the
-/// module gets its own env) and kept by native refs, so user code cannot reach
+/// module gets its own env) and kept by native references, so user code cannot reach
 /// the store afterwards: patching the `WeakMap` global or its prototype later
 /// changes nothing. Each owner keeps a weak ref to its holder ([`HolderRef`]),
 /// so the store is only called once per owner, to link a new holder. Holders
@@ -1013,11 +967,10 @@ fn anchor_store(env: &Env, map: Intrinsic) -> Option<[sys::napi_value; 2]> {
   ])
 }
 
-/// An owner's weak napi_ref to its holder (see [`anchor_store`]), so finding
-/// the holder runs no JS. JS thread only; the owner deletes the ref with
-/// [`Self::clear`] when it goes away.
+/// An owner's weak reference to its holder (see [`anchor_store`]), so finding
+/// the holder runs no JS.
 #[derive(Default)]
-pub(crate) struct HolderRef(Option<usize>);
+pub(crate) struct HolderRef(Option<JsRef>);
 
 /// A holder to anchor callbacks in; `link` is set when the holder is new and
 /// still has to be linked from its owner with [`link_holder`].
@@ -1028,12 +981,8 @@ pub(crate) struct Anchor {
 
 impl HolderRef {
   /// The holder, while it is alive. Runs no JS.
-  pub(crate) fn get(&self, env: &Env) -> Option<sys::napi_value> {
-    let r = self.0?;
-    let mut value = ptr::null_mut();
-    let status =
-      unsafe { sys::napi_get_reference_value(env.raw(), r as sys::napi_ref, &mut value) };
-    (status == sys::Status::napi_ok && !value.is_null()).then_some(value)
+  pub(crate) fn get(&self) -> Option<sys::napi_value> {
+    self.0.as_ref()?.get()
   }
 
   /// The holder to anchor in, made and recorded first if there is none. Runs
@@ -1051,27 +1000,23 @@ impl HolderRef {
     let Some(store) = anchor_store(env, map) else {
       return Ok(None);
     };
-    if let Some(holder) = self.get(env) {
+    if let Some(holder) = self.get() {
       return Ok(Some(Anchor { holder, link: None }));
     }
     // The previous holder, if any, was collected (or never linked).
-    self.clear(env.raw());
+    self.0 = None;
     let mut holder = ptr::null_mut();
     check_status!(unsafe { sys::napi_create_object(env.raw(), &mut holder) })?;
-    let mut r = ptr::null_mut();
-    check_status!(unsafe { sys::napi_create_reference(env.raw(), holder, 0, &mut r) })?;
-    self.0 = Some(r as usize);
+    self.0 = Some(JsRef::weak(env, holder)?);
     Ok(Some(Anchor {
       holder,
       link: Some(store),
     }))
   }
 
-  /// Delete the ref (JS thread).
-  pub(crate) fn clear(&mut self, env: sys::napi_env) {
-    if let Some(r) = self.0.take() {
-      unsafe { sys::napi_delete_reference(env, r as sys::napi_ref) };
-    }
+  /// Forget the holder: the next `prepare` makes a new one.
+  pub(crate) fn clear(&mut self) {
+    self.0 = None;
   }
 }
 

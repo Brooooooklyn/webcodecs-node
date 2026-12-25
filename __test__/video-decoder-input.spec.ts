@@ -263,6 +263,28 @@ for (const name of ['h264', 'hevc'] as const) {
   })
 }
 
+for (const [name, codec] of Object.entries(videoCodecs)) {
+  test(`${name}: the frames of earlier chunks come before the error of one that is refused`, async (t) => {
+    const { config, chunks } = await encodeVideo(name in annexb ? annexb[name as keyof typeof annexb] : codec, 7)
+    const refused = [copyChunk(chunks[5], { data: new Uint8Array() })]
+    if (name in annexb) refused.push(concat(chunks[5], chunks[6]))
+    for (const chunk of refused) {
+      const { decoder, errors, timestamps, close } = collectingDecoder()
+      // Several threads, each of which holds back a picture
+      decoder.configure({ ...config, codedWidth: 3840, codedHeight: 2160 })
+      for (const good of chunks.slice(0, 5)) decoder.decode(good)
+      decoder.decode(chunk)
+      await t.throwsAsync(decoder.flush())
+      t.deepEqual(timestamps(), [0, 1000, 2000, 3000, 4000])
+      t.deepEqual(
+        errors.map((error) => error.name),
+        ['EncodingError'],
+      )
+      close()
+    }
+  })
+}
+
 test('av1: a chunk with several temporal units gives the frames of all, as in Chrome', async (t) => {
   const { config, chunks } = await encodeVideo(videoCodecs.av1, 6)
   for (const optimizeForLatency of [false, true]) {

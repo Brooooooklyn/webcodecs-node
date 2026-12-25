@@ -24,7 +24,7 @@ use napi::sys;
 pub(crate) enum Keeper {
   /// Has no close()
   Chunk,
-  /// Can be closed: frames, AudioData, demuxers and image decoders
+  /// Can be closed: frames, AudioData, muxers, demuxers and image decoders
   Open,
   /// A configured codec
   Codec,
@@ -300,13 +300,13 @@ mod tests {
       clone
     });
     let known = frames.each_ref().map(|frame| {
-      frame.close().unwrap();
-      frame.close().unwrap();
+      frame.close();
+      frame.close();
       KNOWN.get()
     });
     assert_eq!(known, [FRAME_BYTES; 3]);
     let [first, others @ ..] = clones;
-    first.close().unwrap();
+    first.close();
     assert_eq!(KNOWN.get(), 0);
     assert_eq!(open_bytes(), 2 * FRAME_BYTES);
     drop(others);

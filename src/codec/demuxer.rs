@@ -13,19 +13,20 @@ use crate::ffi::accessors::{
   ffcodecpar_get_initial_padding, ffcodecpar_get_level, ffcodecpar_get_profile,
   ffcodecpar_get_sample_aspect_ratio, ffcodecpar_get_sample_rate, ffcodecpar_get_width,
   fffmt_get_duration, fffmt_get_index_size, fffmt_get_key_frame_after, fffmt_get_nb_streams,
-  fffmt_get_stream, fffmt_set_pb, ffstream_get_avg_frame_rate, ffstream_get_codecpar,
-  ffstream_get_disposition, ffstream_get_duration, ffstream_get_index, ffstream_get_time_base,
+  fffmt_get_stream, fffmt_is_duration_guessed, fffmt_set_pb, ffstream_get_avg_frame_rate,
+  ffstream_get_codecpar, ffstream_get_disposition, ffstream_get_end, ffstream_get_index,
+  ffstream_get_time_base,
 };
 use crate::ffi::avformat::{
   AVFormatContext, av_find_input_format, av_guess_sample_aspect_ratio, av_read_frame,
   av_seek_frame, avformat_alloc_context, avformat_close_input, avformat_find_stream_info,
   avformat_free_context, avformat_open_input, disposition, media_type, seek_flag,
 };
-use crate::ffi::avutil::av_opt_set;
+use crate::ffi::avutil::{av_opt_set, av_rescale_q};
 use crate::ffi::error::{AVERROR_EOF, AVERROR_INVALIDDATA};
 use crate::ffi::{
   AVCodecID, AVColorPrimaries, AVColorRange, AVColorSpace, AVColorTransferCharacteristic,
-  AVPixelFormat, AVRational, FFmpegError,
+  AVPixelFormat, AVRational, FFmpegError, pkt_flag,
 };
 use std::ffi::CStr;
 use std::io::{self, Read, SeekFrom};
@@ -189,7 +190,7 @@ pub struct StreamInfo {
   pub priming: i32,
   /// Stream time base (num, den)
   pub time_base: (i32, i32),
-  /// Stream duration in time_base units
+  /// When the stream ends, in time_base units from zero
   pub duration: Option<i64>,
   /// Codec extradata (avcC, hvcC, etc.)
   pub extradata: Option<Vec<u8>>,
@@ -375,13 +376,8 @@ impl DemuxerContext {
         ffstream_get_time_base(stream, &mut time_base_num, &mut time_base_den);
       }
 
-      // Get duration
-      let duration_raw = unsafe { ffstream_get_duration(stream) };
-      let duration = if duration_raw > 0 {
-        Some(duration_raw)
-      } else {
-        None
-      };
+      let duration = unsafe { ffstream_get_end(stream) };
+      let duration = (duration > 0 && !self.is_duration_guessed()).then_some(duration);
 
       // Get extradata
       let extradata_ptr = unsafe { ffcodecpar_get_extradata(codecpar) };
@@ -480,11 +476,17 @@ impl DemuxerContext {
   /// Read the next packet from the container
   ///
   /// Returns `Ok(Some((packet, stream_index)))` if a packet was read,
-  /// `Ok(None)` on EOF, or `Err` on error.
+  /// `Ok(None)` on EOF, or `Err` on error. A packet that the file ends in is left out.
   pub fn read_packet(&mut self) -> Result<Option<(super::Packet, i32)>, CodecError> {
     let mut packet = super::Packet::new()?;
 
-    let ret = unsafe { av_read_frame(self.ptr.as_ptr(), packet.as_mut_ptr()) };
+    let ret = loop {
+      let ret = unsafe { av_read_frame(self.ptr.as_ptr(), packet.as_mut_ptr()) };
+      if ret < 0 || packet.flags() & pkt_flag::CORRUPT == 0 {
+        break ret;
+      }
+      packet.unref();
+    };
 
     if ret == AVERROR_EOF {
       // FFmpeg also reports a failed read as the end of the file
@@ -557,7 +559,22 @@ impl DemuxerContext {
   /// Get the container duration in AV_TIME_BASE units (microseconds)
   pub fn duration_us(&self) -> Option<i64> {
     let duration = unsafe { fffmt_get_duration(self.ptr.as_ptr()) };
-    if duration > 0 { Some(duration) } else { None }
+    // FFmpeg counts from the first picture or sample on, if no track starts at zero
+    let ends = self.streams.iter().filter_map(|stream| {
+      let time_base = AVRational::new(stream.time_base.0, stream.time_base.1);
+      let end = stream
+        .duration
+        .filter(|_| time_base.num > 0 && time_base.den > 0)?;
+      // SAFETY: only computes
+      Some(unsafe { av_rescale_q(end, time_base, AVRational::MICROSECONDS) })
+    });
+    let duration = ends.fold(duration, i64::max);
+    (duration > 0 && !self.is_duration_guessed()).then_some(duration)
+  }
+
+  /// FFmpeg guesses for a file that does not say how long it is, and can be wrong by 40 times.
+  fn is_duration_guessed(&self) -> bool {
+    unsafe { fffmt_is_duration_guessed(self.ptr.as_ptr()) != 0 }
   }
 
   /// Get stream info by index

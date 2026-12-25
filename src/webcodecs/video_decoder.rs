@@ -33,10 +33,10 @@ use worker::DecoderWork;
 /// Result of isConfigSupported per WebCodecs spec
 #[napi(object)]
 pub struct VideoDecoderSupport {
-  /// Whether the configuration is supported
-  pub supported: bool,
   /// The configuration that was checked
   pub config: VideoDecoderConfig,
+  /// Whether the configuration is supported
+  pub supported: bool,
 }
 
 /// VideoDecoder - WebCodecs-compliant video decoder
@@ -121,7 +121,7 @@ impl VideoDecoder {
     getter,
     ts_return_type = "((event: Event) => unknown) | null"
   )]
-  pub fn get_ondequeue(&self, env: &Env) -> Result<Option<Unknown<'static>>> {
+  pub fn get_ondequeue(&self, env: &Env) -> Option<Unknown<'static>> {
     self.codec.ondequeue(env)
   }
 
@@ -196,7 +196,7 @@ impl VideoDecoder {
   /// Check if a configuration is supported
   /// Returns a Promise that resolves with support information
   ///
-  /// W3C WebCodecs spec: Throws TypeError for invalid configs,
+  /// W3C WebCodecs spec: Rejects with TypeError for invalid configs,
   /// returns { supported: false } for valid but unsupported configs.
   #[napi(
     catch_unwind,

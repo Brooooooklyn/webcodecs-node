@@ -9,6 +9,7 @@ use super::promises::{
   Promised, clear_pending_exception, reject_calls, rejection_value, settle_promise,
 };
 use super::state::{ImageDecoderInner, update_loop};
+use crate::webcodecs::js_ref::JsRef;
 use crate::webcodecs::webidl::{UnsignedLong, boolean, illegal_constructor};
 use napi::bindgen_prelude::*;
 use napi::{check_status, sys};
@@ -58,9 +59,15 @@ pub(super) struct Tracks {
   /// Whether JS sees them in the list. Once they no longer are, a track is on its own: its values
   /// stay, and selecting it does nothing.
   listed: bool,
-  /// The list: a weak reference that only the JS thread uses, as a number to be Send
-  list: Option<usize>,
+  list: Option<ListRef>,
 }
+
+/// A weak reference to the list
+struct ListRef(JsRef);
+
+// SAFETY: only the JS thread uses it, and it drops it in the finalizer of the list, which keeps the
+// `Tracks`.
+unsafe impl Send for ListRef {}
 
 impl Tracks {
   /// What a read found. Later reads find the same tracks, maybe with more frames.
@@ -185,7 +192,6 @@ impl ImageTrack {
 /// The tracks of an image. Empty until `ready` resolves, and once the decoder is closed.
 #[napi]
 pub struct ImageTrackList {
-  env: sys::napi_env,
   tracks: Arc<Mutex<Tracks>>,
 }
 
@@ -244,10 +250,7 @@ impl ImageTrackList {
 
 impl Drop for ImageTrackList {
   fn drop(&mut self) {
-    if let Some(list) = self.tracks.lock().list.take() {
-      // SAFETY: on the JS thread, in the finalizer of the list
-      unsafe { sys::napi_delete_reference(self.env, list as sys::napi_ref) };
-    }
+    self.tracks.lock().list = None;
   }
 }
 
@@ -258,13 +261,11 @@ pub(super) fn new_list<'env>(
   ready: sys::napi_value,
 ) -> Result<Object<'env>> {
   let list = ImageTrackList {
-    env: env.raw(),
     tracks: tracks.clone(),
   };
   let list = list.into_instance(env)?.as_object(env);
-  let mut weak = ptr::null_mut();
-  check_status!(unsafe { sys::napi_create_reference(env.raw(), list.raw(), 0, &mut weak) })?;
-  tracks.lock().list = Some(weak as usize);
+  let weak = JsRef::weak(env, list.raw())?;
+  tracks.lock().list = Some(ListRef(weak));
   define(env, &list, READY, ready, PropertyAttributes::Default)?;
   Ok(list)
 }
@@ -371,10 +372,6 @@ fn hide_tracks(env: &Env, tracks: &Arc<Mutex<Tracks>>) {
 }
 
 fn list_object<'env>(env: &'env Env, tracks: &Arc<Mutex<Tracks>>) -> Option<Object<'env>> {
-  let list = tracks.lock().list?;
-  let mut value = ptr::null_mut();
-  // SAFETY: on the JS thread; the reference is there until the list is finalized, which takes it
-  let status =
-    unsafe { sys::napi_get_reference_value(env.raw(), list as sys::napi_ref, &mut value) };
-  (status == sys::Status::napi_ok && !value.is_null()).then(|| Object::from_raw(env.raw(), value))
+  let list = tracks.lock().list.as_ref()?.0.get()?;
+  Some(Object::from_raw(env.raw(), list))
 }

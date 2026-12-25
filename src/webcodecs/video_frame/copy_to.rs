@@ -3,7 +3,7 @@
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
 
-use crate::codec::{Frame, Scaler};
+use crate::codec::{Frame, Scaler, ToRgb};
 use crate::webcodecs::buffer_source;
 use crate::webcodecs::error::{not_supported_error, type_error};
 use crate::webcodecs::webidl::{Dictionary, FromDictionary, enumeration, sequence, string};
@@ -99,15 +99,10 @@ fn rgb_copy_bands(width: u32, height: u32) -> u32 {
 /// `Scaler::copy_rect_to_rgb`, with a large rect split into row bands that run on scoped threads.
 /// Each output row depends only on its own source row, so the bytes are the same either way.
 /// Every band is written before this returns, and the calling (JS) thread waits meanwhile.
-#[allow(clippy::too_many_arguments)]
 fn copy_rect_to_rgb_in_bands(
   src: &Frame,
   rect: Rect,
-  tags: [i32; 4],
-  target_p3: bool,
-  bgr: bool,
-  same_format: bool,
-  src_x: bool,
+  conversion: ToRgb,
   dst: &mut [u8],
   stride: usize,
 ) -> Result<()> {
@@ -118,18 +113,9 @@ fn copy_rect_to_rgb_in_bands(
     height,
   } = rect;
   let copy = |top: u32, rows: u32, band: &mut [u8]| {
-    Scaler::copy_rect_to_rgb(
-      src,
-      (x, y + top, width, rows),
-      tags,
-      target_p3,
-      bgr,
-      same_format,
-      src_x,
-      band,
-      stride,
-    )
-    .map_err(|e| not_supported_error(&e.to_string()))
+    let rect = (x, y + top, width, rows);
+    Scaler::copy_rect_to_rgb(src, rect, conversion, band, stride)
+      .map_err(|e| not_supported_error(&e.to_string()))
   };
   let bands = rgb_copy_bands(width, height);
   if bands <= 1 {
@@ -301,22 +287,17 @@ impl VideoFrame {
       let Some(target) = target_color else {
         return copy_cropped_data(&frame, format, rect, dest, &layout);
       };
-      copy_rect_to_rgb_in_bands(
-        &frame,
-        rect,
-        color_tags,
-        target == PredefinedColorSpace::DisplayP3,
-        matches!(format, VideoPixelFormat::BGRA | VideoPixelFormat::BGRX),
-        format == source_format,
-        matches!(
-          source_format,
-          VideoPixelFormat::RGBX | VideoPixelFormat::BGRX
-        ),
-        dest
-          .get_mut(layout[0].offset as usize..)
-          .unwrap_or_default(),
-        layout[0].stride as usize,
-      )
+      use VideoPixelFormat::{BGRA, BGRX, RGBX};
+      let conversion = ToRgb {
+        tags: color_tags,
+        to_p3: target == PredefinedColorSpace::DisplayP3,
+        to_bgr: matches!(format, BGRA | BGRX),
+        same_format: format == source_format,
+        from_x: matches!(source_format, RGBX | BGRX),
+      };
+      let PlaneLayout { offset, stride } = layout[0];
+      let dest = dest.get_mut(offset as usize..).unwrap_or_default();
+      copy_rect_to_rgb_in_bands(&frame, rect, conversion, dest, stride as usize)
     })?;
     Ok(layout)
   }

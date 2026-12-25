@@ -2,10 +2,11 @@
 
 use super::frame_cache::DecodedFrame;
 use super::frames::{Base, Drawn, ImageFrames, Outcome, Work, decode_drawn, timestamps};
-use super::pixels::{bgra_format, canvas, frame_fits, tag_rgb, tag_srgb};
+use super::pixels::{bgra_format, canvas, frame_fits, tag_colors, tag_rgb};
 use super::read::{Read, Unread, one_track};
 use super::tracks::ImageTrackData;
 use crate::webcodecs::gif_decoder::{self, GifDecoder};
+use crate::webcodecs::icc::SRGB;
 
 pub(super) fn read_gif(data: &[u8], data_complete: bool) -> Result<Read, Unread> {
   let gif = match GifDecoder::new(data) {
@@ -76,7 +77,7 @@ impl GifFrames {
     }
     frame.set_pts(self.timestamps[i]);
     tag_rgb(&mut frame);
-    tag_srgb(&mut frame);
+    tag_colors(&mut frame, SRGB);
     let format = bgra_format(gif.links()[i].has_alpha);
     Drawn::Frame(DecodedFrame::new(frame, format, Some(duration(gif, i))))
   }

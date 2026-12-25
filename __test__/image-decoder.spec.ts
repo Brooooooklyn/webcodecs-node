@@ -226,19 +226,14 @@ test('ImageDecoder close() prevents further decodes', async (t) => {
   })
 })
 
-test('ImageDecoder reset() after close() throws', async (t) => {
+test('ImageDecoder reset() after close() does nothing, as in the specification and Chrome', async (t) => {
   const data = readFileSync(join(__dirname, 'fixtures/test.png'))
   const decoder = new ImageDecoder({ data, type: 'image/png' })
 
   decoder.close()
 
-  try {
-    decoder.reset()
-    t.fail('reset should throw InvalidStateError')
-  } catch (error) {
-    t.true(error instanceof DOMException, 'reset error should be DOMException')
-    t.is((error as DOMException).name, 'InvalidStateError')
-  }
+  t.is(decoder.reset(), undefined)
+  t.true(decoder.closed)
 })
 
 // ============================================================================
@@ -1081,7 +1076,7 @@ test('ImageDecoder: a decode() and a close() or reset() made while reset() or cl
     await second
     t.true(runs > 0, label)
     t.deepEqual(order, expected, label)
-    t.deepEqual(thrown, inner === 'reset' ? ['InvalidStateError: ImageDecoder is closed'] : [], label)
+    t.deepEqual(thrown, [], label)
   }
 })
 

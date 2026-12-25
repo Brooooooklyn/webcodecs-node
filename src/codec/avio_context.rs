@@ -132,6 +132,14 @@ impl CustomIOContext {
     read.ok().map(|_| head)
   }
 
+  /// How many bytes [`Self::take_memory`] has. 0 unless this writes to memory.
+  pub fn memory_len(&mut self) -> usize {
+    match self.target() {
+      IoTarget::Memory(buffer) => buffer.len(),
+      _ => 0,
+    }
+  }
+
   /// Take the written bytes, in blocks. `None` unless this writes to memory.
   pub fn take_memory(&mut self) -> Option<Vec<Vec<u8>>> {
     match self.target() {

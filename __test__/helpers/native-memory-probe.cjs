@@ -3,6 +3,8 @@
  *
  * Prints what the scenario measured as JSON.
  */
+const { execFileSync } = require('node:child_process')
+const { readFileSync } = require('node:fs')
 const { PerformanceObserver, constants } = require('node:perf_hooks')
 const { Worker, isMainThread } = require('node:worker_threads')
 
@@ -13,6 +15,7 @@ const {
   ImageDecoder,
   MkvDemuxer,
   MkvMuxer,
+  Mp4Demuxer,
   VideoDecoder,
   VideoEncoder,
   VideoFrame,
@@ -60,6 +63,36 @@ function matroska() {
   const file = muxer.finalize()
   muxer.close()
   return file
+}
+
+/** A muxer with as many chunks of 1 MB. Without a chunk for the audio track, they wait for the header. */
+function filled(count, { streaming, waiting } = {}) {
+  filled.chunks ??= []
+  const muxer = new MkvMuxer(streaming ? { streaming: {} } : {})
+  muxer.addVideoTrack({ codec: 'vp8', width: 64, height: 64 })
+  if (waiting) muxer.addAudioTrack({ codec: 'vorbis', sampleRate: 48_000, numberOfChannels: 2 })
+  for (let i = 0; i < count; i++) {
+    const init = { type: 'key', timestamp: i * 1000, data: megabyte }
+    muxer.addVideoChunk((filled.chunks[i] ??= new EncodedVideoChunk(init)))
+  }
+  return muxer
+}
+
+/** Allows this process so many bytes of address space more than it has. Linux only */
+function allowMore(bytes) {
+  const [, size] = /VmSize:\s+(\d+) kB/.exec(readFileSync('/proc/self/status', 'utf8'))
+  const limit = bytes === Infinity ? 'unlimited' : size * 1024 + bytes
+  execFileSync('prlimit', ['--pid', String(process.pid), `--as=${limit}:`])
+}
+
+/** The name of the error that `work` throws or rejects with */
+async function errorOf(work) {
+  try {
+    await work()
+    return 'none'
+  } catch (error) {
+    return error.name
+  }
 }
 
 /** A black BMP file with 24 bits per pixel */
@@ -144,6 +177,67 @@ const scenarios = {
       await turn()
     }
     return { peak }
+  },
+
+  /** The same for muxers with 40 MB, which all get the same chunks. */
+  async muxers(way, total) {
+    let used = 0
+    let peak = 0
+    const registry = new FinalizationRegistry(() => (used -= 40))
+    for (let i = 0; i < total; i += 40) {
+      registry.register(filled(40, { [way]: true }))
+      peak = Math.max(peak, (used += 40))
+      await turn()
+    }
+    return { peak }
+  },
+
+  /** The MB that a streaming muxer still has once 200 MB that waited in it were read */
+  async stalled() {
+    filled(200).close()
+    const before = process.memoryUsage.rss()
+    const muxer = filled(200, { streaming: true })
+    muxer.flush()
+    let read = 0
+    // Not the data, which V8 would count
+    for (let chunk; (chunk = muxer.read());) read += chunk.length
+    globalThis.kept = muxer
+    await turn()
+    return { read, left: Math.round((process.memoryUsage.rss() - before) / MB) }
+  },
+
+  /** What happens when there is no memory for a copy of 200 MB. It must not end the process. */
+  async exhausted() {
+    const data = new Uint8Array(200 * MB)
+    const shared = new Uint8Array(new SharedArrayBuffer(200 * MB))
+    const chunk = new EncodedVideoChunk({ type: 'key', timestamp: 0, data })
+    const muxer = filled(200)
+    const demuxer = new Mp4Demuxer({ error: fail })
+    allowMore(100 * MB)
+    const errors = {
+      js: await errorOf(() => new Uint8Array(200 * MB)),
+      chunk: await errorOf(() => new EncodedVideoChunk({ type: 'key', timestamp: 0, data })),
+      'chunk of shared memory': await errorOf(() => new EncodedVideoChunk({ type: 'key', timestamp: 0, data: shared })),
+      'copyTo() to shared memory': await errorOf(() => chunk.copyTo(shared)),
+      loadBuffer: await errorOf(() => demuxer.loadBuffer(data)),
+      image: await errorOf(() => new ImageDecoder({ type: 'image/png', data })),
+      finalize: await errorOf(() => muxer.finalize()),
+    }
+    allowMore(Infinity)
+    // The file is still there
+    return { errors, state: muxer.state, length: muxer.finalize().length }
+  },
+
+  /** Makes files of 100 MB, for which there is only room when V8 collects those before. */
+  async files(count) {
+    filled(100).finalize()
+    allowMore(300 * MB)
+    for (let i = 0; i < count; i++) {
+      const muxer = filled(100)
+      muxer.finalize()
+      muxer.close()
+    }
+    return { count }
   },
 
   /** The same for image decoders, each with a file of 6 MB whose frame takes 8 MB. */

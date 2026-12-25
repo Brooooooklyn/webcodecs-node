@@ -3,6 +3,7 @@
 use super::failure::{frame_failure, reject_metadata};
 use super::frame_cache::DecodedFrame;
 use super::hooks::after_jpeg_decode;
+use super::pixels::tag_colors;
 use super::read::FrameCall;
 use super::state::ImageDecoderInner;
 use super::tracks::ImageTrackData;
@@ -10,6 +11,7 @@ use crate::codec::jpeg::{JpegDecode, decode_jpeg, jpeg_info};
 use crate::ffi::AVPixelFormat;
 use crate::webcodecs::VideoPixelFormat;
 use crate::webcodecs::error::invalid_state_error;
+use crate::webcodecs::icc::jpeg_colors;
 use crate::webcodecs::orientation::Orientation;
 use napi::bindgen_prelude::*;
 use parking_lot::Mutex;
@@ -130,6 +132,7 @@ pub(super) fn jpeg_frame(
   match result {
     Ok(JpegDecode::Frame { mut frame, exif }) => {
       frame.set_pts(0);
+      tag_colors(&mut frame, jpeg_colors(data));
       let format = match frame.format() {
         // alpha 255
         AVPixelFormat::Bgra => VideoPixelFormat::BGRX,

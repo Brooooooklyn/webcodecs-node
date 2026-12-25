@@ -17,9 +17,7 @@ use super::stream_reader::{ReaderRefs, StreamReader, cancel_stream, release_refs
 use super::tracks::{define, new_list, update_list};
 use crate::ffi::AVCodecID;
 use crate::webcodecs::buffer_source::{self, Uint8ArrayCopy};
-use crate::webcodecs::error::{
-  construct, failed, invalid_state_error, throw_invalid_state_error, throw_type_error,
-};
+use crate::webcodecs::error::{construct, failed, invalid_state_error, throw_type_error};
 use crate::webcodecs::external_memory::{ExternalMemory, KeepsMemory};
 use crate::webcodecs::webidl::{FromDictionary, check_new, promise, string};
 use napi::bindgen_prelude::*;
@@ -174,49 +172,17 @@ impl ImageDecoder {
       if let Some(transfer) = init.transfer {
         transfer.detach(env)?;
       }
-      // Each chunk is copied on the JS thread when its read() settles, before
-      // the bytes cross to the decode task: the producer may detach or reuse
-      // a chunk's buffer right after enqueueing it.
-      // Stream data: append chunks incrementally and probe at geometrically
-      // increasing byte thresholds. This avoids O(n^2) reparsing while letting
-      // `tracks.ready` and decode() resolve before a delayed stream close.
-      let reader = StreamReader::start(env, unsafe { init.data.cast::<Object>() }?, &inner)?;
-      let refs = reader.refs.clone();
-      stream_refs = Some(Arc::downgrade(&refs));
-      define_promises(env, &this, &inner)?;
-
-      inner.lock().collecting = true;
-      let end_inner = inner.clone();
-      spawn_work(
-        &inner,
-        collect(reader, inner.clone(), codec_id),
-        move |env, end| {
-          end_inner.lock().collecting = false;
-          let cause = take_error(env, &refs);
-          let aborted = match end {
-            Ok(StreamEnd::Aborted(aborted)) => Ok(aborted),
-            Ok(StreamEnd::FrameFailure(error)) => {
-              match (end_with_frame_failure(&end_inner), error) {
-                (false, Some(error)) => Err(error),
-                (aborted, _) => Ok(aborted),
-              }
-            }
-            Err(error) => Err(error),
-          };
-          // As the specification says for a stream that fails. (Chrome resolves.)
-          let cancel = matches!(aborted, Ok(true));
-          let completed = match aborted {
-            Ok(false) => Ok(()),
-            Ok(true) => Err(abort_value(env, "Aborted by close.")),
-            Err(error) => Err(stream_error(env, error, cause)),
-          };
-          settle_promise(env, id, Promised::Completed, completed);
-          if cancel {
-            cancel_stream(env, &refs);
-          }
-          release_refs(&refs);
-        },
-      );
+      let unsupported = inner.lock().unsupported();
+      if let Some(error) = unsupported {
+        // Like Chrome, do not read what nothing can decode
+        define_promises(env, &this, &inner)?;
+        let error = rejection_value(env, error);
+        settle_promise(env, id, Promised::Completed, Err(error));
+      } else {
+        stream_refs = Some(Self::read_stream(
+          env, &this, &inner, id, codec_id, init.data,
+        )?);
+      }
     } else {
       return Err(Error::new(Status::InvalidArg, "Invalid data type"));
     }
@@ -232,6 +198,59 @@ impl ImageDecoder {
       stream: stream_refs,
       _memory: memory,
     })
+  }
+
+  /// Starts to read a stream. Returns the references that do it.
+  fn read_stream(
+    env: &Env,
+    this: &This,
+    inner: &Arc<Mutex<ImageDecoderInner>>,
+    id: u64,
+    codec_id: Option<AVCodecID>,
+    data: Unknown,
+  ) -> Result<Weak<Mutex<ReaderRefs>>> {
+    // Each chunk is copied on the JS thread when its read() settles, before
+    // the bytes cross to the decode task: the producer may detach or reuse
+    // a chunk's buffer right after enqueueing it.
+    // Stream data: append chunks incrementally and probe at geometrically
+    // increasing byte thresholds. This avoids O(n^2) reparsing while letting
+    // `tracks.ready` and decode() resolve before a delayed stream close.
+    let reader = StreamReader::start(env, unsafe { data.cast::<Object>() }?, inner)?;
+    let refs = reader.refs.clone();
+    let stream_refs = Arc::downgrade(&refs);
+    define_promises(env, this, inner)?;
+
+    inner.lock().collecting = true;
+    let end_inner = inner.clone();
+    spawn_work(
+      inner,
+      collect(reader, inner.clone(), codec_id),
+      move |env, end| {
+        end_inner.lock().collecting = false;
+        let cause = take_error(&refs);
+        let aborted = match end {
+          Ok(StreamEnd::Aborted(aborted)) => Ok(aborted),
+          Ok(StreamEnd::FrameFailure(error)) => match (end_with_frame_failure(&end_inner), error) {
+            (false, Some(error)) => Err(error),
+            (aborted, _) => Ok(aborted),
+          },
+          Err(error) => Err(error),
+        };
+        // As the specification says for a stream that fails. (Chrome resolves.)
+        let cancel = matches!(aborted, Ok(true));
+        let completed = match aborted {
+          Ok(false) => Ok(()),
+          Ok(true) => Err(abort_value(env, "Aborted by close.")),
+          Err(error) => Err(stream_error(env, error, cause)),
+        };
+        settle_promise(env, id, Promised::Completed, completed);
+        if cancel {
+          cancel_stream(env, &refs);
+        }
+        release_refs(&refs);
+      },
+    );
+    Ok(stream_refs)
   }
 
   /// Whether all the data is here. False until the end of a stream.
@@ -391,21 +410,17 @@ impl ImageDecoder {
   }
 
   /// Reject the decode() calls that are pending with an AbortError, and drop the decoded frames.
-  /// The data and the tracks stay.
+  /// The data and the tracks stay. Does nothing on a closed decoder.
   #[napi(catch_unwind)]
   pub fn reset(&self, env: Env) -> Result<()> {
-    let (closed, made) = {
+    let made = {
       let mut inner = self.inner.lock();
-      if !inner.closed {
-        inner.reset();
+      if inner.closed {
+        return Ok(());
       }
-      (inner.closed, inner.next_decode)
+      inner.reset();
+      inner.next_decode
     };
-    // JS errors only once the lock is let go: page code can run there (a replaced global
-    // DOMException) and call the decoder
-    if closed {
-      return throw_invalid_state_error(&env, "ImageDecoder is closed");
-    }
     // Like Chrome (ImageDecoderExternal::reset), every decode() call not settled yet rejects
     // now, in call order: one that waits for the tracks (they stay pending), for data, for its
     // frame work, or whose frame waits to be delivered. Its work ends on its turn

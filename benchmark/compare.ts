@@ -80,10 +80,11 @@ console.log(
   `  Encode          │ ${napiResults.encodeFps.toFixed(1).padStart(10)} fps │ ${polyResults.encodeFps.toFixed(1).padStart(10)} fps │ ${speedup(napiResults.encodeFps, polyResults.encodeFps)}`,
 )
 console.log(
-  `  Encode quality  │ ${(napiResults.encodeBytesPerFrame / 1024).toFixed(1).padStart(7)} KB/fr │ ${(polyResults.encodeBytesPerFrame / 1024).toFixed(1).padStart(7)} KB/fr │ ${chalk.gray(`${(napiResults.encodeBytesPerFrame / polyResults.encodeBytesPerFrame).toFixed(1)}x more data`)}`,
+  `  Encoded size    │ ${(napiResults.encodeBytesPerFrame / 1024).toFixed(1).padStart(7)} KB/fr │ ${(polyResults.encodeBytesPerFrame / 1024).toFixed(1).padStart(7)} KB/fr │ ${chalk.gray(`${(napiResults.encodeBytesPerFrame / polyResults.encodeBytesPerFrame).toFixed(1)}x of the polyfill`)}`,
 )
 console.log()
-console.log(chalk.gray('  Note: Higher bytes/frame = higher quality output at same bitrate setting'))
+// 2 Mbit/s at 30 frames per second, see the configs of both
+console.log(chalk.gray(`  Encoded size: the bitrate allows ${(2_000_000 / 8 / 30 / 1024).toFixed(1)} KB per frame`))
 
 console.log(chalk.bold.white('\n' + '='.repeat(70)))
 console.log(chalk.bold.white(' Benchmark Complete'))

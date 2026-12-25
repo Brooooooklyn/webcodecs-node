@@ -170,6 +170,11 @@ impl Packet {
   // Flags
   // ========================================================================
 
+  /// Say that decoding cannot start at this packet
+  pub fn clear_key(&mut self) {
+    self.set_flags(self.flags() & !pkt_flag::KEY);
+  }
+
   /// Get packet flags
   #[inline]
   pub fn flags(&self) -> i32 {

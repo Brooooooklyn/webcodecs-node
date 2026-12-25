@@ -46,7 +46,7 @@ case "$command" in
     ;;
   test)
     # Many tests run programs of their own, whose reports nobody would see. ava and Node.js do not
-    # free everything at the end, so only leaks.spec.ts looks for leaks, in programs of ours.
+    # free everything at the end, so only the programs that get leakCheckingEnv() look for leaks.
     if ! grep -q __asan_init webcodecs.linux-x64-gnu.node; then
       echo "The addon is built without AddressSanitizer. Run tools/asan.sh build first" >&2
       exit 1

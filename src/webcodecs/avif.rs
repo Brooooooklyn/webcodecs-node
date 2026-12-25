@@ -6,6 +6,7 @@
 //! gets to no other reader: FFmpeg's mov demuxer takes gigabytes, or never ends, for some files of a
 //! few hundred bytes that Chrome rejects.
 
+use crate::webcodecs::icc::{self, Colors};
 use crate::webcodecs::orientation::Orientation;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -62,6 +63,9 @@ pub(crate) struct AvifImage {
   /// The colour item's 'colr' nclx, which Chrome uses over the AV1 sequence header.
   /// A track has none: Chrome ignores the colr of its sample entry.
   pub nclx: Option<Nclx>,
+  /// The colours of the ICC profile in the 'colr' of the colour item, or of the track's sample
+  /// entry. Chrome uses it over the primaries and the transfer function of the others.
+  pub profile: Option<Colors>,
   /// From the 'irot' and 'imir' of the colour item, or of the track's sample entry
   pub orientation: Orientation,
   /// Ticks per second of the sample durations ('mdhd'), 0 for an item
@@ -396,6 +400,8 @@ enum Property<'a> {
   /// auxC (item) or auxi (track) type
   Aux(&'a [u8]),
   Nclx(Nclx),
+  /// An ICC profile
+  Icc(&'a [u8]),
   /// 'a1lx': a progressive image
   A1lx,
   /// 'irot': quarter turns
@@ -406,7 +412,7 @@ enum Property<'a> {
   CleanAperture(&'a [u8]),
   /// The choice of a layer or an operating point, not used here
   Selector,
-  /// Known to CrabbyAvif and not used here (ICC 'colr', ...)
+  /// Known to CrabbyAvif and not used here
   Ignored,
   /// Unknown to CrabbyAvif: an item with such an essential property is skipped
   Unknown,
@@ -498,7 +504,7 @@ fn parse_property<'a>(kind: [u8; 4], mut r: Reader<'a>, track: bool) -> Option<P
           full_range: range != 0,
         })
       }
-      b"rICC" | b"prof" if r.remaining() == 0 => return None,
+      b"rICC" | b"prof" => Property::Icc(r.bytes(r.remaining()).filter(|icc| !icc.is_empty())?),
       _ => Property::Ignored,
     },
     b"a1lx" => Property::A1lx,
@@ -1054,7 +1060,14 @@ fn item_image(meta: &Meta, data: &[u8]) -> Result<AvifImage, AvifError> {
   if second_nclx.is_some() {
     return Err(AvifError::Rejected);
   }
+  let icc = meta
+    .properties(primary)
+    .find_map(|(property, _)| match property {
+      Property::Icc(icc) => Some(*icc),
+      _ => None,
+    });
   Ok(AvifImage {
+    profile: icc.map(|icc| profile_colors(icc, &color.config)),
     color,
     alpha: alpha_samples,
     premultiplied: alpha.is_some_and(|alpha| meta.references.contains(&(*b"prem", primary, alpha))),
@@ -1104,7 +1117,15 @@ struct SampleEntry<'a> {
   /// The first 'av1C' and 'auxi'
   config: &'a [u8],
   aux: Option<&'a [u8]>,
+  icc: Option<&'a [u8]>,
   orientation: Orientation,
+}
+
+/// The colours of the ICC profile of an image with this 'av1C'. Chrome fails an image with a profile
+/// that it cannot use, which is sRGB here.
+fn profile_colors(icc: &[u8], config: &[u8]) -> Colors {
+  let is_monochrome = config.get(2).is_some_and(|flags| flags & 0x10 != 0);
+  icc::colors(Some(icc), is_monochrome)
 }
 
 fn parse_moov(mut r: Reader) -> Option<Vec<Track>> {
@@ -1279,10 +1300,15 @@ fn parse_stbl(mut r: Reader) -> Option<SampleTable> {
               Property::Aux(aux) => Some(*aux),
               _ => None,
             });
+            let icc = properties.iter().find_map(|property| match property {
+              Property::Icc(icc) => Some(*icc),
+              _ => None,
+            });
             let orientation = Transforms::of(properties.iter()).orientation();
             table.av01.get_or_insert(SampleEntry {
               config,
               aux,
+              icc,
               orientation,
             });
           }
@@ -1451,6 +1477,9 @@ fn track_image(tracks: &[Track], size_hint: u64) -> Result<AvifImage, AvifError>
     color: color_samples,
     premultiplied: alpha.is_some_and(|alpha| color.prem_by == Some(alpha.id)),
     nclx: None,
+    profile: color
+      .av01()
+      .and_then(|entry| Some(profile_colors(entry.icc?, entry.config))),
     orientation: color
       .av01()
       .map(|entry| entry.orientation)

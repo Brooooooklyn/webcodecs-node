@@ -85,8 +85,7 @@ pub(crate) struct PngLayout {
   pub(crate) height: u32,
   /// What the header says about alpha and pixels (see `image_hints`)
   pub(crate) header: ImageHeader,
-  /// Whether no chunk says that the colours are not sRGB
-  pub(crate) srgb: bool,
+  pub(crate) colors: PngColors,
   /// From the first eXIf chunk before the image data
   pub(crate) orientation: Orientation,
   pub(crate) repetition: Repetition,
@@ -94,10 +93,22 @@ pub(crate) struct PngLayout {
   /// IHDR's data
   ihdr: [u8; 13],
   /// The chunks before the image data that a still PNG of one frame keeps: PLTE, the tRNS the
-  /// png crate takes, and the colour chunks FFmpeg reads (gAMA, cHRM, sRGB, cICP). Not iCCP:
-  /// FFmpeg fails an image whose iCCP it cannot read, Chrome does not. With an iCCP, FFmpeg
-  /// ignores gAMA, cHRM and sRGB, so they are left out too.
+  /// png crate takes, and the colour chunks that FFmpeg reads for `PngColors::Chunks`
   kept: Vec<(usize, usize)>,
+}
+
+/// Where the colours of a PNG come from. Like in Chrome: cICP, else iCCP, else sRGB, else gAMA and
+/// cHRM, of each the first one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PngColors {
+  /// No chunk says anything else
+  Srgb,
+  /// The data of the iCCP chunk: from here to there
+  Profile(usize, usize),
+  /// The chunks that are kept say it
+  Chunks,
+  /// A gAMA chunk says how light the samples are, and nothing which primaries they have: sRGB's
+  Gamma,
 }
 
 /// The CRC checks made so far, by chunk offset. The data only grows, so each chunk is checked
@@ -200,7 +211,7 @@ pub(crate) fn parse_with(data: &[u8], memo: &mut CrcMemo) -> PngParse {
   // The type of the data chunks being read (IDAT or fdAT)
   let mut data_type: Option<[u8; 4]> = None;
   let mut kept: Vec<(usize, usize)> = Vec::new();
-  let mut iccp = false;
+  let mut iccp: Option<(usize, usize)> = None;
   // Whether a cICP and a bKGD chunk were stored (the png crate checks only the first one)
   let mut cicp = false;
   let mut bkgd = false;
@@ -291,15 +302,13 @@ pub(crate) fn parse_with(data: &[u8], memo: &mut CrcMemo) -> PngParse {
           return PngParse::Bad;
         };
         if layout.is_none() {
-          if iccp {
-            kept.retain(|&(at, _)| !matches!(&data[at + 4..at + 8], b"gAMA" | b"cHRM" | b"sRGB"));
-          }
+          let colors = png_colors(data, &mut kept, iccp);
           let made = make_layout(info, trns, actl, fctl, &kept);
           let Some(mut made) = made else {
             return PngParse::Bad;
           };
           made.0.orientation = orientation.unwrap_or_default();
-          made.0.srgb = !iccp && kept.iter().all(|&(at, _)| says_srgb(&data[at + 4..]));
+          made.0.colors = colors;
           raw_count = made.1;
           layout = Some(made.0);
           // Frame 0 is the IDAT image, unless acTL came without an fcTL before IDAT
@@ -405,7 +414,7 @@ pub(crate) fn parse_with(data: &[u8], memo: &mut CrcMemo) -> PngParse {
               cicp = true;
               kept.push((pos, pos + total));
             }
-            b"gAMA" | b"cHRM" | b"sRGB" | b"cICP" if layout.is_none() => {
+            b"gAMA" | b"cHRM" | b"sRGB" if layout.is_none() => {
               kept.push((pos, pos + total));
             }
             // parse_bkgd: the first one before IDAT fails the decoder in an indexed image before
@@ -419,7 +428,9 @@ pub(crate) fn parse_with(data: &[u8], memo: &mut CrcMemo) -> PngParse {
               };
               bkgd = payload.len() == expected;
             }
-            b"iCCP" if layout.is_none() => iccp = true,
+            b"iCCP" if layout.is_none() && iccp.is_none() => {
+              iccp = Some((pos + 8, pos + total - 4));
+            }
             b"eXIf" if orientation.is_none() => orientation = Some(Orientation::from_exif(payload)),
             _ => {}
           }
@@ -523,14 +534,38 @@ fn chunk_length_rule(kind: &[u8; 4], length: u32) -> Rule {
   }
 }
 
-/// Whether a chunk, which starts with its type, leaves the colours at sRGB
-fn says_srgb(chunk: &[u8]) -> bool {
-  match chunk.first_chunk() {
-    Some(b"cHRM" | b"cICP") => false,
-    // 1 / 2.2
-    Some(b"gAMA") => chunk[4..].starts_with(&45455u32.to_be_bytes()),
+/// Where the colours come from. Leaves in `kept` only the colour chunks that say them.
+fn png_colors(
+  data: &[u8],
+  kept: &mut Vec<(usize, usize)>,
+  iccp: Option<(usize, usize)>,
+) -> PngColors {
+  let first = |kind: &[u8; 4]| {
+    let mut chunks = kept.iter().map(|&(at, end)| (at, &data[at + 4..end - 4]));
+    chunks.find(|(_, chunk)| chunk.starts_with(kind))
+  };
+  let (cicp, srgb) = (first(b"cICP"), first(b"sRGB"));
+  let (gamma, primaries) = (first(b"gAMA"), first(b"cHRM"));
+  // Chrome ignores cICP for samples in the limited range, and primaries without a gamma
+  let (colors, chunks) = if let Some((at, _)) = cicp.filter(|(_, chunk)| chunk[7] == 1) {
+    (PngColors::Chunks, [Some(at), None])
+  } else if let Some((from, to)) = iccp {
+    (PngColors::Profile(from, to), [None; 2])
+  } else if let (None, Some((gamma_at, gamma))) = (srgb, gamma) {
+    match primaries {
+      Some((at, _)) => (PngColors::Chunks, [Some(gamma_at), Some(at)]),
+      // 1 / 2.2
+      None if gamma[4..] == 45455u32.to_be_bytes() => (PngColors::Srgb, [None; 2]),
+      None => (PngColors::Gamma, [Some(gamma_at), None]),
+    }
+  } else {
+    (PngColors::Srgb, [None; 2])
+  };
+  kept.retain(|&(at, _)| match data[at + 4..].first_chunk() {
+    Some(b"cICP" | b"sRGB" | b"gAMA" | b"cHRM") => chunks.contains(&Some(at)),
     _ => true,
-  }
+  });
+  colors
 }
 
 /// The png crate's parse_ihdr
@@ -687,7 +722,7 @@ fn make_layout(
     width: info.width,
     height: info.height,
     header,
-    srgb: false,
+    colors: PngColors::Srgb,
     orientation: Orientation::default(),
     repetition,
     frames: Vec::new(),
@@ -734,6 +769,11 @@ fn frame_from(fc: Fctl, index: usize) -> PngFrame {
 }
 
 impl PngLayout {
+  /// Whether the header says that the image has no colours
+  pub(crate) fn is_gray(&self) -> bool {
+    matches!(self.ihdr[9], 0 | 4)
+  }
+
   /// What each frame is drawn on. Every PNG frame reports the image's alpha (SkPngRustCodec's
   /// PngFrame).
   pub(crate) fn links(&self) -> Vec<FrameLink> {

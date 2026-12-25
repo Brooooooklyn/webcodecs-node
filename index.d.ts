@@ -578,7 +578,7 @@ export declare class ImageDecoder {
   decode(options?: ImageDecodeOptions | undefined | null): Promise<ImageDecodeResult>
   /**
    * Reject the decode() calls that are pending with an AbortError, and drop the decoded frames.
-   * The data and the tracks stay.
+   * The data and the tracks stay. Does nothing on a closed decoder.
    */
   reset(): void
   /**
@@ -698,7 +698,7 @@ export declare class MkvDemuxer {
    * After an error of FFmpeg it is `"failed"`: `demux()`, `demuxAsync()`, `seek()` and the
    * async iterator report that error again, and only `close()` is of use.
    */
-  get state(): string
+  get state(): DemuxerState
 }
 
 /**
@@ -709,7 +709,7 @@ export declare class MkvDemuxer {
  * Usage:
  * ```javascript
  * const muxer = new MkvMuxer();
- * muxer.addVideoTrack({ codec: 'avc1.42001E', width: 1920, height: 1080 });
+ * muxer.addVideoTrack({ codec: 'avc1.420028', width: 1920, height: 1080 });
  * muxer.addAudioTrack({ codec: 'opus', sampleRate: 48000, numberOfChannels: 2 });
  *
  * // Add the chunks of a VideoEncoder and an AudioEncoder as they are, with their metadata
@@ -792,7 +792,7 @@ export declare class MkvMuxer {
    * 'failed' after an error that broke the file. All methods except close() then throw
    * this error. Other errors only refuse a chunk, and the muxer goes on.
    */
-  get state(): string
+  get state(): MuxerState
 }
 
 /**
@@ -894,7 +894,7 @@ export declare class Mp4Demuxer {
    * After an error of FFmpeg it is `"failed"`: `demux()`, `demuxAsync()`, `seek()` and the
    * async iterator report that error again, and only `close()` is of use.
    */
-  get state(): string
+  get state(): DemuxerState
 }
 
 /**
@@ -903,7 +903,7 @@ export declare class Mp4Demuxer {
  * Usage:
  * ```javascript
  * const muxer = new Mp4Muxer({ fastStart: true });
- * muxer.addVideoTrack({ codec: 'avc1.42001E', width: 1920, height: 1080 });
+ * muxer.addVideoTrack({ codec: 'avc1.420028', width: 1920, height: 1080 });
  * muxer.addAudioTrack({ codec: 'mp4a.40.2', sampleRate: 48000, numberOfChannels: 2 });
  *
  * // Add the chunks of a VideoEncoder and an AudioEncoder as they are, with their metadata
@@ -986,7 +986,7 @@ export declare class Mp4Muxer {
    * 'failed' after an error that broke the file. All methods except close() then throw
    * this error. Other errors only refuse a chunk, and the muxer goes on.
    */
-  get state(): string
+  get state(): MuxerState
 }
 
 /** Video color space parameters (WebCodecs spec) - as a class per spec */
@@ -1076,7 +1076,7 @@ export declare class VideoDecoder {
    * Check if a configuration is supported
    * Returns a Promise that resolves with support information
    *
-   * W3C WebCodecs spec: Throws TypeError for invalid configs,
+   * W3C WebCodecs spec: Rejects with TypeError for invalid configs,
    * returns { supported: false } for valid but unsupported configs.
    */
   static isConfigSupported(config: VideoDecoderConfig): Promise<VideoDecoderSupport>
@@ -1189,7 +1189,7 @@ export declare class VideoEncoder {
    * Check if a configuration is supported
    * Returns a Promise that resolves with support information
    *
-   * W3C WebCodecs spec: Throws TypeError for invalid configs,
+   * W3C WebCodecs spec: Rejects with TypeError for invalid configs,
    * returns { supported: false } for valid but unsupported configs.
    */
   static isConfigSupported(config: VideoEncoderConfig): Promise<VideoEncoderSupport>
@@ -1378,7 +1378,7 @@ export declare class WebMDemuxer {
    * After an error of FFmpeg it is `"failed"`: `demux()`, `demuxAsync()`, `seek()` and the
    * async iterator report that error again, and only `close()` is of use.
    */
-  get state(): string
+  get state(): DemuxerState
 }
 
 /**
@@ -1472,7 +1472,7 @@ export declare class WebMMuxer {
    * 'failed' after an error that broke the file. All methods except close() then throw
    * this error. Other errors only refuse a chunk, and the muxer goes on.
    */
-  get state(): string
+  get state(): MuxerState
 }
 
 /** AAC bitstream format (W3C WebCodecs AAC Registration) */
@@ -1518,20 +1518,20 @@ export interface AudioDecoderConfigJs {
 export interface AudioDecoderConfigOutput {
   /** Codec string */
   codec: string
-  /** Sample rate - W3C spec uses float */
-  sampleRate: number
-  /** Number of channels */
-  numberOfChannels: number
   /** Codec description (e.g., AudioSpecificConfig for AAC) - Uint8Array per spec */
   description?: Uint8Array
+  /** Number of channels */
+  numberOfChannels: number
+  /** Sample rate - W3C spec uses float */
+  sampleRate: number
 }
 
 /** Audio decoder support information */
 export interface AudioDecoderSupport {
-  /** Whether the configuration is supported */
-  supported: boolean
   /** The configuration that was tested */
   config: AudioDecoderConfig
+  /** Whether the configuration is supported */
+  supported: boolean
 }
 
 /** Encode options for audio */
@@ -1539,10 +1539,10 @@ export interface AudioEncoderEncodeOptions {}
 
 /** Audio encoder support information */
 export interface AudioEncoderSupport {
-  /** Whether the configuration is supported */
-  supported: boolean
   /** The configuration that was tested */
   config: AudioEncoderConfig
+  /** Whether the configuration is supported */
+  supported: boolean
 }
 
 /** Audio sample format (WebCodecs spec) */
@@ -1600,8 +1600,8 @@ export interface DemuxerAudioDecoderConfig {
 export interface DemuxerTrackInfo {
   /** Track index */
   index: number
-  /** Track type ("video" or "audio") */
-  trackType: string
+  /** Track type. Chunks only come from the video and audio tracks. */
+  trackType: 'video' | 'audio' | 'subtitle' | 'data'
   /** Codec string (WebCodecs format) */
   codec: string
   /** Duration in microseconds */
@@ -1898,25 +1898,25 @@ export type OpusBitstreamFormat = 'opus' | 'ogg'
 
 /** Opus encoder configuration (W3C WebCodecs Opus Registration) */
 export interface OpusEncoderConfig {
-  /** Bitstream format (default: "opus") */
-  format?: OpusBitstreamFormat
-  /** Signal type hint (default: "auto") */
-  signal?: OpusSignal
   /** Application mode (default: "audio") */
   application?: OpusApplication
+  /** Encoder complexity 0-10 (default: 5 mobile, 9 desktop) */
+  complexity?: number
+  /** Bitstream format (default: "opus") */
+  format?: OpusBitstreamFormat
   /**
    * Frame duration in microseconds (default: 20000)
    * Note: W3C spec uses unsigned long long, but NAPI-RS uses f64 for JS compatibility
    */
   frameDuration?: number
-  /** Encoder complexity 0-10 (default: 5 mobile, 9 desktop) */
-  complexity?: number
   /** Expected packet loss percentage 0-100 (default: 0) */
   packetlossperc?: number
-  /** Enable in-band FEC (default: false) */
-  useinbandfec?: boolean
+  /** Signal type hint (default: "auto") */
+  signal?: OpusSignal
   /** Enable DTX (default: false) */
   usedtx?: boolean
+  /** Enable in-band FEC (default: false) */
+  useinbandfec?: boolean
 }
 
 /** Opus signal type hint (W3C WebCodecs Opus Registration) */
@@ -2004,30 +2004,30 @@ export interface VideoDecoderConfigJs {
 export interface VideoDecoderConfigOutput {
   /** Codec string */
   codec: string
-  /** Coded width */
-  codedWidth?: number
   /** Coded height */
   codedHeight?: number
-  /** Codec description (e.g., avcC for H.264) - Uint8Array per spec */
-  description?: Uint8Array
+  /** Coded width */
+  codedWidth?: number
   /** Color space information for the video content */
   colorSpace?: VideoColorSpaceInit
-  /** Display aspect width (for non-square pixels) */
-  displayAspectWidth?: number
+  /** Codec description (e.g., avcC for H.264) - Uint8Array per spec */
+  description?: Uint8Array
   /** Display aspect height (for non-square pixels) */
   displayAspectHeight?: number
-  /** Rotation in degrees clockwise (0, 90, 180, 270) per W3C spec */
-  rotation?: number
+  /** Display aspect width (for non-square pixels) */
+  displayAspectWidth?: number
   /** Horizontal flip per W3C spec */
   flip?: boolean
+  /** Rotation in degrees clockwise (0, 90, 180, 270) per W3C spec */
+  rotation?: number
 }
 
 /** Result of isConfigSupported per WebCodecs spec */
 export interface VideoDecoderSupport {
-  /** Whether the configuration is supported */
-  supported: boolean
   /** The configuration that was checked */
   config: VideoDecoderConfig
+  /** Whether the configuration is supported */
+  supported: boolean
 }
 
 /** Bitrate mode for video encoding (W3C WebCodecs spec) */
@@ -2073,10 +2073,10 @@ export interface VideoEncoderEncodeOptionsForVp9 {
 
 /** Result of isConfigSupported per WebCodecs spec */
 export interface VideoEncoderSupport {
-  /** Whether the configuration is supported */
-  supported: boolean
   /** The configuration that was checked */
   config: VideoEncoderConfig
+  /** Whether the configuration is supported */
+  supported: boolean
 }
 
 /** options for copyTo operation. */
@@ -2098,7 +2098,7 @@ export interface VideoFrameInit {
   /** Duration in microseconds (optional) */
   duration?: number
   /** Alpha handling: "keep" (default) or "discard" */
-  alpha?: string
+  alpha?: AlphaOption
   /** Visible rect (optional) */
   visibleRect?: DOMRectInit
   /** Rotation in degrees clockwise (0, 90, 180, 270) - default 0 */

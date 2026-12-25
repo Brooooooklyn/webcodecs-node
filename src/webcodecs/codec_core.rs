@@ -18,11 +18,10 @@ use super::codec_object::{
   CodecInit, CodecObject, call, new_promise, reject, report, thrown_value, wake_js,
 };
 use super::codec_queue::{CodecQueue, Item, Output, Wakeups};
-use super::demuxer_base::panic_payload_message;
 use super::env_workers;
 use super::error::{
   abort_error, construct, dom_exception_for_rejection, error_as_dom_exception, invalid_state_error,
-  take_pending_exception, throw_invalid_state_error, unless_env_ends,
+  panic_payload_message, take_pending_exception, throw_invalid_state_error, unless_env_ends,
 };
 use super::event_target::{
   AddEventListenerOptions, DispatchedEvent, EventHandler, EventListener, EventListenerOptions,
@@ -294,7 +293,7 @@ impl<W: CodecWork> Codec<W> {
     Ok(())
   }
 
-  pub(crate) fn ondequeue(&self, env: &Env) -> Result<Option<Unknown<'static>>> {
+  pub(crate) fn ondequeue(&self, env: &Env) -> Option<Unknown<'static>> {
     self.js.object.listeners.ondequeue(env)
   }
 
@@ -307,7 +306,7 @@ impl<W: CodecWork> Codec<W> {
 
 /// The garbage collector drops the codec on the JS thread, so do not wait for the worker: freeing
 /// an encoder can take a while. It ends on its own, and until then it uses nothing that goes away:
-/// it owns the FFmpeg state, and a ThreadsafeFunction refuses calls once its env is gone. The env
+/// it owns the FFmpeg state, and a [`Wake`] does nothing once its env is gone. The env
 /// itself waits for its workers.
 impl<W: CodecWork> Drop for Codec<W> {
   fn drop(&mut self) {

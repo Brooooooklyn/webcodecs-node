@@ -188,3 +188,87 @@ test('AudioEncoder: the member flac, which Chrome does not have, is converted li
     }
   }
 })
+
+test('dictionaries that come out have their members in alphabetical order, as in Chrome', async (t) => {
+  const { AudioData, AudioDecoder, AudioEncoder, VideoColorSpace, VideoDecoder, VideoEncoder, VideoFrame } = webcodecs
+  const dictionaries: Record<string, object> = {}
+  const add = (name: string, value: object) => {
+    dictionaries[name] = value
+    for (const [member, inner] of Object.entries(value)) {
+      if (inner && typeof inner === 'object' && !ArrayBuffer.isView(inner) && !(inner instanceof ArrayBuffer)) {
+        add(`${name}.${member}`, inner)
+      }
+    }
+  }
+
+  const description = Uint8Array.of(1)
+  const video = {
+    codec: 'vp8',
+    width: 64,
+    height: 64,
+    displayWidth: 64,
+    displayHeight: 48,
+    bitrate: 1e5,
+    framerate: 30,
+  }
+  const audio = { sampleRate: 48_000, numberOfChannels: 2, bitrate: 128_000 }
+  add('VideoColorSpace', new VideoColorSpace({ transfer: 'bt709' }).toJSON())
+  add('VideoEncoder', await VideoEncoder.isConfigSupported({ ...video, latencyMode: 'realtime', alpha: 'discard' }))
+  add(
+    'VideoDecoder',
+    await VideoDecoder.isConfigSupported({
+      codec: 'vp8',
+      codedWidth: 64,
+      codedHeight: 64,
+      colorSpace: { transfer: 'bt709' },
+      description,
+      rotation: 90,
+      flip: true,
+      displayAspectWidth: 1,
+      displayAspectHeight: 1,
+      optimizeForLatency: true,
+    }),
+  )
+  add('AudioEncoder', await AudioEncoder.isConfigSupported({ codec: 'opus', ...audio, opus: {} }))
+  add('AudioDecoder', await AudioDecoder.isConfigSupported({ codec: 'opus', ...audio, description }))
+
+  const frame = new VideoFrame(new Uint8Array(64 * 64 * 4), {
+    format: 'RGBA',
+    codedWidth: 64,
+    codedHeight: 64,
+    timestamp: 0,
+  })
+  add('copyTo()', (await frame.copyTo(new Uint8Array(64 * 64 * 4)))[0])
+  const error = (reason: Error) => t.fail(reason.message)
+  const videoEncoder = new VideoEncoder({ output: (_, metadata) => add('video', metadata!), error })
+  videoEncoder.configure({ ...video, scalabilityMode: 'L1T2' })
+  videoEncoder.encode(frame)
+  await videoEncoder.flush()
+  videoEncoder.close()
+  frame.close()
+
+  const samples = new AudioData({
+    format: 'f32',
+    sampleRate: 48_000,
+    numberOfChannels: 2,
+    numberOfFrames: 1024,
+    timestamp: 0,
+    data: new Float32Array(2048),
+  })
+  const audioEncoder = new AudioEncoder({
+    output: (_, metadata) => {
+      if (metadata?.decoderConfig) add('audio', metadata)
+    },
+    error,
+  })
+  audioEncoder.configure({ codec: 'mp4a.40.2', ...audio })
+  audioEncoder.encode(samples)
+  await audioEncoder.flush()
+  audioEncoder.close()
+  samples.close()
+
+  t.is(Object.keys(dictionaries).length, 18, Object.keys(dictionaries).join())
+  for (const [name, value] of Object.entries(dictionaries)) {
+    t.deepEqual(Object.keys(value), Object.keys(value).sort(), name)
+  }
+})
