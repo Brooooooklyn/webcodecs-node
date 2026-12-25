@@ -6,7 +6,7 @@ use super::failure::{
   frame_index_error, unexpected_end,
 };
 use super::frame_cache::DecodedFrame;
-use super::frames::{Outcome, Work};
+use super::frames::{Image, Outcome, Work};
 use super::init::{ColorSpaceConversion, ImageDecodeResult};
 use super::jpeg::{JpegFill, read_jpeg};
 use super::pixels::tagged_by_samples;
@@ -21,18 +21,45 @@ use parking_lot::Mutex;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-/// Return a requested frame, or None while a streamed image may still grow to contain that frame.
-/// This implementation only emits complete frames; completeFramesOnly=false therefore retains the
-/// allowed complete-frame behavior rather than exposing partial progressive generations.
+/// The frame of a decode() call, or None while a streamed image may still grow to contain it. Only
+/// whole frames, also with completeFramesOnly=false, which allows that.
+type Answer = Result<Option<ImageDecodeResult>>;
+
+/// What it takes to answer a decode() call
+enum Found<'a> {
+  /// Nothing
+  Answer(Answer),
+  /// `decode_jpeg`
+  Jpeg,
+  /// This frame has to be decoded
+  Frame(Arc<Image>, Work<'a>),
+}
+
+/// Look up a requested frame, and decode it if it takes that
 pub(super) fn decode_frame(
   inner: &Arc<Mutex<ImageDecoderInner>>,
   frame_index: usize,
   epoch: u64,
-) -> Result<Option<ImageDecodeResult>> {
-  let (image, work, complete) = {
+) -> Answer {
+  match find_frame(inner, frame_index, epoch) {
+    Found::Answer(answer) => answer,
+    Found::Jpeg => decode_jpeg(inner, frame_index, epoch),
+    Found::Frame(image, work) => {
+      let frames = image.frames.as_ref();
+      let outcome = frames.map_or(Outcome::FrameFailed, |frames| {
+        frames.decode(&work, frame_index)
+      });
+      answer(inner, frame_index, epoch, &image, &work, outcome)
+    }
+  }
+}
+
+/// `decode_frame` as far as it goes without decoding
+fn find_frame(inner: &Arc<Mutex<ImageDecoderInner>>, frame_index: usize, epoch: u64) -> Found<'_> {
+  let (image, work) = {
     let mut guard = inner.lock();
     if guard.closed {
-      return Err(closed_error(&guard, frame_index));
+      return Found::Answer(Err(closed_error(&guard, frame_index)));
     }
     let complete = guard.complete.load(Ordering::Acquire);
     // A frame failure that left the decoder open: one that the collector found for this
@@ -44,39 +71,50 @@ pub(super) fn decode_frame(
     // unless the collector left that to the JS thread (`end_deferred`).
     if (guard.frame_failed.is_some() || guard.frames_failed) && guard.cache_epoch == epoch {
       if guard.stream_ended && !complete && !guard.end_deferred {
-        return Ok(None);
+        return Found::Answer(Ok(None));
       }
-      return Err(frame_failure(frame_index));
+      return Found::Answer(Err(frame_failure(frame_index)));
     }
     if guard.codec_id == Some(AVCodecID::Mjpeg) {
-      drop(guard);
-      return decode_jpeg(inner, frame_index, epoch, complete);
+      return find_jpeg(&mut guard, frame_index, epoch).map_or(Found::Jpeg, Found::Answer);
     }
     let Some(image) = guard.selected_image() else {
       if !complete {
-        return Ok(None);
+        return Found::Answer(Ok(None));
       }
       drop(guard);
       let error = Error::from_reason(INCOMPLETE);
-      return Err(decode_failure(inner, epoch, frame_index, error));
+      return Found::Answer(Err(decode_failure(inner, epoch, frame_index, error)));
     };
     if frame_index >= image.frame_count && image.frames.is_some() {
-      return if complete {
+      return Found::Answer(if complete {
         Err(frame_index_error(frame_index, image.frame_count))
       } else {
         Ok(None)
-      };
+      });
     }
     if let Some(frame) = guard.frames.get(frame_index) {
-      return Ok(Some(decode_result(&guard, frame)));
+      return Found::Answer(Ok(Some(decode_result(&guard, frame))));
     }
     let work = Work::new(inner, &guard, &image, complete);
-    (image, work, complete)
+    (image, work)
   };
-  let outcome = match &image.frames {
-    Some(frames) => frames.decode(&work, frame_index),
-    None => Outcome::FrameFailed,
-  };
+  let frames = image.frames.as_ref();
+  match frames.and_then(|frames| frames.known(&work, frame_index)) {
+    Some(outcome) => Found::Answer(answer(inner, frame_index, epoch, &image, &work, outcome)),
+    None => Found::Frame(image, work),
+  }
+}
+
+/// What the outcome of the work says to the decode() call, and to the decoder
+fn answer(
+  inner: &Arc<Mutex<ImageDecoderInner>>,
+  frame_index: usize,
+  epoch: u64,
+  image: &Image,
+  work: &Work,
+  outcome: Outcome,
+) -> Answer {
   let mut guard = inner.lock();
   if guard.closed {
     return Err(closed_error(&guard, frame_index));
@@ -110,7 +148,7 @@ pub(super) fn decode_frame(
         }
         return Err(frame_failure(frame_index));
       }
-      if !complete {
+      if !work.complete() {
         return Ok(None);
       }
       Err(unexpected_end(frame_index))
@@ -118,33 +156,36 @@ pub(super) fn decode_frame(
   }
 }
 
-/// `decode_frame` for a JPEG (`complete`: all the data is here, and Chrome has answered that)
-fn decode_jpeg(
-  inner: &Arc<Mutex<ImageDecoderInner>>,
-  frame_index: usize,
-  epoch: u64,
-  complete: bool,
-) -> Result<Option<ImageDecodeResult>> {
+/// `find_frame` for a JPEG. None: `decode_jpeg` decodes it.
+fn find_jpeg(guard: &mut ImageDecoderInner, frame_index: usize, epoch: u64) -> Option<Answer> {
+  // All the data is here, and Chrome has answered that
+  let complete = guard.complete.load(Ordering::Acquire);
   // Like Chrome, a JPEG has one frame: another index fails once the data is complete, before
   // any decode.
   if frame_index > 0 {
-    return if complete {
+    return Some(if complete {
       Err(frame_index_error(frame_index, 1))
     } else {
       Ok(None)
-    };
+    });
+  }
+  if let Some(frame) = guard.frames.get(0) {
+    return Some(Ok(Some(decode_result(guard, frame))));
   }
   // A JPEG stream's data so far is tried by the collector, in the stream's order
-  // (`FrameCall::Arrival`); here only once the data is complete (`FrameCall::Decode`). One
-  // decode() at a time does that: another one made in the same epoch waits for it, and takes its
-  // frame or its failure (see `JpegFill`).
+  // (`FrameCall::Arrival`); by `decode_jpeg` only once the data is complete (`FrameCall::Decode`).
+  // One decode() at a time does that: another one made in the same epoch waits for it, and takes
+  // its frame or its failure (see `JpegFill`).
+  (!complete || guard.jpeg_fill == Some(epoch)).then_some(Ok(None))
+}
+
+/// `decode_frame` for a JPEG
+fn decode_jpeg(inner: &Arc<Mutex<ImageDecoderInner>>, frame_index: usize, epoch: u64) -> Answer {
   let _fill = {
     let mut guard = inner.lock();
-    if let Some(frame) = guard.frames.get(0) {
-      return Ok(Some(decode_result(&guard, frame)));
-    }
-    if !complete || guard.jpeg_fill == Some(epoch) {
-      return Ok(None);
+    // Another decode() may have started since `find_frame`
+    if let Some(answer) = find_jpeg(&mut guard, frame_index, epoch) {
+      return answer;
     }
     (guard.cache_epoch == epoch).then(|| {
       guard.jpeg_fill = Some(epoch);
@@ -253,19 +294,29 @@ impl DecodeWork {
     }
   }
 
-  async fn decode(&self) -> Result<Option<ImageDecodeResult>> {
+  async fn decode(&self) -> Answer {
     if self.closed {
       return Err(invalid_state_error("ImageDecoder is closed"));
     }
-    let core = Core::for_frame(&self.inner, self.epoch).await;
-    abort_if_reset(&self.inner, self.epoch)?;
-    let (inner, frame_index, epoch) = (self.inner.clone(), self.frame_index, self.epoch);
-    let result = core
-      .run(move || decode_frame(&inner, frame_index, epoch))
-      .await?;
-    // A reset() that came while it ran: what it found is dropped.
-    abort_if_reset(&self.inner, self.epoch)?;
-    result
+    let (frame_index, epoch) = (self.frame_index, self.epoch);
+    abort_if_reset(&self.inner, epoch)?;
+    // Only what takes a decode waits for a core. It holds nothing of the image meanwhile.
+    let known = match find_frame(&self.inner, frame_index, epoch) {
+      Found::Answer(answer) => Some(answer),
+      Found::Jpeg | Found::Frame(..) => None,
+    };
+    let answer = if let Some(answer) = known {
+      answer
+    } else {
+      let core = Core::for_frame(&self.inner, epoch).await;
+      abort_if_reset(&self.inner, epoch)?;
+      let inner = self.inner.clone();
+      let decode = move || decode_frame(&inner, frame_index, epoch);
+      core.run(decode).await?
+    };
+    // A reset() that came meanwhile: what it found is dropped.
+    abort_if_reset(&self.inner, epoch)?;
+    answer
   }
 }
 

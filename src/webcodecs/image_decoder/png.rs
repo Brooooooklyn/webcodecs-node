@@ -64,11 +64,13 @@ struct PngFrames {
 }
 
 impl ImageFrames for PngFrames {
+  fn known(&self, work: &Work, index: usize) -> Option<Outcome> {
+    let is_cut = self.layout.frames[index].state == DataState::Incomplete;
+    (is_cut && !work.complete()).then_some(Outcome::Pending)
+  }
+
   fn decode(&self, work: &Work, index: usize) -> Outcome {
     let layout = &self.layout;
-    if layout.frames[index].state == DataState::Incomplete && !work.complete() {
-      return Outcome::Pending;
-    }
     let canvas_bytes = layout.width as usize * layout.height as usize * 4;
     decode_drawn(work, index, &self.links, canvas_bytes, |i, base| {
       if layout.frames[i].state == DataState::Complete {

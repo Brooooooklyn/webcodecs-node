@@ -39,7 +39,7 @@ impl Drop for JpegFill<'_> {
 /// Read the data so far: the metadata, and the frame when Chrome decodes it now (`jpeg_frame`)
 pub(super) fn read_jpeg(inner: &Arc<Mutex<ImageDecoderInner>>, call: FrameCall) -> Result<()> {
   let (data, desired, state) = {
-    let guard = inner.lock();
+    let mut guard = inner.lock();
     if guard.closed {
       return Err(invalid_state_error("ImageDecoder is closed"));
     }
@@ -47,6 +47,7 @@ pub(super) fn read_jpeg(inner: &Arc<Mutex<ImageDecoderInner>>, call: FrameCall) 
       all_data: guard.all_data,
       complete: guard.complete.load(Ordering::Acquire),
       rgb_decode: guard.rgb_decode,
+      probe_decodes: guard.probe_decodes(),
       cache_epoch: guard.cache_epoch,
     };
     let desired = guard.desired_width.zip(guard.desired_height);
@@ -72,6 +73,7 @@ pub(super) struct JpegState {
   pub(super) all_data: bool,
   pub(super) complete: bool,
   pub(super) rgb_decode: bool,
+  pub(super) probe_decodes: bool,
   pub(super) cache_epoch: u64,
 }
 
@@ -108,7 +110,7 @@ pub(super) fn jpeg_frame(
     jpeg_scale_numerator(info.width, info.height, desired)
   });
   let decode = match call {
-    FrameCall::Probe => state.rgb_decode,
+    FrameCall::Probe => state.probe_decodes,
     // Not after a reset(): Chrome checks the abort flag before it decodes
     // (image_decoder_core.cc Decode).
     FrameCall::Decode(epoch) => all_data && state.complete && epoch == state.cache_epoch,

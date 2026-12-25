@@ -149,32 +149,42 @@ struct WebpStill {
   truncated: bool,
 }
 
-impl ImageFrames for WebpStill {
-  fn decode(&self, work: &Work, _: usize) -> Outcome {
-    let complete = work.complete();
-    // YUV planes, unless a decode() tried the frame while its data was not all here: like Chrome,
-    // it is RGB from then on, also after a reset() (image_decoder_core.cc
-    // have_completed_rgb_decode_).
-    let Some(mut decoder) = work.decoder() else {
-      return Outcome::Stopped;
-    };
+impl WebpStill {
+  /// Whether the frame is YUV planes, as unless a decode() tried it while its data was not all here:
+  /// like Chrome, it is RGB from then on, also after a reset() (image_decoder_core.cc
+  /// have_completed_rgb_decode_). None: a close() or a reset() came.
+  fn is_yuv(&self, work: &Work) -> Option<bool> {
+    let mut decoder = work.decoder()?;
     let simple_lossy = self.header.simple_lossy;
     decoder.rgb_decode |= simple_lossy && !decoder.all_data;
-    let yuv = simple_lossy && !decoder.rgb_decode;
-    drop(decoder);
+    Some(simple_lossy && !decoder.rgb_decode)
+  }
+}
+
+impl ImageFrames for WebpStill {
+  fn known(&self, work: &Work, _: usize) -> Option<Outcome> {
+    let Some(yuv) = self.is_yuv(work) else {
+      return Some(Outcome::Stopped);
+    };
+    let complete = work.complete();
     // With the header of its image chunk only, libwebp's demuxer has the frame with number 0, so
     // Blink finds no frame 1 (WebPDemuxGetFrame) and fails a decode() made now. One made when
     // more data has come decodes.
-    if self.demux.frames[0].frame_num == 0 || (self.truncated && !yuv) {
-      return Outcome::DecoderFailed;
+    let fails = self.demux.frames[0].frame_num == 0 || (self.truncated && !yuv);
+    if !fails && webp::image_complete(work.data(), &self.demux, complete) {
+      return None;
     }
-    if !webp::image_complete(work.data(), &self.demux, complete) {
-      return if complete {
-        Outcome::DecoderFailed
-      } else {
-        Outcome::Pending
-      };
-    }
+    Some(if fails || complete {
+      Outcome::DecoderFailed
+    } else {
+      Outcome::Pending
+    })
+  }
+
+  fn decode(&self, work: &Work, _: usize) -> Outcome {
+    let Some(yuv) = self.is_yuv(work) else {
+      return Outcome::Stopped;
+    };
     let source = DecodedSource::Image {
       codec: AVCodecID::Webp,
       alpha: Some(self.header.flags & ALPHA_FLAG != 0),

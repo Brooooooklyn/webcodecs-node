@@ -1,12 +1,13 @@
 //! What reads a ReadableStream into the decoder, and how it ends
 
+use super::cores::Core;
 use super::failure::frame_failure_pending;
 use super::failure::{
   close_if_metadata_failed, closed_on_failure, closed_on_frame_failure, frame_failed,
   take_frame_failure,
 };
 use super::jpeg_tries::{JpegRetries, jpeg_try_wanted};
-use super::read::{FrameCall, read, reads_every_chunk};
+use super::read::{FrameCall, read, read_data, reads_every_chunk};
 use super::state::ImageDecoderInner;
 use super::state::{item_handled, signal_tracks_ready, wait_until};
 use super::stream_reader::{StreamItem, StreamReader};
@@ -14,6 +15,7 @@ use crate::ffi::AVCodecID;
 use futures::future::{Either, select};
 use napi::bindgen_prelude::*;
 use parking_lot::Mutex;
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -34,8 +36,80 @@ pub(super) async fn collect(
   }
 }
 
+/// What the JS thread has sent, in its order
+struct Items {
+  reader: StreamReader,
+  /// Those that are here already (see `up_to_last_try`)
+  early: VecDeque<StreamItem>,
+}
+
+impl Items {
+  async fn next(&mut self) -> Option<StreamItem> {
+    match self.early.pop_front() {
+      Some(item) => Some(item),
+      None => self.reader.items.recv().await,
+    }
+  }
+
+  /// Takes what is here already up to the last try of a JPEG for the decode() calls of this epoch.
+  /// Not what comes after it: whether the frame is RGB depends on which data was tried.
+  fn up_to_last_try(&mut self, epoch: u64) -> impl Iterator<Item = StreamItem> {
+    while let Ok(item) = self.reader.items.try_recv() {
+      self.early.push_back(item);
+    }
+    let mut count = 0;
+    for (i, item) in self.early.iter().enumerate() {
+      match item {
+        StreamItem::Chunk(_, None) => {}
+        StreamItem::Chunk(_, Some(tried)) | StreamItem::Decode(tried) if *tried == epoch => {
+          count = i + 1;
+        }
+        _ => break,
+      }
+    }
+    self.early.drain(..count)
+  }
+}
+
+/// Adds a chunk to the data
+fn append(inner: &Arc<Mutex<ImageDecoderInner>>, chunk: &[u8]) {
+  Arc::make_mut(&mut inner.lock().data).extend_from_slice(chunk);
+}
+
+/// Decodes the data so far of a JPEG for a decode() made when `cache_epoch` was `epoch`
+/// (`FrameCall::Arrival`)
+async fn try_frame(
+  inner: &Arc<Mutex<ImageDecoderInner>>,
+  epoch: u64,
+  items: &mut Items,
+  retries: &mut JpegRetries,
+) -> Result<()> {
+  if !inner.lock().ready {
+    // The tracks do not wait for the frames of other decoders
+    read(inner, false, false).await?;
+    signal_tracks_ready(inner);
+  }
+  let core = Core::for_frame(inner, epoch).await;
+  // The tries that came meanwhile need no decode of their own, and no other wait for a core: this
+  // one finds what they would. A decoder that failed answers each of them (`take_frame_failure`).
+  if !frame_failed(inner) {
+    for item in items.up_to_last_try(epoch) {
+      if let StreamItem::Chunk(chunk, _) = item {
+        retries.chunk(&chunk);
+        append(inner, &chunk);
+      }
+      item_handled(inner);
+    }
+  }
+  retries.run(inner, epoch);
+  let inner = inner.clone();
+  // Decodes nothing after a reset()
+  let decode = move || read_data(&inner, FrameCall::Arrival(epoch), false, false);
+  core.run(decode).await?
+}
+
 async fn read_all(
-  mut reader: StreamReader,
+  reader: StreamReader,
   inner: Arc<Mutex<ImageDecoderInner>>,
   codec_id: Option<AVCodecID>,
 ) -> Result<StreamEnd> {
@@ -43,6 +117,10 @@ async fn read_all(
   let mut next_probe_size = 1usize;
   let jpeg = codec_id == Some(AVCodecID::Mjpeg);
   let mut retries = JpegRetries::default();
+  let mut items = Items {
+    reader,
+    early: VecDeque::new(),
+  };
   let every_chunk = reads_every_chunk(codec_id);
   let mut first = true;
 
@@ -55,7 +133,7 @@ async fn read_all(
     // that comes in the order of the stream's results (`StreamItem::Failed`).
     let item = if !jpeg {
       match select(
-        std::pin::pin!(reader.items.recv()),
+        std::pin::pin!(items.next()),
         std::pin::pin!(wait_until(
           &inner,
           ImageDecoderInner::closed_on_frame_failure
@@ -69,7 +147,7 @@ async fn read_all(
         }
       }
     } else {
-      reader.items.recv().await
+      items.next().await
     };
     let (chunk, arrival) = match item {
       None | Some(StreamItem::End) => break,
@@ -92,7 +170,7 @@ async fn read_all(
           continue;
         }
         if jpeg_try_wanted(&inner, epoch) && retries.run(&inner, epoch) {
-          let tried = read(&inner, FrameCall::Arrival(epoch), false, false).await;
+          let tried = try_frame(&inner, epoch, &mut items, &mut retries).await;
           // A rejected metadata closes the decoder here, as for a probe.
           if close_if_metadata_failed(&inner) {
             return Ok(StreamEnd::Aborted(!data_complete.load(Ordering::Acquire)));
@@ -132,7 +210,7 @@ async fn read_all(
         // before the error that a decode() has not applied yet comes first: the JS thread
         // decides (`end_with_frame_failure`).
         let pending = begin_terminal_refresh(&inner);
-        let _ = read(&inner, FrameCall::Probe, true, true).await;
+        let _ = read(&inner, true, true).await;
         // A metadata that this refresh rejects closes the decoder, and `completed` rejects
         // with the error. So does a close on a failure that a decode() made meanwhile,
         // unless the failure was pending: the JS thread decides. A frame failure that the
@@ -155,20 +233,17 @@ async fn read_all(
         return Err(error);
       }
     };
-    let buffered_len = {
-      let mut inner_guard = inner.lock();
-      let data = Arc::make_mut(&mut inner_guard.data);
-      data.extend_from_slice(&chunk);
-      data.len()
-    };
+    append(&inner, &chunk);
 
     // A chunk that came to an idle JPEG stream while a decode() waits is decoded now,
     // before the reader sees what came with it (the close, say), as Chrome does, unless
     // the try can only give what the last one gave (`JpegRetries`).
-    let probe = buffered_len >= next_probe_size || every_chunk;
+    let probe = inner.lock().data.len() >= next_probe_size || every_chunk;
     if probe || arrival.is_some() {
-      let call = arrival.map_or(FrameCall::Probe, FrameCall::Arrival);
-      let tried = read(&inner, call, false, false).await;
+      let tried = match arrival {
+        Some(epoch) => try_frame(&inner, epoch, &mut items, &mut retries).await,
+        None => read(&inner, false, false).await,
+      };
       // A rejected metadata closes the decoder at once. A frame failure does not (see
       // `StreamItem::Decode`): a decode() that waits wakes and applies it.
       if close_if_metadata_failed(&inner) || (every_chunk && closed_on_frame_failure(&inner)) {
@@ -178,7 +253,7 @@ async fn read_all(
         signal_tracks_ready(&inner);
       }
       if probe {
-        next_probe_size = buffered_len.saturating_mul(2);
+        next_probe_size = inner.lock().data.len().saturating_mul(2);
       }
     }
   }
@@ -190,7 +265,7 @@ async fn read_all(
   // A JPEG frame failure found before the end that a decode() has not applied yet comes
   // first, as Chrome's failed decode does: the JS thread decides (`end_with_frame_failure`).
   let pending = begin_terminal_refresh(&inner);
-  let _ = read(&inner, FrameCall::Probe, true, true).await;
+  let _ = read(&inner, true, true).await;
   if close_if_metadata_failed(&inner)
     || closed_on_failure(&inner)
     || (every_chunk && closed_on_frame_failure(&inner))
@@ -270,14 +345,17 @@ mod tests {
   use super::super::state::ImageDecoderInner;
   use super::super::stream_reader::StreamItem;
   use super::super::testing::{
-    TWELVE_BIT_JPEG, failed_open_jpeg_stream, poll, reason, reset, stream_of, unread_decoder,
+    JPEG_420, TWELVE_BIT_JPEG, all_frames, failed_open_jpeg_stream, poll, poll_until, reason,
+    reset, stream_of, unread_decoder,
   };
   use super::{StreamEnd, collect, end_with_frame_failure, end_with_panic};
   use crate::ffi::AVCodecID;
+  use crate::webcodecs::VideoPixelFormat;
   use napi::tokio::runtime::Builder;
   use parking_lot::Mutex;
   use std::sync::Arc;
   use std::sync::atomic::Ordering;
+  use std::task::Poll;
 
   const PNG: &[u8] = include_bytes!("../../../__test__/fixtures/test.png");
 
@@ -293,6 +371,41 @@ mod tests {
     assert!(matches!(end, Ok(StreamEnd::Aborted(false))));
     let decode = DecodeWork::first(&inner).run();
     assert_eq!(reason(runtime.block_on(decode)), "ok");
+  }
+
+  #[test]
+  fn the_tries_of_a_jpeg_that_wait_for_a_core_need_one_decode() {
+    let runtime = Builder::new_current_thread().build().unwrap();
+    let _context = runtime.enter();
+    let all = runtime.block_on(all_frames());
+    let inner = unread_decoder(b"", AVCodecID::Mjpeg, true);
+    inner.lock().jpeg_requests = 1;
+    let [start, middle, end] =
+      [0..650, 650..800, 800..JPEG_420.len()].map(|part| JPEG_420[part].to_vec());
+    let items = [
+      StreamItem::Chunk(start.into(), Some(0)),
+      StreamItem::Decode(0),
+      StreamItem::Chunk(middle.into(), None),
+      StreamItem::Chunk(end.into(), Some(0)),
+      StreamItem::End,
+    ];
+    let reader = stream_of(&inner, items);
+    let mut collected = std::pin::pin!(collect(reader, inner.clone(), Some(AVCodecID::Mjpeg)));
+    // The tracks need no core, the try does
+    let _ = poll_until(&mut collected, |_| inner.lock().ready);
+    assert!(poll(&mut collected).is_pending());
+    assert_eq!(inner.lock().data.len(), 650);
+    // The try gets one core, and another one would never come
+    let mut later = std::pin::pin!(all_frames());
+    assert!(poll(&mut later).is_pending());
+    drop(all);
+    let _ = poll_until(&mut collected, |_| inner.lock().data.len() > 650);
+    let _all = poll_until(&mut later, Poll::is_ready);
+    let end = poll_until(&mut collected, Poll::is_ready);
+    assert!(matches!(end, Poll::Ready(Ok(StreamEnd::Aborted(false)))));
+    // The frame of a try that did not know of the end
+    let frame = inner.lock().frames.get(0).unwrap();
+    assert_eq!(frame.format, VideoPixelFormat::BGRX);
   }
 
   #[test]

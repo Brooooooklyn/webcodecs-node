@@ -21,7 +21,13 @@ pub(super) struct Image {
 
 /// The frames of one format
 pub(super) trait ImageFrames: Send + Sync {
-  /// Decode a frame that is not kept
+  /// What the read of the data already says of a decode() of a frame that is not kept: often that its
+  /// data has not all arrived. None: it takes a decode to tell.
+  fn known(&self, _work: &Work, _index: usize) -> Option<Outcome> {
+    None
+  }
+
+  /// Decode a frame that is not kept, and of which nothing is `known`
   fn decode(&self, work: &Work, index: usize) -> Outcome;
 }
 

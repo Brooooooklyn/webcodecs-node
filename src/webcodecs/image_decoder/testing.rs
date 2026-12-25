@@ -1,11 +1,13 @@
 //! What the unit tests of the decoder share
 
+use super::cores::FRAMES;
 use super::decode::decode_frame;
 use super::hooks::{AFTER_JPEG_DECODE, BEFORE_FRAME};
 use super::read::{FrameCall, read_data};
 use super::state::{ImageDecoderInner, close_decoder};
 use super::stream_reader::{ReaderRefs, StreamItem, StreamReader};
 use crate::ffi::AVCodecID;
+use napi::tokio::sync::SemaphorePermit;
 use napi::tokio::sync::mpsc::unbounded_channel;
 use parking_lot::Mutex;
 use std::cell::Cell;
@@ -15,6 +17,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, Waker};
+use std::time::{Duration, Instant};
 
 /// A JPEG whose data ends inside its scan: Chrome fails its frame at a decode()
 pub(super) const TRUNCATED_JPEG: &[u8] =
@@ -52,6 +55,28 @@ pub(super) fn reason<T>(result: napi::Result<T>) -> String {
 
 pub(super) fn poll<T>(work: &mut Pin<&mut impl Future<Output = T>>) -> Poll<T> {
   work.as_mut().poll(&mut Context::from_waker(Waker::noop()))
+}
+
+/// Polls the work until this is `done`, and fails when that takes a minute: then it never will be
+pub(super) fn poll_until<T>(
+  work: &mut Pin<&mut impl Future<Output = T>>,
+  done: impl Fn(&Poll<T>) -> bool,
+) -> Poll<T> {
+  let start = Instant::now();
+  loop {
+    let result = poll(work);
+    if done(&result) {
+      return result;
+    }
+    assert!(result.is_pending() && start.elapsed().as_secs() < 60);
+    std::thread::sleep(Duration::from_millis(1));
+  }
+}
+
+/// All the cores that decode frames: the other tests wait meanwhile
+pub(super) async fn all_frames() -> SemaphorePermit<'static> {
+  let count = std::thread::available_parallelism().map_or(1, |n| n.get());
+  FRAMES.acquire_many(count.max(2) as u32).await.unwrap()
 }
 
 /// The collector's end of a stream that has given `items`

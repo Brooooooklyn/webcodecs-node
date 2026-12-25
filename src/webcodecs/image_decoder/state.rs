@@ -235,6 +235,12 @@ impl ImageDecoderInner {
     self.frames_failed = false;
   }
 
+  /// Whether a read for the metadata also decodes the frame: that of a JPEG that Chrome decodes to
+  /// RGB as the data arrives
+  pub(super) fn probe_decodes(&mut self) -> bool {
+    self.codec_id == Some(AVCodecID::Mjpeg) && self.rgb_decode && self.frames.get(0).is_none()
+  }
+
   pub(super) fn selected_image(&self) -> Option<Arc<Image>> {
     let selected = self.tracks.lock().selected()?;
     self.images.get(selected).cloned()

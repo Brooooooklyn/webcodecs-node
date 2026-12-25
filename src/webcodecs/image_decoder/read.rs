@@ -78,16 +78,15 @@ pub(super) fn reads_every_chunk(codec_id: Option<AVCodecID>) -> bool {
   matches!(codec_id, Some(AVCodecID::Png | AVCodecID::Webp))
 }
 
-/// `read_data` on another thread, once there is a core for it
+/// `read_data` for the metadata, on another thread, once there is a core for it
 pub(super) async fn read(
   inner: &Arc<Mutex<ImageDecoderInner>>,
-  call: FrameCall,
   data_complete: bool,
   stream_ended: bool,
 ) -> Result<()> {
   let core = Core::for_read(inner).await;
   let inner = inner.clone();
-  let read = move || read_data(&inner, call, data_complete, stream_ended);
+  let read = move || read_data(&inner, FrameCall::Probe, data_complete, stream_ended);
   core.run(read).await?
 }
 

@@ -87,11 +87,12 @@ struct AvifSequence {
 struct AvifFrames(Arc<AvifSequence>);
 
 impl ImageFrames for AvifFrames {
+  fn known(&self, work: &Work, index: usize) -> Option<Outcome> {
+    self.0.missing(work, index)
+  }
+
   fn decode(&self, work: &Work, index: usize) -> Outcome {
     let sequence = &self.0;
-    if let Some(missing) = sequence.missing(work, index) {
-      return missing;
-    }
     let starts_at = |i| {
       sequence.image.samples().all(|samples| {
         let tiles = samples.frame(work.data(), i);

@@ -10,7 +10,7 @@ use super::promises::{
   create_promise, decode_rejection, give_up_promises, has_call, has_calls, push_call, reject_calls,
   rejection_value, settle_call, settle_listed_call, settle_promise,
 };
-use super::read::{FrameCall, read};
+use super::read::read;
 use super::state::{Closed, ImageDecoderInner, close_decoder, signal_tracks_ready, update_loop};
 use super::stream::{StreamEnd, collect, end_with_frame_failure, end_with_panic};
 use super::stream_reader::{ReaderRefs, StreamReader, cancel_stream, release_refs, take_error};
@@ -155,7 +155,7 @@ impl ImageDecoder {
       let ready_inner = inner.clone();
       spawn_work(
         &inner,
-        async move { read(&read_inner, FrameCall::Probe, true, false).await },
+        async move { read(&read_inner, true, false).await },
         move |_, _| {
           ready_inner.lock().probing = false;
           close_if_metadata_failed(&ready_inner);
