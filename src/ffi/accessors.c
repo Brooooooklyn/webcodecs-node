@@ -545,6 +545,12 @@ void ffstream_drop_uneven_frame_rate(AVStream* stream) {
     }
 }
 
+// FFmpeg makes up the durations of the first packets from the rate in the bitstream. For some codecs it
+// takes the "real" rate for the later ones.
+void ffstream_use_coded_frame_rate(AVStream* stream) {
+    stream->r_frame_rate = stream->codecpar->framerate;
+}
+
 // The shape of a pixel. FFmpeg refuses to write a file when the stream and its parameters differ.
 void ffstream_set_sample_aspect_ratio(AVStream* stream, int num, int den) {
     stream->sample_aspect_ratio = (AVRational){ num, den };
@@ -570,17 +576,18 @@ int64_t ffstream_get_duration(const AVStream* stream) {
 
 /* How long after the packet with this decode time the next one comes in the index of the demuxer.
  * Returns 0 if it is not known. `end` is when the last one ends, or AV_NOPTS_VALUE if there can be more
- * packets than in the index, also between two of them. Those behind each other in the file have none
- * between them. */
-int64_t ffstream_get_time_to_next(AVStream* stream, int64_t timestamp, int64_t end) {
+ * packets than in the index. From the position `known` on, some can be missing between two of them, but
+ * not if these are behind each other in the file. */
+int64_t ffstream_get_time_to_next(AVStream* stream, int64_t timestamp, int64_t known, int64_t end) {
     int index = av_index_search_timestamp(stream, timestamp, AVSEEK_FLAG_ANY | AVSEEK_FLAG_BACKWARD);
     const AVIndexEntry* entry = avformat_index_get_entry(stream, index);
     const AVIndexEntry* next = avformat_index_get_entry(stream, index + 1);
     if (!entry || entry->timestamp != timestamp) {
         return 0;
     }
-    if (next && (end != AV_NOPTS_VALUE || next->pos == entry->pos + entry->size)) {
-        end = next->timestamp;
+    if (next) {
+        int is_next = FFMAX(entry->pos, next->pos) < known || next->pos == entry->pos + entry->size;
+        end = is_next ? next->timestamp : AV_NOPTS_VALUE;
     }
     return end == AV_NOPTS_VALUE ? 0 : av_sat_sub64(end, timestamp);
 }

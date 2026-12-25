@@ -17,6 +17,7 @@ import { type EncodedAudio, encodeAudio, type EncodedVideo, encodeVideo, HEIGHT,
 const fixture = (name: string) => readFileSync(join(import.meta.dirname, 'fixtures', name))
 
 const H264 = 'avc1.42001E'
+const HEVC = 'hvc1.1.6.L93.B0'
 const AAC = 'mp4a.40.2'
 const MP4_LAYOUTS = { plain: {}, 'fast start': { fastStart: true }, fragmented: { fragmented: true } }
 
@@ -129,21 +130,33 @@ function checkEnds(t: ExecutionContext, result: Demuxed, message: string): void 
   t.true(isClose(result.duration, end), `${message}: file ${result.duration}, not ${end}`)
 }
 
-/** Give a file of fragments an index of all of them, for its first track. */
-function withIndex(file: Uint8Array, distance = 0n): Buffer {
-  const starts = boxes(file).filter(({ type }) => type === 'moof')
-  const index = Buffer.alloc(32 + 12 * starts.length)
+/** The start and the fragments of a file */
+function fragmentsOf(file: Uint8Array): [Uint8Array, Uint8Array[]] {
+  const starts = boxes(file)
+    .filter(({ type }) => type === 'moof')
+    .map(({ start }) => start)
+  return [file.subarray(0, starts[0]), starts.map((start, i) => file.subarray(start, starts[i + 1]))]
+}
+
+/** An index of these fragments, for the first track. The times are in milliseconds. */
+function indexOf(fragments: Uint8Array[], { distance = 0n, start = 0n, duration = 400 } = {}): Buffer {
+  const index = Buffer.alloc(32 + 12 * fragments.length)
   index[0] = 1
   index.writeUInt32BE(1, 4)
   index.writeUInt32BE(1000, 8)
+  index.writeBigUInt64BE(start, 12)
   index.writeBigUInt64BE(distance, 20)
-  index.writeUInt16BE(starts.length, 30)
-  for (const [i, { start }] of starts.entries()) {
-    const end = starts[i + 1]?.start ?? file.length
-    index.writeUInt32BE(end - start, 32 + 12 * i)
-    index.writeUInt32BE(400, 36 + 12 * i)
+  index.writeUInt16BE(fragments.length, 30)
+  for (const [i, { length }] of fragments.entries()) {
+    index.writeUInt32BE(length, 32 + 12 * i)
+    index.writeUInt32BE(duration, 36 + 12 * i)
   }
-  return Buffer.concat([file.subarray(0, starts[0].start), box('sidx', index), file.subarray(starts[0].start)])
+  return box('sidx', index)
+}
+
+function withIndex(file: Uint8Array, distance = 0n): Buffer {
+  const [start, fragments] = fragmentsOf(file)
+  return Buffer.concat([start, indexOf(fragments, { distance }), ...fragments])
 }
 
 test('MP4: a damaged index does not keep a file from being read', async (t) => {
@@ -324,6 +337,21 @@ test('MP4: chunks of VP9 have the same durations after a seek', async (t) => {
   demuxer.close()
 })
 
+test('MP4: chunks of VP9 have the durations of the file when each fragment has an index', async (t) => {
+  // As the segments of DASH, one after the other
+  const file = fixture('duration/vp9-index.mp4')
+  const [start, fragments] = fragmentsOf(file.subarray(0, findBox(file, 'mfra')!.start))
+  const header = start.subarray(0, findBox(file, 'sidx')!.start)
+  const segments = fragments.flatMap((fragment, i) => [
+    indexOf([fragment], { start: BigInt(i) * 2000n, duration: 2000 }),
+    fragment,
+  ])
+  const { video, duration } = await demuxAll(Mp4Demuxer, Buffer.concat([header, ...segments]))
+  t.is(duration, 30_000_000)
+  t.is(video.length, 60)
+  t.deepEqual([...new Set(video.map(({ duration }) => duration))], [500_000])
+})
+
 test('Matroska: the file has a duration, and a track none', async (t) => {
   const video = await encodeVideo({ codec: H264 }, { timestamps: [0, 40_000], keyFrames: [0, 1] })
   const audio = await encodeAudio({ codec: 'opus' })
@@ -392,3 +420,43 @@ test('Matroska: a chunk has the same duration however it is read', async (t) => 
   }
   demuxer.close()
 })
+
+for (const codec of [H264, HEVC]) {
+  testPipe(`Matroska: chunks of ${codec} have durations if they come at the rate that it names`, async (t) => {
+    const video = await encodeVideo(
+      { codec, framerate: 25, latencyMode: 'realtime' },
+      { timestamps: Array.from({ length: 60 }, (_, i) => i * 40_000) },
+    )
+    const audio = repeated(await encodeAudio({ codec: 'opus' }), 0, 1_500_000)
+    const at = (time: (i: number) => number) =>
+      retimed(
+        video,
+        video.map((_, i) => time(i)),
+      )
+    const directory = mkdtempSync(join(tmpdir(), 'webcodecs-'))
+    try {
+      for (const [name, media, expected] of [
+        ['even', { video: at((i) => i * 40_000) }, 40_000],
+        ['slower', { video: at((i) => i * 100_000) }, null],
+        ['uneven', { video: at((i) => i * 70_000 + ((i * 7) % 5) * 10_000) }, null],
+        // More packets of audio than are needed of the video
+        ['late', { video: at((i) => 1_000_000 + i * 40_000), audio }, 40_000],
+        ['late and slower', { video: at((i) => 1_000_000 + i * 100_000), audio }, null],
+      ] as const) {
+        const file = mux(new MkvMuxer(), media)
+        const pipe = join(directory, name)
+        execFileSync('mkfifo', [pipe])
+        const writing = writeFile(pipe, file)
+        for (const source of [pipe, file]) {
+          const result = await demuxAll(MkvDemuxer, source)
+          const durations = new Set(result.video.map(({ duration }) => duration))
+          t.is(result.video.length, 60)
+          t.deepEqual([...durations], [expected], `${name}, ${source === pipe ? 'pipe' : 'buffer'}`)
+        }
+        await writing
+      }
+    } finally {
+      rmSync(directory, { recursive: true })
+    }
+  })
+}

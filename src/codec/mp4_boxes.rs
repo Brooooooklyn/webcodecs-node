@@ -14,8 +14,11 @@ const MAX_BOXES: usize = 10_000;
 /// How many are looked at after the `moov` box. Every picture can have two.
 const MAX_FRAGMENT_BOXES: usize = 1 << 20;
 
-/// What is read at once, enough for all that comes before the media of a track
-const READ_SIZE: usize = 512;
+/// How many tracks can have fragments that are looked at. FFmpeg refuses files with more tracks.
+const MAX_TRACKS: usize = 1000;
+
+/// What is read at once, a page of most operating systems
+const READ_SIZE: usize = 4096;
 
 /// The most that is read of a list. A single fragment of some hours has a few megabytes.
 const MAX_LIST_SIZE: u64 = 16 << 20;
@@ -38,9 +41,9 @@ pub enum Contents {
 pub struct Movie {
   /// Whether samples can come in fragments after the header
   pub is_fragmented: bool,
-  /// Whether an index before the fragments lists all of them. FFmpeg then reads each one only when it
-  /// gets there.
-  pub has_whole_index: bool,
+  /// Where an index is that lists the fragments up to the last one, if there is one. FFmpeg reads those
+  /// before it when it opens the file, and each of the others only when it gets there.
+  pub index_start: Option<u64>,
   /// Units of a second for the durations of edits. 0 when it is not known.
   time_scale: i32,
   tracks: Vec<Track>,
@@ -69,6 +72,13 @@ struct Edit {
   duration: i64,
   /// From where on, in units of the track. -1 is a time in which nothing is shown.
   media_time: i64,
+}
+
+impl Edit {
+  /// Whether it is a time in which nothing is shown
+  fn is_empty(&self) -> bool {
+    self.media_time == -1
+  }
 }
 
 /// How many samples in a row have which value
@@ -101,7 +111,7 @@ impl Movie {
     };
     if track.is_empty() {
       // FFmpeg gives it the end of the index
-      return self.has_whole_index.then_some(0);
+      return self.index_start.map(|_| 0);
     }
     if self.time_scale == 0 && !track.edits.is_empty() {
       return None;
@@ -122,26 +132,37 @@ impl Movie {
       }
       None => duration.saturating_add(track.extra_time()),
     };
+    let is_in_header = track.fragment_samples == 0;
+    let edits = match &track.edits[..] {
+      all if is_in_header => all,
+      // FFmpeg only uses these for fragments
+      [empty, next, ..] if empty.is_empty() && !next.is_empty() => &track.edits[..2],
+      all => &all[..all.len().min(1)],
+    };
+    let count = edits.iter().filter(|edit| !edit.is_empty()).count();
     let mut end = 0_i64;
     let mut shown = 0_i64;
-    for edit in &track.edits {
-      if edit.media_time == -1 {
+    let mut is_first = true;
+    for edit in edits {
+      if edit.is_empty() {
         end = end.saturating_add(units(edit));
         continue;
       }
       let mut start = edit.media_time.max(0);
-      if is_video && shown == 0 && track.fragment_samples == 0 {
+      if is_video && is_first && is_in_header {
         start = track.first_shown(start);
       }
+      is_first = false;
       // Some edits claim more than there is
       let mut length = media_end.saturating_sub(start).max(0);
-      if edit.duration > 0 && track.fragment_samples == 0 {
+      // One without a duration is for all that follows, but not one of several
+      if is_in_header && (edit.duration > 0 || count > 1) {
         length = length.min(units(edit));
       }
       shown = shown.saturating_add(length);
       end = end.saturating_add(length);
     }
-    if track.edits.iter().all(|edit| edit.media_time == -1) {
+    if count == 0 {
       shown = media_end;
       end = end.saturating_add(media_end);
     }
@@ -311,6 +332,7 @@ pub fn read(input: &mut impl InputStream) -> io::Result<Contents> {
       let mut movie = read_movie(&mut input, content).unwrap_or_default();
       if movie.is_fragmented
         && is_seekable
+        && movie.tracks.len() <= MAX_TRACKS
         && read_fragments(&mut input, after..size, &mut movie).is_err()
       {
         movie.tracks.clear();
@@ -401,12 +423,16 @@ fn read_last_fragments(
   let mut position = range.start;
   let mut has_skipped = false;
   let mut fragments: Vec<Range<u64>> = Vec::new();
-  // Where the last ones start, and where they end. Each track can have an index.
+  // Each track can have an index of all fragments before the first one, and each fragment one of its own.
+  // Where they are, and where the fragments in them end.
+  let mut indexes = Vec::new();
   let mut last_parts = None;
-  let mut index_end = 0;
   for _ in 0..MAX_FRAGMENT_BOXES {
     let Some((kind, content)) = box_at(input, position, range.end)? else {
-      movie.has_whole_index = fragments.last().is_some_and(|last| last.start < index_end);
+      if let Some(last) = fragments.last() {
+        let is_whole = |(_, end): &&(u64, u64)| last.start < *end;
+        movie.index_start = indexes.iter().find(is_whole).map(|(start, _)| *start);
+      }
       while let Some(fragment) = fragments.pop()
         && !movie.tracks.iter().all(Track::is_end_sure)
       {
@@ -420,11 +446,14 @@ fn read_last_fragments(
     };
     position = content.end;
     match &kind {
-      b"sidx" if fragments.is_empty() => {
+      b"sidx" => {
+        let start = content.start;
         let index = read_content(input, content, MAX_LIST_SIZE)?;
         if let Some(parts) = parse_index(&index, position) {
-          index_end = parts.end.max(index_end);
-          last_parts = Some(last_parts.map_or(parts.start, |start: u64| start.min(parts.start)));
+          indexes.push((start, parts.end));
+          if fragments.is_empty() {
+            last_parts = Some(last_parts.map_or(parts.start, |start: u64| start.min(parts.start)));
+          }
         }
       }
       b"moof" => match last_parts.take().filter(|_| uses_index) {
@@ -697,6 +726,9 @@ mod tests {
     fields.flat_map(|field| field.to_be_bytes()).collect()
   }
 
+  /// The size of the `ftyp` box
+  const BEFORE_MOOV: usize = 12;
+
   fn read_file(boxes: &[&[u8]]) -> Movie {
     let file = [&mp4_box(b"ftyp", &[b"isom"]), &boxes.concat()[..]].concat();
     match read(&mut BufferInput::new(file)).unwrap() {
@@ -784,6 +816,8 @@ mod tests {
         60_000,
       ),
       (&[[1000, 0], [1000, 0]], &even, &[], 20_000, 20_000),
+      // The second one is only padding
+      (&[[1000, 0], [0, 0]], &even, &[], 10_000, 10_000),
       (&[[2000, EMPTY]], &even, &[], 20_000, 60_000),
       // An edit that somebody wrote before the end was known
       (&[[0, 400]], &even, &reordered, 40_000, 40_000),
@@ -807,6 +841,10 @@ mod tests {
     }
     // Nothing of it is shown, or nothing is there
     assert_eq!(end(&[[4000, 50_000]], &even, &[], 40_000), None);
+    let started = std::time::Instant::now();
+    let many = vec![[1, 1 << 30]; 100_000];
+    assert_eq!(end(&many, &[(1 << 30, 1)], &[], 40_000), None);
+    assert!(started.elapsed().as_secs() < 10, "{:?}", started.elapsed());
     // Without a mvhd box nobody knows how long the edits are
     let headless = mp4_box(
       b"moov",
@@ -902,7 +940,8 @@ mod tests {
     ] {
       let movie = read_file(&[&header, &index, &fragments.concat()]);
       assert!(movie.is_fragmented);
-      assert_eq!(movie.has_whole_index, is_whole);
+      let start = BEFORE_MOOV + header.len() + 8;
+      assert_eq!(movie.index_start, is_whole.then_some(start as u64));
       let end = |id, duration| movie.end_of_track(id, AVRational::new(1, 1000), true, duration);
       // The one before the last picture ends last. The index can be that of a shorter track.
       assert_eq!(
@@ -913,11 +952,39 @@ mod tests {
       assert_eq!(end(1, 10_000), Some(1000 + 2400));
       assert_eq!(end(1, 10), None);
     }
+    // An index of its own for each fragment
+    let with_index = |fragment: &Vec<u8>| [index(0, &[fragment.len()]), fragment.clone()].concat();
+    let indexed: Vec<_> = fragments.iter().map(with_index).collect();
+    let last = indexed.last().map_or(0, Vec::len);
+    let indexed = indexed.concat();
+    let movie = read_file(&[&header, &indexed]);
+    let start = BEFORE_MOOV + header.len() + indexed.len() - last + 8;
+    assert_eq!(movie.index_start, Some(start as u64));
+    let ends = [1, 2].map(|id| movie.end_of_track(id, AVRational::new(1, 1000), true, 2400));
+    assert_eq!(ends, [Some(1000 + 2400), Some(500)]);
     // FFmpeg knows when a fragment starts that does not say it
     fragments.push(fragment(1, None, &[(40, 80), (40, 0)]));
     let movie = read_file(&[&header, &fragments.concat()]);
     let end = movie.end_of_track(1, AVRational::new(1, 1000), true, 2480);
     assert_eq!(end, Some(1000 + 2480));
+  }
+
+  #[test]
+  fn fragments_have_one_edit_after_an_empty_one() {
+    let more = mp4_box(b"mvex", &[]);
+    let samples = fragment(1, Some(0), &[(40, 0); 50]);
+    for (edits, expected) in [
+      (&[][..], 2000),
+      (&[[1000, 0], [1000, 1500]], 2000),
+      (&[[0, 40], [0, 40]], 1960),
+      (&[[500, -1], [0, 40], [0, 40]], 2460),
+      (&[[500, -1], [500, -1], [0, 40]], 2500),
+      (&[[500, -1]], 2500),
+    ] {
+      let movie = read_file(&[&moov(&[&track(1, edits, &[], &[]), &more]), &samples]);
+      let end = movie.end_of_track(1, AVRational::new(1, 1000), true, 2000);
+      assert_eq!(end, Some(expected), "{edits:?}");
+    }
   }
 
   #[test]

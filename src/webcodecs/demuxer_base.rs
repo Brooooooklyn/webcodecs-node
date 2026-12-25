@@ -228,7 +228,7 @@ const SEEK_MARGIN: i64 = 500_000;
 const SEEK_ROUNDS: usize = 100;
 
 /// How many pictures that decoding cannot start from seek() skips at most, one after the other, and how
-/// many bytes of them: hours of H.264 with intra refresh. That takes some seconds at most.
+/// many bytes of them: hours of H.264 with intra refresh. On a fast disk that takes some seconds at most.
 const MOST_DELTAS: usize = 10_000;
 const MOST_DELTA_BYTES: usize = 2 << 30;
 
@@ -364,12 +364,32 @@ impl Source {
       keeps_dts: false,
       ahead: VecDeque::new(),
     };
-    if source.demuxer.makes_up_durations() {
-      source.read_ahead(READ_AHEAD_PACKETS);
-      let first = source.ahead.iter().flatten().flatten();
-      source.demuxer.compare_made_up_durations(first);
-    }
+    source.check_made_up_durations();
     Ok(source)
+  }
+
+  /// See whether the first pictures come at the rate from which FFmpeg makes up durations. It has read
+  /// some already, also from a pipe, which can take long for more.
+  fn check_made_up_durations(&mut self) {
+    let streams = self.demuxer.streams_with_made_up_durations();
+    let mut left: HashMap<_, _> = streams.map(|index| (index, READ_AHEAD_PACKETS)).collect();
+    while !left.is_empty() && self.demuxer.is_at_first_packets() {
+      let read = self.demuxer.read_packet();
+      let stream = match &read {
+        Ok(Some((_, stream))) => Some(*stream),
+        _ => None,
+      };
+      self.ahead.push_back(read);
+      let Some(stream) = stream else { break };
+      if let Some(count) = left.get_mut(&stream) {
+        *count -= 1;
+        if *count == 0 {
+          left.remove(&stream);
+        }
+      }
+    }
+    let first = self.ahead.iter().flatten().flatten();
+    self.demuxer.compare_made_up_durations(first);
   }
 
   /// Read up to `count` packets for the calls of `next_chunk` to come. For JS nothing changes: the

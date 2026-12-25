@@ -18,6 +18,7 @@ use crate::ffi::accessors::{
   ffstream_drop_uneven_frame_rate, ffstream_get_avg_frame_rate, ffstream_get_codecpar,
   ffstream_get_disposition, ffstream_get_duration, ffstream_get_id, ffstream_get_index,
   ffstream_get_start_time, ffstream_get_time_base, ffstream_get_time_to_next,
+  ffstream_use_coded_frame_rate,
 };
 use crate::ffi::avformat::{
   AVFormatContext, AVStream, av_find_input_format, av_guess_sample_aspect_ratio, av_read_frame,
@@ -222,13 +223,15 @@ pub struct DemuxerContext {
   streams: Vec<StreamInfo>,
   /// When the media end, in microseconds from zero
   duration: Option<i64>,
-  /// Whether FFmpeg reads the fragments of an MP4 file only when it gets there
-  reads_fragments_late: bool,
+  /// The position in an MP4 file from which on FFmpeg reads fragments only when it gets there
+  late_fragments: Option<u64>,
   /// The durations by stream that are not in the file, and wrong as far as is known. See
   /// `made_up_duration()`.
   made_up_durations: HashMap<i32, i64>,
   /// What `index_size()` was after opening
   first_index_size: i64,
+  /// How often opening read from the input
+  first_reads: usize,
 }
 
 impl DemuxerContext {
@@ -309,9 +312,10 @@ impl DemuxerContext {
       container,
       streams: Vec::new(),
       duration: None,
-      reads_fragments_late: movie.has_whole_index,
+      late_fragments: movie.index_start,
       made_up_durations: HashMap::new(),
       first_index_size: 0,
+      first_reads: 0,
     };
     demuxer.parse_streams();
     // avformat_find_stream_info() fills in guesses for what the file does not say
@@ -348,7 +352,9 @@ impl DemuxerContext {
         if declared.frame_rate.0 == 0
           && let Some(duration) = unsafe { made_up_duration(of_context, stream) }
         {
+          // SAFETY: as above
           demuxer.made_up_durations.insert(stream.index, duration);
+          unsafe { ffstream_use_coded_frame_rate(of_context) };
         }
         continue;
       }
@@ -374,6 +380,7 @@ impl DemuxerContext {
       unsafe { ffstream_drop_uneven_frame_rate(stream_at(index)) };
     }
     demuxer.first_index_size = demuxer.index_size();
+    demuxer.first_reads = demuxer.io.reads();
     Ok(demuxer)
   }
 
@@ -573,21 +580,27 @@ impl DemuxerContext {
     }
     // The last one lasts until the end of the track. If FFmpeg reads the fragments one after the
     // other, the last one that it knows is only that of a fragment.
-    let end = info.duration.filter(|_| !self.reads_fragments_late);
+    let end = info.duration.filter(|_| self.late_fragments.is_none());
+    let known = self.late_fragments.map_or(i64::MAX, |start| start as i64);
     // SAFETY: the stream belongs to the context. These codecs do not reorder pictures, so the time in
     // the index is that of the packet.
     let duration = unsafe {
       let stream = fffmt_get_stream(self.ptr.as_ptr(), info.index as u32);
-      ffstream_get_time_to_next(stream, packet.dts(), end.unwrap_or(AV_NOPTS_VALUE))
+      ffstream_get_time_to_next(stream, packet.dts(), known, end.unwrap_or(AV_NOPTS_VALUE))
     };
     if duration > 0 {
       packet.set_duration(duration);
     }
   }
 
-  /// Whether FFmpeg makes up durations that can be wrong
-  pub fn makes_up_durations(&self) -> bool {
-    !self.made_up_durations.is_empty()
+  /// The streams for which FFmpeg makes up durations that can be wrong
+  pub fn streams_with_made_up_durations(&self) -> impl Iterator<Item = i32> {
+    self.made_up_durations.keys().copied()
+  }
+
+  /// Whether all packets so far were in memory after opening, where FFmpeg looks at the first ones
+  pub fn is_at_first_packets(&mut self) -> bool {
+    self.io.reads() == self.first_reads
   }
 
   /// Find out from the first packets of the file whether pictures come at the rate from which FFmpeg
@@ -606,7 +619,7 @@ impl DemuxerContext {
       // Timestamps are rounded
       let most = (*duration / 8).max(1).unsigned_abs();
       let fits = |times: &[i64; 2]| times[1].saturating_sub(times[0]).abs_diff(*duration) <= most;
-      times.len() < 2 || !times.array_windows().all(fits)
+      !times.array_windows().all(fits)
     });
   }
 

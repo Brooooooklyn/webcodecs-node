@@ -270,12 +270,18 @@ unsafe extern "C" {
   pub fn ffstream_get_avg_frame_rate(stream: *const AVStream, num: *mut c_int, den: *mut c_int);
   pub fn ffstream_set_avg_frame_rate(stream: *mut AVStream, num: c_int, den: c_int);
   pub fn ffstream_drop_uneven_frame_rate(stream: *mut AVStream);
+  pub fn ffstream_use_coded_frame_rate(stream: *mut AVStream);
   pub fn ffstream_set_sample_aspect_ratio(stream: *mut AVStream, num: c_int, den: c_int);
   pub fn ffstream_get_disposition(stream: *const AVStream) -> c_int;
   pub fn ffstream_get_id(stream: *const AVStream) -> c_int;
   pub fn ffstream_get_start_time(stream: *const AVStream) -> i64;
   pub fn ffstream_get_duration(stream: *const AVStream) -> i64;
-  pub fn ffstream_get_time_to_next(stream: *mut AVStream, timestamp: i64, end: i64) -> i64;
+  pub fn ffstream_get_time_to_next(
+    stream: *mut AVStream,
+    timestamp: i64,
+    known: i64,
+    end: i64,
+  ) -> i64;
 
   // ========================================================================
   // AVCodecParameters Accessors
