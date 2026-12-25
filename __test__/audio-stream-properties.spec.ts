@@ -477,7 +477,8 @@ testOpusRestart('Opus: a decoder can start with the first packet after a flush',
   }
 })
 
-test('held audio needs little more memory than its samples', async (t) => {
+// Alone, because it measures the memory of the process
+test.serial('held audio needs little more memory than its samples', async (t) => {
   // 2.5 ms of a codec whose decoder makes room for 120 ms at a time
   const config = { codec: 'opus', sampleRate: 48000, numberOfChannels: 2, opus: { frameDuration: 2500 } }
   const { chunks, decoderConfig } = await encodeAll(config, (frame) => sound(frame / 48000), { frames: 48000 })
@@ -493,7 +494,7 @@ test('held audio needs little more memory than its samples', async (t) => {
   t.true(outputs.length > 7000)
   // 120 samples of 8 bytes, and the objects around them
   const each = held / outputs.length
-  t.true(underAsan || each < 15_000, `${each} bytes for each output of 960`)
+  t.true(underAsan || each < 10_000, `${each} bytes for each output of 960`)
   for (const data of outputs) data.close()
   decoder.close()
 })
