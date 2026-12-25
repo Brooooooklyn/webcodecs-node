@@ -1451,7 +1451,7 @@ const REPORTED: [name: string, thrown: string, queueMicrotask: string, reported:
   ['an object', "new Error('boom')", 'native', ['boom']],
   ['a string', "'boom'", 'native', ['boom']],
   ['undefined', 'undefined', 'native', ['undefined']],
-  ['a queueMicrotask that throws', "new Error('boom')", "() => { throw new Error('own') }", ['own', 'boom']],
+  ['a queueMicrotask that throws', "new Error('boom')", "() => { throw new Error('own') }", ['boom', 'own']],
   ['one that calls at once', "new Error('boom')", '(callback) => callback()', ['boom']],
   ['one that calls twice', "new Error('boom')", '(callback) => { native(callback); native(callback) }', ['boom']],
   ['one that never calls', "new Error('boom')", '() => {}', ['boom']],

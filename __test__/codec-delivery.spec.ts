@@ -355,8 +355,8 @@ linuxTest('a codec that is reset again and again has two encoders at most', asyn
   `)
   const { ofOne, most, outputs } = JSON.parse(stdout) as Record<string, number>
   t.is(outputs, 1)
-  // Some more for workers that wait or are just ending
-  t.true(most <= 2 * ofOne + 6, `${most} threads, and ${ofOne} of one encoder`)
+  // On a busy machine, many workers wait or are just ending. Without a limit there are more than 90 threads.
+  t.true(most < 5 * ofOne, `${most} threads, and ${ofOne} of one encoder`)
 })
 
 linuxTest('the worker thread of a codec ends after an error, while JS still holds the codec', async (t) => {

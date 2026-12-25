@@ -776,9 +776,14 @@ pub(crate) fn report_exception(env: &Env, scope: Option<&AsyncScope>, exception:
   // Deno only shows "null" for what is reported in a microtask.
   if !is_deno(env) {
     run_in(scope, env, move |env| {
-      if report_in_microtask(env, waiting).is_err()
+      if report_in_microtask(env, waiting.clone()).is_err()
         && let Ok(Some(thrown)) = take_pending_exception(env)
       {
+        // Not left for the task: while the other exception is handled, JS can call the reporter, and
+        // Node.js 24 ends the process when an exception is reported meanwhile.
+        if let Some(exception) = waiting.take().and_then(|thrown| thrown.get(env)) {
+          report(env, exception);
+        }
         report(env, thrown.raw());
       }
     });
