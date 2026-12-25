@@ -17,8 +17,8 @@ use crate::ffi::{AV_NOPTS_VALUE, AVCodecID, AVHWDeviceType};
 use crate::webcodecs::bitstream::h264::{self, H264Sps, MAX_REORDER_DEPTH};
 use crate::webcodecs::bitstream::nal::{join_nals, nals, to_framing};
 use crate::webcodecs::bitstream::{
-  NalFraming, av1, display_event_count, h264_in_band_sps, has_several_frames, hevc, picture_size,
-  stream_framing,
+  NalFraming, av1, description_nals, display_event_count, h264_in_band_sps, has_several_frames,
+  hevc, picture_size, stream_framing,
 };
 use crate::webcodecs::codec_core::not_opened;
 use crate::webcodecs::decoded_frame::{DecodedSource, decoded_frame_format, separate_chroma};
@@ -149,6 +149,12 @@ struct FrameOrigin {
   seq: Option<u64>,
   timestamp: i64,
   duration: Option<i64>,
+}
+
+#[derive(Clone, Copy)]
+struct LastFrame {
+  seq: u64,
+  timestamp: i64,
 }
 
 #[derive(Default)]
@@ -331,10 +337,12 @@ pub(super) struct DecoderSession {
   fresh: bool,
   /// The context got no packet since it was opened or flushed.
   idle: bool,
-  /// The timestamp of the last frame that the context gave since then.
-  last_frame: Option<i64>,
+  /// The chunk of the last frame that the context gave since then.
+  last_frame: Option<LastFrame>,
   pending: PendingChunks,
   next_seq: u64,
+  /// The chunk that the size in the plan is from.
+  sized_since: u64,
   alpha: Option<AlphaDecoder>,
   /// Whether a frame came out without the alpha its chunk had, because no pixel format holds it.
   alpha_dropped: bool,
@@ -367,6 +375,7 @@ impl DecoderSession {
       last_frame: None,
       pending: PendingChunks::default(),
       next_seq: 1,
+      sized_since: 0,
       alpha: None,
       alpha_dropped: false,
     })
@@ -518,7 +527,7 @@ impl DecoderSession {
       }
       self.follow_picture_size(&data, &nals, out)?;
     } else if chunk.chunk_type == EncodedVideoChunkType::Key {
-      self.follow_in_band_sps(&nals, out)?;
+      self.follow_sps(&nals, out)?;
     }
     if has_several_frames(codec, self.sps, &nals) {
       let error = "The chunk has more than one picture. It has to be one access unit.";
@@ -607,6 +616,7 @@ impl DecoderSession {
       return Ok(());
     };
     self.plan.stream_size = Some(size);
+    self.sized_since = self.next_seq;
     // The threads of a hardware decoder do not depend on it
     if self.runs_on_hardware() {
       return Ok(());
@@ -658,20 +668,22 @@ impl DecoderSession {
   }
 
   /// The chunks that are pending, without those that belong before the last frame: they give none any
-  /// more.
+  /// more. After a jump back, the timestamps of later chunks are lower too.
   fn frames_to_come(&self) -> usize {
-    let chunks = self.pending.0.values();
-    match self.last_frame {
-      Some(last) => chunks.filter(|chunk| chunk.timestamp >= last).count(),
-      None => chunks.len(),
-    }
+    let Some(last) = self.last_frame else {
+      return self.pending.0.len();
+    };
+    let is_to_come = |(seq, chunk): &(&u64, &ChunkMeta)| {
+      chunk.timestamp >= last.timestamp || **seq > last.seq && !chunk.optional
+    };
+    self.pending.0.iter().filter(is_to_come).count()
   }
 
-  /// H.264 without an avcC: the key frame's own SPS says how much the decoder must hold back, and
-  /// that is set when it is opened, as are the threads. Between two streams it is opened again for a
-  /// new SPS, within one only when it would hold back too little or has other threads than it needs.
-  fn follow_in_band_sps(&mut self, nals: &[&[u8]], out: &mut dyn Sink<VideoFrame>) -> DecodeResult {
-    let Some(sps) = h264_in_band_sps(nals) else {
+  /// The SPS of an H.264 key frame says how much the decoder must hold back, and that is set when it
+  /// is opened, as are the threads. Between two streams it is opened again for a new SPS, within one
+  /// only when it would hold back too little or has other threads than it needs.
+  fn follow_sps(&mut self, nals: &[&[u8]], out: &mut dyn Sink<VideoFrame>) -> DecodeResult {
+    let Some(sps) = h264_in_band_sps(nals).or_else(|| self.sps_of_earlier(nals)) else {
       return Ok(());
     };
     let is_new = self.sps.replace(sps) != Some(sps);
@@ -687,6 +699,18 @@ impl DecoderSession {
       return Ok(());
     }
     self.reopen(Some(sps), unfit, out)
+  }
+
+  /// The SPS of an H.264 key frame that comes without one. It can go back to another than the last.
+  fn sps_of_earlier(&self, nals: &[&[u8]]) -> Option<H264Sps> {
+    if self.sets.is_empty() {
+      // Only the description has any, and `sps` is from there
+      return None;
+    }
+    let description = self.plan.description.as_deref().unwrap_or_default();
+    let mut earlier = description_nals(AVCodecID::H264, description);
+    earlier.extend(self.sets.values().map(Vec::as_slice));
+    H264Sps::of_picture(nals, &earlier)
   }
 
   /// The first data for a context that was opened in the middle of an H.264 stream: `data` with
@@ -802,7 +826,19 @@ impl DecoderSession {
     }
     for frame in frames {
       let origin = self.pending.origin_of(&frame);
-      self.last_frame = Some(origin.timestamp);
+      self.last_frame = Some(LastFrame {
+        seq: origin.seq.unwrap_or(self.next_seq),
+        timestamp: origin.timestamp,
+      });
+      // VP9 can grow between key frames
+      let size = (frame.width(), frame.height());
+      let pixels = |(width, height)| u64::from(width) * u64::from(height);
+      if self.plan.codec == AVCodecID::Vp9
+        && origin.seq >= Some(self.sized_since)
+        && (self.plan.stream_size).is_some_and(|known| pixels(known) < pixels(size))
+      {
+        self.plan.stream_size = Some(size);
+      }
       // One VideoFrame per chunk: the visible frames of a VP9 superframe are the spatial layers of
       // one picture, and the last is the finest. libvpx, and so Chrome, gives only that one.
       if origin
@@ -1273,6 +1309,24 @@ mod tests {
   }
 
   #[test]
+  fn vp9_can_grow_without_a_key_frame() {
+    let config = VideoDecoderConfig {
+      codec: "vp09.00.40.08".into(),
+      ..Default::default()
+    };
+    let plan = DecoderPlan::resolve(&config).unwrap();
+    let mut session = DecoderSession::open_with(plan, open_context).unwrap();
+    let mut frames = Vec::new();
+    for chunk in encoded(VideoCodec::Vp9, (320, 192), 0) {
+      session.decode(&chunk, &mut frames).unwrap();
+      // As if the key frame had been smaller
+      session.plan.stream_size = Some((160, 96));
+    }
+    session.drain(&mut frames).unwrap();
+    assert_eq!(session.plan.stream_size, Some((320, 192)));
+  }
+
+  #[test]
   fn too_few_threads_are_an_error_only_without_a_decoder_that_fits() {
     // The decoder is open before the first SPS comes. It holds back more than it has to.
     LEFT.set(1);
@@ -1443,13 +1497,19 @@ mod tests {
       );
     }
     assert!(session.give_up_all_but(MAX_PENDING).is_err());
-    session.last_frame = Some(0);
+    session.last_frame = Some(LastFrame {
+      seq: 0,
+      timestamp: 0,
+    });
     assert!(session.give_up_all_but(MAX_PENDING).is_ok());
     assert_eq!(session.pending.0.len(), MAX_PENDING);
     assert_eq!(frames.len(), 0);
 
     // Once there was a frame, others may be missing.
-    session.last_frame = Some(0);
+    session.last_frame = Some(LastFrame {
+      seq: 0,
+      timestamp: 0,
+    });
     assert_eq!(session.give_up_all_but(0), Ok(()));
   }
 

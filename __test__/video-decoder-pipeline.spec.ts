@@ -411,13 +411,14 @@ for (const [name, codec] of Object.entries(inBand)) {
       decoder.configure({ codec: small.config.codec, hardwareAcceleration: 'prefer-software' })
       for (const chunk of large.chunks) decoder.decode(chunk)
       if (flush) await decoder.flush()
-      for (const [i, chunk] of small.chunks.entries()) {
+      // The second time, the timestamps jump back
+      for (const [i, chunk] of [...small.chunks, ...small.chunks].entries()) {
         decoder.decode(chunk)
         await waitFor(() => frames.length >= 6 + i || errors.length > 0, `output of chunk ${i}, flush ${flush}`)
       }
       await decoder.flush()
       t.deepEqual(errors, [])
-      t.deepEqual(timestamps(), ms(0, 18))
+      t.deepEqual(timestamps(), [...ms(0, 18), ...ms(6, 18)])
       close()
     }
   })
@@ -471,6 +472,29 @@ test('h264: parameter sets of earlier chunks serve the whole stream', async (t) 
       frames.map((frame) => frame.visibleRect?.height),
       [16, 16, 12, 12, 16, 16],
     )
+    close()
+  }
+})
+
+test('h264: a key frame without parameter sets can go back to those before the last', async (t) => {
+  // The first video reorders pictures without saying so. The second does not reorder, and its size needs
+  // another number of threads.
+  const [key, ...deltas] = h264Stream([0, 8, 4, 2, 6], { refs: 4, id: 1 })
+  const nals = splitAnnexb(chunkData(key))
+  const second = await encodeVideo({ ...inBand.h264, width: 1024, height: 576 }, 3, 10)
+  const third = [copyChunk(key, { data: joinAnnexb(nals.slice(2)) }), ...deltas]
+  const later = third.map((chunk) => copyChunk(chunk, { timestamp: chunk.timestamp + 20_000 }))
+  for (const flush of [false, true]) {
+    const { decoder, errors, timestamps, close } = collectingDecoder()
+    decoder.configure({ codec: 'avc1.4d001f' })
+    for (const chunks of [[key, ...deltas], second.chunks, later]) {
+      for (const chunk of chunks) decoder.decode(chunk)
+      if (flush) await decoder.flush()
+    }
+    await decoder.flush()
+    t.deepEqual(errors, [])
+    const shown = [0, 2, 4, 6, 8].map((time) => time * 1000)
+    t.deepEqual(timestamps(), [...shown, ...ms(10, 13), ...shown.map((time) => time + 20_000)])
     close()
   }
 })

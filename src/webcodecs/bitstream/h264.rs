@@ -35,6 +35,21 @@ pub fn parameter_set_id(nal: &[u8]) -> Option<(u8, u32)> {
   (id <= max_id && nal.len() <= MAX_SIZE).then_some((kind, id))
 }
 
+/// The id of the SPS that a PPS refers to.
+fn sps_id_of(pps: &[u8]) -> Option<u32> {
+  let mut r = BitReader::of_nal_payload(pps.get(1..)?, 16);
+  let _pic_parameter_set_id = r.ue()?;
+  r.ue()
+}
+
+/// The id of the PPS that a slice refers to.
+fn pps_id_of(slice: &[u8]) -> Option<u32> {
+  let mut r = BitReader::of_nal_payload(slice.get(1..)?, 32);
+  let _first_mb_in_slice = r.ue()?;
+  let _slice_type = r.ue()?;
+  r.ue()
+}
+
 /// The size of the lengths before NAL units, from the lengthSizeMinusOne of a record. 3 bytes are
 /// reserved.
 pub(super) fn length_size(length_size_minus_one: u8) -> Option<u8> {
@@ -218,6 +233,18 @@ impl H264Sps {
         poc_lsb_bits,
       }),
     })
+  }
+
+  /// The SPS of the picture in `nals`, which can refer to parameter sets among them and to `earlier`
+  /// ones. The last with an id counts.
+  pub fn of_picture(nals: &[&[u8]], earlier: &[&[u8]]) -> Option<Self> {
+    let find = |id| {
+      let mut sets = nals.iter().rev().chain(earlier.iter().rev());
+      sets.find(|set| parameter_set_id(set) == Some(id))
+    };
+    let slice = nals.iter().find(|nal| is_slice(nal))?;
+    let pps = find((NAL_PPS, pps_id_of(slice)?))?;
+    Self::parse(find((NAL_SPS, sps_id_of(pps)?))?)
   }
 
   /// One answer for several sets, any of which a picture may use. `None` when there is none, or one
@@ -546,6 +573,34 @@ mod tests {
     ];
     for nal in others {
       assert_eq!(parameter_set_id(nal), None, "{nal:?}");
+    }
+  }
+
+  #[test]
+  fn a_picture_names_its_parameter_sets() {
+    let sps = |id, refs| {
+      let bits = Bits::default().u(77, 8).u(0, 8).u(30, 8).ue(id).ue(4).ue(0);
+      let bits = bits.ue(4).ue(refs).u(0, 1).ue(0).ue(0).u(0b11, 2).u(0, 2);
+      bits.nal(&[0x67])
+    };
+    let pps = |id, sps| Bits::default().ue(id).ue(sps).nal(&[0x68]);
+    let slice = |pps| Bits::default().ue(0).ue(7).ue(pps).nal(&[0x65]);
+    let refs = |nals: &[&[u8]], earlier: &[&[u8]]| {
+      H264Sps::of_picture(nals, earlier).map(|sps| sps.max_ref_frames)
+    };
+    let (first, second, old) = (sps(0, 1), sps(3, 4), sps(3, 2));
+    let (to_first, to_second) = (pps(0, 0), pps(9, 3));
+    let earlier: [&[u8]; 5] = [&old, &first, &to_first, &second, &to_second];
+    assert_eq!(refs(&[&slice(0)], &earlier), Some(1));
+    assert_eq!(refs(&[&[9, 0x10], &slice(9)], &earlier), Some(4));
+    // Some come with the picture
+    assert_eq!(refs(&[&sps(3, 5), &slice(9)], &earlier), Some(5));
+    assert_eq!(refs(&[&pps(0, 3), &slice(0)], &earlier), Some(4));
+    // No picture, a PPS or an SPS that never came, a slice that ends early
+    let (slice, pps) = (slice(1), pps(1, 7));
+    let without: [&[&[u8]]; 4] = [&[], &[&slice], &[&pps, &slice], &[&slice[..1]]];
+    for nals in without {
+      assert_eq!(refs(nals, &earlier), None);
     }
   }
 
