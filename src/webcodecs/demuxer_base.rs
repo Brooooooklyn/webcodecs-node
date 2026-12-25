@@ -216,8 +216,10 @@ const READ_AHEAD_PACKETS: usize = 32;
 const READ_AHEAD_BYTES: usize = 1 << 20;
 
 /// What load() reads at most, after what FFmpeg needs, to find a video that starts long after the audio.
-/// These are more than a minute of one track.
+/// These are more than a minute of one track. The bytes are enough for the pictures of 200 Mbit/s that
+/// show whether they are even.
 const LATE_VIDEO_PACKETS: usize = 4096;
+const LATE_VIDEO_BYTES: usize = 16 << 20;
 
 /// What seek() reads at most to find where the video starts. The packets of the other tracks can come
 /// before it, a second of them in FFmpeg's MP4 demuxer.
@@ -233,9 +235,9 @@ const SEEK_MARGIN: i64 = 500_000;
 const SEEK_ROUNDS: usize = 100;
 
 /// How many pictures that decoding cannot start from seek() skips at most, one after the other, and how
-/// many bytes of them: hours of H.264 with intra refresh. On a fast disk that takes some seconds at most.
+/// many bytes it reads for that: hours of H.264 with intra refresh. That takes some seconds at most.
 const MOST_DELTAS: usize = 10_000;
-const MOST_DELTA_BYTES: usize = 2 << 30;
+const MOST_DELTA_BYTES: u64 = 256 << 20;
 
 /// How often FFmpeg seeks to the same place at most, because it read more of the index of an MP4 file.
 const SEEK_REPEATS: usize = 8;
@@ -386,7 +388,7 @@ impl Source {
       let is_free = self.demuxer.has_first_packet() || self.demuxer.is_at_end();
       let can_go_on = self.can_read_ahead
         && packets < LATE_VIDEO_PACKETS
-        && bytes < READ_AHEAD_BYTES
+        && bytes < LATE_VIDEO_BYTES
         && found.values().any(|count| *count < ENOUGH_PICTURES);
       if found.is_empty() || !is_free && !can_go_on {
         break;
@@ -546,7 +548,7 @@ impl Source {
     let is_h264 = stream.is_some_and(|s| s.codec_id == AVCodecID::H264);
     let units = |time| time_base.map_or(time, |time_base| to_units(time, time_base));
     let mut target = units(timestamp);
-    let mut bytes = 0;
+    let bytes_before = self.demuxer.bytes_read();
     for _ in 0..MOST_DELTAS {
       if video_track.is_some() && self.container == InputContainer::IsoBmff && self.can_read_ahead {
         self.seek_mp4(stream_index, target, units(SEEK_MARGIN))?;
@@ -565,11 +567,7 @@ impl Source {
         Some(time) if is_h264 && time <= target => target = time.saturating_sub(1),
         _ => return Ok(()),
       }
-      let ahead = self.ahead.iter().flatten().flatten();
-      bytes += ahead
-        .map(|(packet, _)| packet.as_slice().len())
-        .sum::<usize>();
-      if bytes > MOST_DELTA_BYTES {
+      if self.demuxer.bytes_read() - bytes_before > MOST_DELTA_BYTES {
         break;
       }
     }

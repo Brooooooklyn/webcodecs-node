@@ -275,6 +275,7 @@ unsafe extern "C" {
   pub fn ffstream_get_avg_frame_rate(stream: *const AVStream, num: *mut c_int, den: *mut c_int);
   pub fn ffstream_set_avg_frame_rate(stream: *mut AVStream, num: c_int, den: c_int);
   pub fn ffstream_drop_uneven_frame_rate(stream: *mut AVStream);
+  pub fn ffstream_is_encrypted(stream: *const AVStream) -> c_int;
   pub fn ffstream_set_rate_of_one_unit(stream: *mut AVStream);
   pub fn ffstream_mark_time_base(stream: *mut AVStream);
   pub fn ffstream_get_real_frame_rate(stream: *const AVStream, num: *mut c_int, den: *mut c_int);

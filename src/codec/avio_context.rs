@@ -36,6 +36,8 @@ struct Input {
   /// Where `stream` reads to. FFmpeg's own buffer may not be initialized, and
   /// has to stay as it is at the end of the file: FFmpeg seeks back in it.
   buffer: Box<[u8]>,
+  /// How many bytes `stream` has given
+  bytes_read: u64,
 }
 
 /// An AVIOContext and the target behind it.
@@ -52,6 +54,7 @@ impl CustomIOContext {
     let input = Input {
       stream: Box::new(input),
       buffer: vec![0; 2 * BUFFER_SIZE].into(),
+      bytes_read: 0,
     };
     Self::new(IoTarget::Input(input), false, seekable)
   }
@@ -113,6 +116,14 @@ impl CustomIOContext {
   /// Whether a read met the end of the input. What came before it can still be in the buffer.
   pub fn is_at_end(&self) -> bool {
     unsafe { fffio_is_at_end(self.as_ptr()) != 0 }
+  }
+
+  /// How many bytes were read of the input so far, some of them again and again. 0 for an output.
+  pub fn bytes_read(&mut self) -> u64 {
+    match self.target() {
+      IoTarget::Input(input) => input.bytes_read,
+      _ => 0,
+    }
   }
 
   /// Write what FFmpeg still buffers to the target.
@@ -248,12 +259,17 @@ unsafe extern "C" fn read_callback(opaque: *mut c_void, buf: *mut u8, buf_size: 
   let (Some(IoTarget::Input(input)), Ok(len @ 1..)) = (target, usize::try_from(buf_size)) else {
     return AVERROR_EINVAL;
   };
-  let Input { stream, buffer } = input;
+  let Input {
+    stream,
+    buffer,
+    bytes_read,
+  } = input;
   let len = len.min(buffer.len());
   loop {
     match stream.read(&mut buffer[..len]) {
       Ok(0) => return AVERROR_EOF,
       Ok(count) => {
+        *bytes_read += count as u64;
         // SAFETY: FFmpeg gives a buffer of buf_size bytes, and count <= len
         unsafe { ptr::copy_nonoverlapping(buffer.as_ptr(), buf, count.min(len)) };
         return count.min(len) as c_int;

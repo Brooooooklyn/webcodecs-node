@@ -469,6 +469,11 @@ AVStream* fffmt_get_stream(AVFormatContext* ctx, unsigned int index) {
     return ctx->streams[index];
 }
 
+/* Whether the packets of a track of Matroska are encrypted. They start with bytes of the container then. */
+int ffstream_is_encrypted(const AVStream* stream) {
+    return av_dict_get(stream->metadata, "enc_key_id", NULL, 0) != NULL;
+}
+
 int64_t fffmt_get_duration(const AVFormatContext* ctx) {
     return ctx->duration;
 }
@@ -500,9 +505,14 @@ void ffstream_mark_time_base(AVStream* stream) {
 /* A packet counts for so much of that at most. So jumps between timestamps do not end the search, and there
  * are the 20 pictures that show whether a video is even, see ENOUGH_PICTURES in picture_times.rs. */
 #define MOST_OF_PACKET (AV_TIME_BASE / 4)
-/* Whatever their timestamps say, of one stream and of all. FFmpeg's work for each grows with their number. */
-#define MOST_PACKETS_OF_STREAM 1000
+/* Whatever their timestamps say, of one video and of all streams. FFmpeg's work for each grows with their
+ * number. */
+#define MOST_PACKETS_OF_VIDEO 1000
 #define MOST_PACKETS 20000
+/* A picture can be decoded before so many that are shown earlier */
+#define MOST_REORDERED 16
+/* What the decoders that look for the format of several videos may take together: each keeps a picture */
+#define MOST_PIXELS (16 * 4096 * 2304)
 
 typedef struct {
     /* From the header, for the whole file. Then its last entry is not of the last packet. */
@@ -555,10 +565,13 @@ static int64_t time_of_last_packet(const AVStream* stream, const SeenStream* see
 static void count_packet(SeenStream* seen, int64_t time, AVRational time_base) {
     seen->packets++;
     seen->packets_since_last++;
-    if (time == AV_NOPTS_VALUE || (seen->is_timed && time <= seen->last)) {
+    /* A single time that is far too late must not stop the count. So time goes on from an earlier one when
+     * none has come after the last for longer than pictures can be reordered. */
+    int is_later = !seen->is_timed || time > seen->last;
+    if (time == AV_NOPTS_VALUE || (!is_later && seen->packets_since_last <= MOST_REORDERED)) {
         return;
     }
-    if (seen->is_timed) {
+    if (seen->is_timed && is_later) {
         int64_t step = av_rescale_q(av_sat_sub64(time, seen->last), time_base, AV_TIME_BASE_Q);
         int64_t most = seen->packets_since_last * (int64_t)MOST_OF_PACKET;
         /* It is negative when it is too large */
@@ -581,9 +594,23 @@ static int next_round(void* opaque) {
         stream->event_flags &= ~AVSTREAM_EVENT_FLAG_NEW_PACKETS;
         count_packet(seen, time_of_last_packet(stream, seen), search->time_bases[i]);
         drop_made_up_durations(stream);
-        is_enough |= seen->time >= ENOUGH_TIME || seen->packets >= MOST_PACKETS_OF_STREAM;
+        int is_video = stream->codecpar->codec_type == AVMEDIA_TYPE_VIDEO;
+        is_enough |= seen->time >= ENOUGH_TIME || (is_video && seen->packets >= MOST_PACKETS_OF_VIDEO);
     }
     return is_enough;
+}
+
+/* Options for the decoder of each stream, or NULL when they need none */
+static AVDictionary** new_decoder_options(const AVFormatContext* ctx) {
+    int videos = 0;
+    for (unsigned i = 0; i < ctx->nb_streams; i++) {
+        videos += ctx->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO;
+    }
+    AVDictionary** options = videos > 1 ? av_calloc(ctx->nb_streams, sizeof(*options)) : NULL;
+    for (unsigned i = 0; options && i < ctx->nb_streams; i++) {
+        av_dict_set_int(&options[i], "max_pixels", MOST_PIXELS / videos, 0);
+    }
+    return options;
 }
 
 /* avformat_find_stream_info(), and how many packets it keeps for av_read_frame(). Before it reads one, it
@@ -613,7 +640,26 @@ int fffmt_find_stream_info(AVFormatContext* ctx, const AVRational* time_bases, i
         }
     }
     ctx->interrupt_callback = (AVIOInterruptCB){ next_round, &search };
-    int ret = avformat_find_stream_info(ctx, NULL);
+    AVDictionary** options = new_decoder_options(ctx);
+    struct { int width, height; }* sizes = options ? av_calloc(nb_streams, sizeof(*sizes)) : NULL;
+    for (int i = 0; sizes && i < nb_streams; i++) {
+        sizes[i].width = ctx->streams[i]->codecpar->width;
+        sizes[i].height = ctx->streams[i]->codecpar->height;
+    }
+    int ret = avformat_find_stream_info(ctx, options);
+    for (int i = 0; options && i < nb_streams; i++) {
+        av_dict_free(&options[i]);
+    }
+    av_free(options);
+    /* A decoder that refuses the size of the pictures makes FFmpeg forget it */
+    for (int i = 0; sizes && i < nb_streams; i++) {
+        AVCodecParameters* par = ctx->streams[i]->codecpar;
+        if (par->width == 0 && par->height == 0) {
+            par->width = sizes[i].width;
+            par->height = sizes[i].height;
+        }
+    }
+    av_free(sizes);
     ctx->interrupt_callback = callback;
     ctx->max_analyze_duration = max_analyze_duration;
     av_free(search.streams);

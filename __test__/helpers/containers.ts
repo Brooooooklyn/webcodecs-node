@@ -145,6 +145,8 @@ export interface MatroskaTrack {
 
 interface MatroskaCluster {
   time: number | bigint
+  /** What is between the time and the blocks */
+  extra?: Uint8Array
   blocks: {
     track: number
     time?: number
@@ -169,10 +171,11 @@ export function matroska(tracks: MatroskaTrack[], clusters: MatroskaCluster[], t
       ...extra,
     ),
   )
-  const media = clusters.map(({ time, blocks }) =>
+  const media = clusters.map(({ time, extra = new Uint8Array(), blocks }) =>
     element(
       0x1f43b675,
       uintElement(0xe7, time),
+      extra,
       ...blocks.map(({ track, time: relative = 0, data, isDelta = false, duration }) => {
         const start = Buffer.from([0x80 | track, 0, 0, isDelta ? 0 : 0x80])
         start.writeInt16BE(relative, 1)

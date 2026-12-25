@@ -19,8 +19,8 @@ use crate::ffi::accessors::{
   fffmt_set_pb, ffstream_drop_uneven_frame_rate, ffstream_get_avg_frame_rate,
   ffstream_get_codecpar, ffstream_get_disposition, ffstream_get_duration, ffstream_get_id,
   ffstream_get_index, ffstream_get_real_frame_rate, ffstream_get_start_time,
-  ffstream_get_time_base, ffstream_get_time_to_next, ffstream_mark_time_base,
-  ffstream_set_rate_of_one_unit, ffstream_set_time_base,
+  ffstream_get_time_base, ffstream_get_time_to_next, ffstream_is_encrypted,
+  ffstream_mark_time_base, ffstream_set_rate_of_one_unit, ffstream_set_time_base,
 };
 use crate::ffi::avformat::{
   AVFormatContext, AVStream, av_find_input_format, av_guess_sample_aspect_ratio, av_read_frame,
@@ -183,6 +183,8 @@ pub struct StreamInfo {
   pub coded_pixels_are_oblong: bool,
   /// Whether the stream is cover art, not a video track
   pub attached_picture: bool,
+  /// Whether a track of Matroska needs a key, so that its packets cannot be looked into
+  pub is_encrypted: bool,
 }
 
 impl StreamInfo {
@@ -285,7 +287,10 @@ impl DemuxerContext {
       (c"protocol_whitelist", c""),
       (c"codec_whitelist", PROBE_DECODERS),
     ];
-    for (name, value) in options {
+    // FFmpeg looks at so many pictures of a video without a rate, but at none when it believes the rate
+    // in the bitstream, or when the units of the file are long
+    let pictures = (container == InputContainer::Matroska).then_some((c"fpsprobesize", c"40"));
+    for (name, value) in options.into_iter().chain(pictures) {
       if let Err(error) = unsafe { set_option(ctx, name, value) } {
         unsafe { avformat_free_context(ctx) };
         return Err(error);
@@ -574,6 +579,8 @@ impl DemuxerContext {
         display_aspect,
         coded_pixels_are_oblong,
         attached_picture: disposition & disposition::ATTACHED_PIC != 0,
+        // SAFETY: the stream belongs to the context
+        is_encrypted: unsafe { ffstream_is_encrypted(stream) } != 0,
       });
     }
   }
@@ -668,6 +675,11 @@ impl DemuxerContext {
     }
   }
 
+  /// How many bytes were read of the input so far, some of them again and again
+  pub fn bytes_read(&mut self) -> u64 {
+    self.io.bytes_read()
+  }
+
   /// Whether FFmpeg has read the next packet already, when it opened the file
   pub fn has_first_packet(&self) -> bool {
     self.first_packets > 0
@@ -725,7 +737,7 @@ impl DemuxerContext {
   /// next picture or just before it.
   pub fn is_shown(&self, packet: &super::Packet) -> bool {
     let stream = self.get_stream(packet.stream_index());
-    let is_vp8 = stream.is_some_and(|stream| stream.codec_id == AVCodecID::Vp8);
+    let is_vp8 = stream.is_some_and(|s| s.codec_id == AVCodecID::Vp8 && !s.is_encrypted);
     const SHOW_FRAME: u8 = 1 << 4;
     let first = packet.as_slice().first();
     !is_vp8 || first.is_none_or(|first| first & SHOW_FRAME != 0)

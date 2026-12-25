@@ -613,6 +613,25 @@ for (const { name, Muxer, Demuxer, options } of LAYOUTS) {
   })
 }
 
+test('MkvDemuxer: seek() does not read the same part of a file for minutes', async (t) => {
+  // A second cluster of 1000 pictures that are no key frames, whatever it says. In front of them are 4 MB of
+  // empty elements, which FFmpeg reads again for each.
+  const clip = h264Stream([0, 1], { refs: 1 }).map(chunkData)
+  const track = { number: 1, type: 'video', codec: 'V_MPEG4/ISO/AVC' } as const
+  const extra = Buffer.alloc(4_000_000, Buffer.from([0xec, 0x80]))
+  const blocks = Array.from({ length: 1000 }, (_, time) => ({ track: 1, time, data: clip[1] }))
+  const first = { time: 0, blocks: [{ track: 1, data: clip[0] }] }
+  const demuxer = new MkvDemuxer({ error: (error) => t.fail(error.message) })
+  await demuxer.loadBuffer(matroska([track], [first, { time: 100, extra, blocks }]))
+  const start = performance.now()
+  demuxer.seek(1_099_000)
+  const seconds = (performance.now() - start) / 1000
+  t.true(seconds < 25, `${seconds} s`)
+  const { value } = await demuxer[Symbol.asyncIterator]().next()
+  t.deepEqual([value?.videoChunk?.timestamp, value?.videoChunk?.type], [0, 'key'])
+  demuxer.close()
+})
+
 test('Mp4Demuxer: a key frame has the same time after any seeks before', async (t) => {
   // FFmpeg reads the parts of the index in another order each time
   for (const times of [

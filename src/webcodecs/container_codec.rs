@@ -402,6 +402,7 @@ mod tests {
       display_aspect: None,
       coded_pixels_are_oblong: false,
       attached_picture: false,
+      is_encrypted: false,
     }
   }
 
