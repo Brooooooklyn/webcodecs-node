@@ -378,6 +378,23 @@ for (const [name, message] of Object.entries(userData)) {
     }
   })
 
+  test(`av1: user data behind an OBU with the forbidden bit does no harm, as in Chrome: ${name}`, async (t) => {
+    const { config, chunks } = await encodeVideo(videoCodecs.av1, 4)
+    const { decoder, errors, timestamps, close } = collectingDecoder()
+    decoder.configure(config)
+    for (const chunk of chunks) {
+      const data = chunkData(chunk)
+      // Padding. In a key chunk, neither Chrome nor this package finds the key frame behind it.
+      const forbidden = Uint8Array.of(0x80 | 0x7a, 0)
+      const added = chunk.type === 'key' ? [] : [forbidden, userDataObu(message)]
+      decoder.decode(copyChunk(chunk, { data: Buffer.concat([data.subarray(0, 2), ...added, data.subarray(2)]) }))
+    }
+    await decoder.flush()
+    t.deepEqual(errors, [])
+    t.deepEqual(timestamps(), [0, 1000, 2000, 3000])
+    close()
+  })
+
   test(`an AVIF with user data that the decoder cannot read is decoded: ${name}`, async (t) => {
     const file = readFileSync(new URL('fixtures/avif/s8_420.avif', import.meta.url))
     const obu = userDataObu(message)

@@ -10,6 +10,7 @@ const OBU_METADATA: u8 = 5;
 const OBU_FRAME: u8 = 6;
 const OBU_PADDING: u8 = 15;
 
+const FORBIDDEN: u8 = 0x80;
 const HAS_EXTENSION: u8 = 0b100;
 const HAS_SIZE: u8 = 0b10;
 
@@ -46,16 +47,13 @@ impl Obu<'_> {
   }
 }
 
-/// The units of a chunk, up to the first broken one.
+/// The units of a chunk as dav1d reads them, up to the first broken one. It does not look at the
+/// forbidden bit, so what keeps something away from it must not do so either.
 fn obus(data: &[u8]) -> impl Iterator<Item = Obu<'_>> {
   let mut bytes = Bytes(data);
   std::iter::from_fn(move || {
     let start = bytes.0;
     let header = bytes.u8()?;
-    const FORBIDDEN: u8 = 0x80;
-    if header & FORBIDDEN != 0 {
-      return None;
-    }
     let extension = match header & HAS_EXTENSION {
       0 => None,
       _ => Some(bytes.u8()?),
@@ -73,14 +71,20 @@ fn obus(data: &[u8]) -> impl Iterator<Item = Obu<'_>> {
   })
 }
 
+/// The units up to the first one that is broken or has the forbidden bit: what others than dav1d
+/// read, as FFmpeg's muxers and Chrome where it looks for a key frame.
+fn valid_obus(data: &[u8]) -> impl Iterator<Item = Obu<'_>> {
+  obus(data).take_while(|obu| obu.header & FORBIDDEN == 0)
+}
+
 /// Whether a chunk consists of whole units.
 pub fn is_well_formed(data: &[u8]) -> bool {
-  obus(data).map(|obu| obu.data.len()).sum::<usize>() == data.len()
+  valid_obus(data).map(|obu| obu.data.len()).sum::<usize>() == data.len()
 }
 
 /// The first sequence header OBU, with its size.
 pub fn sequence_header(data: &[u8]) -> Option<Vec<u8>> {
-  let header = obus(data).find(|obu| obu.kind() == OBU_SEQUENCE_HEADER)?;
+  let header = valid_obus(data).find(|obu| obu.kind() == OBU_SEQUENCE_HEADER)?;
   Some(header.with_size())
 }
 
@@ -335,7 +339,7 @@ pub fn av1c(data: &[u8]) -> Option<Vec<u8>> {
   if is_av1c(data) {
     return Some(data.to_vec());
   }
-  let header = obus(data).find(|obu| obu.kind() == OBU_SEQUENCE_HEADER)?;
+  let header = valid_obus(data).find(|obu| obu.kind() == OBU_SEQUENCE_HEADER)?;
   let config = Av1Config::from_sequence_header(header.payload)?;
   Some([&config.to_record()[..], &header.with_size()].concat())
 }
@@ -400,7 +404,7 @@ fn is_reduced_still_picture(first: u8) -> bool {
 /// The first frame header of the temporal unit is a KEY_FRAME (AV1 specification, 5.9.2). A unit
 /// without a frame header, or that is no sequence of OBUs at all, is none.
 pub(super) fn is_key_frame(data: &[u8]) -> bool {
-  for obu in obus(data) {
+  for obu in valid_obus(data) {
     let Some(&first) = obu.payload.first() else {
       continue;
     };
@@ -421,11 +425,13 @@ pub(super) fn is_key_frame(data: &[u8]) -> bool {
 /// the decoder's state (AV1 specification, 7.20).
 pub fn starts_sequence(data: &[u8]) -> bool {
   let mut units = obus(data);
-  let header = units.find(|obu| obu.kind() == OBU_SEQUENCE_HEADER);
+  let is_frame = |obu: &Obu| matches!(obu.kind(), OBU_FRAME_HEADER | OBU_FRAME);
+  let header = units.find(|obu| obu.kind() == OBU_SEQUENCE_HEADER || is_frame(obu));
+  let header = header.filter(|first| !is_frame(first));
   let Some(&header) = header.as_ref().and_then(|header| header.payload.first()) else {
     return false;
   };
-  let frame = units.find(|obu| matches!(obu.kind(), OBU_FRAME_HEADER | OBU_FRAME));
+  let frame = units.find(is_frame);
   let Some(&frame) = frame.as_ref().and_then(|frame| frame.payload.first()) else {
     return false;
   };
@@ -466,6 +472,30 @@ mod tests {
     ] {
       assert_eq!(sequence_header(broken), None);
     }
+  }
+
+  #[test]
+  fn the_forbidden_bit_stops_only_those_whom_it_stops() {
+    let key_frame = [0x32, 1, 0x10];
+    let odd = [&DELIMITER[..], &[0xfa, 0], &[0x0a, 1, 0], &key_frame].concat();
+    // FFmpeg's muxers and Chrome where it looks for a key frame
+    assert!(!is_well_formed(&odd));
+    assert!(!is_key_frame(&odd));
+    assert_eq!(sequence_header(&odd), None);
+    assert_eq!(av1c(&odd), None);
+    // dav1d goes on
+    assert!(starts_sequence(&odd));
+    assert!(shows_frame(&odd));
+    assert_eq!(max_frame_sizes(&odd).collect::<Vec<_>>(), [None]);
+    let twice = odd.repeat(2);
+    assert_eq!(temporal_units(&twice).count(), 2);
+    let t35 = [&odd[..], &[0x2a, 2, 4, 0xb5]].concat();
+    let padding = [&odd[..], &[0x7a, 2, 4, 0xb5]].concat();
+    assert_eq!(without_t35_metadata(&t35), padding);
+    assert_eq!(
+      without_t35_metadata(&[0xaa, 2, 4, 0xb5]),
+      &[0xfa, 2, 4, 0xb5][..]
+    );
   }
 
   #[test]
@@ -597,6 +627,9 @@ mod tests {
     // no sequence header, one that comes too late, no frame
     assert!(!starts_sequence(&[0x32, 1, 0x10]));
     assert!(!starts_sequence(&[0x32, 1, 0x10, 0x0a, 1, 0]));
+    assert!(!starts_sequence(
+      &[&[0x32, 1, 0x30][..], &[0x0a, 1, 0, 0x32, 1, 0x10]].concat()
+    ));
     assert!(!starts_sequence(&HEADER));
     assert!(!starts_sequence(&[]));
   }
