@@ -5,7 +5,7 @@ use pixel_simd::yuv420::{ChromaRow, RgbToYuv, fourth_bytes};
 use crate::codec::{CodecResult, Frame, Scaler};
 use crate::ffi::{AVColorRange, AVColorSpace, AVPixelFormat};
 
-use super::settings::{Chroma, ColorTags, VideoEncoderSettings};
+use super::settings::{ColorTags, VideoEncoderSettings};
 
 pub fn is_rgb(format: AVPixelFormat) -> bool {
   use AVPixelFormat::{
@@ -106,14 +106,12 @@ impl PictureConverter {
     settings: &VideoEncoderSettings,
     format: AVPixelFormat,
   ) -> CodecResult<Frame> {
+    let clamped = clamp_samples(frame)?;
+    let frame = &clamped;
     let from = (frame.format(), frame.width(), frame.height());
     let to = (format, settings.width, settings.height);
     if from == to {
-      let mut frame = frame.shallow_clone()?;
-      if settings.bit_depth > 8 {
-        clamp_samples(&mut frame, settings)?;
-      }
-      return Ok(frame);
+      return Ok(clamped);
     }
     if (from.1, from.2) == (to.1, to.2)
       && let Some(matrix) = direct_matrix(from.0, to.0, color)
@@ -136,54 +134,53 @@ impl PictureConverter {
   }
 }
 
-/// Bring samples of a planar picture back into the range of their bit depth. Applications may
-/// leave anything in the upper bits, and x264 then loops forever on costs that are not numbers.
-fn clamp_samples(frame: &mut Frame, settings: &VideoEncoderSettings) -> CodecResult<()> {
-  let limit = (1u16 << settings.bit_depth) - 1;
-  let (width, height) = (settings.width as usize, settings.height as usize);
-  let chroma = match settings.chroma {
-    Chroma::Yuv420 => (width.div_ceil(2), height.div_ceil(2)),
-    Chroma::Yuv422 => (width.div_ceil(2), height),
-    Chroma::Yuv444 => (width, height),
+/// `frame` with every sample inside its bit depth. Applications may leave anything in the upper
+/// bits: swscale and the encoders take that for other samples, and x264 then loops for ever on costs
+/// that are not numbers.
+fn clamp_samples(frame: &Frame) -> CodecResult<Frame> {
+  let mut clamped = frame.shallow_clone()?;
+  let Some((limit, planes)) = frame.high_depth() else {
+    return Ok(clamped);
   };
-  let rows = [(width, height), chroma, chroma, (width, height)]
-    .into_iter()
-    .take(if settings.alpha { 4 } else { 3 })
-    .enumerate()
-    .flat_map(|(plane, (width, height))| (0..height).map(move |row| (plane, row, width)));
-
-  let in_range = |(plane, row, width): (usize, usize, usize)| {
-    // The planes of a frame in this format have these sizes.
-    let samples = unsafe {
-      let start = frame
-        .data(plane)
-        .offset(row as isize * frame.linesize(plane) as isize);
-      std::slice::from_raw_parts(start.cast::<u16>(), width)
-    };
-    samples.iter().fold(0, |bits, sample| bits | sample) <= limit
-  };
-  if rows.clone().all(in_range) {
-    return Ok(());
-  }
-
-  frame.make_writable()?;
-  for (plane, row, width) in rows {
-    let stride = frame.linesize(plane) as isize;
-    let samples = unsafe {
-      let start = frame.data_mut(plane).offset(row as isize * stride);
-      std::slice::from_raw_parts_mut(start.cast::<u16>(), width)
-    };
-    for sample in samples {
-      *sample = (*sample).min(limit);
+  let in_range = (0..planes).all(|plane| {
+    rows(frame, plane).all(|row| {
+      let samples = row
+        .as_chunks()
+        .0
+        .iter()
+        .map(|&sample| u16::from_ne_bytes(sample));
+      samples.fold(0, |bits, sample| bits | sample) <= limit
+    })
+  });
+  if !in_range {
+    clamped.make_writable()?;
+    for plane in 0..planes {
+      let row_len = clamped.row_len(plane).unwrap_or(0);
+      let stride = clamped.linesize(plane) as usize;
+      let data = clamped.plane_data_mut(plane).unwrap_or_default();
+      for row in data.chunks_mut(stride.max(1)) {
+        for sample in row[..row_len].as_chunks_mut().0 {
+          *sample = u16::from_ne_bytes(*sample).min(limit).to_ne_bytes();
+        }
+      }
     }
   }
-  Ok(())
+  Ok(clamped)
+}
+
+/// The samples of a plane, without the padding of its rows
+fn rows(frame: &Frame, plane: usize) -> impl Iterator<Item = &[u8]> {
+  let row_len = frame.row_len(plane).unwrap_or(0);
+  let data = frame.plane_data(plane).unwrap_or_default();
+  data
+    .chunks((frame.linesize(plane) as usize).max(1))
+    .map(move |row| &row[..row_len])
 }
 
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::codec::encoder::{VideoCodec, test_settings};
+  use crate::codec::encoder::{Chroma, VideoCodec, test_settings};
 
   fn samples(frame: &mut Frame, plane: usize, row: usize, width: usize) -> &mut [u16] {
     let stride = frame.linesize(plane) as usize;
@@ -232,6 +229,42 @@ mod tests {
         assert_eq!(samples(&mut frame, plane, row, width)[width - 1], limit + 1);
         samples(&mut frame, plane, row, width)[width - 1] = limit;
       }
+    }
+  }
+
+  #[test]
+  fn samples_above_their_bit_depth_are_white_in_other_formats_too() {
+    use AVPixelFormat::{
+      Yuv420p10le, Yuv420p12le, Yuv422p10le, Yuv444p12le, Yuva420p10le, Yuva422p10le,
+    };
+    let settings = VideoEncoderSettings {
+      width: 34,
+      height: 18,
+      ..test_settings(VideoCodec::Hevc)
+    };
+    for from in [
+      Yuv420p10le,
+      Yuv420p12le,
+      Yuv422p10le,
+      Yuv444p12le,
+      Yuva420p10le,
+      Yuva422p10le,
+    ] {
+      let mut frame = Frame::new_video(34, 18, from).unwrap();
+      for plane in 0..4 {
+        for byte in frame.plane_data_mut(plane).unwrap_or_default() {
+          *byte = 0x29;
+        }
+      }
+      let convert = |to: AVPixelFormat| {
+        let color = ColorTags::default();
+        let converter = &mut PictureConverter::default();
+        converter.convert(&frame, color, &settings, to).unwrap()
+      };
+      assert_eq!(samples(&mut convert(Yuv420p10le), 0, 17, 34), [1023; 34]);
+      let eight_bits = convert(Yuv420p);
+      let last_row = rows(&eight_bits, 0).last();
+      assert_eq!(last_row, Some([255; 34].as_slice()), "{from:?}");
     }
   }
 

@@ -40,7 +40,8 @@ src/
 │   │                     # Codecs count with an estimate (CodecWork::memory()) and have a limit of their own
 │   ├── codec_core.rs     # What the four codec classes share, see "Threads"
 │   ├── codec_object.rs, codec_queue.rs, env_workers.rs
-│   ├── callbacks.rs, wake.rs   # The callbacks of codecs and demuxers; what wakes the JS thread
+│   ├── callbacks.rs, async_scope.rs   # The callbacks of codecs and demuxers, and the async context they run in
+│   ├── wake.rs           # What wakes the JS thread, and gives the event loop its turn
 │   ├── closure.rs        # JS functions of closures
 │   ├── video_encoder/, video_decoder.rs + video_decoder/, audio_encoder.rs, audio_decoder.rs
 │   ├── video_frame.rs + video_frame/, audio_data.rs, encoded_video_chunk.rs, encoded_audio_chunk.rs
@@ -146,12 +147,13 @@ JS thread: Codec                                Worker thread: Worker<W: CodecWo
 
 - **The JS thread never waits for FFmpeg**, except in `close()` (at most 1 s), in the `seek()` of a demuxer (as long as the input goes on, at most 1 s for one read) and when the env ends (at most 5 s for all workers, so that no driver works on while the process exits). A thread that is left alone after that does no harm. The limits are in `env_workers.rs`.
 - **`state` belongs to the JS thread.** `configure()` sets it to `configured` also for a config that turns out to be unsupported. An error closes the codec right before its callback runs.
-- **`reset()`, `close()`, an error and the end of the env start a new generation** of the queue. Everything of an older one is dropped, including the `NotSupportedError` of a pending `configure()`.
+- **`reset()`, `close()`, an error and the end of the env start a new generation** of the queue. Everything of an older one is dropped, including the `NotSupportedError` of a pending `configure()`. The new worker waits up to 1 s until the old one has freed its FFmpeg state (`CodecQueue::enter()`), so a codec that is reset often does not have many.
 - **Outputs arrive while a `flush()` is pending**; it settles after the outputs before it. An exception in an output callback is an uncaught exception.
 - **Backpressure**: the worker waits while 32 MiB or more in at least 4 outputs have not reached JS.
 - **The queue size does not change during a dequeue event**, whatever the worker does meanwhile.
 - **Lifetime**: callbacks are weak refs that a WeakMap entry of the codec keeps alive, so a callback that refers to its codec does not leak it. While `CodecQueue::is_busy()`, the codec and the event loop are kept alive; an idle codec keeps neither. `Drop` runs in the garbage collector and does not join the worker.
-- **Threads wake JS with `Wake`** (`wake.rs`), not with a `ThreadsafeFunction` of napi-rs: at the end of an env, Node.js 24 leaks one that is still there, Node.js 22 frees it while another thread may be releasing it, and calls that are still queued leak.
+- **Threads wake JS with `Wake`** (`wake.rs`), not with a `ThreadsafeFunction` of napi-rs: at the end of an env, Node.js 24 leaks one that is still there, Node.js 22 frees it while another thread may be releasing it, and calls that are still queued leak. All of an env share one, because each keeps the `AsyncLocalStorage` stores that were set when it was made, and because Node.js runs up to 1000 calls of one before timers and I/O get their turn. Here they do after 10 ms.
+- **Callbacks run in the async context of the constructor** (`async_scope.rs`), held by an `AsyncResource` that only the WeakMap entry refers to.
 - **`worker.terminate()` lets every Node-API call fail from then on**, also in the middle of a constructor. So whatever has to be freed gets an owner with `Drop` before the next call (`Callbacks`). `Env::create_function_from_closure()` of napi-rs leaks then, so use `closure::function()`.
 - **Node.js can free an env too early**, when V8 collects garbage while the env ends. `keep_env_for_late_finalizers()` in `module_load.rs` prevents it.
 

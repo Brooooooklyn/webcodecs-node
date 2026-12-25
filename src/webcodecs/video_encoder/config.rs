@@ -206,6 +206,12 @@ fn alpha_problem(
        'prefer-software'"
         .into(),
     ),
+    // FFmpeg makes the chroma of the alpha picture one sample too small.
+    (VideoCodec::Vp8 | VideoCodec::Vp9, _)
+      if settings.height == 1 && settings.width > 1 && settings.width % 2 == 1 =>
+    {
+      Some("Pictures of one row need an even width to keep the alpha channel".into())
+    }
     (VideoCodec::Vp8, _) | (VideoCodec::Vp9, 0) | (VideoCodec::Hevc, 1 | 2) => None,
     (codec, profile) => Some(format!(
       "{codec:?} profile {profile} cannot keep the alpha channel"
@@ -376,6 +382,11 @@ mod tests {
       let mut config = config(codec, 64, 64);
       config.alpha = AlphaOption::Keep;
       assert_eq!(is_supported(&config), supported, "{codec}");
+    }
+    for (width, height, supported) in [(1, 1, true), (3, 1, false), (4, 1, true), (3, 2, true)] {
+      let mut config = config("vp8", width, height);
+      config.alpha = AlphaOption::Keep;
+      assert_eq!(is_supported(&config), supported, "{width}x{height}");
     }
   }
 

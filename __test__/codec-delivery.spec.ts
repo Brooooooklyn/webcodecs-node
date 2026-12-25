@@ -249,7 +249,74 @@ test('the queue empties while the JS thread is blocked when the outputs are smal
   encoder.close()
 })
 
+test('timers and I/O go on while outputs keep coming', async (t) => {
+  const stdout = await runNode(`
+    const lib = require('./index.js')
+    const block = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+    async function ticksDuring(work) {
+      let ticks = 0
+      const timer = setInterval(() => ticks++, 5)
+      await work()
+      clearInterval(timer)
+      return ticks
+    }
+    async function main() {
+      const data = new Uint8Array(960)
+      const muxer = new lib.MkvMuxer()
+      muxer.addVideoTrack({ codec: 'vp8', width: 16, height: 16 })
+      for (let i = 0; i < 40; i++) {
+        muxer.addVideoChunk(new lib.EncodedVideoChunk({ type: 'key', timestamp: i * 1000, data: data.subarray(0, 10) }))
+      }
+      const demuxer = new lib.MkvDemuxer({ videoOutput: () => block(20), error: console.error })
+      await demuxer.loadBuffer(muxer.finalize())
+      const decoder = new lib.AudioDecoder({ output: () => block(20), error: console.error })
+      decoder.configure({ codec: 'pcm-s16', sampleRate: 48000, numberOfChannels: 1 })
+      for (let i = 0; i < 40; i++) decoder.decode(new lib.EncodedAudioChunk({ type: 'key', timestamp: i, data }))
+      console.log(JSON.stringify([await ticksDuring(() => decoder.flush()), await ticksDuring(() => demuxer.demuxAsync())]))
+    }
+    main()
+  `)
+  // 40 outputs of 20 ms each. Node.js calls back up to 1000 times before it looks at timers.
+  for (const ticks of JSON.parse(stdout) as number[]) t.true(ticks >= 15, stdout)
+})
+
 const linuxTest = process.platform === 'linux' ? test : test.skip
+
+linuxTest('a codec that is reset again and again has one encoder at a time', async (t) => {
+  const stdout = await runNode(`
+    const fs = require('node:fs')
+    const { VideoEncoder, VideoFrame } = require('./index.js')
+    const [width, height] = [1280, 720]
+    const init = { format: 'I420', codedWidth: width, codedHeight: height, timestamp: 0 }
+    const frame = new VideoFrame(new Uint8Array(width * height * 1.5).map((_, i) => i * 31), init)
+    const threads = () => fs.readdirSync('/proc/self/task').length
+    async function main() {
+      let outputs = 0
+      const encoder = new VideoEncoder({ output: () => outputs++, error: console.error })
+      const config = { codec: 'avc1.640028', width, height, hardwareAcceleration: 'prefer-software' }
+      encoder.configure(config)
+      encoder.encode(frame)
+      await encoder.flush()
+      const ofOne = threads()
+      let most = 0
+      for (let i = 0; i < 50; i++) {
+        encoder.reset()
+        encoder.configure(config)
+        encoder.encode(frame)
+        await new Promise((resolve) => setTimeout(resolve, 3))
+        most = Math.max(most, threads())
+      }
+      outputs = 0
+      await encoder.flush()
+      console.log(JSON.stringify({ more: most - ofOne, outputs }))
+    }
+    main()
+  `)
+  const { more, outputs } = JSON.parse(stdout) as { more: number; outputs: number }
+  t.is(outputs, 1)
+  // The worker that waits, and maybe one that is just ending
+  t.true(more <= 3, `${more} more threads`)
+})
 
 linuxTest('the worker thread of a codec ends after an error, while JS still holds the codec', async (t) => {
   const stdout = await runNode(`

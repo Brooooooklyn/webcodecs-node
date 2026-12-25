@@ -529,6 +529,28 @@ test('an output callback that rejects ends demuxing with an error', async (t) =>
   last.close()
 })
 
+for (const [ends, printed] of [
+  ['throw new Error("disk full")', 'Video output callback failed: disk full'],
+  // Nobody can tell whether it is ever settled.
+  ['await new Promise(() => {})', ''],
+]) {
+  test(`a process that has nothing else to do and an output callback that ends with ${ends}`, (t) => {
+    const output = run(`
+      const d = new lib.Mp4Demuxer({
+        videoOutput: async () => {
+          // Demuxing is over by then.
+          await new Promise((resolve) => setTimeout(resolve, 50))
+          ${ends}
+        },
+        error: (error) => console.log(error.message),
+      })
+      await d.load(${JSON.stringify(BUNNY)})
+      d.demux(1)
+    `)
+    t.is(output.trim(), printed)
+  })
+}
+
 // ============================================================================
 // Open files
 // ============================================================================

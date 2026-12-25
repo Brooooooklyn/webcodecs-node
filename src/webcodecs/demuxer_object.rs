@@ -4,7 +4,7 @@
 //! is collected with it. While chunks are on their way to JS the demuxer is kept alive, so JS may
 //! drop it right after demux().
 
-use std::cell::{Cell, OnceCell, RefCell};
+use std::cell::{Cell, OnceCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::{Arc, Weak};
@@ -16,7 +16,7 @@ use parking_lot::Mutex;
 use tokio::sync::oneshot;
 
 use super::callbacks::{Callback, Callbacks};
-use super::codec_object::{call, report, thrown_value};
+use super::codec_object::{report, thrown_value};
 use super::demuxer_base::{DemuxerChunk, DemuxerInner};
 use super::error::{error_value, failed, type_error};
 use super::external_memory::{ExternalMemory, Reporting};
@@ -60,7 +60,22 @@ const AUDIO_OUTPUT: u64 = 1;
 const ERROR: u64 = 2;
 
 /// Gets how the promise of an output callback was settled. An error: it was collected before that.
-pub(crate) type PendingOutput = oneshot::Receiver<Result<()>>;
+pub(crate) type PendingOutput = oneshot::Receiver<std::result::Result<(), Rejection>>;
+
+/// The promise of an output callback was rejected. The process does not end before the error
+/// callback knows and this is dropped, because nobody else learns of it.
+pub(crate) struct Rejection {
+  pub(crate) error: Error,
+  _untold: Untold,
+}
+
+struct Untold(Arc<Calls>);
+
+impl Drop for Untold {
+  fn drop(&mut self) {
+    self.0.add(Task::Told);
+  }
+}
 
 /// Chunks that got to their output callbacks
 #[derive(Default)]
@@ -80,6 +95,8 @@ enum Task {
     done: oneshot::Sender<Result<PassedOn>>,
   },
   Error(String, oneshot::Sender<()>),
+  /// The end of an `Untold`
+  Told,
   /// The end of a `Working`
   Rest,
 }
@@ -90,7 +107,7 @@ type Tasks = Arc<Mutex<Option<VecDeque<Task>>>>;
 /// Calls the callbacks, from any thread.
 pub(crate) struct Calls {
   tasks: Tasks,
-  /// It does not keep the process alive.
+  /// It only keeps the process alive for an `Untold`.
   wake: Wake,
 }
 
@@ -139,28 +156,25 @@ impl Calls {
 pub(crate) struct DemuxerObject {
   /// The demuxer itself. A weak ref, and strong while there is a `Working`
   demuxer: JsRef,
-  /// None once closed, so that a closed demuxer that is still referenced keeps nothing else alive
-  callbacks: RefCell<Option<Callbacks>>,
+  callbacks: Callbacks,
   tasks: Tasks,
   /// The bytes given to loadBuffer()
   input: Cell<ExternalMemory>,
   /// Weak: its `calls` own this object
   inner: OnceCell<Weak<DemuxerInner>>,
+  /// How many `Untold` there are
+  untold: Rc<Cell<usize>>,
 }
 
 impl DemuxerObject {
-  /// `demuxer` is the object under construction. Runs no user JS, unless `WeakMap` was replaced
-  /// before the module loaded.
-  pub(crate) fn new(env: &Env, demuxer: Object, init: DemuxerInit) -> Result<(Rc<Self>, Calls)> {
+  /// `demuxer` is the object under construction. For what can run, see [`Callbacks::new`]
+  pub(crate) fn new(
+    env: &Env,
+    demuxer: Object,
+    class: &str,
+    init: DemuxerInit,
+  ) -> Result<(Rc<Self>, Calls)> {
     let tasks = Tasks::new(Mutex::new(Some(VecDeque::new())));
-    let object = Rc::new(Self {
-      demuxer: JsRef::weak(env, demuxer.raw())?,
-      callbacks: RefCell::default(),
-      tasks: tasks.clone(),
-      input: Cell::default(),
-      inner: OnceCell::new(),
-    });
-
     let callbacks = [
       (VIDEO_OUTPUT, init.video_output.as_ref()),
       (AUDIO_OUTPUT, init.audio_output.as_ref()),
@@ -169,11 +183,17 @@ impl DemuxerObject {
     let callbacks = callbacks
       .into_iter()
       .filter_map(|(id, callback)| Some((id, callback?)));
-    let callbacks = Callbacks::new(env, &demuxer, callbacks)?;
-    object.callbacks.replace(Some(callbacks));
+    let object = Rc::new(Self {
+      demuxer: JsRef::weak(env, demuxer.raw())?,
+      callbacks: Callbacks::new(env, &demuxer, class, callbacks)?,
+      tasks: tasks.clone(),
+      input: Cell::default(),
+      inner: OnceCell::new(),
+      untold: Rc::default(),
+    });
 
     let side = object.clone();
-    let wake = Wake::new(env, "demuxerCallback", move |env| side.run_task(env))?;
+    let wake = Wake::new(env, move |env| side.run_task(env))?;
     Ok((object, Calls { tasks, wake }))
   }
 
@@ -197,13 +217,7 @@ impl DemuxerObject {
   /// No callback runs any more.
   pub(crate) fn close(&self, env: &Env) {
     self.input.take();
-    if let Some(callbacks) = self.callbacks.take() {
-      callbacks.release(env);
-    }
-  }
-
-  fn callback(&self, id: u64) -> Option<sys::napi_value> {
-    self.callbacks.borrow().as_ref()?.get(id)
+    self.callbacks.release(env);
   }
 
   /// One task per wakeup: each callback is a task of its own to JS, with its microtasks.
@@ -243,11 +257,19 @@ impl DemuxerObject {
         }
       }
       Some(Task::Error(reason, done)) => {
-        if let Some(callback) = self.callback(ERROR) {
+        if let Some(callback) = self.callbacks.get(ERROR) {
           let error = error_value(env, failed(reason));
-          call(env, callback, &[error]);
+          self.callbacks.call(env, callback, &[error]);
         }
         let _ = done.send(());
+      }
+      Some(Task::Told) => {
+        self.untold.update(|untold| untold - 1);
+        if self.untold.get() == 0
+          && let Some(inner) = self.inner.get().and_then(Weak::upgrade)
+        {
+          inner.calls.wake.keep_loop_alive(false);
+        }
       }
       Some(Task::Rest) => self.demuxer.let_go(),
       None => {}
@@ -261,7 +283,7 @@ impl DemuxerObject {
     };
     let output_error =
       move |reason: &str| failed(format!("{kind} output callback failed: {reason}"));
-    let Some(callback) = self.callback(id) else {
+    let Some(callback) = self.callbacks.get(id) else {
       return Ok(None);
     };
     let chunk = unsafe {
@@ -271,8 +293,8 @@ impl DemuxerObject {
       }
     }?;
     // What it throws has gone to 'uncaughtException'
-    let result =
-      call(env, callback, &[chunk]).ok_or_else(|| output_error("it threw an exception"))?;
+    let result = self.callbacks.call(env, callback, &[chunk]);
+    let result = result.ok_or_else(|| output_error("it threw an exception"))?;
 
     let mut is_promise = false;
     check_status!(unsafe { sys::napi_is_promise(env.raw(), result, &mut is_promise) })?;
@@ -282,19 +304,29 @@ impl DemuxerObject {
     let (settled, pending) = oneshot::channel();
     let fulfilled = Rc::new(Cell::new(Some(settled)));
     let rejected = fulfilled.clone();
-    let settle = |settled: &Cell<Option<oneshot::Sender<_>>>, result| {
-      if let Some(settled) = settled.take() {
-        let _ = settled.send(result);
-      }
-      Ok(())
-    };
+    let inner = self.inner.get().cloned();
+    let untold = self.untold.clone();
     let promise = PromiseRaw::<UnknownReturnValue>::new(env.raw(), result);
     let watched = promise
-      .then(move |_| settle(&fulfilled, Ok(())))
+      .then(move |_| {
+        if let Some(settled) = fulfilled.take() {
+          let _ = settled.send(Ok(()));
+        }
+        Ok(())
+      })
       .and_then(|promise| {
         promise.catch(move |context: CallbackContext<Unknown>| {
-          let error = Error::from_unknown_without_coercion(context.value);
-          settle(&rejected, Err(output_error(&error.reason)))
+          let inner = inner.as_ref().and_then(Weak::upgrade);
+          if let Some((settled, inner)) = rejected.take().zip(inner) {
+            let error = Error::from_unknown_without_coercion(context.value);
+            untold.update(|untold| untold + 1);
+            inner.calls.wake.keep_loop_alive(true);
+            let _ = settled.send(Err(Rejection {
+              error: output_error(&error.reason),
+              _untold: Untold(inner.calls.clone()),
+            }));
+          }
+          Ok(())
         })
       });
     match watched {

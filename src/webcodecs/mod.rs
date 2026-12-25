@@ -6,6 +6,7 @@
 mod after_task;
 mod animation;
 mod apng;
+mod async_scope;
 mod audio_config;
 mod audio_data;
 mod audio_decoder;

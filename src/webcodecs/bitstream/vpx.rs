@@ -152,7 +152,12 @@ mod tests {
         bits.extend((0..count).rev().map(|bit| value >> bit & 1 == 1));
       }
       let byte = |bits: &[bool; 8]| bits.iter().fold(0, |byte, &bit| byte << 1 | u8::from(bit));
-      bits.as_chunks::<8>().0.iter().map(byte).collect::<Vec<u8>>()
+      bits
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(byte)
+        .collect::<Vec<u8>>()
     };
     const SYNC: (u32, u32) = (0x49_83_42, 24);
     for start in [

@@ -86,7 +86,7 @@ fn jpeg_post_step(env: &Env, inner: &Arc<Mutex<ImageDecoderInner>>, post: JpegPo
   let next = next_jpeg_post(&mut inner.lock(), post);
   match next {
     Some(next) => queue_jpeg_post(env, inner, next),
-    None => update_loop(env, inner),
+    None => update_loop(inner),
   }
 }
 

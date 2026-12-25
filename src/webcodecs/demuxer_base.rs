@@ -15,7 +15,7 @@ use crate::webcodecs::bitstream::{self, NalFraming, reorder_depth};
 use crate::webcodecs::buffer_source::{self, NewUint8Array};
 use crate::webcodecs::container_codec::{codec_string, description, display_aspect};
 pub use crate::webcodecs::demuxer_object::DemuxerInit;
-use crate::webcodecs::demuxer_object::{Calls, DemuxerObject, PendingOutput, Working};
+use crate::webcodecs::demuxer_object::{Calls, DemuxerObject, PendingOutput, Rejection, Working};
 use crate::webcodecs::encoded_audio_chunk::{
   EncodedAudioChunk, EncodedAudioChunkInner, EncodedAudioChunkType,
 };
@@ -1023,7 +1023,7 @@ impl DemuxerInner {
     self: &Arc<Self>,
     max_packets: u32,
     outputs: &mut PendingOutputs,
-  ) -> Result<()> {
+  ) -> std::result::Result<(), Failure> {
     let mut left = max_packets;
     while left > 0 {
       let chunk = match self.take_chunk() {
@@ -1060,7 +1060,7 @@ impl Session {
       _ => return Ok(()),
     };
     drop(self);
-    if let Err(error) = &result {
+    if let Err(Failure::Demux(error) | Failure::Callback(Rejection { error, .. })) = &result {
       inner.calls.error(error).await;
     }
     let mut promises = outputs.promises;
@@ -1069,13 +1069,27 @@ impl Session {
       tokio::spawn(async move {
         let _working = working;
         while let Some(Some(settled)) = inner.until_closed(promises.next()).await {
-          if let Ok(Err(error)) = settled {
-            inner.calls.error(&error).await;
+          if let Ok(Err(rejection)) = settled {
+            inner.calls.error(&rejection.error).await;
           }
         }
       });
     }
-    result
+    result.map_err(|failure| match failure {
+      Failure::Demux(error) | Failure::Callback(Rejection { error, .. }) => error,
+    })
+  }
+}
+
+/// Why a demux() call ended early
+enum Failure {
+  Demux(Error),
+  Callback(Rejection),
+}
+
+impl From<Error> for Failure {
+  fn from(error: Error) -> Self {
+    Self::Demux(error)
   }
 }
 
@@ -1104,7 +1118,7 @@ struct PendingOutputs {
 impl PendingOutputs {
   /// See how the promises turned out. When many are not settled yet, wait: the chunks would pile
   /// up in memory.
-  async fn settle(&mut self) -> Result<()> {
+  async fn settle(&mut self) -> std::result::Result<(), Failure> {
     loop {
       let settled = if self.promises.len() + self.forgotten < MAX_PENDING_OUTPUTS {
         match self.promises.next().now_or_never().flatten() {
@@ -1118,7 +1132,7 @@ impl PendingOutputs {
         }
       };
       match settled {
-        Ok(result) => result?,
+        Ok(result) => result.map_err(Failure::Callback)?,
         Err(_) => self.forgotten += 1,
       }
     }
@@ -1137,8 +1151,15 @@ pub struct Demuxer {
 
 impl Demuxer {
   /// `this` is the object under construction.
-  pub fn new(env: &Env, this: This, container: InputContainer, init: DemuxerInit) -> Result<Self> {
-    let (object, calls) = construct(env, || DemuxerObject::new(env, this.object, init))?;
+  pub fn new(
+    env: &Env,
+    this: This,
+    class: &str,
+    container: InputContainer,
+    init: DemuxerInit,
+  ) -> Result<Self> {
+    let make = || DemuxerObject::new(env, this.object, class, init);
+    let (object, calls) = construct(env, make)?;
     let inner = Arc::new(DemuxerInner::new(container, calls));
     object.set_inner(&inner);
     Ok(Self { inner, object })
@@ -1191,7 +1212,7 @@ macro_rules! demuxer_members {
       pub fn new(env: Env, this: This, init: $init) -> Result<Self> {
         $crate::webcodecs::webidl::check_new::<Self>(&env, &this)?;
         Ok(Self {
-          inner: Demuxer::new(&env, this, $container, init)?,
+          inner: Demuxer::new(&env, this, stringify!($class), $container, init)?,
         })
       }
 

@@ -17,6 +17,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::after_task::after_task_with_napi;
+use super::async_scope::{AsyncScope, call_in};
 use super::closure::{Call, function};
 use super::codec_object::{report, thrown_value};
 use super::error::{
@@ -478,11 +479,13 @@ struct DispatchItem {
 /// added during dispatch do not run in this dispatch; listeners removed
 /// before their turn are skipped; `once` listeners are removed before
 /// invocation so a re-entrant dispatchEvent cannot observe them again.
+/// `scope`: for the listeners, if they do not run in the caller's async context.
 pub(crate) fn dispatch(
   env: &Env,
   listeners: &EventListeners,
   codec_obj: Option<Object>,
   dispatched: &DispatchedEvent,
+  scope: Option<&AsyncScope>,
 ) {
   let event_type = dispatched.event_type.as_str();
   let snapshot = {
@@ -673,7 +676,7 @@ pub(crate) fn dispatch(
       // exceptions and continues dispatch, so clear it now and report each
       // one after dispatch completes.
       let func = unsafe { Unknown::from_raw_unchecked(env.raw(), func) };
-      if let Err(error) = call_listener(env, func, item.is_ondequeue, codec_obj, event_obj) {
+      if let Err(error) = call_listener(env, func, item.is_ondequeue, codec_obj, event_obj, scope) {
         thrown.push(thrown_value(env, error));
       }
     }
@@ -708,6 +711,7 @@ fn call_listener(
   is_event_handler: bool,
   codec: Option<Object>,
   event: Object,
+  scope: Option<&AsyncScope>,
 ) -> Result<()> {
   let mut this = ptr::null_mut();
   check_status!(unsafe { sys::napi_get_undefined(env.raw(), &mut this) })?;
@@ -726,17 +730,7 @@ fn call_listener(
       return Err(throw_as_native_error(env, type_error(message)));
     }
   }
-  let mut result = ptr::null_mut();
-  check_status!(unsafe {
-    sys::napi_call_function(
-      env.raw(),
-      this,
-      function.raw(),
-      1,
-      [event.raw()].as_ptr(),
-      &mut result,
-    )
-  })
+  call_in(scope, env, this, function.raw(), &[event.raw()]).map(|_| ())
 }
 
 /// Report an exception of a listener as an uncaught error: in a microtask, so that every one of them

@@ -41,7 +41,7 @@ impl JsThread {
   pub(super) fn new(env: &Env) -> Result<Arc<Self>> {
     let jobs = Arc::new(Jobs::new(Some(VecDeque::new())));
     let runner = Runner(jobs.clone());
-    let wake = Wake::new(env, "imageDecoderWork", move |env| {
+    let wake = Wake::new(env, move |env| {
       let job = runner.0.lock().as_mut().and_then(VecDeque::pop_front);
       if let Some(job) = job {
         job(env);
@@ -61,8 +61,8 @@ impl JsThread {
   }
 
   /// On the JS thread
-  pub(super) fn keep_loop_alive(&self, env: &Env, alive: bool) {
-    self.wake.keep_loop_alive(env, alive);
+  pub(super) fn keep_loop_alive(&self, busy: bool) {
+    self.wake.keep_loop_alive(busy);
   }
 }
 
@@ -78,7 +78,7 @@ impl ImageDecoderInner {
 
 fn update(env: &Env, inner: &Arc<Mutex<ImageDecoderInner>>) {
   update_list(env, inner);
-  update_loop(env, inner);
+  update_loop(inner);
 }
 
 /// Run `work` on the async runtime, and then `done` with its result on the JS thread. A panic in the

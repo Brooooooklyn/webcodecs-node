@@ -647,7 +647,7 @@ export declare class MkvDemuxer {
   loadBuffer(data: Uint8Array): Promise<void>
   /** Get all tracks */
   get tracks(): Array<DemuxerTrackInfo>
-  /** Get container duration in microseconds */
+  /** When the media ends, in microseconds from zero. `null` when the file does not say it. */
   get duration(): number | null
   /** Get video decoder configuration for the selected video track */
   get videoDecoderConfig(): DemuxerVideoDecoderConfig | null
@@ -843,7 +843,7 @@ export declare class Mp4Demuxer {
   loadBuffer(data: Uint8Array): Promise<void>
   /** Get all tracks */
   get tracks(): Array<DemuxerTrackInfo>
-  /** Get container duration in microseconds */
+  /** When the media ends, in microseconds from zero. `null` when the file does not say it. */
   get duration(): number | null
   /** Get video decoder configuration for the selected video track */
   get videoDecoderConfig(): DemuxerVideoDecoderConfig | null
@@ -1327,7 +1327,7 @@ export declare class WebMDemuxer {
   loadBuffer(data: Uint8Array): Promise<void>
   /** Get all tracks */
   get tracks(): Array<DemuxerTrackInfo>
-  /** Get container duration in microseconds */
+  /** When the media ends, in microseconds from zero. `null` when the file does not say it. */
   get duration(): number | null
   /** Get video decoder configuration for the selected video track */
   get videoDecoderConfig(): DemuxerVideoDecoderConfig | null
@@ -1604,7 +1604,7 @@ export interface DemuxerTrackInfo {
   trackType: 'video' | 'audio' | 'subtitle' | 'data'
   /** Codec string (WebCodecs format) */
   codec: string
-  /** Duration in microseconds */
+  /** When the track ends, in microseconds from zero, if the file says it */
   duration?: number
   /** Coded width (video only, and only when it is known) */
   codedWidth?: number

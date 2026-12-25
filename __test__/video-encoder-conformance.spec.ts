@@ -901,6 +901,31 @@ test('samples above their bit depth count as the largest value', async (t) => {
   }
 })
 
+test('samples above their bit depth are as white in every input format', async (t) => {
+  const codecs = ['avc1.6E001E', 'hvc1.2.4.L93.B0', 'vp09.02.21.10', 'av01.0.01M.10', 'vp8'].filter(encodesInSoftware)
+  for (const codec of codecs) {
+    const white = codec === 'vp8' ? 255 : 1023
+    for (const format of ['I420P12', 'I422P12', 'I444P12', 'I420AP10', 'I422AP10', 'I444AP10'] as const) {
+      const handle = openEncoder(configOf('H.264', { codec, width: 64, height: 64 }))
+      const init = { format, codedWidth: 64, codedHeight: 64, timestamp: 0 }
+      const luma = 64 * 64
+      const chroma = { '420': luma / 2, '422': luma, '444': luma * 2 }[format.slice(1, 4)]!
+      const neutral = format.endsWith('P12') ? 2048 : 512
+      const samples = new Uint16Array(luma + chroma + (format.includes('A') ? luma : 0)).fill(neutral)
+      samples.fill(5000, 0, luma)
+      samples.fill(5000, luma + chroma)
+      handle.encode(new VideoFrame(samples, init))
+      await handle.encoder.flush()
+      assertNoErrors(t, handle)
+      const [{ data }] = await decodeOutputs(handle.outputs)
+      const decoded = codec === 'vp8' ? data : new Uint16Array(data.buffer)
+      const [darkest] = decoded.slice(0, luma).sort()
+      t.true(darkest >= white * 0.99, `${codec} ${format}: ${darkest}`)
+      handle.encoder.close()
+    }
+  }
+})
+
 test('alpha is kept next to VP8 and VP9 pictures, and padding is not alpha', async (t) => {
   for (const name of ['VP8', 'VP9'] as const) {
     for (const [format, alpha] of [

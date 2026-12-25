@@ -26,6 +26,10 @@ pub(crate) enum Intrinsic {
   ListenerAnchors,
   /// The one for the output and error callbacks of codecs and demuxers
   CallbackAnchors,
+  /// Of `node:async_hooks`
+  AsyncResource,
+  /// `AsyncResource.prototype.runInAsyncScope`
+  RunInAsyncScope,
 }
 
 thread_local! {

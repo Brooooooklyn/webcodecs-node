@@ -31,6 +31,10 @@ fn prepare_env(mut exports: Object, env: Env) -> Result<()> {
   super::buffer_source::capture_typed_array_set(&env)?;
   capture_buffer_flag_getters(&env)?;
   super::webidl::capture_iterator_symbol(&env)?;
+  if super::async_scope::capture_async_resource(&env).is_err() {
+    // The callbacks do without a context.
+    take_pending_exception(&env)?;
+  }
   // Without these two the package still works, but for the async iterators of the demuxers.
   for shaped in [
     install_dom_rect_read_only_shape(&env, &exports),
@@ -41,7 +45,7 @@ fn prepare_env(mut exports: Object, env: Env) -> Result<()> {
       take_pending_exception(&env)?;
     }
   }
-  Ok(())
+  super::wake::follow_env(&env)
 }
 
 /// In JS, because there an accessor that calls the one of napi-rs takes only 10 % longer.

@@ -14,8 +14,6 @@ use std::time::{Duration, Instant};
 
 use napi::bindgen_prelude::*;
 
-/// How long close() waits for the FFmpeg call in progress. JS stands still meanwhile.
-const CLOSE_LIMIT: Duration = Duration::from_secs(1);
 /// How long the end of the env waits for those in progress, all together
 const END_LIMIT: Duration = Duration::from_secs(5);
 
@@ -85,18 +83,18 @@ pub(crate) fn spawn(
   Ok(id)
 }
 
-/// Wait for a worker thread that was told to end, though not longer than a moment. JS thread
-pub(crate) fn join(env: &Env, id: ThreadId) {
-  join_within(env.raw() as usize, id, CLOSE_LIMIT);
+/// Wait for a worker thread that was told to end, though not longer than until `deadline`. JS thread
+pub(crate) fn join(env: &Env, id: ThreadId, deadline: Instant) {
+  join_of(env.raw() as usize, id, deadline);
 }
 
-fn join_within(key: usize, id: ThreadId, limit: Duration) {
+fn join_of(key: usize, id: ThreadId, deadline: Instant) {
   let worker = WORKERS.with_borrow_mut(|workers| {
     let workers = workers.get_mut(&key)?;
     let index = workers.iter().position(|worker| worker.id() == id)?;
     Some(workers.swap_remove(index))
   });
-  let running = worker.and_then(|worker| worker.join(Instant::now() + limit));
+  let running = worker.and_then(|worker| worker.join(deadline));
   // The end of the env waits for it again.
   if let Some(worker) = running {
     WORKERS.with_borrow_mut(|workers| workers.entry(key).or_default().push(worker));
@@ -151,7 +149,7 @@ mod tests {
       std::thread::sleep(Duration::from_millis(20));
       drop(finish);
     });
-    join_within(1, id, NO_LIMIT);
+    join_of(1, id, Instant::now() + NO_LIMIT);
     assert_eq!(workers(1), 0);
     finisher.join().unwrap();
   }
@@ -161,7 +159,7 @@ mod tests {
     let (id, finish, stopped) = busy_worker(1);
     let (_, finish_other, other_stopped) = busy_worker(1);
     let (_, _finish_env_2, env_2_stopped) = busy_worker(2);
-    join_within(1, id, Duration::from_millis(1));
+    join_of(1, id, Instant::now());
     // The end of the env tries once more.
     assert_eq!(workers(1), 2);
     stop_all(1, Duration::from_millis(1));

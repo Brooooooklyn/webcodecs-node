@@ -860,6 +860,7 @@ test.serial('synchronous exception schedulers consume each listener exception on
   let reentrantCalls = 0
   const schedulers: {
     name: string
+    throws?: boolean
     retain?: boolean
     reenter?: boolean
     run(reporter: () => void): void
@@ -870,6 +871,7 @@ test.serial('synchronous exception schedulers consume each listener exception on
     },
     {
       name: 'throw after synchronous reporter',
+      throws: true,
       run: (reporter) => {
         try {
           reporter()
@@ -892,6 +894,7 @@ test.serial('synchronous exception schedulers consume each listener exception on
     },
     {
       name: 'retained reporter after scheduler failure',
+      throws: true,
       retain: true,
       run: (reporter) => {
         retainedReporter = reporter
@@ -900,6 +903,7 @@ test.serial('synchronous exception schedulers consume each listener exception on
     },
     {
       name: 'retained reporter re-entered by the exception handler',
+      throws: true,
       retain: true,
       reenter: true,
       run: (reporter) => {
@@ -950,6 +954,8 @@ test.serial('synchronous exception schedulers consume each listener exception on
         label,
       )
       const expected = ['uncaught:listener-threw', 'uncaught:listener-threw']
+      // What the scheduler itself throws is not lost either.
+      if (scheduler.throws) expected.push('uncaught:queue-microtask-call', 'uncaught:queue-microtask-call')
       t.deepEqual(log.filter((entry) => entry.startsWith('uncaught:')).sort(), expected.sort(), label)
       t.deepEqual(log.slice(-2), [`error:${failCase.error}`, `flush:${failCase.error}`], label)
     }

@@ -369,21 +369,35 @@ impl Frame {
     unsafe { ffframe_linesize(self.as_ptr(), plane as i32) }
   }
 
+  /// The largest sample of a planar format with more than 8 bits, and how many planes it has
+  pub(super) fn high_depth(&self) -> Option<(u16, usize)> {
+    let mut description = [0; 5];
+    let known = unsafe { ffpixfmt_describe(self.format_raw(), description.as_mut_ptr()) };
+    ffi::check_error(known).ok()?;
+    let [_, planes, _, _, depth] = description;
+    let planes = usize::try_from(planes).ok()?;
+    // P010 has 3 components in 2 planes
+    let is_planar = planes > 0 && self.plane_len(planes - 1).is_some();
+    (is_planar && (9..16).contains(&depth)).then_some(((1 << depth) - 1, planes))
+  }
+
+  /// Bytes of the samples in a row of a plane
+  pub(super) fn row_len(&self, plane: usize) -> Option<usize> {
+    // av_image_get_linesize() reads what lies behind its tables for more
+    let index = i32::try_from(plane).ok().filter(|&plane| plane < 4)?;
+    // It fails for the surfaces of hardware
+    let row = unsafe { av_image_get_linesize(self.format_raw(), self.width() as i32, index) };
+    usize::try_from(row).ok().filter(|&row| row != 0)
+  }
+
   /// Bytes from the first sample of a plane to its last one. The last row ends there: in a frame
   /// that the decoder cropped, its padding may lie outside of the buffer.
   pub(super) fn plane_len(&self, plane: usize) -> Option<usize> {
-    // av_image_get_linesize() reads what lies behind its tables for more
-    if plane >= 4 {
-      return None;
-    }
-    let format = self.format_raw();
+    let row = self.row_len(plane)?;
     let stride = usize::try_from(self.linesize(plane)).ok()?;
-    let index = i32::try_from(plane).ok()?;
     let mut description = [0; 5];
-    // Both fail for the surfaces of hardware
-    let row = unsafe { av_image_get_linesize(format, self.width() as i32, index) };
-    let row = usize::try_from(row).ok().filter(|&row| row != 0)?;
-    ffi::check_error(unsafe { ffpixfmt_describe(format, description.as_mut_ptr()) }).ok()?;
+    let known = unsafe { ffpixfmt_describe(self.format_raw(), description.as_mut_ptr()) };
+    ffi::check_error(known).ok()?;
     let [_, _, _, log2_chroma_h, _] = description;
     let shift = match plane {
       1 | 2 => log2_chroma_h,

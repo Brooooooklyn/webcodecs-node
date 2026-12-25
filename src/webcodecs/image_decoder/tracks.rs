@@ -175,7 +175,7 @@ impl ImageTrack {
         (decoder.id, decoder.next_decode)
       };
       reject_calls(&env, id, made, "Aborted by track change");
-      update_loop(&env, &decoder);
+      update_loop(&decoder);
     }
     Ok(())
   }

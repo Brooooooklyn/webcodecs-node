@@ -330,12 +330,7 @@ impl JsReader {
 
   /// The read's result (on the JS thread): a chunk, the end (None) or an error. Returns whether
   /// to read on.
-  pub(super) fn settle(
-    &self,
-    env: &Env,
-    read: &PendingRead,
-    result: Result<Option<Uint8ArrayCopy>>,
-  ) -> bool {
+  pub(super) fn settle(&self, read: &PendingRead, result: Result<Option<Uint8ArrayCopy>>) -> bool {
     let idle = read.0.swap(READ_SETTLED, Ordering::AcqRel) == READ_IDLE;
     // The collector and the decode() calls hold the decoder: nobody waits for the stream without
     let Some(inner) = self.inner.upgrade() else {
@@ -369,7 +364,7 @@ impl JsReader {
         Err(error) => StreamItem::Error(error),
       })
     };
-    update_loop(env, &inner);
+    update_loop(&inner);
     sent && more
   }
 
@@ -411,7 +406,7 @@ impl JsReader {
           let message = "The stream gave a chunk that is not a Uint8Array";
           dom_exception(DOMExceptionName::DataError, message)
         });
-        if js.settle(ctx.env, &read, chunk) {
+        if js.settle(&read, chunk) {
           js.read_next(ctx.env);
         } else {
           if bad {
@@ -439,7 +434,7 @@ impl JsReader {
           rejection_message,
         );
         let error = dom_exception(DOMExceptionName::NotReadableError, &message);
-        js.settle(ctx.env, &read, Err(error));
+        js.settle(&read, Err(error));
         js.drop_reactions();
         Ok(())
       })?;
@@ -496,7 +491,7 @@ pub(super) fn start_read(
     };
     js.take_waiting();
     let error = dom_exception(DOMExceptionName::NotReadableError, &reason);
-    js.settle(env, &read, Err(error));
+    js.settle(&read, Err(error));
     js.drop_reactions();
     return;
   }
@@ -512,7 +507,7 @@ pub(super) fn start_read(
   }
   if let Some(inner) = js.inner.upgrade() {
     inner.lock().idle_check = true;
-    update_loop(env, &inner);
+    update_loop(&inner);
   }
   let stream = Arc::downgrade(&js);
   if after_task(

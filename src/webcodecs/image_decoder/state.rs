@@ -338,13 +338,13 @@ pub(super) fn signal_tracks_ready(inner: &Arc<Mutex<ImageDecoderInner>>) {
 
 /// On the JS thread, after all that can give the decoder work or end it: a call, a job, a read of
 /// its stream. Lets the event loop run while the decoder is busy, and tells V8 how much it keeps.
-pub(super) fn update_loop(env: &Env, inner: &Arc<Mutex<ImageDecoderInner>>) {
+pub(super) fn update_loop(inner: &Arc<Mutex<ImageDecoderInner>>) {
   let mut guard = inner.lock();
   let busy = guard.busy();
   if std::mem::replace(&mut guard.loop_alive, busy) != busy
     && let Some(js) = &guard.js
   {
-    js.keep_loop_alive(env, busy);
+    js.keep_loop_alive(busy);
   }
   let memory = guard.memory.upgrade();
   let bytes = guard.data.len() + guard.frames.bytes();

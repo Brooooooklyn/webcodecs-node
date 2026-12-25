@@ -10,12 +10,13 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::thread::ThreadId;
+use std::time::{Duration, Instant};
 
 use napi::bindgen_prelude::*;
 
 use super::CodecState;
 use super::codec_object::{
-  CodecInit, CodecObject, call, new_promise, reject, report, thrown_value, wake_js,
+  CodecInit, CodecObject, new_promise, reject, report, thrown_value, wake_js,
 };
 use super::codec_queue::{CodecQueue, Item, Output, Wakeups};
 use super::env_workers;
@@ -29,6 +30,10 @@ use super::event_target::{
 use super::wake::Wake;
 use super::webidl::no_promise_when_env_ends;
 use crate::codec::Sink;
+
+/// How long close() waits for the FFmpeg call in progress, while JS stands still, and how long the
+/// worker after a reset() does. A call that hangs is left alone.
+const CALL_LIMIT: Duration = Duration::from_secs(1);
 
 /// The FFmpeg side of a codec, unconfigured by default. Every method hands over what is finished
 /// as it goes, also when it fails. An error message starts with the name of its DOMException, or
@@ -80,8 +85,8 @@ type Queue<W> = Arc<CodecQueue<Command<W>>>;
 pub(crate) struct Codec<W: CodecWork> {
   js: JsSide<W>,
   wake: Arc<Wake>,
-  /// Started by the first command, and again by the first one after reset()
-  worker: Cell<Option<ThreadId>>,
+  /// Started by the first command, and again by the first one after reset(). Until then, the old one
+  worker: Cell<Option<(u64, ThreadId)>>,
   /// A microtask is on its way that lets the worker take the new commands
   releasing: Rc<Cell<bool>>,
 }
@@ -95,10 +100,10 @@ impl<W: CodecWork> Codec<W> {
   fn make(env: &Env, this: This, init: CodecInit) -> Result<Self> {
     let js = JsSide {
       queue: Queue::<W>::default(),
-      object: CodecObject::new(env, this.object, init)?,
+      object: CodecObject::new(env, this.object, W::NAME, init)?,
     };
     let side = js.clone();
-    let wake = Wake::new(env, "codecCallback", move |env| side.deliver(env))?;
+    let wake = Wake::new(env, move |env| side.deliver(env))?;
     let wake = Arc::new(wake);
     js.object.set_wake(&wake);
     Ok(Self {
@@ -160,8 +165,14 @@ impl<W: CodecWork> Codec<W> {
 
   /// Add a command for the worker, which gets it by `release`. Runs no user JS.
   fn add(&self, env: &Env, command: Command<W>) -> Result<()> {
-    if self.worker.get().is_none() {
-      self.worker.set(Some(self.start_worker(env)?));
+    let generation = self.js.queue.generation();
+    if self
+      .worker
+      .get()
+      .is_none_or(|worker| worker.0 != generation)
+    {
+      let worker = self.start_worker(env, generation)?;
+      self.worker.set(Some((generation, worker)));
     }
     let counts = matches!(command, Command::Process(_));
     self.js.queue.add(command, counts);
@@ -192,13 +203,13 @@ impl<W: CodecWork> Codec<W> {
         release();
       }
     }
-    self.js.keep_alive(env);
+    self.js.keep_alive();
   }
 
-  fn start_worker(&self, env: &Env) -> Result<ThreadId> {
+  fn start_worker(&self, env: &Env, generation: u64) -> Result<ThreadId> {
     let wake = self.wake.clone();
     let worker = Worker::<W, _> {
-      generation: self.js.queue.generation(),
+      generation,
       queue: self.js.queue.clone(),
       wake: move |wakeups| wake_js(&wake, wakeups),
     };
@@ -238,8 +249,7 @@ impl<W: CodecWork> Codec<W> {
 
   pub(crate) fn reset(&self, env: &Env) -> Result<()> {
     self.check_open(env, "reset")?;
-    // The old worker finishes on its own: an FFmpeg call in progress can take a while.
-    self.worker.take();
+    // The worker finishes on its own: an FFmpeg call in progress can take a while.
     self.js.stop();
     self.js.object.set_state(CodecState::Unconfigured);
     self.js.abort_flushes(env)
@@ -249,9 +259,11 @@ impl<W: CodecWork> Codec<W> {
     self.check_open(env, "close")?;
     self.js.stop();
     self.js.object.close(env);
-    // So that its FFmpeg state is gone before the next codec is made. A call that hangs is left alone.
-    if let Some(worker) = self.worker.take() {
-      env_workers::join(env, worker);
+    // So that the FFmpeg state is gone before the next codec is made, also that from before a reset()
+    let deadline = Instant::now() + CALL_LIMIT;
+    self.js.queue.wait_until_left(deadline);
+    if let Some((_, worker)) = self.worker.take() {
+      env_workers::join(env, worker, deadline);
     }
     self.js.abort_flushes(env)
   }
@@ -268,7 +280,7 @@ impl<W: CodecWork> Codec<W> {
       let added = listeners.add(env, codec, event_type, callback, options);
       unless_env_ends(env, added, || ())?;
     }
-    self.js.keep_alive(env);
+    self.js.keep_alive();
     Ok(())
   }
 
@@ -281,7 +293,7 @@ impl<W: CodecWork> Codec<W> {
   ) {
     let listeners = &self.js.object.listeners;
     listeners.remove(env, event_type, callback, options);
-    self.js.keep_alive(env);
+    self.js.keep_alive();
   }
 
   pub(crate) fn set_ondequeue(&self, env: &Env, handler: EventHandler) -> Result<()> {
@@ -289,7 +301,7 @@ impl<W: CodecWork> Codec<W> {
       let listeners = &self.js.object.listeners;
       listeners.set_ondequeue(env, codec, handler)?;
     }
-    self.js.keep_alive(env);
+    self.js.keep_alive();
     Ok(())
   }
 
@@ -299,7 +311,7 @@ impl<W: CodecWork> Codec<W> {
 
   pub(crate) fn dispatch_event(&self, env: &Env, event: DispatchedEvent) -> Result<bool> {
     self.js.object.dispatch(env, &event);
-    self.js.keep_alive(env);
+    self.js.keep_alive();
     unless_env_ends(env, event.is_not_canceled(), || true)
   }
 }
@@ -345,7 +357,7 @@ impl<W: CodecWork> JsSide<W> {
         Item::Error(message) => self.fail(env, next.generation, message),
       }
     }
-    self.keep_alive(env);
+    self.keep_alive();
   }
 
   /// An error closes the codec: as in Chrome the queue is empty when the error callback runs, and
@@ -366,7 +378,7 @@ impl<W: CodecWork> JsSide<W> {
       Ok(error) => {
         reject(env, flushes, error.raw());
         if let Some(callback) = callback {
-          call(env, callback, &[error.raw()]);
+          self.object.error(env, callback, error.raw());
         }
       }
       Err(thrown) => {
@@ -392,15 +404,15 @@ impl<W: CodecWork> JsSide<W> {
       let error = dom_exception_for_rejection(env, abort_error("The operation was aborted"))?;
       reject(env, flushes, error.raw());
     }
-    self.keep_alive(env);
+    self.keep_alive();
     Ok(())
   }
 
   /// Runs after everything that changes what the codec has to do or who listens.
-  fn keep_alive(&self, env: &Env) {
+  fn keep_alive(&self) {
     let listening = self.object.listeners.hears_dequeue();
     self.object.wake(self.queue.set_listening(listening));
-    self.object.keep_alive(env, self.queue.is_busy());
+    self.object.keep_alive(self.queue.is_busy());
   }
 }
 
@@ -423,6 +435,10 @@ impl<W: CodecWork, F: Fn(Wakeups)> Worker<W, F> {
   }
 
   fn work(&self) {
+    let deadline = Instant::now() + CALL_LIMIT;
+    let Some(_entered) = self.queue.enter(self.generation, deadline) else {
+      return;
+    };
     let mut work = W::default();
     while let Some(command) = self.queue.take(self.generation) {
       let mut outputs = Outputs {

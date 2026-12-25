@@ -582,6 +582,7 @@ WebM and MKV store the alpha picture: create the muxer's track with `alpha: true
 - Outputs arrive while a `flush()` is pending. `flush()` resolves after the last of them.
 - When 32 MB or more in at least 4 outputs wait for their callback, the codec pauses until your code lets the event loop run. So never wait for a queue in a blocking loop.
 - `close()` and `reset()` drop all work that is queued. Call `flush()` first if you want its results.
+- Callbacks do not hold up the rest of your program: when they have run for 10 ms, timers and I/O get their turn. They see the `AsyncLocalStorage` stores that were set when the codec was made.
 - A codec with work keeps the process alive until your code has got all results, like a file that is being read. An idle codec does not, so a program ends without `close()`. `process.exit()` ends at once.
 
 ## Errors

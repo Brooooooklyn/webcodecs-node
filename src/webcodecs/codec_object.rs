@@ -60,8 +60,7 @@ pub(crate) struct CodecObject {
   /// Changed by the codec's methods and, when an error closes the codec, right before the error
   /// callback runs. The worker never changes it.
   state: Cell<CodecState>,
-  /// None once closed, so that a closed codec that is still referenced keeps nothing else alive
-  callbacks: RefCell<Option<Callbacks>>,
+  callbacks: Callbacks,
   pub(crate) listeners: EventListeners,
   /// The queue size JS sees while the listeners of a dequeue event run: what the queue held when
   /// the event started, plus what was queued since. The worker goes on meanwhile, but what it
@@ -77,24 +76,20 @@ pub(crate) struct CodecObject {
 }
 
 impl CodecObject {
-  /// `codec` is the object under construction. Runs no user JS, unless `WeakMap` was replaced
-  /// before the module loaded.
-  pub(crate) fn new(env: &Env, codec: Object, init: CodecInit) -> Result<Rc<Self>> {
-    let object = Rc::new(Self {
+  /// `codec` is the object under construction. For what can run, see [`Callbacks::new`]
+  pub(crate) fn new(env: &Env, codec: Object, class: &str, init: CodecInit) -> Result<Rc<Self>> {
+    let callbacks = [(OUTPUT, &init.output), (ERROR, &init.error)];
+    Ok(Rc::new(Self {
       codec: JsRef::weak(env, codec.raw())?,
       state: Cell::new(CodecState::Unconfigured),
-      callbacks: RefCell::default(),
+      callbacks: Callbacks::new(env, &codec, class, callbacks)?,
       listeners: EventListeners::default(),
       size_during_event: Cell::default(),
       flushes: RefCell::default(),
       wake: OnceCell::new(),
       busy: Cell::default(),
       memory: RefCell::default(),
-    });
-    let callbacks = [(OUTPUT, &init.output), (ERROR, &init.error)];
-    let callbacks = Callbacks::new(env, &codec, callbacks)?;
-    object.callbacks.replace(Some(callbacks));
-    Ok(object)
+    }))
   }
 
   pub(crate) fn state(&self) -> CodecState {
@@ -121,23 +116,24 @@ impl CodecObject {
   /// runs any more.
   pub(crate) fn close(&self, env: &Env) -> Option<sys::napi_value> {
     self.state.set(CodecState::Closed);
-    let callbacks = self.callbacks.take()?;
-    let error = callbacks.get(ERROR);
-    callbacks.release(env);
+    let error = self.callbacks.get(ERROR);
+    self.callbacks.release(env);
     error
+  }
+
+  /// Call the callback that `close` returned.
+  pub(crate) fn error(&self, env: &Env, callback: sys::napi_value, error: sys::napi_value) {
+    self.callbacks.call(env, callback, &[error]);
   }
 
   /// Hand an output to JS.
   pub(crate) fn output(&self, env: &Env, output: Output) {
-    let callbacks = self.callbacks.borrow();
-    let callback = callbacks.as_ref().and_then(|all| all.get(OUTPUT));
-    drop(callbacks);
-    let Some(callback) = callback else {
+    let Some(callback) = self.callbacks.get(OUTPUT) else {
       return;
     };
     match output.into_args(env.raw()) {
       Ok(args) => {
-        call(env, callback, &args);
+        self.callbacks.call(env, callback, &args);
       }
       Err(error) => report(env, thrown_value(env, error)),
     }
@@ -146,12 +142,14 @@ impl CodecObject {
   /// Run the dequeue event. `size`: of the queue now
   pub(crate) fn dequeue(&self, env: &Env, size: u32) {
     self.size_during_event.set(Some(size));
-    self.dispatch(env, &DispatchedEvent::dequeue());
+    let scope = self.callbacks.scope();
+    let event = DispatchedEvent::dequeue();
+    dispatch(env, &self.listeners, self.codec(env), &event, scope);
     self.size_during_event.set(None);
   }
 
   pub(crate) fn dispatch(&self, env: &Env, event: &DispatchedEvent) {
-    dispatch(env, &self.listeners, self.codec(env), event);
+    dispatch(env, &self.listeners, self.codec(env), event, None);
   }
 
   /// The queue size to show JS. `size`: of the queue now
@@ -198,7 +196,7 @@ impl CodecObject {
   }
 
   /// While the codec is busy, keep it and the env alive (see the module docs).
-  pub(crate) fn keep_alive(&self, env: &Env, busy: bool) {
+  pub(crate) fn keep_alive(&self, busy: bool) {
     if self.busy.replace(busy) == busy {
       return;
     }
@@ -208,7 +206,7 @@ impl CodecObject {
       self.codec.let_go();
     }
     if let Some(wake) = self.wake.get().and_then(Weak::upgrade) {
-      wake.keep_loop_alive(env, busy);
+      wake.keep_loop_alive(busy);
     }
   }
 }
@@ -234,35 +232,6 @@ pub(crate) fn reject(
 pub(crate) fn wake_js(wake: &Wake, Wakeups(count): Wakeups) {
   for _ in 0..count {
     wake.call();
-  }
-}
-
-/// Call a callback and return what it returns. What it throws is an uncaught exception, as from any
-/// other task, and the result is None.
-pub(crate) fn call(
-  env: &Env,
-  callback: sys::napi_value,
-  args: &[sys::napi_value],
-) -> Option<sys::napi_value> {
-  let mut this = ptr::null_mut();
-  let mut result = ptr::null_mut();
-  let status = unsafe {
-    sys::napi_get_undefined(env.raw(), &mut this);
-    sys::napi_call_function(
-      env.raw(),
-      this,
-      callback,
-      args.len(),
-      args.as_ptr(),
-      &mut result,
-    )
-  };
-  match check_status!(status) {
-    Ok(()) => Some(result),
-    Err(error) => {
-      report(env, thrown_value(env, error));
-      None
-    }
   }
 }
 

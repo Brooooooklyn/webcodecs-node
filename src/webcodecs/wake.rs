@@ -1,23 +1,27 @@
 //! Wakes the JS thread, from any thread.
 //!
-//! This is a threadsafe function. Those of napi-rs do not see to the end of the env, when Node.js
-//! closes them:
+//! All codecs, demuxers and decoders of an env share one threadsafe function, made when the module
+//! loads. With one for each of them:
 //!
-//! - Node.js 24 frees one only after every owner released it, which napi-rs does not do any more
-//!   then. Each codec that was still there would leak one.
-//! - Node.js 22 frees it at once, and napi-rs does not notice that another thread is just releasing
-//!   it. That thread would use freed memory.
-//! - Each call allocates, and what is still in the queue is not freed.
+//! - It would keep the `AsyncLocalStorage` stores that were set when it was made. A store that
+//!   refers to the codec could then never be collected, nor the codec.
+//! - Node.js calls each up to 1000 times before the event loop goes on. Timers and I/O would stand
+//!   still as long as the threads keep up with JS. Here others get their turn after [`TURN`].
 //!
-//! So here whoever is first gives the function back: the owner of the `Wake`, or the end of the env.
-//! The other one waits for that, and then finds nothing.
+//! Those of napi-rs do not see to the end of the env, when Node.js closes them: Node.js 24 frees one
+//! only after every owner released it, which napi-rs does not do any more then. Node.js 22 frees it
+//! at once, and napi-rs does not notice that another thread is just using it.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
+use std::mem::ManuallyDrop;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
-use std::sync::{Arc, Weak};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::time::{Duration, Instant};
 
 use napi::bindgen_prelude::*;
 use napi::{check_status, sys};
@@ -26,145 +30,295 @@ use parking_lot::Mutex;
 use super::codec_object::report;
 use super::error::{error_value, failed, panic_payload_message, take_pending_exception};
 
-pub(crate) struct Wake(Arc<Function>);
+/// How long callbacks run one after the other before the event loop goes on
+const TURN: Duration = Duration::from_millis(10);
 
-/// None once it was given back
-struct Function(Mutex<Option<sys::napi_threadsafe_function>>);
+pub(crate) struct Wake {
+  env: usize,
+  id: u64,
+  steps: Arc<Steps>,
+}
 
-// SAFETY: any thread may call and release it. It is only used under the lock.
-unsafe impl Send for Function {}
-unsafe impl Sync for Function {}
+enum Step {
+  /// Run the closure of the [`Wake`] with this id
+  Run(u64),
+  /// Drop it
+  Forget(u64),
+}
 
-/// What Node.js keeps for the function
-struct Context<F> {
-  run: F,
-  function: Arc<Function>,
+/// What the JS thread has to do for the wakeups of an env
+struct Steps(Mutex<StepQueue>);
+
+struct StepQueue {
+  steps: VecDeque<Step>,
+  /// None once the env ends, when Node.js frees them
+  functions: [Option<sys::napi_threadsafe_function>; 2],
+  /// [`RUN`] was called and has not taken its step yet
+  called: bool,
+}
+
+/// Takes one step, in a task of its own for JS
+const RUN: usize = 0;
+/// Runs after all calls of `RUN` that Node.js makes in a turn of the event loop
+const TURN_OVER: usize = 1;
+
+// SAFETY: any thread may call and release the functions. They are only used under the lock.
+unsafe impl Send for StepQueue {}
+
+/// What only the JS thread uses
+struct EnvLoop {
+  steps: Arc<Steps>,
+  targets: HashMap<u64, Target>,
+  /// How many of them keep the event loop alive
+  busy: usize,
+  /// When the first step of this turn began
+  began: Option<Instant>,
+  /// The next step waits for the next turn
+  late: bool,
+}
+
+type Closure = Rc<dyn Fn(&Env)>;
+
+struct Target {
+  run: Closure,
+  busy: bool,
 }
 
 thread_local! {
   /// By env. A thread can have more than one: each load of the module has its own.
-  static FUNCTIONS: RefCell<HashMap<usize, Vec<Weak<Function>>>> = RefCell::default();
+  /// process.exit() ends the main thread without the end of its env. Then nobody drops the closures.
+  static LOOPS: ManuallyDrop<RefCell<HashMap<usize, EnvLoop>>> = ManuallyDrop::default();
+}
+
+/// Runs when the module loads into an env. Before the hooks that were added earlier, the end of the
+/// env drops the closures.
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn follow_env(env: &Env) -> Result<()> {
+  let key = env.raw() as usize;
+  let steps = Arc::new(Steps(Mutex::new(StepQueue {
+    steps: VecDeque::new(),
+    functions: [None; 2],
+    called: false,
+  })));
+  let this = EnvLoop {
+    steps: steps.clone(),
+    targets: HashMap::new(),
+    busy: 0,
+    began: None,
+    late: false,
+  };
+  with_loops(|loops| loops.insert(key, this));
+  let made = make_function(env, "webcodecs", run_step).and_then(|run| {
+    steps.0.lock().functions[RUN] = Some(run);
+    let turn_over = make_function(env, "webcodecsTurn", end_turn)?;
+    steps.0.lock().functions[TURN_OVER] = Some(turn_over);
+    // Node.js runs this before it frees the functions, also when it closed them already: a handle
+    // of libuv is gone only after another turn of the event loop.
+    env.add_env_cleanup_hook(key, end).map(|_| ())
+  });
+  made.inspect_err(|_| end(key))
+}
+
+fn with_loops<T>(run: impl FnOnce(&mut HashMap<usize, EnvLoop>) -> T) -> T {
+  LOOPS.with(|loops| run(&mut loops.borrow_mut()))
+}
+
+fn end(key: usize) {
+  let this = with_loops(|loops| {
+    let this = loops.remove(&key);
+    loops.shrink_to_fit();
+    this
+  });
+  if let Some(this) = &this {
+    let mut queue = this.steps.0.lock();
+    queue.steps.clear();
+    for function in queue.functions.iter_mut().filter_map(Option::take) {
+      let mode = sys::ThreadsafeFunctionReleaseMode::release;
+      unsafe { sys::napi_release_threadsafe_function(function, mode) };
+    }
+  }
+}
+
+#[cfg_attr(test, allow(dead_code))]
+fn make_function(
+  env: &Env,
+  name: &str,
+  on_call: unsafe extern "C" fn(sys::napi_env, sys::napi_value, *mut c_void, *mut c_void),
+) -> Result<sys::napi_threadsafe_function> {
+  let name = env.create_string(name)?;
+  let mut function = ptr::null_mut();
+  check_status!(unsafe {
+    sys::napi_create_threadsafe_function(
+      env.raw(),
+      ptr::null_mut(),
+      ptr::null_mut(),
+      name.raw(),
+      0,
+      1,
+      ptr::null_mut(),
+      None,
+      ptr::null_mut(),
+      Some(on_call),
+      &mut function,
+    )
+  })?;
+  unsafe { sys::napi_unref_threadsafe_function(env.raw(), function) };
+  Ok(function)
 }
 
 impl Wake {
-  /// Each call() runs `run` once, in a task of its own. `name` is for async_hooks. JS thread
-  pub(crate) fn new<F: Fn(&Env) + 'static>(env: &Env, name: &str, run: F) -> Result<Self> {
-    let key = env.raw() as usize;
-    if !FUNCTIONS.with_borrow(|functions| functions.contains_key(&key)) {
-      env.add_env_cleanup_hook(key, end)?;
-      FUNCTIONS.with_borrow_mut(|functions| functions.insert(key, Vec::new()));
-    }
-    let name = env.create_string(name)?;
-    let function = Arc::new(Function(Mutex::new(None)));
-    let context = Box::into_raw(Box::new(Context {
-      run,
-      function: function.clone(),
-    }));
-    let mut raw = ptr::null_mut();
-    // SAFETY: values of this env. `finalize` gets the context when nothing uses it any more.
-    let status = unsafe {
-      sys::napi_create_threadsafe_function(
-        env.raw(),
-        ptr::null_mut(),
-        ptr::null_mut(),
-        name.raw(),
-        0,
-        1,
-        context.cast(),
-        Some(finalize::<F>),
-        context.cast(),
-        Some(on_call::<F>),
-        &mut raw,
-      )
-    };
-    if let Err(error) = check_status!(status) {
-      // SAFETY: nobody else has it
-      drop(unsafe { Box::from_raw(context) });
-      return Err(error);
-    }
-    *function.0.lock() = Some(raw);
-    FUNCTIONS.with_borrow_mut(|functions| remember(functions.entry(key).or_default(), &function));
-    let wake = Self(function);
-    wake.keep_loop_alive(env, false);
-    Ok(wake)
+  /// Each call() runs `run` once, in a task of its own. JS thread
+  pub(crate) fn new(env: &Env, run: impl Fn(&Env) + 'static) -> Result<Self> {
+    // Not used again, so that no late step meets another closure
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+    let id = NEXT_ID.fetch_add(1, Relaxed);
+    let run: Closure = Rc::new(run);
+    let env = env.raw() as usize;
+    with_loops(|loops| {
+      let this = loops.get_mut(&env);
+      let this = this.ok_or_else(|| failed("The environment ends"))?;
+      this.targets.insert(id, Target { run, busy: false });
+      let steps = this.steps.clone();
+      Ok(Self { env, id, steps })
+    })
   }
 
   /// Any thread
   pub(crate) fn call(&self) {
-    let mut function = self.0.0.lock();
-    if let Some(raw) = *function {
+    self.steps.add(Step::Run(self.id));
+  }
+
+  /// Whether it keeps the event loop alive. It does not in the beginning. JS thread
+  pub(crate) fn keep_loop_alive(&self, busy: bool) {
+    with_loops(|loops| {
+      if let Some(this) = loops.get_mut(&self.env)
+        && let Some(target) = this.targets.get_mut(&self.id)
+        && target.busy != busy
+      {
+        target.busy = busy;
+        this.count_busy(self.env, busy);
+      }
+    });
+  }
+}
+
+/// Any thread. The closure is dropped on the JS thread, and not in a finalizer.
+impl Drop for Wake {
+  fn drop(&mut self) {
+    self.steps.add(Step::Forget(self.id));
+  }
+}
+
+impl Steps {
+  fn add(&self, step: Step) {
+    let mut queue = self.0.lock();
+    if queue.functions[RUN].is_some() {
+      queue.steps.push_back(step);
+      if !queue.called {
+        queue.call(RUN);
+      }
+    }
+  }
+}
+
+impl StepQueue {
+  /// The lock is held meanwhile, so the env does not end before this is over.
+  fn call(&mut self, index: usize) {
+    if let Some(function) = self.functions[index] {
+      self.called |= index == RUN;
       let mode = sys::ThreadsafeFunctionCallMode::nonblocking;
-      let status = unsafe { sys::napi_call_threadsafe_function(raw, ptr::null_mut(), mode) };
+      let status = unsafe { sys::napi_call_threadsafe_function(function, ptr::null_mut(), mode) };
       if status == sys::Status::napi_closing {
         // This gave it back.
-        *function = None;
+        self.functions[index] = None;
       }
     }
   }
 
-  /// Whether it keeps the event loop alive. It does not in the beginning. JS thread
-  pub(crate) fn keep_loop_alive(&self, env: &Env, alive: bool) {
-    if let Some(raw) = *self.0.0.lock() {
+  fn next(&mut self) -> Option<Step> {
+    self.called = false;
+    let step = self.steps.pop_front();
+    // Already now, because JS can run the event loop in this step
+    if !self.steps.is_empty() {
+      self.call(RUN);
+    }
+    step
+  }
+
+  fn keep_alive(&self, env: usize, index: usize, alive: bool) {
+    if let Some(function) = self.functions[index] {
+      let env = env as sys::napi_env;
       unsafe {
         if alive {
-          sys::napi_ref_threadsafe_function(env.raw(), raw);
+          sys::napi_ref_threadsafe_function(env, function);
         } else {
-          sys::napi_unref_threadsafe_function(env.raw(), raw);
+          sys::napi_unref_threadsafe_function(env, function);
         }
       }
     }
   }
 }
 
-/// Any thread
-impl Drop for Wake {
-  fn drop(&mut self) {
-    self.0.give_back();
+impl EnvLoop {
+  fn count_busy(&mut self, env: usize, busy: bool) {
+    let before = self.busy;
+    self.busy = if busy { before + 1 } else { before - 1 };
+    if before == 0 || self.busy == 0 {
+      self.steps.0.lock().keep_alive(env, RUN, busy);
+    }
   }
-}
 
-impl Function {
-  fn give_back(&self) {
-    // Until the call is over, so that nobody frees the function meanwhile
-    let mut function = self.0.lock();
-    if let Some(raw) = function.take() {
-      let mode = sys::ThreadsafeFunctionReleaseMode::release;
-      unsafe { sys::napi_release_threadsafe_function(raw, mode) };
+  /// The next closure, and whether to run it or only to drop it. The caller does that, because
+  /// both can come back here.
+  fn next(&mut self, env: usize) -> Option<(Closure, bool)> {
+    let mut queue = self.steps.0.lock();
+    match self.began {
+      None => {
+        self.began = Some(Instant::now());
+        queue.call(TURN_OVER);
+      }
+      Some(began) if began.elapsed() >= TURN => {
+        // `end_turn` calls `RUN` again. The process does not end before.
+        self.late = true;
+        queue.keep_alive(env, TURN_OVER, true);
+        return None;
+      }
+      Some(_) => {}
+    }
+    let step = queue.next()?;
+    drop(queue);
+    match step {
+      Step::Run(id) => Some((self.targets.get(&id)?.run.clone(), true)),
+      Step::Forget(id) => {
+        let target = self.targets.remove(&id)?;
+        if target.busy {
+          self.count_busy(env, false);
+        }
+        Some((target.run, false))
+      }
     }
   }
 }
 
-fn remember(functions: &mut Vec<Weak<Function>>, function: &Arc<Function>) {
-  if functions.len() == functions.capacity() {
-    functions.retain(|function| function.strong_count() > 0);
-    functions.reserve(functions.len() + 1);
-  }
-  functions.push(Arc::downgrade(function));
-}
-
-/// Node.js runs this before it frees any of the functions of the env, also when it closed them
-/// already: a handle of libuv is gone only after another turn of the event loop.
-fn end(key: usize) {
-  let functions = FUNCTIONS.with_borrow_mut(|functions| functions.remove(&key));
-  for function in functions.iter().flatten().filter_map(Weak::upgrade) {
-    function.give_back();
-  }
-}
-
-unsafe extern "C" fn on_call<F: Fn(&Env)>(
+unsafe extern "C" fn run_step(
   env: sys::napi_env,
   _function: sys::napi_value,
-  context: *mut c_void,
+  _context: *mut c_void,
   _data: *mut c_void,
 ) {
-  // Without an env, this is one of the calls that are left at its end.
-  if env.is_null() {
+  let key = env as usize;
+  // None without an env, too: then this is one of the calls that are left at its end.
+  let next = with_loops(|loops| loops.get_mut(&key)?.next(key));
+  let Some((closure, wanted)) = next else {
     return;
-  }
+  };
   let env = Env::from_raw(env);
-  // SAFETY: it is there until `finalize`
-  let context = unsafe { &*context.cast::<Context<F>>() };
-  let ran = catch_unwind(AssertUnwindSafe(|| (context.run)(&env)));
+  let ran = catch_unwind(AssertUnwindSafe(|| {
+    if wanted {
+      closure(&env);
+    }
+    drop(closure);
+  }));
   // Node.js would only print a warning and drop it.
   if let Ok(Some(thrown)) = take_pending_exception(&env) {
     report(&env, thrown.raw());
@@ -175,10 +329,22 @@ unsafe extern "C" fn on_call<F: Fn(&Env)>(
   }
 }
 
-/// The function is gone.
-unsafe extern "C" fn finalize<F>(_env: sys::napi_env, context: *mut c_void, _hint: *mut c_void) {
-  // SAFETY: from `Wake::new`, and Node.js calls this once
-  let context = unsafe { Box::from_raw(context.cast::<Context<F>>()) };
-  *context.function.0.lock() = None;
-  let _ = catch_unwind(AssertUnwindSafe(|| drop(context)));
+unsafe extern "C" fn end_turn(
+  env: sys::napi_env,
+  _function: sys::napi_value,
+  _context: *mut c_void,
+  _data: *mut c_void,
+) {
+  let key = env as usize;
+  with_loops(|loops| {
+    let Some(this) = loops.get_mut(&key) else {
+      return;
+    };
+    this.began = None;
+    if std::mem::take(&mut this.late) {
+      let mut queue = this.steps.0.lock();
+      queue.keep_alive(key, TURN_OVER, false);
+      queue.call(RUN);
+    }
+  });
 }

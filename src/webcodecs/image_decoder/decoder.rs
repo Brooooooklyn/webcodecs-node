@@ -190,7 +190,7 @@ impl ImageDecoder {
       // No data makes a track of it
       signal_tracks_ready(&inner);
     }
-    update_loop(env, &inner);
+    update_loop(&inner);
 
     Ok(Self {
       inner,
@@ -290,7 +290,7 @@ impl ImageDecoder {
   ) -> Result<PromiseRaw<'env, ImageDecodeResult>> {
     promise(env, || {
       let promise = self.start_decode(env, ImageDecodeOptions::convert(options)?);
-      update_loop(env, &self.inner);
+      update_loop(&self.inner);
       promise
     })
   }
@@ -426,7 +426,7 @@ impl ImageDecoder {
     // frame work, or whose frame waits to be delivered. Its work ends on its turn
     // (`abort_if_reset`).
     reject_calls(&env, self.id, made, "Aborted by reset.");
-    update_loop(&env, &self.inner);
+    update_loop(&self.inner);
     Ok(())
   }
 
@@ -449,7 +449,7 @@ impl ImageDecoder {
       if let Some(refs) = self.stream.as_ref().and_then(Weak::upgrade) {
         cancel_stream(&env, &refs);
       }
-      update_loop(&env, &self.inner);
+      update_loop(&self.inner);
     }
     Ok(())
   }
