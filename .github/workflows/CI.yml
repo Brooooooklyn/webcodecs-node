@@ -22,13 +22,15 @@ permissions: {}
       - .editorconfig
       - docs/**
   pull_request: null
+# Only for pull requests: a push to main while a release is on its way must not stop that in the middle.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   lint:
     name: Lint
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
       - name: setup pnpm
@@ -58,6 +60,16 @@ jobs:
       - name: Install dependencies
         run: pnpm install
 
+      # Before anything that would update it
+      - name: Cargo.lock fits
+        run: cargo metadata --locked --format-version 1 > /dev/null
+
+      - name: Every linked crate has its license
+        run: node tools/rust-notices.mjs > /dev/null
+
+      - name: The source of the pinned FFmpeg release is published
+        run: node tools/source-archive/check-published.mjs
+
       - name: Lint
         run: pnpm lint
 
@@ -73,11 +85,14 @@ jobs:
       - name: Setup libc++ static library and NASM
         run: sudo apt install -y libc++-dev libc++abi-dev nasm
 
+      # All targets, so that unused code in tests is found as well
       - name: Clippy
-        run: cargo clippy
+        run: cargo clippy --all-targets -- -D warnings
 
       - name: Rust unit tests
-        run: cargo test --lib
+        run: |
+          cargo test --lib
+          cargo test -p build-ffmpeg
 
   pixel-simd:
     strategy:
@@ -116,9 +131,73 @@ jobs:
         run: cargo clippy --all-targets -p pixel-simd ${{ matrix.settings.target && format('--target {0}', matrix.settings.target) || '' }} -- -D warnings
       - name: Test
         run: cargo test --release -p pixel-simd ${{ matrix.settings.target && format('--target {0}', matrix.settings.target) || '' }}
+        env:
+          CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS: 'true'
       - name: Bench
         if: matrix.settings.bench
         run: cargo run --release -p pixel-simd --example bench
+
+  # Reads outside of a slice and other undefined behaviour in the SIMD code
+  miri:
+    name: Miri
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri, rust-src
+      - name: Test
+        run: tools/miri.sh
+
+  # Freed memory that is used or freed again, in our code and in what FFmpeg allocates
+  asan:
+    name: AddressSanitizer - ${{ matrix.tests }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - tests: Rust
+          # ava splits the spec files by these numbers
+          - tests: Node.js 1/2
+            part: '0'
+          - tests: Node.js 2/2
+            part: '1'
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install
+        uses: dtolnay/rust-toolchain@nightly
+      - name: Install clang, libc++ and NASM
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang llvm libclang-rt-dev libc++-dev libc++abi-dev nasm
+      - name: Rust unit tests
+        if: ${{ !matrix.part }}
+        run: tools/asan.sh unit
+      - name: setup pnpm
+        if: matrix.part
+        uses: pnpm/action-setup@v6
+      - name: Setup node
+        if: matrix.part
+        uses: actions/setup-node@v7
+        with:
+          node-version: 26
+          cache: pnpm
+      - name: Install dependencies
+        if: matrix.part
+        run: pnpm install
+      - name: Build
+        if: matrix.part
+        run: tools/asan.sh build
+      - name: Test
+        if: matrix.part
+        run: tools/asan.sh test
+        env:
+          CI_NODE_INDEX: ${{ matrix.part }}
+          CI_NODE_TOTAL: '2'
 
   build:
     strategy:
@@ -163,11 +242,10 @@ jobs:
           - host: ubuntu-latest
             target: aarch64-unknown-linux-musl
             build: pnpm build --target aarch64-unknown-linux-musl -x
-    name: stable - ${{ matrix.settings.target }} - node@24
+    name: stable - ${{ matrix.settings.target }}
     runs-on: ${{ matrix.settings.host }}
+    timeout-minutes: 60
     permissions:
-      id-token: write
-      attestations: write
       contents: read
     steps:
       - uses: actions/checkout@v7
@@ -193,7 +271,8 @@ jobs:
             ~/.napi-rs
             .cargo-cache
             target/
-          key: ${{ matrix.settings.target }}-cargo-${{ matrix.settings.host }}
+          key: ${{ matrix.settings.target }}-cargo-${{ matrix.settings.host }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ matrix.settings.target }}-cargo-${{ matrix.settings.host }}-
       - uses: mlugg/setup-zig@v2
         if: ${{ contains(matrix.settings.target, 'musl') }}
         with:
@@ -205,10 +284,6 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         with:
           tool: cargo-zigbuild
-      - name: Setup toolchain
-        run: ${{ matrix.settings.setup }}
-        if: ${{ matrix.settings.setup }}
-        shell: bash
       - name: Install build tools (macOS)
         if: ${{ contains(matrix.settings.target, 'apple') }}
         run: |
@@ -258,36 +333,20 @@ jobs:
         shell: bash
         env:
           GITHUB_TOKEN: ${{ github.token }}
-      # Fork pull requests get no id-token: write, so attestation cannot run there.
-      - name: Attest build provenance
-        uses: actions/attest-build-provenance@v4
-        if: matrix.settings.target != 'wasm32-wasip1-threads' && github.event.pull_request.head.repo.fork != true
-        with:
-          subject-path: '*.node'
       - name: Upload artifact
         uses: actions/upload-artifact@v7
-        if: matrix.settings.target != 'wasm32-wasip1-threads'
         with:
           name: bindings-${{ matrix.settings.target }}
           path: '*.node'
           if-no-files-found: error
 
-      - name: Upload artifact
-        uses: actions/upload-artifact@v7
-        if: matrix.settings.target == 'wasm32-wasip1-threads'
-        with:
-          name: bindings-${{ matrix.settings.target }}
-          path: '*.wasm'
-          if-no-files-found: error
-
   # Build armv7 separately using debian:bullseye container with GCC cross-toolchain
   # This matches the FFmpeg build environment exactly (ffmpeg-build.yml)
   build-armv7:
-    name: stable - armv7-unknown-linux-gnueabihf - node@24
+    name: stable - armv7-unknown-linux-gnueabihf
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     permissions:
-      id-token: write
-      attestations: write
       contents: read
     container:
       image: debian:11
@@ -347,12 +406,9 @@ jobs:
           export CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER=arm-linux-gnueabihf-gcc
           pnpm build --target armv7-unknown-linux-gnueabihf
 
-      # Fork pull requests get no id-token: write, so attestation cannot run there.
-      - name: Attest build provenance
-        uses: actions/attest-build-provenance@v4
-        if: github.event.pull_request.head.repo.fork != true
-        with:
-          subject-path: '*.node'
+      # No test runs on armv7, and the official Node hides the missing dependency.
+      - name: Check that the addon depends on libstdc++
+        run: arm-linux-gnueabihf-readelf -d webcodecs.linux-arm-gnueabihf.node | grep 'NEEDED.*libstdc++'
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7
@@ -375,7 +431,9 @@ jobs:
           - host: windows-11-arm
             target: aarch64-pc-windows-msvc
             architecture: arm64
-          - host: macos-latest
+          # An Intel CPU. In the emulator of the others, Node.js itself sometimes ends with
+          # "async hook stack has become corrupted (actual: 11974, expected: 11974)".
+          - host: macos-15-intel
             target: x86_64-apple-darwin
             architecture: x64
           - host: macos-latest
@@ -384,8 +442,15 @@ jobs:
         node:
           - '22'
           - '24'
+          - '26'
           - 'bun'
         exclude:
+          - settings:
+              target: aarch64-pc-windows-msvc
+            node: '26'
+          - settings:
+              target: x86_64-apple-darwin
+            node: '26'
           - settings:
               target: aarch64-pc-windows-msvc
             node: 'bun'
@@ -393,6 +458,7 @@ jobs:
               target: x86_64-apple-darwin
             node: 'bun'
     runs-on: ${{ matrix.settings.host }}
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
       - name: setup pnpm
@@ -422,10 +488,10 @@ jobs:
       - name: Test bindings
         if: ${{ matrix.node != 'bun' }}
         run: pnpm test
+      # ava needs v8.takeCoverage(), which Bun does not have.
       - name: Test bindings on bun
         if: ${{ matrix.node == 'bun' }}
-        continue-on-error: true
-        run: bun --bun run test
+        run: bun __test__/smoke.mjs
   test-linux-binding:
     name: Test ${{ matrix.target }} - node@${{ matrix.node }}
     needs:
@@ -443,7 +509,9 @@ jobs:
           # - armv7-unknown-linux-gnueabihf
         node:
           - '22'
+          - '26'
     runs-on: ${{ contains(matrix.target, 'aarch64') && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
       - name: setup pnpm
@@ -498,56 +566,105 @@ jobs:
           name: test-bindings-${{ matrix.target }}
           options: -e WEBCODECS_LOG=${{ env.WEBCODECS_LOG }} -v ${{ steps.docker.outputs.PNPM_STORE_PATH }}:${{ steps.docker.outputs.PNPM_STORE_PATH }} -v ${{ github.workspace }}:${{ github.workspace }} -w ${{ github.workspace }} --platform ${{ steps.docker.outputs.PLATFORM }}
           args: npm run test
-  publish:
+      # Its Node-API ends an env in another way than the one of Node.js
+      - name: Test bindings on Deno
+        if: ${{ matrix.target == 'x86_64-unknown-linux-gnu' && matrix.node == '26' }}
+        run: npx --yes deno@2.9.10 run --allow-all --unstable-detect-cjs __test__/smoke.mjs
+  # The ruleset of main requires this check by its name. Without always() it would be skipped after a
+  # failure, and GitHub takes a check that was skipped as passed.
+  packages:
     name: Publish
+    if: always()
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
-      id-token: write
     needs:
       - lint
       - pixel-simd
+      - miri
+      - asan
       - test-macOS-windows-binding
       - test-linux-binding
     steps:
+      - name: All other jobs passed
+        run: jq -e 'all(.result == "success")' <<< "$JOBS"
+        env:
+          JOBS: ${{ toJSON(needs) }}
       - uses: actions/checkout@v7
-      - name: setup pnpm
-        uses: pnpm/action-setup@v6
-      - name: Setup node
-        uses: actions/setup-node@v7
+      - uses: ./.github/actions/packages
+
+  # npm takes a package from every job of this workflow that has `id-token: write`, so no job of a pull
+  # request may have it: that runs the scripts of dependencies that nobody has looked at yet.
+  release:
+    name: Release
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      attestations: write
+      contents: write
+      id-token: write
+    needs: packages
+    steps:
+      # With the parents, see "Look for a release"
+      - uses: actions/checkout@v7
         with:
-          node-version: 26
-          cache: pnpm
-      - name: Install dependencies
-        run: pnpm install
-      - name: Download all artifacts
-        uses: actions/download-artifact@v8
+          fetch-depth: 2
+      - uses: ./.github/actions/packages
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v4
         with:
-          path: artifacts
-      - name: create npm dirs
-        run: pnpm napi create-npm-dirs
-      - name: Move artifacts
-        run: pnpm artifacts
-      - name: Prepare license notices for every npm package
-        run: pnpm licenses:prepare
-      - name: Check packed license files
+          subject-path: npm/*/*.node
+      # The commit of `npm version`, also when it was merged as a pull request: then a merge commit has it
+      # as the title or as the second parent. That is what main was before when somebody pushes after a
+      # `git pull`. Other commits can start a line with a version number too.
+      - name: Look for a release
+        id: release
         run: |
-          npm install -g npm
-          pnpm licenses:check
-      - name: List packages
-        run: ls -R ./npm
-        shell: bash
-      - name: Publish
-        run: |
-          npm config set provenance true
-          if git log -1 --pretty=%B | grep "^v\?[0-9]\+\.[0-9]\+\.[0-9]\+$";
-          then
-            npm publish --access public
-          elif git log -1 --pretty=%B | grep "^v\?[0-9]\+\.[0-9]\+\.[0-9]\+";
-          then
-            npm publish --tag next --access public
-          else
+          version=$(node -p 'require("./package.json").version')
+          release='^v?([0-9]+\.[0-9]+\.[0-9]+[^ ]*)( \(#[0-9]+\))?$'
+          subject=$(git log -1 --pretty=%s)
+          if [[ ! $subject =~ $release && $(git rev-parse -q --verify HEAD^2) != "$BEFORE" ]]; then
+            subject=$(git log -1 --pretty=%s HEAD^2 2> /dev/null || true)
+          fi
+          if [[ ! $subject =~ $release ]]; then
             echo "Not a release, skipping publish"
+          elif [[ ${BASH_REMATCH[1]} != "$version" ]]; then
+            echo "::error::The commit is about version ${BASH_REMATCH[1]}, but package.json has $version"
+            exit 1
+          elif [[ $version == *-* ]]; then
+            echo "tag=next" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=latest" >> "$GITHUB_OUTPUT"
           fi
         env:
+          BEFORE: ${{ github.event.before }}
+      # The GPL asks for the source of the binaries, so it has to be there first
+      - name: Publish the source
+        if: steps.release.outputs.tag
+        run: |
+          version=$(node -p 'require("./package.json").version')
+          file=webcodecs-$version-source.tar.gz
+          # napi prepublish adds the binaries to this release. `gh release view` also finds drafts, whose files
+          # nobody can download, so a draft that was left behind does not count
+          if ! assets=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/v$version" --jq '.assets[].name'); then
+            options=()
+            if [[ $version == *-* ]]; then options+=(--prerelease); fi
+            gh release create "v$version" "release-source/$file" \
+              --target "$GITHUB_SHA" --title "v$version" --notes "" "${options[@]}"
+          elif grep -Fxq "$file" <<< "$assets"; then
+            # Then the job runs again. The next step fails if this is not the same file
+            echo "The release has $file already. If it is the one of another commit, and no package of this version is on npm, delete it"
+          else
+            gh release upload "v$version" "release-source/$file"
+          fi
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Check that everyone can download the source
+        if: steps.release.outputs.tag
+        run: node tools/source-archive/check-published.mjs release-source
+      - name: Publish
+        if: steps.release.outputs.tag
+        run: |
+          npm config set provenance true
+          npm publish --tag "$NPM_TAG" --access public
+        env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NPM_TAG: ${{ steps.release.outputs.tag }}

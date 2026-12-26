@@ -1,0 +1,69 @@
+Date: Fri, 25 Dec 2026 03:28:16 +0000
+Subject: avformat/matroskaenc: write MaxBlockAdditionID of alpha into
+ live files
+
+The muxer learns from the packets what BlockAdditions there are, and writes the
+largest ID into the track header at the end. If it cannot seek back, the element
+was missing, which stands for 0: no BlockAdditions. Readers that go by it miss
+the alpha, or complain. A track with AlphaMode has it in the BlockAdditions with
+the ID 1, so write that at once.
+---
+ libavformat/matroskaenc.c | 31 +++++++++++++++++--------------
+ 1 file changed, 17 insertions(+), 14 deletions(-)
+
+diff --git a/libavformat/matroskaenc.c b/libavformat/matroskaenc.c
+index f278271..c64644d 100644
+--- a/libavformat/matroskaenc.c
++++ b/libavformat/matroskaenc.c
+@@ -1731,6 +1731,20 @@ fail:
+     return AVERROR(EINVAL);
+ }
+ 
++static bool codec_has_blockadditional_alpha(AVFormatContext *s, const AVStream *st,
++                                            const AVCodecParameters *par)
++{
++    const AVDictionaryEntry *tag;
++    if (par->codec_id != AV_CODEC_ID_VP8 &&
++        par->codec_id != AV_CODEC_ID_VP9)
++        return false;
++    const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(par->format);
++    if (desc && (desc->flags & AV_PIX_FMT_FLAG_ALPHA))
++        return true;
++    return ((tag = av_dict_get(st->metadata, "alpha_mode", NULL, 0)) ||
++            (tag = av_dict_get( s->metadata, "alpha_mode", NULL, 0))) && strtol(tag->value, NULL, 0);
++}
++
+ static void mkv_write_blockadditionmapping(AVFormatContext *s, const MatroskaMuxContext *mkv,
+                                            const AVCodecParameters *par, AVIOContext *pb,
+                                            mkv_track *track, const AVStream *st)
+@@ -1748,6 +1762,9 @@ static void mkv_write_blockadditionmapping(AVFormatContext *s, const MatroskaMux
+                             + 4 /* BlockAddIDValue */
+                             + 4 /* BlockAddIDType */);
+         }
++    } else if (codec_has_blockadditional_alpha(s, st, par)) {
++        // The header cannot be corrected later, and AlphaMode announces BlockAdditions
++        put_ebml_uint(pb, MATROSKA_ID_TRACKMAXBLKADDID, MATROSKA_BLOCK_ADD_ID_OPAQUE);
+     }
+ 
+ #if CONFIG_MATROSKA_MUXER
+@@ -1807,20 +1824,6 @@ static void mkv_write_blockadditionmapping(AVFormatContext *s, const MatroskaMux
+ #endif
+ }
+ 
+-static bool codec_has_blockadditional_alpha(AVFormatContext *s, const AVStream *st,
+-                                            const AVCodecParameters *par)
+-{
+-    const AVDictionaryEntry *tag;
+-    if (par->codec_id != AV_CODEC_ID_VP8 &&
+-        par->codec_id != AV_CODEC_ID_VP9)
+-        return false;
+-    const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(par->format);
+-    if (desc && (desc->flags & AV_PIX_FMT_FLAG_ALPHA))
+-        return true;
+-    return ((tag = av_dict_get(st->metadata, "alpha_mode", NULL, 0)) ||
+-            (tag = av_dict_get( s->metadata, "alpha_mode", NULL, 0))) && strtol(tag->value, NULL, 0);
+-}
+-
+ static int mkv_write_track_video(AVFormatContext *s, MatroskaMuxContext *mkv,
+                                  const AVStream *st, const AVCodecParameters *par,
+                                  AVIOContext *pb)

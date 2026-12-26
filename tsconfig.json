@@ -22,7 +22,12 @@
     "specs",
     "polyfill.d.ts",
     "polyfill.js",
+    "__test__/polyfill-types",
     "__test__/integration/conversion.spec.ts"
   ],
-  "references": [{ "path": "./tsconfig.polyfill.json" }]
+  "references": [
+    { "path": "./tsconfig.polyfill.json" },
+    { "path": "./__test__/polyfill-types/tsconfig.node.json" },
+    { "path": "./__test__/polyfill-types/tsconfig.dom.json" }
+  ]
 }

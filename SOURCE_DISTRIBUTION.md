@@ -1,111 +1,87 @@
-# Corresponding Source: release work still required
+# Source of the binaries
 
-Status: notice and packaging corrections only. No complete source bundle has
-been reconstructed, verified, or published by this change. Do not treat the
-presence of these files or a passing packaging check as release clearance.
+The native packages `@napi-rs/webcodecs-*` and the FFmpeg archives of this repository contain GPL code. The GNU General
+Public License asks whoever distributes such binaries to give access to their complete source. This project publishes it
+at the same place as the binaries, in two archives that everyone can download.
 
-## What was checked for 1.4.2
+## Where it is
 
-The `v1.4.2` tag resolves to
-`3eb6525afb643baadcbe628f536e30265404d818`, also the root npm package's
-`gitHead`. The registry tarballs for the root and all nine native packages were
-downloaded and checked against their npm SHA-512 integrity values.
+| Archive                             | In the GitHub release       | Content                                                                               |
+| ----------------------------------- | --------------------------- | ------------------------------------------------------------------------------------- |
+| `webcodecs-<version>-source.tar.gz` | `v<version>` of the package | This project at the commit of the release, `Cargo.lock`, and the source of its crates |
+| `<FFmpeg release>-source.tar.gz`    | The FFmpeg release          | FFmpeg and all codec libraries, with our patches and the build scripts                |
 
-- The root tarball contains eight files, including the original MIT `LICENSE`.
-- Each native tarball contains only `package.json`, `README.md`, and its `.node`
-  binary. All ten manifests advertise `MIT`. The native packages contain no
-  license, notice, or Corresponding Source files.
-- x264-identifying strings are present in every native binary. This supports
-  the build-recipe evidence but does not identify all linked revisions.
-  The final addons did not retain a discoverable FFmpeg configure/license
-  string in this inspection; no complete binary dependency attestation has
-  been established.
-- `build.rs` pins nine digests for the `ffmpeg-n9.0.2` static-library release.
-  That release lists nine binary/install archives and no dedicated third-party
-  source archive. Its automatic GitHub repository source snapshot contains the
-  wrapper and build scripts, not the downloaded upstream source trees.
-- The macOS arm64 and both Windows static-library archives were downloaded and
-  their SHA-256 values verified against the release metadata. Their file lists
-  contain headers/libraries but no license, copyright, notice, or source tree.
-  Inspection of their `avutil` static libraries confirms `n9.0.2` and the
-  `--enable-gpl`, `--enable-version3`, `--enable-libx264`, and
-  `--enable-libx265` configure options. The other six static-library archives
-  have not been inspected in this audit.
+The README of every native package has the links for its version. The first archive names the second one, with its
+SHA-256 digest. In the repository, `build.rs` has that name and digest next to those of the static libraries.
 
-References: [npm root metadata](https://registry.npmjs.org/@napi-rs%2fwebcodecs/1.4.2),
-[1.4.2 source](https://github.com/Brooooooklyn/webcodecs-node/tree/3eb6525afb643baadcbe628f536e30265404d818),
-[FFmpeg static-library release](https://github.com/Brooooooklyn/webcodecs-node/releases/tag/ffmpeg-n9.0.2).
+Each archive has a README with the steps to build from it.
 
-## Requirements to implement for the existing GPL build
+## What is in the FFmpeg archive
 
-[GPLv3](licenses/ffmpeg-COPYING.GPLv3.txt) sections 1, 4, 5, and 6 cover the
-source and object-code distribution conditions. Section 1 covers the source
-needed to generate, install, run, and modify the work, including the controlling
-scripts; its System Library and general-purpose-tool exclusions require a
-component-specific assessment. Preserve applicable notices and identify changes
-and their dates. Distribution of the combined covered work must satisfy GPLv3
-as a whole while retaining compatible upstream notices, including MIT.
+- The unmodified sources of FFmpeg and of each library in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), at the commits
+  that `tools/build-ffmpeg/sources.json` pins. With them is the commit object of upstream.
+  `prepare-sources.sh` makes git repositories from both, which have the commit IDs of upstream only if no file differs.
+  Two have no commit object: LAME is the source archive of Debian, whose digest `sources.json` has, and of AMF there are only
+  the headers.
+- This repository at the commit that built the release: the build tool, the workflow with every command and option, and the
+  changes to FFmpeg and x265 in `tools/build-ffmpeg/patches`. Each patch says what it changes and why, and has its date.
+- For Windows, the archives that vcpkg builds from, its ports with their patches, and the ports that replace some of them.
+- For Windows x64, rav1e with the source of its crates. The library itself is the build of the rav1e project.
 
-For npm/network distribution, section 6(d) provides a route: equivalent access
-to Corresponding Source at no extra charge, with clear directions beside the
-object code. A different source server is permitted under that section, but
-the distributor remains responsible for source availability. A generic link to
-upstream or an unimplemented promise to provide source is insufficient. The
-physical-product written-offer route in section 6(b) is not a generic substitute
-for the npm download route. Installation Information may also be required when
-the section 6 User Product conditions apply.
+## What is not in the archives
 
-Before another release using this configuration:
+Section 1 of the GPL leaves out general-purpose tools and the System Libraries:
 
-1. Recover the actual source inputs for each old binary where available. Record
-   package version, target, addon hash, FFmpeg archive hash, build run, source
-   commits, tarball hashes, dependency lockfiles, and toolchain versions. Do not
-   use today's dependency HEAD as evidence of the 1.4.2 inputs.
-2. Retain all source trees required for the combined addon, including this
-   project's Rust/C/JS sources, third-party code, relevant generated/interface
-   inputs, and build/install scripts. Include transitive components unless a
-   documented exclusion applies; a directory of static `.a`/`.lib` files and
-   headers is not Corresponding Source.
-3. Capture exact revisions and modifications. Unix x264 is unpinned; most
-   dependency clones reuse an existing directory without revision validation.
-   LAME's archive has no input checksum. The build script modifies x265 CMake
-   policy settings and FFmpeg's generated `config.h` for Zig, emits compiler
-   wrappers/toolchain files, and rewrites pkg-config files. Preserve those
-   instructions and the actual patches/configuration, with change notices.
-   libjpeg-turbo is vendored in `vendor/libjpeg-turbo` as an unmodified copy
-   of Chromium's tree; Chromium's changes are listed in its `README.chromium`,
-   `CHROMIUM_PIN` records the Chromium revision, and `build.rs` holds the
-   compile flags (symbol prefix, 12/16-bit objects, SIMD defines, NASM flags).
-4. For Windows, retain the pinned vcpkg ports, resolved source archives and
-   patches, triplets, feature selections, installed copyright files, and the
-   source/build dependencies for the separately downloaded rav1e staticlib.
-   Keep the x265 alpha/multilib build instructions as well.
-5. Recover the release's resolved Cargo dependencies and toolchains where
-   possible. For future releases, record lockfiles, immutable source identities,
-   build environment and the actual linked library list alongside each binary.
-   Byte-for-byte reproducibility is useful verification, not itself the GPL's
-   definition of Corresponding Source.
-6. Assemble the source materials and notices, test rebuilding each target from
-   them, and resolve differences. Check upstream embedded subcomponent notices
-   and runtime terms; the reference notice inventory is not complete evidence.
-7. Choose and maintain a version-specific source distribution location. Put
-   working links and checksums beside npm binaries and FFmpeg downloads and in
-   every platform package; verify access without credentials. Do not invent
-   source URLs or publish placeholders. Existing 1.4.2 tarballs cannot be fixed
-   by editing the next version's package files alone.
+- Compilers, linkers, assemblers, Meson, CMake, MSYS2, vcpkg itself, Node.js and pnpm. The workflows name them.
+- The run-time libraries that come with the compilers: those of Rust, LLVM and GCC, the start files of glibc, and on Windows
+  the C and C++ libraries of Microsoft. [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) lists them. The C
+  library of Microsoft is not free software; this project takes it for a System Library.
+- The libraries of the operating system and of the drivers of NVIDIA and AMD, which are loaded at run time.
 
-## Maintainer decision
+## How releases are checked
 
-The original MIT license is preserved. Choose the future binary distribution
-approach before publishing:
+- The build tool, the Windows jobs and the source archive take the same revisions, and fail if a tag has moved or a download
+  has another digest. A unit test compares the workflow with `sources.json`.
+- The workflow creates an FFmpeg release only together with its source archive, and only if every archive has the license
+  texts.
+- CI fails if `build.rs` names an FFmpeg release whose source cannot be downloaded, or has another digest.
+- A version goes to npm only after its source was published and downloaded again without credentials.
 
-- Retain the GPL-enabled codecs and meet the combined-work GPLv3 distribution
-  requirements, including complete corresponding-source delivery and notices.
-- Design and rebuild a distribution without GPL components. This requires an
-  actual codec/build/dependency review, removing GPL configure options and
-  affected code, capability tests, and continued satisfaction of applicable
-  LGPL and other dependency terms. It is not an MIT-only shortcut; static
-  LGPL linking has its own requirements.
+## Older versions
 
-This patch makes neither choice and removes no codecs. It provides an
-engineering inventory of the evidence and gaps, not a legal determination.
+The versions 1.0.0 to 1.5.0, and the FFmpeg releases up to `ffmpeg-n9.0.2-brotli111`, were published without source archives.
+The packages up to 1.4.2 and the archives of these FFmpeg releases also have no license texts. This page does not change that.
+What is known of their source:
+
+- Their tags name the source of this project. `Cargo.lock` was not kept, so the versions of the crates are not recorded.
+- Versions 1.4.0 and later: `build.rs` at their tags names the FFmpeg release, which is `ffmpeg-n9.0` for 1.4.0 and 1.4.1,
+  `ffmpeg-n9.0.2` for 1.4.2, and `ffmpeg-n9.0.2-brotli111` for 1.5.0. The commits of these releases have the build tool, which
+  names the tags of the libraries.
+- Versions 1.0.0 to 1.3.1 took the newest FFmpeg release at the time of their build, which was `ffmpeg-n8.0.1`. The commit of
+  that release does not have the build tool, but the tags of these versions have the one of their time. The archives in
+  the release were replaced on 2026-01-23, so those that are in 1.0.0 to 1.2.1 are not there any more.
+- The changes in `tools/build-ffmpeg/patches` are not in these releases, except for the CMake policy settings of x265 on Linux
+  and macOS.
+- x264 was not pinned on Linux and macOS. The library for x86-64 Linux in `ffmpeg-n9.0.2-brotli111` has the code of commit
+  `0480cb05fa188d37ae87e8f4fd8f1aea3711f7ee`. The others were not compared.
+
+The release `ffmpeg-n9.0.2-webcodecs1` has no source archive and no license texts either. No version of the package uses it.
+It was built from the same sources with the same patches as `ffmpeg-n9.0.2-webcodecs2`, which has both.
+
+## If you redistribute the binaries
+
+The GPL then applies to you as well. For unchanged packages that you offer as a download, that means at least:
+
+- Keep [LICENSES.md](LICENSES.md), [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and the directory `licenses`.
+- Give access to both source archives at the same place, or say next to the binaries where they are. You are responsible for
+  that for as long as you offer the binaries, also when the source is on a server of others.
+
+Section 6 of the [GPL](licenses/ffmpeg-COPYING.GPLv3.txt) has the rules for other ways, such as a written offer, and for
+products that consumers buy.
+
+**An application that forms one work with the addon** has to be under the GPL as a whole when it is distributed, with its own
+complete source (section 5). The two archives are not enough for it. Ask a lawyer if you are not sure whether that is the case
+for yours.
+
+If you build an addon yourself, or with other libraries, its source and notices are those of your build. `build.rs` also
+accepts FFmpeg libraries of the system.

@@ -9,12 +9,20 @@
 
 import test from 'ava'
 
-import { AudioData, AudioDecoder, AudioEncoder, EncodedAudioChunk, resetHardwareFallbackState } from '../../index.js'
+import {
+  AudioData,
+  AudioDecoder,
+  AudioEncoder,
+  EncodedAudioChunk,
+  resetHardwareFallbackState,
+  type AudioEncoderConfig,
+} from '../../index.js'
 import { generateSilence, generateSineTone } from '../helpers/audio-generator.js'
 import {
   createCollectingCodecInit,
   endAfterEventLoopTurn,
   getDefaultCodecInit,
+  makeAudioData,
   testClosedCodec,
   testUnconfiguredCodec,
   waitFor,
@@ -52,17 +60,6 @@ test('AudioEncoder: construction with valid init', async (t) => {
 // ============================================================================
 
 test('AudioEncoder: simple audio encoding', async (t) => {
-  const support = await AudioEncoder.isConfigSupported({
-    codec: 'opus',
-    sampleRate: 48000,
-    numberOfChannels: 2,
-  })
-
-  if (!support.supported) {
-    t.pass('Opus not supported')
-    return
-  }
-
   const sampleRate = 48000
   const totalDurationS = 1
   const dataCount = 10
@@ -114,17 +111,6 @@ test('AudioEncoder: simple audio encoding', async (t) => {
 // ============================================================================
 
 test('AudioEncoder: encode with negative timestamp', async (t) => {
-  const support = await AudioEncoder.isConfigSupported({
-    codec: 'opus',
-    sampleRate: 48000,
-    numberOfChannels: 2,
-  })
-
-  if (!support.supported) {
-    t.pass('Opus not supported')
-    return
-  }
-
   const { init, outputs } = createCollectingCodecInit<EncodedAudioChunk>()
 
   const encoder = new AudioEncoder(init)
@@ -145,6 +131,10 @@ test('AudioEncoder: encode with negative timestamp', async (t) => {
 
   t.true(outputs.length >= 1)
   t.is(outputs[0].timestamp, -10000, 'negative timestamp preserved')
+  for (const chunk of outputs) {
+    t.true(chunk.byteLength > 0)
+    t.true(chunk.timestamp >= -10000)
+  }
 })
 
 // WPT: "Verify encoding closed AudioData throws."
@@ -182,17 +172,6 @@ test('AudioEncoder: encoding closed data throws', (t) => {
 // ============================================================================
 
 test('AudioEncoder: reset during flush', async (t) => {
-  const support = await AudioEncoder.isConfigSupported({
-    codec: 'opus',
-    sampleRate: 48000,
-    numberOfChannels: 2,
-  })
-
-  if (!support.supported) {
-    t.pass('Opus not supported')
-    return
-  }
-
   let outputs = 0
   let firstOutputPromise: Promise<void>
   let resolveFirstOutput: () => void
@@ -236,12 +215,8 @@ test('AudioEncoder: reset during flush', async (t) => {
   t.true(flushError instanceof DOMException)
   t.is(flushError.name, 'AbortError')
 
-  // Note: On slow CI runners (QEMU), the worker may produce both outputs via
-  // NonBlocking callbacks BEFORE flush() sets inside_flush=true. Once queued,
-  // these callbacks cannot be cancelled by reset(). This differs from browser
-  // implementations where reset() can synchronously cancel pending callbacks.
-  // The core behavior (flush returns AbortError) is still verified above.
-  t.true(outputs >= 1, 'at least one output before reset')
+  await endAfterEventLoopTurn()
+  t.is(outputs, 1, 'reset() drops the outputs queued after the first')
 
   frame1.close()
   frame2.close()
@@ -253,17 +228,6 @@ test('AudioEncoder: reset during flush', async (t) => {
 // ============================================================================
 
 test('AudioEncoder: encodeQueueSize tracking', async (t) => {
-  const support = await AudioEncoder.isConfigSupported({
-    codec: 'opus',
-    sampleRate: 48000,
-    numberOfChannels: 2,
-  })
-
-  if (!support.supported) {
-    t.pass('Opus not supported')
-    return
-  }
-
   const { init } = createCollectingCodecInit<EncodedAudioChunk>()
 
   const encoder = new AudioEncoder(init)
@@ -322,10 +286,13 @@ test('AudioEncoder: encodeQueueSize tracking', async (t) => {
   t.true(dequeueCount >= 1, 'dequeue events fired')
   t.true(dequeueCount <= dataCount, `at most one event per encode, got ${dequeueCount}`)
 
-  // Clean up
   for (const data of datas) {
+    encoder.encode(data)
     data.close()
   }
+  t.true(encoder.encodeQueueSize >= 0)
+  encoder.reset()
+  t.is(encoder.encodeQueueSize, 0, 'queue empty after reset')
 
   encoder.close()
 })
@@ -336,12 +303,6 @@ test('AudioEncoder: flush recreation preserves queue accounting for later encode
     sampleRate: 48000,
     numberOfChannels: 2,
   } as const
-  const support = await AudioEncoder.isConfigSupported(config)
-  if (!support.supported) {
-    t.pass('Opus not supported')
-    return
-  }
-
   const encoder = new AudioEncoder({ output() {}, error: (error) => t.fail(error.message) })
   encoder.configure(config)
 
@@ -377,17 +338,6 @@ test('AudioEncoder: flush recreation preserves queue accounting for later encode
 // ============================================================================
 
 test('AudioEncoder: emit decoder config and extra data', async (t) => {
-  const support = await AudioEncoder.isConfigSupported({
-    codec: 'opus',
-    sampleRate: 24000,
-    numberOfChannels: 1,
-  })
-
-  if (!support.supported) {
-    t.pass('Opus not supported')
-    return
-  }
-
   let outputCount = 0
   let decoderConfig: Record<string, unknown> | null = null
 
@@ -433,14 +383,7 @@ test('AudioEncoder: emit decoder config and extra data', async (t) => {
   t.is(decoderConfig!.sampleRate, encoderConfig.sampleRate, 'sampleRate matches')
   t.is(decoderConfig!.numberOfChannels, encoderConfig.numberOfChannels, 'numberOfChannels matches')
 
-  // Check description starts with 'Opus'
-  if (decoderConfig!.description) {
-    const extraData = new Uint8Array(decoderConfig!.description as ArrayBuffer)
-    t.is(extraData[0], 0x4f, 'O')
-    t.is(extraData[1], 0x70, 'p')
-    t.is(extraData[2], 0x75, 'u')
-    t.is(extraData[3], 0x73, 's')
-  }
+  t.is(Buffer.from(decoderConfig!.description as Uint8Array).toString('latin1', 0, 4), 'Opus')
 
   // Reconfigure and verify new decoder config
   decoderConfig = null
@@ -452,6 +395,7 @@ test('AudioEncoder: emit decoder config and extra data', async (t) => {
 
   t.true(outputCount > 1, 'multiple outputs after reconfigure')
   t.truthy(decoderConfig, 'got decoder config after reconfigure')
+  t.truthy(decoderConfig!.description)
 
   largeData.close()
   encoder.close()
@@ -482,8 +426,8 @@ test('AudioEncoder: FIFO reconfigure keeps decoder config with its producing con
   t.deepEqual(
     outputs.filter((output) => output.channels !== undefined),
     [
-    { timestamp: 0, channels: 2 },
-    { timestamp: 20000, channels: 1 },
+      { timestamp: 0, channels: 2 },
+      { timestamp: 20000, channels: 1 },
     ],
   )
   encoder.close()
@@ -494,79 +438,58 @@ test('AudioEncoder: FIFO reconfigure keeps decoder config with its producing con
 // ============================================================================
 
 test('AudioEncoder: encoding and decoding roundtrip', async (t) => {
-  const encoderSupport = await AudioEncoder.isConfigSupported({
-    codec: 'opus',
-    sampleRate: 48000,
-    numberOfChannels: 2,
-  })
-
-  if (!encoderSupport.supported) {
-    t.pass('Opus not supported')
-    return
-  }
-
-  const sampleRate = 48000
-  const totalDurationS = 1
-  const dataCount = 10
-  const inputData: AudioData[] = []
-  const outputData: AudioData[] = []
+  const inputs: AudioData[] = []
+  const outputs: AudioData[] = []
+  const errors: Error[] = []
 
   const decoder = new AudioDecoder({
-    output: (data) => {
-      outputData.push(data)
-    },
-    error: () => t.fail('Decoder error'),
+    output: (data) => outputs.push(data),
+    error: (error) => errors.push(error),
   })
-
   const encoder = new AudioEncoder({
     output: (chunk, metadata) => {
       const config = metadata?.decoderConfig
-      if (config) {
-        decoder.configure(config as Parameters<typeof decoder.configure>[0])
-      }
+      if (config) decoder.configure(config as Parameters<typeof decoder.configure>[0])
       decoder.decode(chunk)
     },
-    error: () => t.fail('Encoder error'),
+    error: (error) => errors.push(error),
   })
+  encoder.configure({ codec: 'opus', sampleRate: 48000, numberOfChannels: 2, bitrate: 256000 })
 
-  const config = {
-    codec: 'opus',
-    sampleRate,
-    numberOfChannels: 2,
-    bitrate: 256000,
-  }
-  encoder.configure(config)
-
-  let timestampUs = 0
-  const dataDurationS = totalDurationS / dataCount
-  const dataLength = Math.floor(dataDurationS * config.sampleRate)
-
-  for (let i = 0; i < dataCount; i++) {
-    const data = generateSineTone(440, dataLength, config.numberOfChannels, config.sampleRate, 'f32', timestampUs)
-    inputData.push(data)
+  const frames = 4800
+  for (let i = 0; i < 10; i++) {
+    const data = makeAudioData(i * 100_000, 2, 48000, frames, AudioData)
+    inputs.push(data)
     encoder.encode(data)
-    timestampUs += Math.floor(dataDurationS * 1_000_000)
   }
-
   await encoder.flush()
   encoder.close()
   await decoder.flush()
   decoder.close()
 
-  t.true(outputData.length > 0, 'got decoded output')
+  t.deepEqual(errors, [])
+  t.is(outputs[0].format, 'f32')
+  t.is(outputs[0].numberOfChannels, 2)
+  t.is(outputs[0].sampleRate, 48000)
 
-  // Verify output properties
-  const baseOutput = outputData[0]
-  t.is(baseOutput.numberOfChannels, config.numberOfChannels, 'channel count')
-  t.is(baseOutput.sampleRate, sampleRate, 'sample rate')
+  const total = outputs.reduce((sum, data) => sum + data.numberOfFrames, 0)
+  t.true(total >= 48000, `${total} frames of output, which padding can only make longer`)
 
-  // Clean up
-  for (const data of inputData) {
-    data.close()
+  const input = new Float32Array(frames)
+  const output = new Float32Array(total * 2)
+  let position = 0
+  for (const data of outputs) {
+    data.copyTo(output.subarray(position), { planeIndex: 0 })
+    position += data.numberOfFrames * 2
   }
-  for (const data of outputData) {
-    data.close()
+  for (let channel = 0; channel < 2; channel++) {
+    inputs[0].copyTo(input, { planeIndex: channel })
+    let worst = 0
+    for (let i = 0; i < frames; i++) worst = Math.max(worst, Math.abs(input[i] - output[i * 2 + channel]))
+    t.true(worst < 0.5, `channel ${channel}: off by ${worst}`)
   }
+
+  for (const data of [...inputs, ...outputs]) data.close()
 })
 
 // ============================================================================
@@ -574,17 +497,6 @@ test('AudioEncoder: encoding and decoding roundtrip', async (t) => {
 // ============================================================================
 
 test('AudioEncoder: resamples channel number variations', async (t) => {
-  const support = await AudioEncoder.isConfigSupported({
-    codec: 'opus',
-    sampleRate: 48000,
-    numberOfChannels: 1,
-  })
-
-  if (!support.supported) {
-    t.pass('Opus not supported')
-    return
-  }
-
   let errorCount = 0
   let outputs = 0
 
@@ -636,17 +548,6 @@ test('AudioEncoder: resamples channel number variations', async (t) => {
 // ============================================================================
 
 test('AudioEncoder: resamples sample rate variations', async (t) => {
-  const support = await AudioEncoder.isConfigSupported({
-    codec: 'opus',
-    sampleRate: 48000,
-    numberOfChannels: 1,
-  })
-
-  if (!support.supported) {
-    t.pass('Opus not supported')
-    return
-  }
-
   let errorCount = 0
   let outputs = 0
 
@@ -693,6 +594,33 @@ test('AudioEncoder: resamples sample rate variations', async (t) => {
   encoder.close()
 })
 
+// The configurations of WPT's variation tests. WPT also has them fail for input
+// that does not match; this encoder converts such input instead (see above).
+for (const [sampleRate, numberOfChannels] of [
+  [48000, 1],
+  [48000, 2],
+  ...Array.from({ length: 10 }, (_, i) => [3000 + i * 10000, 1]),
+]) {
+  test(`AudioEncoder: Opus at ${sampleRate} Hz with ${numberOfChannels} channels`, async (t) => {
+    const config = { codec: 'opus', sampleRate, numberOfChannels, bitrate: 128000 }
+    t.true((await AudioEncoder.isConfigSupported(config)).supported)
+
+    const { init, outputs, errors } = createCollectingCodecInit<EncodedAudioChunk>()
+    const encoder = new AudioEncoder(init)
+    encoder.configure(config)
+    for (const timestamp of [0, 100_000]) {
+      const data = makeAudioData(timestamp, numberOfChannels, sampleRate, sampleRate / 10, AudioData)
+      encoder.encode(data)
+      data.close()
+    }
+    await encoder.flush()
+    t.deepEqual(errors, [])
+    t.is(outputs[0].timestamp, 0)
+    t.true(outputs.reduce((sum, chunk) => sum + chunk.duration!, 0) >= 200_000)
+    encoder.close()
+  })
+}
+
 // ============================================================================
 // Closed/Unconfigured Codec Tests
 // ============================================================================
@@ -722,5 +650,139 @@ test('AudioEncoder: unconfigured encoder operations', async (t) => {
   await testUnconfiguredCodec(t, encoder, data)
 
   data.close()
+  encoder.close()
+})
+
+// ============================================================================
+// Opus Parameter Tests
+// ============================================================================
+
+const opusParameters: Array<[string, NonNullable<AudioEncoderConfig['opus']>]> = [
+  ['Empty Opus config', {}],
+  ['Opus with frameDuration', { frameDuration: 2500 }],
+  ['Opus with complexity', { complexity: 10 }],
+  ['Opus with useinbandfec', { packetlossperc: 15, useinbandfec: true }],
+  ['Opus with usedtx', { usedtx: true }],
+  [
+    'Opus mixed parameters',
+    { frameDuration: 40000, complexity: 0, packetlossperc: 10, useinbandfec: true, usedtx: true },
+  ],
+]
+
+for (const [comment, opus] of opusParameters) {
+  test(`AudioEncoder: encoding Opus with additional parameters: ${comment}`, async (t) => {
+    const { init, outputs, errors } = createCollectingCodecInit<EncodedAudioChunk>()
+    const encoder = new AudioEncoder(init)
+    encoder.configure({ codec: 'opus', sampleRate: 48000, numberOfChannels: 2, bitrate: 256000, opus })
+
+    const dataCount = 10
+    const dataDurationUs = 50_000
+    for (let i = 0; i < dataCount; i++) {
+      const data = makeAudioData(i * dataDurationUs, 2, 48000, 2400, AudioData)
+      encoder.encode(data)
+      data.close()
+    }
+    await encoder.flush()
+    encoder.close()
+
+    t.deepEqual(errors, [])
+    t.true(outputs.length >= dataCount)
+    t.is(outputs[0].timestamp, 0)
+    let duration = 0
+    for (const chunk of outputs) {
+      t.true(chunk.byteLength > 0)
+      // The last chunk may hold padding
+      t.true(chunk.timestamp <= (dataCount + 1) * dataDurationUs)
+      t.true(chunk.duration! > 0)
+      duration += chunk.duration!
+    }
+    t.true(duration >= dataCount * dataDurationUs)
+  })
+}
+
+// ============================================================================
+// Reconfiguration Tests
+// ============================================================================
+
+test('AudioEncoder: reconfiguring flushes buffered data and applies new Opus options', async (t) => {
+  const outputs: Array<{ duration: number | null; hasDecoderConfig: boolean }> = []
+  const encoder = new AudioEncoder({
+    output: (chunk, metadata) =>
+      outputs.push({ duration: chunk.duration, hasDecoderConfig: metadata?.decoderConfig !== undefined }),
+    error: (error) => t.fail(error.message),
+  })
+  const config = { codec: 'opus', sampleRate: 48000, numberOfChannels: 2, bitrate: 128000 }
+
+  // 10 ms is less than the 20 ms frameDuration, so it stays buffered until the
+  // next configure().
+  encoder.configure({ ...config, opus: { frameDuration: 20000 } })
+  const first = makeAudioData(0, 2, 48000, 480, AudioData)
+  encoder.encode(first)
+  first.close()
+
+  encoder.configure({ ...config, opus: { frameDuration: 60000 } })
+  const second = makeAudioData(20000, 2, 48000, 2880, AudioData)
+  encoder.encode(second)
+  second.close()
+
+  await encoder.flush()
+  encoder.close()
+
+  t.true(outputs.length >= 2)
+  t.deepEqual(outputs.slice(0, 2), [
+    { duration: 20000, hasDecoderConfig: true },
+    { duration: 60000, hasDecoderConfig: true },
+  ])
+})
+
+test('AudioEncoder: reconfiguring with a new sampleRate flushes data buffered under the old one', async (t) => {
+  const outputs: Array<number | undefined> = []
+  const encoder = new AudioEncoder({
+    output: (_chunk, metadata) => outputs.push(metadata?.decoderConfig?.sampleRate),
+    error: (error) => t.fail(error.message),
+  })
+
+  encoder.configure({ codec: 'opus', sampleRate: 48000, numberOfChannels: 2, bitrate: 64000 })
+  const first = makeAudioData(0, 2, 48000, 480, AudioData)
+  encoder.encode(first)
+  first.close()
+
+  encoder.configure({ codec: 'opus', sampleRate: 24000, numberOfChannels: 2, bitrate: 96000 })
+  const second = makeAudioData(20000, 2, 24000, 480, AudioData)
+  encoder.encode(second)
+  second.close()
+
+  await encoder.flush()
+  encoder.close()
+
+  t.true(outputs.length >= 2)
+  t.deepEqual(outputs.slice(0, 2), [48000, 24000])
+})
+
+// w3c/webcodecs#755
+test('AudioEncoder: no outputs from before reset() after reconfiguring in the output callback', async (t) => {
+  const config = { codec: 'opus', sampleRate: 48000, numberOfChannels: 2 }
+  let outputs = 0
+  let flushAfterReset: Promise<void> | undefined
+  const encoder = new AudioEncoder({
+    output: () => {
+      if (++outputs === 1) {
+        encoder.reset()
+        encoder.configure(config)
+        // Resolves after every output queued before reset().
+        flushAfterReset = encoder.flush()
+      }
+    },
+    error: (error) => t.fail(error.message),
+  })
+  encoder.configure(config)
+
+  // 20 packets at once, so more outputs are pending when the first one resets
+  const data = makeAudioData(0, 2, 48000, 960 * 20, AudioData)
+  encoder.encode(data)
+  data.close()
+  await t.throwsAsync(encoder.flush(), { instanceOf: DOMException, name: 'AbortError' })
+  await flushAfterReset
+  t.is(outputs, 1)
   encoder.close()
 })

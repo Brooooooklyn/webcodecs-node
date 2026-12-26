@@ -1,0 +1,26 @@
+Date: Fri, 25 Dec 2026 03:28:16 +0000
+Subject: avcodec/hevc: decode the picture whatever is wrong with an
+ SEI message
+
+The decoder went on after AVERROR_INVALIDDATA from an SEI message, but not after
+other errors, such as the AVERROR(EINVAL) for dynamic HDR metadata that is too
+long. The picture does not need the messages, so only a lack of memory still
+ends its decoding. AV_EF_EXPLODE makes every message count, as before.
+---
+ libavcodec/hevc/hevcdec.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/libavcodec/hevc/hevcdec.c b/libavcodec/hevc/hevcdec.c
+index 35179f4..a1f6490 100644
+--- a/libavcodec/hevc/hevcdec.c
++++ b/libavcodec/hevc/hevcdec.c
+@@ -3637,6 +3637,9 @@ static int decode_nal_unit(HEVCContext *s, unsigned nal_idx)
+     case HEVC_NAL_SEI_PREFIX:
+     case HEVC_NAL_SEI_SUFFIX:
+         ret = ff_hevc_decode_nal_sei(&gb, s->avctx, &s->sei, &s->ps, s->nal_unit_type);
++        /* The picture can be decoded without the message, whatever is wrong with it */
++        if (ret < 0 && ret != AVERROR(ENOMEM))
++            ret = AVERROR_INVALIDDATA;
+         if (ret < 0)
+             goto fail;
+         break;

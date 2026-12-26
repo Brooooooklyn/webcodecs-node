@@ -13,7 +13,7 @@ import {
   type EncodedVideoChunk,
   type VideoDecoderConfig,
 } from '../index.js'
-import { delay, generateGradientI420Frame, generateSineTone, waitFor } from './helpers/index.js'
+import { blockUntilQueueEmpty, delay, generateGradientI420Frame, generateSineTone, waitFor } from './helpers/index.js'
 
 interface FlushableCodec {
   readonly state: CodecState
@@ -118,7 +118,7 @@ test('errored encoders reject a flush issued before the error callback with that
 
   // Issue both flushes before either error callback can run.
   const flushes = encoders.map((encoder) => {
-    t.is(encoder.state, 'closed')
+    t.is(encoder.state, 'configured')
     return encoder.flush()
   })
   for (const flush of flushes) {
@@ -420,7 +420,22 @@ async function flushOutputBaseline(codecCase: FlushOutputCase) {
   return { timestamps, errors }
 }
 
-test('flush recovers the callback suffix for overlapping flushes in every codec class', async (t) => {
+/**
+ * What reaches the process as an uncaught exception while `run` runs. As in Chrome that is where an
+ * exception of an output callback goes: the outputs after it still come, and flush() resolves.
+ */
+async function uncaughtDuring(run: () => Promise<void>): Promise<unknown[]> {
+  const uncaught: unknown[] = []
+  process.setUncaughtExceptionCaptureCallback((error) => uncaught.push(error))
+  try {
+    await run()
+  } finally {
+    process.setUncaughtExceptionCaptureCallback(null)
+  }
+  return uncaught
+}
+
+test.serial('overlapping flushes resolve after an output callback throws in every codec class', async (t) => {
   for (const codecCase of await flushOutputCases()) {
     const baseline = await flushOutputBaseline(codecCase)
     const expected = baseline.timestamps
@@ -439,7 +454,6 @@ test('flush recovers the callback suffix for overlapping flushes in every codec 
         timestamps.push(timestamp)
         if (shouldThrow) {
           shouldThrow = false
-          // The first drain already owns the callback error when the overlap starts.
           second = codec.flush()
           void second.then(
             () => {
@@ -455,29 +469,23 @@ test('flush recovers the callback suffix for overlapping flushes in every codec 
       (error) => errors.push(error),
     )
     codecCase.queue(codec)
-    const [firstResult] = await Promise.allSettled([codec.flush()])
-    if (second === undefined) {
-      if (codec.state !== 'closed') codec.close()
-      t.fail(`${codecCase.name}: second flush was not started`)
-      continue
-    }
-    const [secondResult] = await Promise.allSettled([second])
-    await delay(100)
+    const uncaught = await uncaughtDuring(async () => {
+      await codec.flush()
+      await second
+      await delay(100)
+    })
     if (codec.state !== 'closed') codec.close()
 
-    t.is(firstResult.status, 'rejected', `${codecCase.name}: first flush status`)
-    if (firstResult.status === 'rejected') {
-      t.true(firstResult.reason === sentinel, `${codecCase.name}: first flush must keep the sentinel`)
-    }
-    t.is(secondResult.status, 'fulfilled', `${codecCase.name}: second flush status`)
+    t.not(second, undefined, `${codecCase.name}: second flush was not started`)
+    t.deepEqual(uncaught, [sentinel], `${codecCase.name}: uncaught exceptions`)
     t.deepEqual(errors, [], `${codecCase.name}: codec errors`)
-    t.deepEqual(timestamps, expected, `${codecCase.name}: recovered timestamp order`)
+    t.deepEqual(timestamps, expected, `${codecCase.name}: timestamp order`)
     t.is(deliveredAtSecondResolve, expected.length, `${codecCase.name}: outputs at second resolution`)
     t.is(timestamps.length, deliveredAtSecondResolve, `${codecCase.name}: late outputs`)
   }
 })
 
-test('flush recovery precedes a reentrant configure error in every codec class', async (t) => {
+test.serial('the outputs after one that threw precede a reentrant configure error in every codec class', async (t) => {
   for (const codecCase of await flushOutputCases()) {
     const baseline = await flushOutputBaseline(codecCase)
     const expected = baseline.timestamps
@@ -500,23 +508,23 @@ test('flush recovery precedes a reentrant configure error in every codec class',
       (error) => events.push(`error:${error.name}`),
     )
     codecCase.queue(codec)
-    const [flushResult] = await Promise.allSettled([codec.flush()])
-    await waitFor(() => events.includes('error:NotSupportedError'), `${codecCase.name}: reentrant configure error`)
-    await delay(50)
+    const uncaught = await uncaughtDuring(async () => {
+      await codec.flush()
+      events.push('flushed')
+      await waitFor(() => events.includes('error:NotSupportedError'), `${codecCase.name}: reentrant configure error`)
+      await delay(50)
+    })
 
-    t.is(flushResult.status, 'rejected', `${codecCase.name}: flush status`)
-    if (flushResult.status === 'rejected') {
-      t.true(flushResult.reason === sentinel, `${codecCase.name}: flush must keep the sentinel`)
-    }
+    t.deepEqual(uncaught, [sentinel], `${codecCase.name}: uncaught exceptions`)
     t.deepEqual(
       events,
-      [...expected.map((timestamp) => `output:${timestamp}`), 'error:NotSupportedError'],
-      `${codecCase.name}: recovered suffix must precede the epoch error`,
+      [...expected.map((timestamp) => `output:${timestamp}`), 'flushed', 'error:NotSupportedError'],
+      `${codecCase.name}: outputs, flush and error come in the order of the calls`,
     )
   }
 })
 
-test('flush recovery tracks a later flush without an initial overlap in every codec class', async (t) => {
+test.serial('a flush after an output callback threw resolves in every codec class', async (t) => {
   for (const codecCase of await flushOutputCases()) {
     const baseline = await flushOutputBaseline(codecCase)
     const expected = baseline.timestamps
@@ -538,34 +546,24 @@ test('flush recovery tracks a later flush without an initial overlap in every co
       (error) => errors.push(error),
     )
     codecCase.queue(codec)
-    const [firstResult] = await Promise.allSettled([codec.flush()])
-    const later = codec.flush()
     let deliveredAtLaterResolve = -1
-    void later.then(
-      () => {
-        deliveredAtLaterResolve = timestamps.length
-      },
-      () => {
-        deliveredAtLaterResolve = timestamps.length
-      },
-    )
-    const [laterResult] = await Promise.allSettled([later])
-    await delay(100)
+    const uncaught = await uncaughtDuring(async () => {
+      await codec.flush()
+      await codec.flush()
+      deliveredAtLaterResolve = timestamps.length
+      await delay(100)
+    })
     if (codec.state !== 'closed') codec.close()
 
-    t.is(firstResult.status, 'rejected', `${codecCase.name}: first flush status`)
-    if (firstResult.status === 'rejected') {
-      t.true(firstResult.reason === sentinel, `${codecCase.name}: first flush must keep the sentinel`)
-    }
-    t.is(laterResult.status, 'fulfilled', `${codecCase.name}: later flush status`)
+    t.deepEqual(uncaught, [sentinel], `${codecCase.name}: uncaught exceptions`)
     t.deepEqual(errors, [], `${codecCase.name}: codec errors`)
-    t.deepEqual(timestamps, expected, `${codecCase.name}: recovered timestamp order`)
+    t.deepEqual(timestamps, expected, `${codecCase.name}: timestamp order`)
     t.is(deliveredAtLaterResolve, expected.length, `${codecCase.name}: outputs at later resolution`)
     t.is(timestamps.length, deliveredAtLaterResolve, `${codecCase.name}: late outputs`)
   }
 })
 
-test('reset or close before a callback throw drops the flush suffix in every codec class', async (t) => {
+test.serial('reset or close before a callback throw drops the other outputs in every codec class', async (t) => {
   for (const teardown of ['reset', 'close'] as const) {
     for (const codecCase of await flushOutputCases()) {
       const baseline = await flushOutputBaseline(codecCase)
@@ -584,7 +582,6 @@ test('reset or close before a callback throw drops the flush suffix in every cod
           timestamps.push(timestamp)
           if (shouldThrow) {
             shouldThrow = false
-            // The first drain already owns the callback error when the overlap starts.
             second = codec.flush()
             codec[teardown]()
             throw sentinel
@@ -593,33 +590,15 @@ test('reset or close before a callback throw drops the flush suffix in every cod
         (error) => errors.push(error),
       )
       codecCase.queue(codec)
-      const [firstResult] = await Promise.allSettled([codec.flush()])
-      if (second === undefined) {
-        if (codec.state !== 'closed') codec.close()
-        t.fail(`${codecCase.name}: ${teardown}: second flush was not started`)
-        continue
-      }
-      const [secondResult] = await Promise.allSettled([second])
-      await delay(50)
+      const uncaught = await uncaughtDuring(async () => {
+        await assertAbortError(t, codec.flush(), `${codecCase.name}: ${teardown}: first`)
+        await assertAbortError(t, second!, `${codecCase.name}: ${teardown}: second`)
+        await delay(50)
+      })
       const stateAfter = codec.state
       if (codec.state !== 'closed') codec.close()
 
-      t.is(firstResult.status, 'rejected', `${codecCase.name}: ${teardown}: first flush status`)
-      if (firstResult.status === 'rejected') {
-        t.true(
-          firstResult.reason === sentinel,
-          `${codecCase.name}: ${teardown}: callback error identity, got ${String(firstResult.reason)}`,
-        )
-      }
-      t.is(secondResult.status, 'rejected', `${codecCase.name}: ${teardown}: second flush status`)
-      if (secondResult.status === 'rejected') {
-        t.true(secondResult.reason instanceof DOMException, `${codecCase.name}: ${teardown}: abort type`)
-        t.is(
-          (secondResult.reason as DOMException).name,
-          'AbortError',
-          `${codecCase.name}: ${teardown}: second flush error`,
-        )
-      }
+      t.deepEqual(uncaught, [sentinel], `${codecCase.name}: ${teardown}: uncaught exceptions`)
       t.deepEqual(errors, [], `${codecCase.name}: ${teardown}: codec errors`)
       t.deepEqual(timestamps, expected.slice(0, 1), `${codecCase.name}: ${teardown}: dropped suffix`)
       t.is(stateAfter, teardown === 'reset' ? 'unconfigured' : 'closed', `${codecCase.name}: final state`)
@@ -627,7 +606,7 @@ test('reset or close before a callback throw drops the flush suffix in every cod
   }
 })
 
-test('flush waits for outputs migrated by a configure error after its worker finishes', async (t) => {
+test('flush resolves after all outputs when a configure() that fails follows it', async (t) => {
   const inputCount = 2501
   let outputs = 0
   const errors: Error[] = []
@@ -650,15 +629,10 @@ test('flush waits for outputs migrated by a configure error after its worker fin
   await Promise.resolve()
   await Promise.resolve()
 
-  // Keep JavaScript busy while the worker answers flush, then migrate its
-  // buffered outputs before the flush resolver can run.
-  const sleeper = new Int32Array(new SharedArrayBuffer(4))
-  const deadline = Date.now() + 20_000
-  while (codec.encodeQueueSize > 0 && Date.now() < deadline) {
-    Atomics.wait(sleeper, 0, 0, 1)
-  }
-  t.is(codec.encodeQueueSize, 0)
-  Atomics.wait(sleeper, 0, 0, 100)
+  // Keep JavaScript busy while the worker answers flush, so that its outputs still wait when the
+  // failing configure() comes.
+  blockUntilQueueEmpty(codec)
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100)
   codec.configure({ ...AUDIO_CONFIG, codec: 'unsupported-audio-codec' })
 
   await flushing.catch(() => {})
@@ -693,7 +667,7 @@ function runFlushAtomicityProbe(): FlushAtomicityResult {
   // Synchronous draining keeps a busy AVA parent from filling the trace pipe
   // and blocking the codec worker before it can answer Flush.
   const result = spawnSync(process.execPath, ['__test__/helpers/flush-atomicity-probe.cjs'], {
-    env: { ...process.env, WEBCODECS_LOG: 'trace', FLUSH_ATOMICITY_ITERATIONS: '2000' },
+    env: { ...process.env, WEBCODECS_LOG: 'webcodecs=trace', FLUSH_ATOMICITY_ITERATIONS: '2000' },
     encoding: 'utf8',
     timeout: 60_000,
     maxBuffer: 32 * 1024 * 1024,
@@ -714,11 +688,10 @@ function runFlushAtomicityProbe(): FlushAtomicityResult {
 }
 
 // This is a bounded stress regression, not a deterministic schedule. Native
-// tracing widens the locked reconfigure window that used to let flush settle
-// between its optimistic delivery check and the pending-output drain. The
-// probe waits for the configure-error callback itself before close(); a fixed
-// sleep here used to drop that callback on slow Windows runners.
-test('flush rechecks delivery under the codec lock before worker-error migration drains outputs', (t) => {
+// tracing slows the worker down in the reconfiguration. The probe waits for the
+// configure-error callback itself before close(); a fixed sleep here used to
+// drop that callback on slow Windows runners.
+test('a flush settles after its outputs and before the error of the configure() after it', (t) => {
   const { code, signal, summary } = runFlushAtomicityProbe()
   const details = JSON.stringify(summary)
   t.is(signal, null, details)
@@ -739,7 +712,7 @@ interface FlushShutdownSummary {
   rows: Array<{ delta: number; exitCode: number }>
 }
 
-test.serial('Worker.terminate releases delivery waiters during environment cleanup', (t) => {
+test.serial('Worker.terminate leaves no thread behind in the middle of the delivery of outputs', (t) => {
   const marker = 'FLUSH_SHUTDOWN_SUMMARY '
   const output = execFileSync(process.execPath, ['__test__/helpers/flush-shutdown-probe.cjs'], {
     cwd: process.cwd(),
@@ -756,8 +729,5 @@ test.serial('Worker.terminate releases delivery waiters during environment clean
   const summary = JSON.parse(line.slice(marker.length)) as FlushShutdownSummary
   const details = JSON.stringify(summary)
   t.is(summary.rows.length, 6, details)
-  t.true(
-    summary.finalThreads <= summary.initialThreads + 2,
-    `delivery waiters accumulated during worker teardown: ${details}`,
-  )
+  t.true(summary.finalThreads <= summary.initialThreads + 2, `threads accumulated during worker teardown: ${details}`)
 })

@@ -1,0 +1,41 @@
+{
+  "about": "Chrome 159.0.8154.112 with --enable-features=JXLImageFormat, see image-decoder-jxl.spec.ts",
+  "files": {
+    "anim-alpha.jxl": {
+      "animated": true,
+      "repetitionCount": "Infinity",
+      "frames": [
+        ["BGRA", 0, 33333, "69381ac51c2f4ee7"],
+        ["BGRA", 33333, 33333, "4abcf76da54d6d88"],
+        ["BGRA", 66666, 33333, "e34a0a11f674005d"],
+        ["BGRA", 99999, 33333, "4960cb47f7d00422"],
+        ["BGRA", 133332, 33333, "1b2b87bc25030a38"],
+        ["BGRA", 166665, 33333, "e6f7be1872b7a6e5"]
+      ]
+    },
+    "anim-boxes-loop3.jxl": {
+      "animated": true,
+      "repetitionCount": "2",
+      "frames": [
+        ["BGRX", 0, 40000, "b320061845c3a3f8"],
+        ["BGRX", 40000, 50000, "545f8acb552e566a"],
+        ["BGRX", 90000, 60000, "2cfeace6bf0689dd"],
+        ["BGRX", 150000, 40000, "26758a356d85152b"]
+      ]
+    },
+    "still-alpha-boxes.jxl": {
+      "animated": false,
+      "repetitionCount": "0",
+      "frames": [
+        ["BGRA", 0, null, "116a2debcfa6e75f"]
+      ]
+    },
+    "still.jxl": {
+      "animated": false,
+      "repetitionCount": "0",
+      "frames": [
+        ["BGRX", 0, null, "368151f81bccff16"]
+      ]
+    }
+  }
+}

@@ -1,9 +1,19 @@
 // libwebp's notice, for the code this file ports from it (the files named below):
 // Copyright 2010 Google Inc. All Rights Reserved.
 // Copyright 2012 Google Inc. All Rights Reserved.
+// Copyright 2015 Google Inc. All Rights Reserved.
 // Use of this source code is governed by a BSD-style license that can be found in
 // licenses/libwebp-COPYING.txt. An additional intellectual property rights grant can be found
 // in licenses/libwebp-PATENTS.txt.
+//
+// Blink's notices, for `draw` and `blend_non_premultiplied`, which follow its
+// webp_image_decoder.cc and image_frame.cc:
+// Copyright 2010 The Chromium Authors
+// Use of this source code is governed by a BSD-style license that can be found in
+// licenses/chromium-LICENSE.txt.
+// Copyright (C) 2006 Apple Computer, Inc.  All rights reserved.
+// Copyright (C) 2008, 2009 Google, Inc.
+// The conditions are in licenses/blink-image-frame-notice.txt.
 
 //! WebP as Chrome 155 reads and draws it.
 //!
@@ -12,7 +22,7 @@
 //! data so far, the same way, with the same errors. `features` is a port of WebPGetFeatures
 //! (src/dec/webp_dec.c, with VP8GetInfo from src/dec/vp8_dec.c and VP8LGetInfo from
 //! src/dec/vp8l_dec.c), libwebp b43b2caa, the revision Chromium 155 builds.
-//! `start_canvas` and `draw` draw the frames like Blink:
+//! `links` and `draw` draw the frames like Blink:
 //!
 //! - a frame of an animation counts once all of its ANMF chunk is here; a still image counts at
 //!   the header of its image chunk (VP8X), or once the image chunk tells its size (VP8, VP8L)
@@ -22,6 +32,8 @@
 //!
 //! What Blink does with the demuxer's result (WEBPImageDecoder::UpdateDemuxer) is left to the
 //! caller (`image_decoder`), which keeps the state Blink keeps between two reads.
+
+use super::animation::{FrameLink, Rect, Rows};
 
 const TAG_SIZE: usize = 4;
 const CHUNK_HEADER_SIZE: usize = 8;
@@ -309,8 +321,18 @@ pub(crate) struct Demux {
   pub(crate) canvas_height: i64,
   pub(crate) loop_count: u32,
   pub(crate) frames: Vec<DemuxFrame>,
+  /// The data of the first ICCP chunk
+  icc_profile: Option<Span>,
   /// No RIFF header: a raw VP8 or VP8L bitstream (CreateRawImageDemuxer)
   pub(crate) raw: bool,
+}
+
+impl Demux {
+  /// The ICC profile of a still image. Like Chrome, one without the flag for it does not count.
+  pub(crate) fn icc_profile<'a>(&self, data: &'a [u8]) -> Option<&'a [u8]> {
+    let (at, size) = self.icc_profile.filter(|_| self.flags & ICCP_FLAG != 0)?;
+    data.get(at..)?.get(..size)
+  }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -404,6 +426,7 @@ pub(crate) fn demux(data: &[u8]) -> (Option<Demux>, DemuxState) {
             canvas_height: i64::from(f.height),
             loop_count: 1,
             frames: vec![frame],
+            icc_profile: None,
             raw: true,
           };
           (Some(demux), DemuxState::Done)
@@ -423,6 +446,7 @@ pub(crate) fn demux(data: &[u8]) -> (Option<Demux>, DemuxState) {
     canvas_height: -1,
     loop_count: 1,
     frames: Vec::new(),
+    icc_profile: None,
     raw: false,
   };
   let tag = le32(&data[mem.start..]);
@@ -654,6 +678,9 @@ fn parse_vp8x_chunks(demux: &mut Demux, mem: &mut Mem) -> Parse {
     }
     if skip {
       if padded as usize <= mem.data_size() {
+        if tag == ICCP && demux.icc_profile.is_none() {
+          demux.icc_profile = Some((mem.start, chunk_size as usize));
+        }
         mem.start += padded as usize;
       } else {
         status = Parse::NeedMore;
@@ -777,175 +804,86 @@ fn valid_extended_format(demux: &Demux) -> bool {
   true
 }
 
-/// Rect with exclusive right and bottom edges
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Rect {
-  pub(crate) x0: u32,
-  pub(crate) y0: u32,
-  pub(crate) x1: u32,
-  pub(crate) y1: u32,
-}
-
-impl Rect {
-  /// gfx::Rect::Contains
-  fn contains(self, r: Rect) -> bool {
-    self.x0 <= r.x0 && self.y0 <= r.y0 && self.x1 >= r.x1 && self.y1 >= r.y1
+impl DemuxFrame {
+  pub(crate) fn rect(&self) -> Rect {
+    Rect {
+      x0: self.x_offset,
+      y0: self.y_offset,
+      x1: self.x_offset + self.width,
+      y1: self.y_offset + self.height,
+    }
   }
 }
 
-/// A frame of an animation, as Blink keeps it (WEBPImageDecoder::InitializeNewFrame)
-#[derive(Clone, Debug)]
-pub(crate) struct AnimFrame {
-  pub(crate) rect: Rect,
-  pub(crate) duration_ms: u32,
-  pub(crate) dispose_background: bool,
-  pub(crate) blend: bool,
-  /// The frame this one is drawn on (FindRequiredPreviousFrame): the one before it, or None
-  pub(crate) required: Option<usize>,
-}
-
-/// Blink's view of the animation frames: rect, timing, dispose and blend, and required frame
-pub(crate) fn anim_frames(demux: &Demux) -> Vec<AnimFrame> {
-  let canvas = Rect {
-    x0: 0,
-    y0: 0,
-    x1: demux.canvas_width.max(0) as u32,
-    y1: demux.canvas_height.max(0) as u32,
-  };
-  let mut frames: Vec<AnimFrame> = Vec::with_capacity(demux.frames.len());
-  for (i, f) in demux.frames.iter().enumerate() {
-    let rect = Rect {
-      x0: f.x_offset,
-      y0: f.y_offset,
-      x1: f.x_offset + f.width,
-      y1: f.y_offset + f.height,
+/// What Blink draws each frame of an animation on (ImageDecoder::FindRequiredPreviousFrame: the
+/// frame before it, or a clear canvas), and whether it labels the frame BGRA: the alpha flag
+/// (`flags`), or a background with alpha (WEBPImageDecoder::OnInitFrameBuffer, DecodeSingleFrame).
+/// The rule for the clear canvas is IsKeyFrame of libwebp (src/demux/anim_decode.c).
+pub(crate) fn links(demux: &Demux, flags: u32) -> Vec<FrameLink> {
+  let canvas = Rect::new(
+    demux.canvas_width.max(0) as u32,
+    demux.canvas_height.max(0) as u32,
+  );
+  let mut links: Vec<FrameLink> = Vec::with_capacity(demux.frames.len());
+  for (i, frame) in demux.frames.iter().enumerate() {
+    let rect = frame.rect();
+    let opaque = !frame.has_alpha || frame.no_blend;
+    let required = links.last().filter(|before| {
+      // a frame that disposes to the background leaves nothing when it covers the canvas, or was
+      // drawn on a clear one
+      let clear = before
+        .cleared
+        .is_some_and(|cleared| cleared.contains(canvas) || before.required.is_none());
+      !clear && !(opaque && rect.contains(canvas))
+    });
+    let background = match required {
+      None => !rect.contains(canvas),
+      Some(before) => before.has_alpha || before.cleared.is_some(),
     };
-    let blend = !f.no_blend;
-    // ImageDecoder::FindRequiredPreviousFrame (WebP frames dispose to keep or background)
-    let required = if i == 0 || ((!f.has_alpha || !blend) && rect.contains(canvas)) {
-      None
-    } else {
-      let prev = &frames[i - 1];
-      if !prev.dispose_background {
-        Some(i - 1)
-      } else if prev.rect.contains(canvas) || prev.required.is_none() {
-        None
-      } else {
-        Some(i - 1)
-      }
-    };
-    frames.push(AnimFrame {
-      rect,
-      duration_ms: f.duration,
-      dispose_background: f.dispose_background,
-      blend,
-      required,
+    links.push(FrameLink {
+      has_alpha: flags & ALPHA_FLAG != 0 || background,
+      required: required.map(|_| i - 1),
+      latest: i.checked_sub(1),
+      cleared: frame.dispose_background.then_some(rect),
     });
   }
-  frames
+  links
 }
 
-/// Whether Blink labels each frame BGRA: the alpha flag, or a background with alpha
-/// (WEBPImageDecoder::OnInitFrameBuffer, DecodeSingleFrame)
-pub(crate) fn frame_alpha(frames: &[AnimFrame], flags: u32, width: u32, height: u32) -> Vec<bool> {
-  let canvas = Rect {
-    x0: 0,
-    y0: 0,
-    x1: width,
-    y1: height,
-  };
-  let mut alpha: Vec<bool> = Vec::with_capacity(frames.len());
-  for frame in frames {
-    let background = match frame.required {
-      None => !frame.rect.contains(canvas),
-      Some(r) => alpha[r] || frames[r].dispose_background,
-    };
-    alpha.push(flags & ALPHA_FLAG != 0 || background);
-  }
-  alpha
-}
-
-/// The canvas frame `i` starts from (ImageDecoder::InitFrameBuffer): clear, or the canvas of
-/// the frame it requires, cleared in that frame's rect when it disposes to the background
-pub(crate) fn start_canvas(
-  frames: &[AnimFrame],
-  i: usize,
-  width: u32,
-  height: u32,
-  required_canvas: Option<&[u8]>,
-) -> Vec<u8> {
-  let (Some(r), Some(base)) = (frames[i].required, required_canvas) else {
-    return vec![0; width as usize * height as usize * 4];
-  };
-  let mut canvas = base.to_vec();
-  let prev = &frames[r];
-  if prev.dispose_background {
-    let stride = width as usize * 4;
-    for y in prev.rect.y0..prev.rect.y1 {
-      let row = y as usize * stride;
-      canvas[row + prev.rect.x0 as usize * 4..row + prev.rect.x1 as usize * 4].fill(0);
-    }
-  }
-  canvas
-}
-
-/// Draw frame `i` (its BGRA rows `pixels`, `stride` bytes apart) on `canvas`, which starts as
-/// `start_canvas` gave it, like libwebp writes it and Blink blends it
-/// (WEBPImageDecoder::ApplyPostProcessing). `prev_canvas`: the canvas of frame `i - 1`.
+/// Draw a frame of an animation (its own rows are `pixels`) on `canvas`, in rows `canvas_stride`
+/// bytes apart, like libwebp writes it and Blink blends it (WEBPImageDecoder::ApplyPostProcessing).
+/// `blend`: with what `canvas` holds, but not in the rect that was `cleared` (see `FrameLink`).
 pub(crate) fn draw(
-  frames: &[AnimFrame],
-  i: usize,
-  width: u32,
+  frame: &DemuxFrame,
   canvas: &mut [u8],
-  pixels: &[u8],
-  stride: usize,
-  prev_canvas: Option<&[u8]>,
+  canvas_stride: usize,
+  pixels: Rows,
+  blend: bool,
+  cleared: Option<Rect>,
 ) {
-  let frame = &frames[i];
-  let r = frame.rect;
-  let canvas_stride = width as usize * 4;
-  let row_bytes = (r.x1 - r.x0) as usize * 4;
-  for y in 0..(r.y1 - r.y0) as usize {
-    let at = (r.y0 as usize + y) * canvas_stride + r.x0 as usize * 4;
-    canvas[at..at + row_bytes].copy_from_slice(&pixels[y * stride..y * stride + row_bytes]);
-  }
-  let (true, Some(_), Some(prev_canvas)) = (i > 0 && frame.blend, frame.required, prev_canvas)
-  else {
-    return;
-  };
-  let prev = &frames[i - 1];
-  let blend_range = |canvas: &mut [u8], y: u32, left: u32, count: u32| {
-    let row = y as usize * canvas_stride;
-    for x in left..left + count {
-      let at = row + x as usize * 4;
-      if canvas[at + 3] != 0xff {
-        let src = [canvas[at], canvas[at + 1], canvas[at + 2], canvas[at + 3]];
-        let dst = [
-          prev_canvas[at],
-          prev_canvas[at + 1],
-          prev_canvas[at + 2],
-          prev_canvas[at + 3],
-        ];
-        canvas[at..at + 4].copy_from_slice(&blend_non_premultiplied(src, dst));
+  let r = frame.rect();
+  let bytes = |x0: u32, x1: u32| x0 as usize * 4..x1 as usize * 4;
+  for (i, y) in (r.y0..r.y1).enumerate() {
+    let row = &mut canvas[y as usize * canvas_stride..][bytes(r.x0, r.x1)];
+    let source = &pixels.pixels[i * pixels.stride..][bytes(0, r.width())];
+    // findBlendRangeAtRow: the parts of the row outside the cleared rect
+    let (left, right) = match cleared {
+      _ if !blend => (r.x0, r.x1),
+      Some(p) if y >= p.y0 && y < p.y1 && r.x0 < p.x1 && r.x1 > p.x0 => {
+        (p.x0.max(r.x0), p.x1.min(r.x1))
       }
-    }
-  };
-  for y in r.y0..r.y1 {
-    if !prev.dispose_background {
-      blend_range(canvas, y, r.x0, r.x1 - r.x0);
-      continue;
-    }
-    // findBlendRangeAtRow: the parts of the row outside the frame before
-    let p = prev.rect;
-    if y < p.y0 || y >= p.y1 || r.x0 >= p.x1 || r.x1 <= p.x0 {
-      blend_range(canvas, y, r.x0, r.x1 - r.x0);
-      continue;
-    }
-    if r.x0 < p.x0 {
-      blend_range(canvas, y, r.x0, p.x0 - r.x0);
-    }
-    if r.x1 > p.x1 {
-      blend_range(canvas, y, p.x1, r.x1 - p.x1);
+      _ => (r.x0, r.x0),
+    };
+    let copied = bytes(left - r.x0, right - r.x0);
+    row[copied.clone()].copy_from_slice(&source[copied]);
+    for x in [bytes(0, left - r.x0), bytes(right - r.x0, r.width())] {
+      let source = source[x.clone()].as_chunks::<4>().0;
+      for (pixel, &source) in row[x].as_chunks_mut::<4>().0.iter_mut().zip(source) {
+        *pixel = match source[3] {
+          0xff => source,
+          _ => blend_non_premultiplied(source, *pixel),
+        };
+      }
     }
   }
 }
@@ -1102,7 +1040,7 @@ fn push_chunk_here(out: &mut Vec<u8>, data: &[u8], at: usize) {
 /// Whether a still image's frame can be decoded with the data so far: its image chunk's payload
 /// is here (libwebp's incremental decoder may finish a VP8 frame a little earlier). Data with no
 /// RIFF header too, from the size in its image chunk header. A bare bitstream has no size, so an
-/// open stream waits for its end (`data_complete`, also set for the terminal error refresh).
+/// open stream waits for its end or an error (`data_complete`).
 pub(crate) fn image_complete(data: &[u8], demux: &Demux, data_complete: bool) -> bool {
   let Some(frame) = demux.frames.first() else {
     return false;
@@ -1276,10 +1214,10 @@ mod tests {
     let demux = demux.unwrap();
     assert_eq!(state, DemuxState::Done);
     assert_eq!(demux.loop_count, 3);
-    let frames = anim_frames(&demux);
+    let frames = &demux.frames;
     assert_eq!(frames.len(), 2);
     assert_eq!(
-      frames[1].rect,
+      frames[1].rect(),
       Rect {
         x0: 2,
         y0: 2,
@@ -1287,11 +1225,12 @@ mod tests {
         y1: 4
       }
     );
-    assert_eq!(frames[1].duration_ms, 50);
-    assert!(frames[1].dispose_background && !frames[1].blend);
+    assert_eq!(frames[1].duration, 50);
+    assert!(frames[1].dispose_background && frames[1].no_blend);
     // not opaque and not covering the canvas: drawn on the frame before
-    assert_eq!(frames[1].required, Some(0));
-    assert_eq!(frame_alpha(&frames, 0x12, 4, 4), [true, true]);
+    let links = links(&demux, 0x12);
+    assert_eq!(links[1].required, Some(0));
+    assert!(links[0].has_alpha && links[1].has_alpha);
     // an image chunk outside ANMF in an animation is an error
     let bad = file(&[
       vp8x(0x12, 4, 4),
@@ -1335,31 +1274,36 @@ mod tests {
       canvas_height: 10,
       loop_count: 0,
       frames,
+      icc_profile: None,
       raw: false,
     };
     // opaque and covering: independent; the frame before disposes to the background over the
     // whole canvas: independent too
-    let frames = anim_frames(&demux(vec![
+    let first = demux(vec![
       frame([0, 0, 10, 10], true, true, true),
       frame([0, 0, 10, 10], false, true, false),
       frame([2, 2, 3, 3], false, true, true),
       frame([2, 2, 3, 3], true, true, true),
       frame([0, 0, 4, 4], false, true, true),
-    ]));
-    let required: Vec<_> = frames.iter().map(|f| f.required).collect();
-    assert_eq!(required, [None, None, Some(1), Some(2), Some(3)]);
+    ]);
+    let required = |demux: &Demux| -> Vec<_> {
+      let links = links(demux, ANIMATION_FLAG);
+      links.iter().map(|link| link.required).collect()
+    };
+    let alpha = |demux: &Demux| -> Vec<_> {
+      let links = links(demux, ANIMATION_FLAG);
+      links.iter().map(|link| link.has_alpha).collect()
+    };
+    assert_eq!(required(&first), [None, None, Some(1), Some(2), Some(3)]);
     // with no alpha flag: only the frame on a canvas that the frame before cleared has alpha
-    assert_eq!(
-      frame_alpha(&frames, ANIMATION_FLAG, 10, 10),
-      [false, false, false, false, true]
-    );
-    let frames2 = anim_frames(&demux(vec![
+    assert_eq!(alpha(&first), [false, false, false, false, true]);
+    let second = demux(vec![
       frame([1, 1, 2, 2], true, true, true),
       frame([0, 0, 4, 4], false, true, true),
-    ]));
+    ]);
     // the frame before disposes to the background and needed no frame: independent
-    assert_eq!(frames2[1].required, None);
-    assert_eq!(frame_alpha(&frames2, ANIMATION_FLAG, 10, 10), [true, true]);
+    assert_eq!(required(&second), [None, None]);
+    assert_eq!(alpha(&second), [true, true]);
   }
 
   #[test]

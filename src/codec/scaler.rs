@@ -3,40 +3,63 @@
 //! Provides pixel format conversion and image scaling functionality.
 
 use crate::ffi::{
-  AVPixelFormat, SwsContext,
-  swscale::{sws_freeContext, sws_getContext, sws_scale},
+  AVColorSpace, AVPixelFormat, SwsContext,
+  swscale::{
+    SWS_BILINEAR, SWS_CS_BT2020, SWS_CS_FCC, SWS_CS_ITU709, SWS_CS_SMPTE170M, SWS_CS_SMPTE240M,
+    sws_freeContext, sws_getCoefficients, sws_getContext, sws_scale, sws_setColorspaceDetails,
+  },
 };
 use std::ptr::NonNull;
 
 use super::{CodecError, CodecResult, Frame};
 
-/// Scaling algorithm
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ScaleAlgorithm {
-  /// Fast bilinear (fastest, lower quality)
-  FastBilinear,
-  /// Bilinear (good balance)
-  #[default]
-  Bilinear,
-  /// Bicubic (higher quality, slower)
-  Bicubic,
-  /// Lanczos (highest quality, slowest)
-  Lanczos,
-  /// Point/nearest neighbor (fastest, blocky)
-  Point,
+/// The YUV to RGB step of `copy_rect_to_rgb`, see `YuvMatrixRow`.
+unsafe extern "C" fn yuv_matrix_row(
+  y16: *const u16,
+  u: *const u8,
+  v: *const u8,
+  a: *const u8,
+  dst: *mut u8,
+  pixels: i32,
+  constants: i32,
+  bgr: i32,
+) {
+  use pixel_simd::avif::{Constants, Matrix, expanded_to_bgra, expanded_to_rgba};
+  let matrix = match constants / 2 {
+    0 => Matrix::Bt601,
+    1 => Matrix::Bt709,
+    _ => Matrix::Bt2020,
+  };
+  let constants = Constants::new(matrix, constants % 2 == 1);
+  let pixels = pixels as usize;
+  // SAFETY: the caller has this many samples in buffers of its own, and room for the pixels.
+  let (y16, [u, v, a], dst) = unsafe {
+    (
+      std::slice::from_raw_parts(y16, pixels),
+      [u, v, a].map(|samples| std::slice::from_raw_parts(samples, pixels)),
+      std::slice::from_raw_parts_mut(dst, 4 * pixels),
+    )
+  };
+  if bgr != 0 {
+    expanded_to_bgra(y16, u, v, a, &constants, dst);
+  } else {
+    expanded_to_rgba(y16, u, v, a, &constants, dst);
+  }
 }
 
-impl ScaleAlgorithm {
-  fn to_sws_flags(self) -> i32 {
-    use crate::ffi::swscale::*;
-    match self {
-      ScaleAlgorithm::FastBilinear => SWS_FAST_BILINEAR,
-      ScaleAlgorithm::Bilinear => SWS_BILINEAR,
-      ScaleAlgorithm::Bicubic => SWS_BICUBIC,
-      ScaleAlgorithm::Lanczos => SWS_LANCZOS,
-      ScaleAlgorithm::Point => SWS_POINT,
-    }
-  }
+/// How [`Scaler::copy_rect_to_rgb`] makes 8-bit RGB with alpha of a picture
+#[derive(Debug, Clone, Copy)]
+pub struct ToRgb {
+  /// AVCOL_* primaries, trc, matrix and range, -1 for the one that the picture has
+  pub tags: [i32; 4],
+  /// Display P3 instead of sRGB
+  pub to_p3: bool,
+  /// BGRA instead of RGBA
+  pub to_bgr: bool,
+  /// The target is the format of the VideoFrame. With `from_x`, that picks Chrome's alpha handling.
+  pub same_format: bool,
+  /// The VideoFrame is RGBX or BGRX
+  pub from_x: bool,
 }
 
 /// Safe wrapper around SwsContext for pixel format conversion and scaling
@@ -51,23 +74,22 @@ pub struct Scaler {
 }
 
 impl Scaler {
-  /// Convert the rect (x, y, w, h) of `src` to 8-bit RGBA or BGRA rows `stride` bytes apart
-  /// in `dst`, using AVCOL_* `tags` [primaries, trc, matrix, range] (-1 = the frame's own).
-  /// `same_format`: the target is the VideoFrame's own format. `src_x`: the VideoFrame is
-  /// RGBX/BGRX. Together they pick Chrome's alpha handling.
-  #[allow(clippy::too_many_arguments)]
+  /// Convert the rect (x, y, w, h) of `src` to rows `stride` bytes apart in `dst`.
   pub fn copy_rect_to_rgb(
     src: &Frame,
     rect: (u32, u32, u32, u32),
-    tags: [i32; 4],
-    target_p3: bool,
-    bgr: bool,
-    same_format: bool,
-    src_x: bool,
+    conversion: ToRgb,
     dst: &mut [u8],
     stride: usize,
   ) -> CodecResult<()> {
     let (x, y, w, h) = rect;
+    let ToRgb {
+      tags: [primaries, transfer, matrix, range],
+      to_p3,
+      to_bgr,
+      same_format,
+      from_x,
+    } = conversion;
     let end = (h as usize)
       .checked_sub(1)
       .and_then(|rows| rows.checked_mul(stride))
@@ -84,14 +106,15 @@ impl Scaler {
         y as i32,
         w as i32,
         h as i32,
-        tags[0],
-        tags[1],
-        tags[2],
-        tags[3],
-        target_p3 as i32,
-        bgr as i32,
-        same_format as i32,
-        src_x as i32,
+        primaries,
+        transfer,
+        matrix,
+        range,
+        to_p3.into(),
+        to_bgr.into(),
+        same_format.into(),
+        from_x.into(),
+        yuv_matrix_row,
         dst.as_mut_ptr(),
         stride as isize,
       )
@@ -108,7 +131,6 @@ impl Scaler {
     dst_width: u32,
     dst_height: u32,
     dst_format: AVPixelFormat,
-    algorithm: ScaleAlgorithm,
   ) -> CodecResult<Self> {
     // swscale asserts (aborting the process) on an invalid format; `None` is what
     // `Frame::format()` returns for a format AVPixelFormat does not list.
@@ -126,7 +148,7 @@ impl Scaler {
         dst_width as i32,
         dst_height as i32,
         dst_format.as_raw(),
-        algorithm.to_sws_flags(),
+        SWS_BILINEAR,
         std::ptr::null_mut(),
         std::ptr::null_mut(),
         std::ptr::null(),
@@ -156,30 +178,71 @@ impl Scaler {
     src_format: AVPixelFormat,
     dst_format: AVPixelFormat,
   ) -> CodecResult<Self> {
-    Self::new(
-      width,
-      height,
-      src_format,
-      width,
-      height,
-      dst_format,
-      ScaleAlgorithm::Bilinear,
-    )
+    Self::new(width, height, src_format, width, height, dst_format)
+  }
+
+  /// Convert with the YUV coefficients of `matrix` instead of BT.601. `src_full` and
+  /// `dst_full` tell which side holds full-range samples.
+  pub fn set_color(
+    &mut self,
+    matrix: AVColorSpace,
+    src_full: bool,
+    dst_full: bool,
+  ) -> CodecResult<()> {
+    let coefficients = match matrix {
+      AVColorSpace::Bt709 => SWS_CS_ITU709,
+      AVColorSpace::Fcc => SWS_CS_FCC,
+      AVColorSpace::Smpte240m => SWS_CS_SMPTE240M,
+      AVColorSpace::Bt2020Ncl | AVColorSpace::Bt2020Cl => SWS_CS_BT2020,
+      AVColorSpace::Rgb
+      | AVColorSpace::Unspecified
+      | AVColorSpace::Bt470bg
+      | AVColorSpace::Smpte170m
+      | AVColorSpace::Ycgco => SWS_CS_SMPTE170M,
+    };
+    let result = unsafe {
+      let table = sws_getCoefficients(coefficients);
+      sws_setColorspaceDetails(
+        self.ptr.as_ptr(),
+        table,
+        src_full as i32,
+        table,
+        dst_full as i32,
+        0,
+        1 << 16,
+        1 << 16,
+      )
+    };
+    if result < 0 {
+      return Err(CodecError::InvalidConfig(format!(
+        "No {:?} conversion from {:?} to {:?}",
+        matrix, self.src_format, self.dst_format
+      )));
+    }
+    Ok(())
   }
 
   /// Scale/convert a frame
   ///
   /// The destination frame must already have buffers allocated with the correct format/dimensions
   pub fn scale(&self, src: &Frame, dst: &mut Frame) -> CodecResult<()> {
-    // Verify dimensions match
-    if src.width() != self.src_width
-      || src.height() != self.src_height
-      || dst.width() != self.dst_width
-      || dst.height() != self.dst_height
+    // sws_scale() only gets pointers, so nothing else tells it that a frame is smaller, or has
+    // fewer planes, than what this scaler was made for.
+    let of = |frame: &Frame| (frame.format(), frame.width(), frame.height());
+    if of(src) != (self.src_format, self.src_width, self.src_height)
+      || of(dst) != (self.dst_format, self.dst_width, self.dst_height)
     {
-      return Err(CodecError::InvalidConfig(
-        "Frame dimensions don't match scaler configuration".into(),
-      ));
+      return Err(CodecError::InvalidConfig(format!(
+        "scaler from {:?} {}x{} to {:?} {}x{} given {:?} and {:?}",
+        self.src_format,
+        self.src_width,
+        self.src_height,
+        self.dst_format,
+        self.dst_width,
+        self.dst_height,
+        of(src),
+        of(dst)
+      )));
     }
 
     // Prepare source data pointers and strides
@@ -275,40 +338,11 @@ impl Scaler {
   pub fn dst_format(&self) -> AVPixelFormat {
     self.dst_format
   }
-
-  /// Check if this is a format-only conversion (no scaling)
-  pub fn is_converter_only(&self) -> bool {
-    self.src_width == self.dst_width && self.src_height == self.dst_height
-  }
 }
 
 impl Drop for Scaler {
   fn drop(&mut self) {
     unsafe { sws_freeContext(self.ptr.as_ptr()) }
-  }
-}
-
-// SwsContext is thread-safe for reading, but we don't share mutable access
-unsafe impl Send for Scaler {}
-
-impl std::fmt::Debug for Scaler {
-  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    f.debug_struct("Scaler")
-      .field(
-        "src",
-        &format!(
-          "{}x{} {:?}",
-          self.src_width, self.src_height, self.src_format
-        ),
-      )
-      .field(
-        "dst",
-        &format!(
-          "{}x{} {:?}",
-          self.dst_width, self.dst_height, self.dst_format
-        ),
-      )
-      .finish()
   }
 }
 
@@ -325,7 +359,6 @@ mod tests {
       1280,
       720,
       AVPixelFormat::Yuv420p,
-      ScaleAlgorithm::Bilinear,
     );
     assert!(scaler.is_ok());
   }
@@ -334,7 +367,19 @@ mod tests {
   fn test_converter_creation() {
     let converter = Scaler::new_converter(1920, 1080, AVPixelFormat::Rgba, AVPixelFormat::Yuv420p);
     assert!(converter.is_ok());
-    assert!(converter.unwrap().is_converter_only());
+  }
+
+  /// sws_scale() would read the planes that such a frame lacks.
+  #[test]
+  fn frames_of_another_format_are_refused() {
+    let scaler = Scaler::new_converter(64, 64, AVPixelFormat::Yuv420p, AVPixelFormat::Rgba);
+    let scaler = scaler.unwrap();
+    let nv12 = Frame::new_video(64, 64, AVPixelFormat::Nv12).unwrap();
+    assert!(scaler.scale_alloc(&nv12).is_err());
+    let i420 = Frame::new_video(64, 64, AVPixelFormat::Yuv420p).unwrap();
+    let mut packed = Frame::new_video(64, 64, AVPixelFormat::Rgb24).unwrap();
+    assert!(scaler.scale(&i420, &mut packed).is_err());
+    assert!(scaler.scale_alloc(&i420).is_ok());
   }
 
   /// BT.709 limited-range tags [primaries, trc, matrix, range].
@@ -358,19 +403,23 @@ mod tests {
     frame
   }
 
+  const TO_RGBA: ToRgb = ToRgb {
+    tags: BT709_LIMITED,
+    to_p3: false,
+    to_bgr: false,
+    same_format: false,
+    from_x: false,
+  };
+
   #[test]
   fn copy_rect_to_rgb_limited_white_black() {
     let frame = white_black_i420();
-    for bgr in [false, true] {
+    for to_bgr in [false, true] {
       let mut dst = [0u8; 4 * 4 * 2];
       Scaler::copy_rect_to_rgb(
         &frame,
         (0, 0, 4, 2),
-        BT709_LIMITED,
-        false,
-        bgr,
-        false,
-        false,
+        ToRgb { to_bgr, ..TO_RGBA },
         &mut dst,
         16,
       )
@@ -384,22 +433,109 @@ mod tests {
     }
   }
 
+  /// A rect gives the bytes that the whole picture has there: at odd positions, where the first
+  /// pixel shares its chroma with one outside, and across the chunks that the rows are read in.
+  #[test]
+  fn copy_rect_to_rgb_starts_anywhere() {
+    const SIZE: (usize, usize) = (620, 5);
+    for name in [
+      "yuv420p",
+      "nv12",
+      "yuva422p",
+      "yuv444p",
+      "yuv411p",
+      "yuv420p10le",
+      "yuva444p12le",
+      "gbrp",
+      "gbrp10le",
+    ] {
+      let mut frame = Frame::new_video_named(SIZE.0 as u32, SIZE.1 as u32, name);
+      let mut noise = 1u32;
+      for plane in 0..4 {
+        for byte in frame.plane_data_mut(plane).unwrap_or_default() {
+          noise = noise.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+          *byte = (noise >> 16) as u8;
+        }
+      }
+      let copy = |rect: (u32, u32, u32, u32)| {
+        let stride = 4 * rect.2 as usize;
+        let mut dst = vec![0; stride * rect.3 as usize];
+        Scaler::copy_rect_to_rgb(&frame, rect, TO_RGBA, &mut dst, stride).unwrap();
+        dst
+      };
+      let whole = copy((0, 0, SIZE.0 as u32, SIZE.1 as u32));
+      for x in [1, 2, 3, 255, 256, 257] {
+        for width in [1, 2, 3, 255, 256, 257, 300] {
+          let rows = copy((x, 1, width, 3));
+          for (row, got) in rows.chunks(4 * width as usize).enumerate() {
+            let at = 4 * ((row + 1) * SIZE.0 + x as usize);
+            let same = got == &whole[at..at + got.len()];
+            assert!(same, "{name}, {width} pixels at {x}, row {row}");
+          }
+        }
+      }
+    }
+  }
+
+  /// Decoded RGB video. The planes are G, B and R.
+  #[test]
+  fn copy_rect_to_rgb_of_rgb_planes_is_exact() {
+    for (name, max) in [("gbrp", 255), ("gbrp10le", 1023), ("gbrp12le", 4095)] {
+      let mut frame = Frame::new_video_named(max + 1, 1, name);
+      let sample = |plane, x| match plane {
+        0 => x,
+        1 => max - x,
+        _ => x / 2,
+      };
+      let bytes = if max > 255 { 2 } else { 1 };
+      for plane in 0..3 {
+        let row = frame.plane_data_mut(plane).unwrap();
+        for (x, out) in (0..=max).zip(row.chunks_exact_mut(bytes)) {
+          out.copy_from_slice(&sample(plane, x).to_le_bytes()[..bytes]);
+        }
+      }
+      let to_8 = |sample| (f64::from(sample) * 255.0 / f64::from(max)).round() as u8;
+      for to_bgr in [false, true] {
+        let mut dst = vec![0; 4 * (max as usize + 1)];
+        let conversion = ToRgb { to_bgr, ..TO_RGBA };
+        let stride = dst.len();
+        Scaler::copy_rect_to_rgb(&frame, (0, 0, max + 1, 1), conversion, &mut dst, stride).unwrap();
+        for (x, pixel) in (0..=max).zip(dst.chunks(4)) {
+          let [g, b, r] = [0, 1, 2].map(|plane| to_8(sample(plane, x)));
+          let expected = if to_bgr {
+            [b, g, r, 255]
+          } else {
+            [r, g, b, 255]
+          };
+          assert_eq!(pixel, expected, "{name}, {x}");
+        }
+      }
+    }
+  }
+
+  #[test]
+  fn copy_rect_to_rgb_reads_only_the_rect() {
+    let time = |frame: &Frame, size: u32| {
+      let mut dst = vec![0; 4 * (size * size) as usize];
+      let mut copy = || {
+        let start = std::time::Instant::now();
+        let rect = (0, 0, size, size);
+        Scaler::copy_rect_to_rgb(frame, rect, TO_RGBA, &mut dst, 4 * size as usize).unwrap();
+        start.elapsed()
+      };
+      (0..5).map(|_| copy()).min().unwrap()
+    };
+    for name in ["gbrp", "gbrp10le", "yuv420p"] {
+      let frame = Frame::new_video_named(2048, 2048, name);
+      let (part, whole) = (time(&frame, 16), time(&frame, 2048));
+      assert!(part * 20 < whole, "{name}: {part:?} of {whole:?}");
+    }
+  }
+
   #[test]
   fn copy_rect_to_rgb_rejects_out_of_bounds() {
     let frame = white_black_i420();
-    let copy = |rect, dst: &mut [u8]| {
-      Scaler::copy_rect_to_rgb(
-        &frame,
-        rect,
-        BT709_LIMITED,
-        false,
-        false,
-        false,
-        false,
-        dst,
-        8,
-      )
-    };
+    let copy = |rect, dst: &mut [u8]| Scaler::copy_rect_to_rgb(&frame, rect, TO_RGBA, dst, 8);
     let mut dst = [0u8; 2 * 4 * 2];
     // x + width runs past the 4-pixel-wide frame
     assert!(copy((3, 0, 2, 2), &mut dst).is_err());

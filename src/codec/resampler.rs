@@ -3,330 +3,212 @@
 //! Provides audio resampling and format conversion functionality.
 
 use crate::ffi::{
-  AVChannelLayout, AVSampleFormat, SwrContext,
+  self, AVChannelLayout, AVSampleFormat, SwrContext,
   swresample::{
-    av_channel_layout_default, av_channel_layout_uninit, swr_alloc_set_opts2, swr_convert,
-    swr_free, swr_get_delay, swr_get_out_samples, swr_init,
+    av_channel_layout_default, av_channel_layout_from_mask, av_channel_layout_uninit,
+    swr_alloc_set_opts2, swr_convert, swr_free, swr_get_out_samples, swr_init, swr_inject_silence,
+    swr_set_matrix,
   },
 };
+use std::ops::Range;
 use std::ptr::NonNull;
 
 use super::{CodecError, CodecResult, Frame};
 
+/// What the samples on one side of a conversion look like
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioSpec {
+  pub channels: u32,
+  pub sample_rate: u32,
+  pub format: AVSampleFormat,
+}
+
+impl AudioSpec {
+  pub fn of_frame(frame: &Frame) -> Self {
+    Self {
+      channels: frame.channels(),
+      sample_rate: frame.sample_rate(),
+      format: frame.sample_format(),
+    }
+  }
+}
+
 /// Safe wrapper around SwrContext for audio resampling and format conversion
 pub struct Resampler {
   ptr: NonNull<SwrContext>,
-  src_channels: u32,
-  src_sample_rate: u32,
-  src_format: AVSampleFormat,
-  dst_channels: u32,
-  dst_sample_rate: u32,
-  dst_format: AVSampleFormat,
+  source: AudioSpec,
+  target: AudioSpec,
+  /// Samples taken in and given out so far
+  received: u64,
+  produced: u64,
 }
 
 impl Resampler {
-  /// Create a new resampler for the given conversion
+  /// Create a resampler from `source` to `target`
+  ///
+  /// `target_layout` is the channel mask of the target, None for FFmpeg's
+  /// default order. With equal channel counts every channel is passed through
+  /// unchanged, whatever the layouts are called.
   pub fn new(
-    src_channels: u32,
-    src_sample_rate: u32,
-    src_format: AVSampleFormat,
-    dst_channels: u32,
-    dst_sample_rate: u32,
-    dst_format: AVSampleFormat,
+    source: AudioSpec,
+    target: AudioSpec,
+    target_layout: Option<u64>,
   ) -> CodecResult<Self> {
-    // Create channel layouts using the new FFmpeg API
-    let mut src_ch_layout: AVChannelLayout = unsafe { std::mem::zeroed() };
-    let mut dst_ch_layout: AVChannelLayout = unsafe { std::mem::zeroed() };
+    let source_layout = target_layout.filter(|_| source.channels == target.channels);
+    let source_layout = ChannelLayout::new(source.channels, source_layout)?;
+    let target_layout = ChannelLayout::new(target.channels, target_layout)?;
 
-    unsafe {
-      av_channel_layout_default(&mut src_ch_layout, src_channels as i32);
-      av_channel_layout_default(&mut dst_ch_layout, dst_channels as i32);
-    }
-
-    // Allocate and configure resampler context using swr_alloc_set_opts2
     let mut ctx: *mut SwrContext = std::ptr::null_mut();
-
-    let ret = unsafe {
+    ffi::check_error(unsafe {
       swr_alloc_set_opts2(
         &mut ctx,
-        &dst_ch_layout,
-        dst_format.as_raw(),
-        dst_sample_rate as i32,
-        &src_ch_layout,
-        src_format.as_raw(),
-        src_sample_rate as i32,
+        &target_layout.0,
+        target.format.as_raw(),
+        target.sample_rate as i32,
+        &source_layout.0,
+        source.format.as_raw(),
+        source.sample_rate as i32,
         0,
         std::ptr::null_mut(),
       )
-    };
-
-    // Clean up channel layouts - they've been copied by FFmpeg
-    unsafe {
-      av_channel_layout_uninit(&mut src_ch_layout);
-      av_channel_layout_uninit(&mut dst_ch_layout);
-    }
-
-    if ret < 0 {
-      return Err(CodecError::InvalidConfig(format!(
-        "Failed to configure resampler (err: {})",
-        ret
-      )));
-    }
-
-    if ctx.is_null() {
-      return Err(CodecError::AllocationFailed("SwrContext"));
-    }
-
-    let ptr = NonNull::new(ctx)
-      .ok_or_else(|| CodecError::InvalidConfig("Internal error: ctx should not be null".into()))?;
-
-    // Initialize the context
-    let ret = unsafe { swr_init(ptr.as_ptr()) };
-    if ret < 0 {
-      // Free the context on error
-      unsafe {
-        let mut p = ptr.as_ptr();
-        swr_free(&mut p);
-      }
-      return Err(CodecError::InvalidConfig(format!(
-        "Failed to initialize resampler (err: {})",
-        ret
-      )));
-    }
-
-    Ok(Self {
+    })?;
+    let ptr = NonNull::new(ctx).ok_or(CodecError::AllocationFailed("SwrContext"))?;
+    // Owns the context from here on, so a failing init frees it
+    let resampler = Self {
       ptr,
-      src_channels,
-      src_sample_rate,
-      src_format,
-      dst_channels,
-      dst_sample_rate,
-      dst_format,
-    })
-  }
-
-  /// Create a resampler for sample rate conversion only
-  pub fn new_rate_converter(
-    channels: u32,
-    src_sample_rate: u32,
-    dst_sample_rate: u32,
-    format: AVSampleFormat,
-  ) -> CodecResult<Self> {
-    Self::new(
-      channels,
-      src_sample_rate,
-      format,
-      channels,
-      dst_sample_rate,
-      format,
-    )
-  }
-
-  /// Create a resampler for format conversion only
-  pub fn new_format_converter(
-    channels: u32,
-    sample_rate: u32,
-    src_format: AVSampleFormat,
-    dst_format: AVSampleFormat,
-  ) -> CodecResult<Self> {
-    Self::new(
-      channels,
-      sample_rate,
-      src_format,
-      channels,
-      sample_rate,
-      dst_format,
-    )
-  }
-
-  /// Convert audio samples
-  ///
-  /// # Arguments
-  /// * `src` - Source frame with audio data
-  /// * `dst` - Destination frame (must have buffers allocated)
-  ///
-  /// # Returns
-  /// Number of samples converted per channel
-  pub fn convert(&mut self, src: &Frame, dst: &mut Frame) -> CodecResult<u32> {
-    if !src.is_audio() {
-      return Err(CodecError::InvalidConfig(
-        "Source is not an audio frame".into(),
-      ));
-    }
-
-    // Prepare source data pointers
-    let src_nb_samples = src.nb_samples() as i32;
-    let src_data = src.audio_data(0);
-
-    // Prepare destination data pointers
-    let dst_nb_samples = dst.nb_samples() as i32;
-    let dst_data = dst.audio_data_mut(0);
-
-    // Build pointer arrays for planar/interleaved handling
-    let src_channels = src.channels() as usize;
-    let dst_channels = dst.channels() as usize;
-
-    // For planar audio, we need pointers to each channel
-    // For interleaved, we just need the first pointer
-    let mut src_ptrs: Vec<*const u8> = Vec::with_capacity(src_channels.max(1));
-    let mut dst_ptrs: Vec<*mut u8> = Vec::with_capacity(dst_channels.max(1));
-
-    if self.src_format.is_planar() {
-      for ch in 0..src_channels {
-        src_ptrs.push(src.audio_data(ch));
-      }
-    } else {
-      src_ptrs.push(src_data);
-    }
-
-    if self.dst_format.is_planar() {
-      for ch in 0..dst_channels {
-        dst_ptrs.push(dst.audio_data_mut(ch));
-      }
-    } else {
-      dst_ptrs.push(dst_data);
-    }
-
-    let result = unsafe {
-      swr_convert(
-        self.ptr.as_ptr(),
-        dst_ptrs.as_mut_ptr(),
-        dst_nb_samples,
-        src_ptrs.as_ptr(),
-        src_nb_samples,
-      )
+      source,
+      target,
+      received: 0,
+      produced: 0,
     };
+    // As the Web Audio specification and Chrome do it. swresample makes mono
+    // quieter, and stereo louder than full scale when the samples are floats.
+    let matrix = match (source.channels, target.channels) {
+      (1, 2) => Some([1.0, 1.0]),
+      (2, 1) => Some([0.5, 0.5]),
+      _ => None,
+    };
+    if let Some(matrix) = matrix {
+      // SAFETY: the matrix has a weight for each pair of channels
+      ffi::check_error(unsafe {
+        swr_set_matrix(ptr.as_ptr(), matrix.as_ptr(), source.channels as i32)
+      })?;
+    }
+    ffi::check_error(unsafe { swr_init(ptr.as_ptr()) })?;
+    Ok(resampler)
+  }
 
-    if result < 0 {
-      return Err(CodecError::InvalidState(format!(
-        "Resampling failed with error {}",
-        result
+  pub fn source(&self) -> AudioSpec {
+    self.source
+  }
+
+  /// Convert the samples `range` of a frame with the source spec. Rate conversion
+  /// holds samples back until more arrive, so the result can be shorter, even empty.
+  pub fn convert(&mut self, frame: &Frame, range: Range<usize>) -> CodecResult<Frame> {
+    if AudioSpec::of_frame(frame) != self.source || range.end > frame.nb_samples() as usize {
+      return Err(CodecError::InvalidConfig(format!(
+        "resampler for {:?} fed with samples {range:?} of {} of {:?}",
+        self.source,
+        frame.nb_samples(),
+        AudioSpec::of_frame(frame)
       )));
     }
-
-    // Update destination frame metadata
-    dst.set_nb_samples(result as u32);
-    dst.set_pts(src.pts());
-
-    Ok(result as u32)
+    let stride = self.source.format.bytes_per_sample()
+      * (self.source.channels as usize / plane_count(self.source));
+    let planes: Vec<*const u8> = (0..plane_count(self.source))
+      .map(|plane| frame.audio_data(plane).wrapping_add(range.start * stride))
+      .collect();
+    self.run(planes.as_ptr(), range.len() as i32)
   }
 
-  /// Convert audio samples to a newly allocated frame
-  pub fn convert_alloc(&mut self, src: &Frame) -> CodecResult<Frame> {
-    let out_samples = self.get_out_samples(src.nb_samples());
-    let mut dst = Frame::new_audio(
-      out_samples,
-      self.dst_channels,
-      self.dst_sample_rate,
-      self.dst_format,
-    )?;
-    self.convert(src, &mut dst)?;
-    Ok(dst)
-  }
-
-  /// Flush any remaining buffered samples
-  ///
-  /// # Arguments
-  /// * `dst` - Destination frame to receive flushed samples
-  ///
-  /// # Returns
-  /// Number of samples flushed per channel
-  pub fn flush(&mut self, dst: &mut Frame) -> CodecResult<u32> {
-    let dst_nb_samples = dst.nb_samples() as i32;
-    let dst_data = dst.audio_data_mut(0);
-
-    let mut dst_ptrs: Vec<*mut u8> = Vec::with_capacity(self.dst_channels as usize);
-
-    if self.dst_format.is_planar() {
-      for ch in 0..self.dst_channels as usize {
-        dst_ptrs.push(dst.audio_data_mut(ch));
-      }
-    } else {
-      dst_ptrs.push(dst_data);
+  /// The samples held back, so that all of the audio has come out. The resampler
+  /// cannot convert more audio afterwards.
+  pub fn drain(mut self) -> CodecResult<Frame> {
+    let (source, target) = (
+      self.source.sample_rate as u64,
+      self.target.sample_rate as u64,
+    );
+    let missing = (self.received * target).div_ceil(source) - self.produced;
+    // More than the taps of swresample's filter, which grows with the rate ratio.
+    // Nothing comes out before audio fills it, not even at the end, so silence
+    // has to follow audio that is shorter.
+    let filter = 64 * source.div_ceil(target);
+    if source != target && self.received < filter {
+      ffi::check_error(unsafe { swr_inject_silence(self.ptr.as_ptr(), filter as i32) })?;
     }
+    let mut rest = self.run(std::ptr::null(), 0)?;
+    rest.truncate_samples(u32::try_from(missing).unwrap_or(u32::MAX));
+    Ok(rest)
+  }
 
-    let result = unsafe {
+  /// `input_planes` points to one pointer per source plane with `input_samples` samples each. It
+  /// is null to ask for the held samples.
+  fn run(&mut self, input_planes: *const *const u8, input_samples: i32) -> CodecResult<Frame> {
+    let capacity = unsafe { swr_get_out_samples(self.ptr.as_ptr(), input_samples) };
+    ffi::check_error(capacity)?;
+    let mut output = Frame::new_audio(
+      // A frame needs a buffer even when nothing comes out
+      capacity.max(1) as u32,
+      self.target.channels,
+      self.target.sample_rate,
+      self.target.format,
+    )?;
+
+    let mut output_planes: Vec<*mut u8> = (0..plane_count(self.target))
+      .map(|plane| output.audio_data_mut(plane))
+      .collect();
+    // SAFETY: both arrays hold one pointer per plane, the callers checked the
+    // length of the input, and the output planes have room for `capacity` samples.
+    let converted = unsafe {
       swr_convert(
         self.ptr.as_ptr(),
-        dst_ptrs.as_mut_ptr(),
-        dst_nb_samples,
-        std::ptr::null(),
-        0,
+        output_planes.as_mut_ptr(),
+        capacity,
+        input_planes,
+        input_samples,
       )
     };
+    ffi::check_error(converted)?;
+    output.truncate_samples(converted as u32);
+    self.received += input_samples as u64;
+    self.produced += converted as u64;
+    Ok(output)
+  }
+}
 
-    if result < 0 {
-      return Err(CodecError::InvalidState("Flush failed".into()));
+fn plane_count(spec: AudioSpec) -> usize {
+  if spec.format.is_planar() {
+    spec.channels as usize
+  } else {
+    1
+  }
+}
+
+/// Channel layout that frees what FFmpeg may have allocated for it
+struct ChannelLayout(AVChannelLayout);
+
+impl ChannelLayout {
+  fn new(channels: u32, mask: Option<u64>) -> CodecResult<Self> {
+    let mut layout = Self(unsafe { std::mem::zeroed() });
+    match mask {
+      // swresample goes by the layout, and would read or write channels that a frame does not have.
+      Some(mask) if mask.count_ones() != channels => {
+        return Err(CodecError::InvalidConfig(format!(
+          "channel mask {mask:#x} for {channels} channels"
+        )));
+      }
+      Some(mask) => {
+        ffi::check_error(unsafe { av_channel_layout_from_mask(&mut layout.0, mask) })?;
+      }
+      None => unsafe { av_channel_layout_default(&mut layout.0, channels as i32) },
     }
-
-    dst.set_nb_samples(result as u32);
-    Ok(result as u32)
+    Ok(layout)
   }
+}
 
-  /// Get the number of buffered samples (delay)
-  pub fn get_delay(&self) -> i64 {
-    unsafe { swr_get_delay(self.ptr.as_ptr() as *const _, self.dst_sample_rate as i64) }
-  }
-
-  /// Get the estimated number of output samples for a given input sample count
-  pub fn get_out_samples(&self, in_samples: u32) -> u32 {
-    let result = unsafe { swr_get_out_samples(self.ptr.as_ptr() as *const _, in_samples as i32) };
-    result.max(0) as u32
-  }
-
-  // ========================================================================
-  // Accessors
-  // ========================================================================
-
-  /// Get source channel count
-  pub fn src_channels(&self) -> u32 {
-    self.src_channels
-  }
-
-  /// Get source sample rate
-  pub fn src_sample_rate(&self) -> u32 {
-    self.src_sample_rate
-  }
-
-  /// Get source sample format
-  pub fn src_format(&self) -> AVSampleFormat {
-    self.src_format
-  }
-
-  /// Get destination channel count
-  pub fn dst_channels(&self) -> u32 {
-    self.dst_channels
-  }
-
-  /// Get destination sample rate
-  pub fn dst_sample_rate(&self) -> u32 {
-    self.dst_sample_rate
-  }
-
-  /// Get destination sample format
-  pub fn dst_format(&self) -> AVSampleFormat {
-    self.dst_format
-  }
-
-  /// Check if this resampler only changes sample rate
-  pub fn is_rate_only(&self) -> bool {
-    self.src_channels == self.dst_channels
-      && self.src_format == self.dst_format
-      && self.src_sample_rate != self.dst_sample_rate
-  }
-
-  /// Check if this resampler only changes format
-  pub fn is_format_only(&self) -> bool {
-    self.src_channels == self.dst_channels
-      && self.src_sample_rate == self.dst_sample_rate
-      && self.src_format != self.dst_format
-  }
-
-  /// Check if any resampling is actually needed
-  pub fn needs_conversion(&self) -> bool {
-    self.src_channels != self.dst_channels
-      || self.src_sample_rate != self.dst_sample_rate
-      || self.src_format != self.dst_format
+impl Drop for ChannelLayout {
+  fn drop(&mut self) {
+    unsafe { av_channel_layout_uninit(&mut self.0) }
   }
 }
 
@@ -339,71 +221,183 @@ impl Drop for Resampler {
   }
 }
 
-// SwrContext is thread-safe for reading
-unsafe impl Send for Resampler {}
-
-impl std::fmt::Debug for Resampler {
-  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    f.debug_struct("Resampler")
-      .field(
-        "src",
-        &format!(
-          "{} ch @ {} Hz {:?}",
-          self.src_channels, self.src_sample_rate, self.src_format
-        ),
-      )
-      .field(
-        "dst",
-        &format!(
-          "{} ch @ {} Hz {:?}",
-          self.dst_channels, self.dst_sample_rate, self.dst_format
-        ),
-      )
-      .finish()
-  }
-}
-
 #[cfg(test)]
 mod tests {
   use super::*;
 
-  #[test]
-  fn test_resampler_creation() {
-    let resampler = Resampler::new(
-      2,
-      44100,
-      AVSampleFormat::Fltp,
-      2,
-      48000,
-      AVSampleFormat::Fltp,
-    );
-    assert!(
-      resampler.is_ok(),
-      "Resampler creation failed: {:?}",
-      resampler.err()
-    );
+  fn spec(channels: u32, sample_rate: u32, format: AVSampleFormat) -> AudioSpec {
+    AudioSpec {
+      channels,
+      sample_rate,
+      format,
+    }
+  }
+
+  fn frame(spec: AudioSpec, samples: u32) -> Frame {
+    let mut frame =
+      Frame::new_audio(samples, spec.channels, spec.sample_rate, spec.format).unwrap();
+    for plane in 0..plane_count(spec) {
+      frame.audio_channel_data_mut(plane).unwrap().fill(0);
+    }
+    frame
+  }
+
+  fn convert_all(resampler: &mut Resampler, input: &Frame) -> CodecResult<Frame> {
+    resampler.convert(input, 0..input.nb_samples() as usize)
   }
 
   #[test]
-  fn test_rate_converter_creation() {
-    let converter = Resampler::new_rate_converter(2, 44100, 48000, AVSampleFormat::S16);
-    assert!(
-      converter.is_ok(),
-      "Rate converter creation failed: {:?}",
-      converter.err()
-    );
-    assert!(converter.unwrap().is_rate_only());
+  fn a_layout_has_the_channels_of_the_target() {
+    let [stereo, quad] = [2, 4].map(|channels| spec(channels, 48000, AVSampleFormat::Fltp));
+    let four = Some(0x33);
+    assert!(Resampler::new(stereo, quad, four).is_ok());
+    assert!(Resampler::new(stereo, stereo, four).is_err());
+    assert!(Resampler::new(quad, stereo, four).is_err());
   }
 
   #[test]
-  fn test_format_converter_creation() {
-    let converter =
-      Resampler::new_format_converter(2, 48000, AVSampleFormat::Fltp, AVSampleFormat::S16);
-    assert!(
-      converter.is_ok(),
-      "Format converter creation failed: {:?}",
-      converter.err()
-    );
-    assert!(converter.unwrap().is_format_only());
+  fn rate_conversion_loses_nothing() {
+    let source = spec(2, 44_100, AVSampleFormat::Fltp);
+    let target = spec(2, 48_000, AVSampleFormat::S16);
+    let mut resampler = Resampler::new(source, target, None).unwrap();
+    let mut samples = 0;
+    for _ in 0..10 {
+      let input = frame(source, 441);
+      samples += convert_all(&mut resampler, &input).unwrap().nb_samples();
+    }
+    assert!(samples < 4800);
+    samples += resampler.drain().unwrap().nb_samples();
+    assert!((4800..=4801).contains(&samples), "{samples}");
+  }
+
+  #[test]
+  fn short_audio_comes_out_whole() {
+    for (from, to) in [(44_100, 48_000), (48_000, 8_000), (8_000, 192_000)] {
+      let source = spec(1, from, AVSampleFormat::Flt);
+      let target = spec(1, to, AVSampleFormat::Flt);
+      for received in (1..400).chain([1_000, 10_000]) {
+        let mut input = frame(source, received);
+        for bytes in input
+          .audio_channel_data_mut(0)
+          .unwrap()
+          .as_chunks_mut::<4>()
+          .0
+        {
+          bytes.copy_from_slice(&0.5f32.to_ne_bytes());
+        }
+        let mut resampler = Resampler::new(source, target, None).unwrap();
+        let converted = convert_all(&mut resampler, &input).unwrap().nb_samples();
+        let rest = resampler.drain().unwrap();
+        let expected = received as f64 * to as f64 / from as f64;
+        let samples = (converted + rest.nb_samples()) as f64;
+        assert!(
+          (samples - expected).abs() < 1.0,
+          "{received} samples from {from} to {to} Hz: {samples}, not {expected}"
+        );
+        if converted == 0 {
+          let first = &rest.audio_channel_data(0).unwrap()[..4];
+          let first = f32::from_ne_bytes(first.try_into().unwrap());
+          assert!(
+            first > 0.05,
+            "{received} samples from {from} to {to} Hz: {first}"
+          );
+        }
+      }
+    }
+  }
+
+  #[test]
+  fn mono_and_stereo_keep_their_level() {
+    for format in [AVSampleFormat::Flt, AVSampleFormat::S16] {
+      for (from, to) in [(1, 2), (2, 1)] {
+        let source = spec(from, 48_000, AVSampleFormat::Flt);
+        let target = spec(to, 48_000, format);
+        let mut input = frame(source, 64);
+        for bytes in input
+          .audio_channel_data_mut(0)
+          .unwrap()
+          .as_chunks_mut::<4>()
+          .0
+        {
+          bytes.copy_from_slice(&0.75f32.to_ne_bytes());
+        }
+        let mut resampler = Resampler::new(source, target, None).unwrap();
+        let output = convert_all(&mut resampler, &input).unwrap();
+        let data = output.audio_channel_data(0).unwrap();
+        for bytes in data.chunks_exact(format.bytes_per_sample()) {
+          let sample = match *bytes {
+            [a, b] => i16::from_ne_bytes([a, b]) as f32 / 32_768.0,
+            _ => f32::from_ne_bytes(bytes.try_into().unwrap()),
+          };
+          assert!(
+            (sample - 0.75).abs() < 0.001,
+            "{from} to {to} channels as {format:?}: {sample}"
+          );
+        }
+      }
+    }
+  }
+
+  #[test]
+  fn format_conversion_keeps_channels_in_place() {
+    // 4 channels are front, center and back center to one side, two pairs to
+    // the other; the samples must not be mixed
+    const QUAD: u64 = 0x33;
+    let source = spec(4, 48_000, AVSampleFormat::Fltp);
+    let target = spec(4, 48_000, AVSampleFormat::Flt);
+    let mut input = frame(source, 2);
+    for channel in 0..4 {
+      let value = (channel as f32 / 8.0).to_ne_bytes();
+      input.audio_channel_data_mut(channel).unwrap()[..4].copy_from_slice(&value);
+    }
+    let mut resampler = Resampler::new(source, target, Some(QUAD)).unwrap();
+    let output = convert_all(&mut resampler, &input).unwrap();
+    let samples: Vec<f32> = output.audio_channel_data(0).unwrap()[..16]
+      .as_chunks::<4>()
+      .0
+      .iter()
+      .map(|bytes| f32::from_ne_bytes(*bytes))
+      .collect();
+    assert_eq!(samples, [0.0, 0.125, 0.25, 0.375]);
+  }
+
+  #[test]
+  fn a_frame_with_another_spec_is_refused() {
+    let source = spec(2, 44_100, AVSampleFormat::S16);
+    let target = spec(2, 48_000, AVSampleFormat::S16);
+    let mut resampler = Resampler::new(source, target, None).unwrap();
+    let mono = frame(spec(1, 44_100, AVSampleFormat::S16), 10);
+    assert!(convert_all(&mut resampler, &mono).is_err());
+    assert!(resampler.convert(&frame(source, 10), 5..11).is_err());
+  }
+
+  #[test]
+  fn a_frame_in_pieces_gives_the_same_samples() {
+    for format in [AVSampleFormat::S16, AVSampleFormat::S16p] {
+      let source = spec(2, 44_100, format);
+      let target = spec(2, 48_000, AVSampleFormat::S16);
+      let mut input = frame(source, 5_000);
+      for plane in 0..plane_count(source) {
+        let bytes = input.audio_channel_data_mut(plane).unwrap();
+        for (i, byte) in bytes.iter_mut().enumerate() {
+          *byte = (i * 7 + plane) as u8;
+        }
+      }
+      let convert = |pieces: usize| {
+        let mut resampler = Resampler::new(source, target, None).unwrap();
+        let mut bytes = Vec::new();
+        for start in (0..5_000).step_by(pieces) {
+          let end = (start + pieces).min(5_000);
+          let output = resampler.convert(&input, start..end).unwrap();
+          let length = output.nb_samples() as usize * 4;
+          bytes.extend_from_slice(&output.audio_channel_data(0).unwrap()[..length]);
+        }
+        let rest = resampler.drain().unwrap();
+        let length = rest.nb_samples() as usize * 4;
+        bytes.extend_from_slice(&rest.audio_channel_data(0).unwrap()[..length]);
+        bytes
+      };
+      assert!(convert(5_000) == convert(333), "{format:?}");
+    }
   }
 }

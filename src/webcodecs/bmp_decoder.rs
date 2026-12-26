@@ -80,6 +80,7 @@ pub struct BmpDecoder<'a> {
   data_offset: u64,
   kind: Kind,
   palette: Palette,
+  profile: Option<&'a [u8]>,
 }
 
 fn bytes(data: &[u8], at: u64, len: usize) -> Result<&[u8], BmpError> {
@@ -178,11 +179,12 @@ impl<'a> BmpDecoder<'a> {
       kind = packed(4, ARGB8888);
     }
     // A V5 header with an embedded ICC profile must hold the profile in the file
+    let mut profile = None;
     if header_size == 124 {
       bytes(data, 18, 120)?;
       let (offset, size) = (u32_at(data, 126)?, u32_at(data, 130)?);
       if u32_at(data, 70)? == 0x4D42_4544 && offset != 0 && size != 0 {
-        bytes(data, 14 + u64::from(offset), size as usize)?;
+        profile = Some(bytes(data, 14 + u64::from(offset), size as usize)?);
       }
     }
 
@@ -211,6 +213,7 @@ impl<'a> BmpDecoder<'a> {
       data_offset,
       kind,
       palette,
+      profile,
     })
   }
 
@@ -227,62 +230,71 @@ impl<'a> BmpDecoder<'a> {
     matches!(self.kind, Kind::Packed { masks, .. } if masks[3].len != 0)
   }
 
-  /// Decodes the pixels as unpremultiplied BGRA, top row first. An error is a decode
-  /// Chrome fails (ImageDecoder's `decode()` rejects).
-  pub fn decode(&self) -> Result<Vec<u8>, BmpError> {
+  /// The ICC profile in the file
+  pub fn profile(&self) -> Option<&'a [u8]> {
+    self.profile
+  }
+
+  /// Decodes the pixels into `out` as unpremultiplied BGRA, top row first, in rows `stride` bytes
+  /// apart. An error is a decode Chrome fails (ImageDecoder's `decode()` rejects). `check` finds
+  /// the same ones, without an output.
+  pub fn decode(&self, out: &mut [u8], stride: usize) -> Result<(), BmpError> {
+    let out = Rows {
+      pixels: out,
+      stride,
+    };
     // B, G, R bytes and alpha 255
-    let opaque = |bits, layout| {
-      self.decode_rows(bits, |src, dst| {
+    let opaque = |out, bits, layout| {
+      self.decode_rows(out, bits, |src, dst| {
         pixel_simd::opaque_to_bgra(src, dst, layout)
       })
     };
     match self.kind {
-      Kind::Palette(1) => self.decode_palette::<1>(),
-      Kind::Palette(2) => self.decode_palette::<2>(),
-      Kind::Palette(4) => self.decode_palette::<4>(),
-      Kind::Palette(_) => self.decode_palette::<8>(),
+      Kind::Palette(1) => self.decode_palette::<1>(out),
+      Kind::Palette(2) => self.decode_palette::<2>(out),
+      Kind::Palette(4) => self.decode_palette::<4>(out),
+      Kind::Palette(_) => self.decode_palette::<8>(out),
       // 24-bit BI_RGB
-      Kind::Packed { bytes: 3, .. } => opaque(24, Opaque::Bgr),
+      Kind::Packed { bytes: 3, .. } => opaque(out, 24, Opaque::Bgr),
       Kind::Packed {
         bytes: 4,
         masks: RGB888,
-      } => opaque(32, Opaque::Bgrx),
+      } => opaque(out, 32, Opaque::Bgrx),
       Kind::Packed {
         bytes: 4,
         masks: XBGR8888,
-      } => opaque(32, Opaque::Xbgr),
+      } => opaque(out, 32, Opaque::Xbgr),
       Kind::Packed {
         bytes: 4,
         masks: ARGB8888,
-      } => self.decode_rows(32, |src, dst| dst.copy_from_slice(&src[..dst.len()])),
+      } => self.decode_rows(out, 32, |src, dst| dst.copy_from_slice(&src[..dst.len()])),
       // bitfield rows under 32 pixels: packed_row, inlined in the row loop, is faster than a
       // pixel-simd call per row
       Kind::Packed { bytes: 2, masks } if self.width < 32 => {
-        self.decode_rows(16, |src, dst| packed_row::<2>(src, dst, masks))
+        self.decode_rows(out, 16, |src, dst| packed_row::<2>(src, dst, masks))
       }
       Kind::Packed { masks, .. } if self.width < 32 => {
-        self.decode_rows(32, |src, dst| packed_row::<4>(src, dst, masks))
+        self.decode_rows(out, 32, |src, dst| packed_row::<4>(src, dst, masks))
       }
       // without an alpha field, alpha is 255
-      Kind::Packed { bytes: 2, masks } => self.decode_rows(16, |src, dst| {
+      Kind::Packed { bytes: 2, masks } => self.decode_rows(out, 16, |src, dst| {
         pixel_simd::bitfields16_to_bgra(src, dst, masks, masks[3].len != 0)
       }),
-      Kind::Packed { masks, .. } => self.decode_rows(32, |src, dst| {
+      Kind::Packed { masks, .. } => self.decode_rows(out, 32, |src, dst| {
         pixel_simd::bitfields32_to_bgra(src, dst, masks, masks[3].len != 0)
       }),
-      Kind::Rle(rle) => self.decode_rle(rle),
+      Kind::Rle(rle) => self.read_rle(rle, RleRows::new(self.width as usize, out)),
     }
   }
 
-  /// Checks the pixel data without decoding it: Ok, or the error `decode` finds before it
-  /// allocates the output. It allocates no output.
+  /// Checks the pixel data without decoding it: Ok, or the error of `decode`. Data that ends
+  /// early or is corrupt can fail here before there is an output: a file of a few bytes can
+  /// declare 2 GiB of pixels.
   pub fn check(&self) -> Result<(), BmpError> {
     match self.kind {
       Kind::Palette(bits) => self.rows(bits as usize).map(drop),
       Kind::Packed { bytes, .. } => self.rows(bytes * 8).map(drop),
-      Kind::Rle(rle) => self
-        .read_rle(rle, RleRows::new(self.width as usize, Vec::new()))
-        .map(drop),
+      Kind::Rle(rle) => self.read_rle(rle, RleRows::new(self.width as usize, Rows::default())),
     }
   }
 
@@ -302,47 +314,37 @@ impl<'a> BmpDecoder<'a> {
   }
 
   /// Rows of `BITS`-bit palette indexes: through pixel-simd when it has a SIMD path for them
-  fn decode_palette<const BITS: u32>(&self) -> Result<Vec<u8>, BmpError> {
+  fn decode_palette<const BITS: u32>(&self, out: Rows) -> Result<(), BmpError> {
     if self.narrow(BITS as usize) || !self.palette.simd(BITS) {
-      return self.decode_rows(BITS as usize, |src, dst| {
+      return self.decode_rows(out, BITS as usize, |src, dst| {
         palette_row::<BITS>(src, dst, &self.palette)
       });
     }
-    self.decode_rows(BITS as usize, |src, dst| {
+    self.decode_rows(out, BITS as usize, |src, dst| {
       pixel_simd::palette_to_bgra(src, dst, BITS, &self.palette)
     })
   }
 
   /// Uncompressed rows of `bits` per pixel, each padded to 4 bytes. `row` converts one.
-  fn decode_rows(&self, bits: usize, row: impl Fn(&[u8], &mut [u8])) -> Result<Vec<u8>, BmpError> {
+  fn decode_rows(
+    &self,
+    out: Rows,
+    bits: usize,
+    row: impl Fn(&[u8], &mut [u8]),
+  ) -> Result<(), BmpError> {
     let (width, height) = (self.width as usize, self.height as usize);
     let (rows, stride) = self.rows(bits)?;
-    let mut out = room_for(width * height * 4)?;
-    // zeroed in one go: a memset call per row costs more than a narrow row, and the row
-    // loop has to reload its constants after each call
-    out.resize(width * height * 4, 0);
     // output rows top first (the header check keeps width above 0)
-    for (y, dst) in out.chunks_exact_mut(width * 4).enumerate() {
+    for (y, dst) in out.pixels.chunks_mut(out.stride).take(height).enumerate() {
       let i = if self.top_down { y } else { height - 1 - y };
-      row(&rows[i * stride..][..stride], dst);
+      row(&rows[i * stride..][..stride], &mut dst[..width * 4]);
     }
-    Ok(out)
+    Ok(())
   }
 
-  /// RLE4, RLE8 and RLE24 (image crate BmpDecoder::read_rle_data)
-  fn decode_rle(&self, rle: Rle) -> Result<Vec<u8>, BmpError> {
-    let (width, height) = (self.width as usize, self.height as usize);
-    // A dry run without pixels first: data that ends early or is corrupt fails before the
-    // canvas is allocated. Without it, a header of 1 KB declaring 65535 x 8191 pixels made
-    // 2 GiB of zeros before its missing pixel data failed the decode.
-    self.read_rle(rle, RleRows::new(width, Vec::new()))?;
-    let mut pixels = room_for(width * height * 4)?;
-    pixels.resize(width * height * 4, 0);
-    self.read_rle(rle, RleRows::new(width, pixels))
-  }
-
-  /// Reads the RLE data into `out` and returns its pixels. With no pixels, only checks the data.
-  fn read_rle(&self, rle: Rle, mut out: RleRows) -> Result<Vec<u8>, BmpError> {
+  /// Reads the RLE data (image crate BmpDecoder::read_rle_data) into `out`. With no pixels, only
+  /// checks the data.
+  fn read_rle(&self, rle: Rle, mut out: RleRows) -> Result<(), BmpError> {
     let height = self.height as usize;
     // output rows in file order
     let mut rows = (0..height).map(|i| if self.top_down { i } else { height - 1 - i });
@@ -377,7 +379,7 @@ impl<'a> BmpDecoder<'a> {
                 out.start(row);
                 out.fill();
               }
-              return Ok(out.pixels);
+              return Ok(());
             }
             // move right and down; skipped pixels are black
             2 => {
@@ -443,18 +445,15 @@ impl<'a> BmpDecoder<'a> {
         }
       }
     }
-    Ok(out.pixels)
+    Ok(())
   }
 }
 
-/// An empty buffer with room for `size` bytes, or an error when the memory is not there (Blink
-/// fails the decode when it cannot allocate the frame)
-fn room_for(size: usize) -> Result<Vec<u8>, BmpError> {
-  let mut buffer = Vec::new();
-  buffer
-    .try_reserve_exact(size)
-    .map_err(|_| BmpError("out of memory"))?;
-  Ok(buffer)
+/// The output: rows of BGRA pixels, `stride` bytes apart
+#[derive(Default)]
+struct Rows<'o> {
+  pixels: &'o mut [u8],
+  stride: usize,
 }
 
 /// One row of `BITS`-bit palette indexes (1, 2, 4 or 8), the first pixel in the high bits, for
@@ -511,17 +510,17 @@ impl<'a> Source<'a> {
 
 /// RLE output: the row being written and the next pixel in it. With no pixels (a dry run), it
 /// only follows the position.
-struct RleRows {
-  pixels: Vec<u8>,
+struct RleRows<'o> {
+  out: Rows<'o>,
   width: usize,
   row: usize,
   x: usize,
 }
 
-impl RleRows {
-  fn new(width: usize, pixels: Vec<u8>) -> Self {
+impl<'o> RleRows<'o> {
+  fn new(width: usize, out: Rows<'o>) -> Self {
     RleRows {
-      pixels,
+      out,
       width,
       row: 0,
       x: 0,
@@ -541,8 +540,8 @@ impl RleRows {
   /// position, so it does not cost a step per pixel.
   fn run(&mut self, n: usize, colors: impl Iterator<Item = [u8; 4]>) -> Result<(), BmpError> {
     let fits = n.min(self.left());
-    let at = (self.row * self.width + self.x) * 4;
-    if let Some(pixels) = self.pixels.get_mut(at..at + fits * 4) {
+    let at = self.row * self.out.stride + self.x * 4;
+    if let Some(pixels) = self.out.pixels.get_mut(at..at + fits * 4) {
       for (pixel, color) in pixels.as_chunks_mut::<4>().0.iter_mut().zip(colors) {
         *pixel = color;
       }
@@ -566,6 +565,17 @@ mod tests {
   use super::*;
   use crate::webcodecs::chrome_cases::{self, Expected, fnv1a};
 
+  /// The pixels, decoded into rows with some bytes between them
+  fn decode(bmp: &BmpDecoder) -> Result<Vec<u8>, BmpError> {
+    const GAP: usize = 12;
+    let row = bmp.width() as usize * 4;
+    let mut out = vec![0; (row + GAP) * bmp.height() as usize];
+    bmp.decode(&mut out, row + GAP)?;
+    let rows = || out.chunks_exact(row + GAP);
+    assert!(rows().all(|bytes| bytes[row..] == [0; GAP]));
+    Ok(rows().flat_map(|bytes| &bytes[..row]).copied().collect())
+  }
+
   #[test]
   fn pixels_match_chrome() {
     for case in chrome_cases::cases("bmp/") {
@@ -576,7 +586,7 @@ mod tests {
         (Err(e), _) => panic!("{name}: {e}"),
         (Ok(bmp), _) => bmp,
       };
-      match (bmp.decode(), &case.frames[..]) {
+      match (decode(&bmp), &case.frames[..]) {
         (Err(_), [Expected::Error]) => {}
         (
           Ok(pixels),
@@ -609,7 +619,7 @@ mod tests {
         if bmp.width() * bmp.height() > 1 << 20 {
           continue;
         }
-        if let Ok(pixels) = bmp.decode() {
+        if let Ok(pixels) = decode(&bmp) {
           assert_eq!(pixels.len(), (bmp.width() * bmp.height() * 4) as usize);
         }
       }
@@ -626,14 +636,14 @@ mod tests {
         if bmp.width() * bmp.height() > 1 << 20 {
           continue;
         }
-        assert_eq!(bmp.check(), bmp.decode().map(drop), "{}", case.name);
+        assert_eq!(bmp.check(), decode(&bmp).map(drop), "{}", case.name);
       }
     }
   }
 
   #[test]
-  fn missing_rows_fail_before_allocating() {
-    // 65535 x 8192 passes Blink's size limit; the 2 GiB output is never allocated
+  fn missing_rows_fail_without_an_output() {
+    // 65535 x 8192 passes Blink's size limit
     let mut data = b"BM".to_vec();
     data.extend([0; 8]);
     data.extend(54u32.to_le_bytes());
@@ -643,7 +653,7 @@ mod tests {
     data.extend([1, 0, 24, 0]);
     data.extend([0; 24]);
     let bmp = BmpDecoder::new(&data).unwrap();
-    assert_eq!(bmp.decode(), Err(TRUNCATED));
+    assert_eq!(bmp.check(), Err(TRUNCATED));
   }
 
   #[test]

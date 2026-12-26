@@ -41,8 +41,8 @@ export interface EncodedVideoChunkInit {
   /** Duration in microseconds (optional) */
   duration?: number
   /** Encoded video data */
-  data: BufferSource
-  /** ArrayBuffers to transfer (optional, for zero-copy) */
+  data: AllowSharedBufferSource
+  /** ArrayBuffers to detach: the chunk copies its data, and these buffers become unusable */
   transfer?: ArrayBuffer[]
 }
 
@@ -68,8 +68,8 @@ export interface EncodedAudioChunkInit {
   /** Duration in microseconds (optional) */
   duration?: number
   /** Encoded audio data */
-  data: BufferSource
-  /** ArrayBuffers to transfer (optional, for zero-copy) */
+  data: AllowSharedBufferSource
+  /** ArrayBuffers to detach: the chunk copies its data, and these buffers become unusable */
   transfer?: ArrayBuffer[]
 }
 
@@ -116,9 +116,15 @@ export interface VideoEncoderConfig {
   displayWidth?: number
   /** Display height (optional, defaults to height) */
   displayHeight?: number
-  /** Target bitrate in bits per second */
+  /**
+   * Target bitrate in bits per second. The default is 2 Mbit/s for 1280x720 at 30 fps, scaled by
+   * the number of pixels and `framerate`, and at least 10 kbit/s.
+   */
   bitrate?: number
-  /** Target framerate */
+  /**
+   * Expected framerate, 30 by default. The software encoders keep the bitrate by the timestamps
+   * of the frames, also when those come at another rate.
+   */
   framerate?: number
   /** Hardware acceleration preference */
   hardwareAcceleration?: HardwareAcceleration
@@ -128,8 +134,18 @@ export interface VideoEncoderConfig {
   scalabilityMode?: string
   /** Bitrate mode */
   bitrateMode?: VideoEncoderBitrateMode
-  /** Latency mode */
+  /**
+   * 'realtime' encodes fast and evenly, for links that show each frame at once. 'quality', the
+   * default, takes more time for better pictures at the same rate, as far as the encoder has a
+   * choice, and places key frames on its own.
+   */
   latencyMode?: LatencyMode
+  /**
+   * What the frames show, as the `contentHint` of a MediaStreamTrack: 'text' and 'detail' make
+   * the software encoders use the tools and settings for screen content. 'motion' and all other
+   * values stand for camera pictures.
+   */
+  contentHint?: string
   /** AVC-specific configuration */
   avc?: AvcEncoderConfig
   /** HEVC-specific configuration */
@@ -180,7 +196,7 @@ export interface VideoDecoderConfig {
   /** Optimize for latency */
   optimizeForLatency?: boolean
   /** Codec-specific description (e.g., avcC box for H.264) */
-  description?: BufferSource
+  description?: AllowSharedBufferSource
   /** Rotation in degrees clockwise (0, 90, 180, 270) - W3C WebCodecs spec */
   rotation?: number
   /** Horizontal flip - W3C WebCodecs spec */
@@ -216,6 +232,8 @@ export interface AudioEncoderConfig {
   opus?: OpusEncoderConfig
   /** AAC-specific configuration */
   aac?: AacEncoderConfig
+  /** FLAC-specific configuration */
+  flac?: FlacEncoderConfig
 }
 
 /**
@@ -223,6 +241,10 @@ export interface AudioEncoderConfig {
  * @see https://w3c.github.io/webcodecs/opus_codec_registration.html
  */
 export interface OpusEncoderConfig {
+  /** Opus bitstream format */
+  format?: 'opus' | 'ogg'
+  /** Hint about the content */
+  signal?: 'auto' | 'music' | 'voice'
   /** Opus application type */
   application?: 'voip' | 'audio' | 'lowdelay'
   /** Frame duration in microseconds */
@@ -246,6 +268,17 @@ export interface AacEncoderConfig {
   format?: 'aac' | 'adts'
 }
 
+/**
+ * FLAC encoder configuration
+ * @see https://w3c.github.io/webcodecs/flac_codec_registration.html
+ */
+export interface FlacEncoderConfig {
+  /** Samples per block; 0 lets the encoder choose */
+  blockSize?: number
+  /** Compression level (0-8) */
+  compressLevel?: number
+}
+
 // ============================================================================
 // AudioDecoder Types
 // ============================================================================
@@ -262,7 +295,7 @@ export interface AudioDecoderConfig {
   /** Number of audio channels */
   numberOfChannels: number
   /** Codec-specific description */
-  description?: BufferSource
+  description?: AllowSharedBufferSource
 }
 
 // ============================================================================
@@ -337,12 +370,18 @@ export interface VideoFrameBufferInit {
   layout?: PlaneLayout[]
   /** Visible rect within the coded frame */
   visibleRect?: DOMRectInit
+  /** Clockwise rotation in degrees that the picture is shown with: 0, 90, 180 or 270 */
+  rotation?: number
+  /** Whether the picture is shown mirrored, after the rotation */
+  flip?: boolean
   /** Display width */
   displayWidth?: number
   /** Display height */
   displayHeight?: number
   /** Color space */
   colorSpace?: VideoColorSpaceInit
+  /** ArrayBuffers to detach: the frame copies its data, and these buffers become unusable */
+  transfer?: ArrayBuffer[]
 }
 
 // ============================================================================
@@ -359,7 +398,7 @@ export type VideoColorPrimaries = 'bt709' | 'bt470bg' | 'smpte170m' | 'bt2020' |
  * Transfer characteristics
  * @see https://w3c.github.io/webcodecs/#enumdef-videotransfercharacteristics
  */
-export type VideoTransferCharacteristics = 'bt709' | 'smpte170m' | 'iec61966-2-1' | 'srgb' | 'linear' | 'pq' | 'hlg'
+export type VideoTransferCharacteristics = 'bt709' | 'smpte170m' | 'iec61966-2-1' | 'linear' | 'pq' | 'hlg'
 
 /**
  * Matrix coefficients
@@ -409,7 +448,7 @@ export interface AudioDataInit {
   timestamp: number
   /** Audio data */
   data: BufferSource
-  /** ArrayBuffers to transfer */
+  /** ArrayBuffers to detach: the AudioData copies its data, and these buffers become unusable */
   transfer?: ArrayBuffer[]
 }
 
@@ -422,18 +461,24 @@ export interface AudioDataInit {
  * @see https://w3c.github.io/webcodecs/#dictdef-imagedecodeinit
  */
 export interface ImageDecoderInit {
-  /** Image data */
-  data: BufferSource | ReadableStream<Uint8Array>
+  /** The encoded image. A buffer is copied. */
+  data: AllowSharedBufferSource | ReadableStream<Uint8Array>
   /** MIME type */
   type: string
-  /** Color space conversion */
+  /**
+   * `default`: the frames have the colour space that the image names, or sRGB. `none`: they have only the
+   * matrix and the range of their YUV samples. No pixels are converted either way.
+   */
   colorSpaceConversion?: 'none' | 'default'
-  /** Desired width */
+  /**
+   * With `desiredHeight`: a JPEG decodes at 1/8 to 8/8 of its size, the largest that has no more pixels than
+   * desired, or 1/8. Other images keep their size, as in Chrome.
+   */
   desiredWidth?: number
-  /** Desired height */
+  /** See `desiredWidth` */
   desiredHeight?: number
-  /** Prefer animation */
+  /** Whether the animation of an AVIF or its still picture is selected at first. Other images have one track. */
   preferAnimation?: boolean
-  /** ArrayBuffers to transfer */
+  /** ArrayBuffers to detach: the decoder copies its data, and these buffers become unusable */
   transfer?: ArrayBuffer[]
 }

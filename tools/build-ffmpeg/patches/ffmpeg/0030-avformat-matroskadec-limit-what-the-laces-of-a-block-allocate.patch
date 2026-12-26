@@ -1,0 +1,128 @@
+Date: Fri, 25 Dec 2026 14:10:00 +0000
+Subject: avformat/matroskadec: limit what the laces of a block
+ allocate
+
+A block can have 256 laces, and all of them become packets before the first is
+returned. Most refer to the buffer of the block, but these do not:
+
+- Laces with zlib data that grows to 4 MB each took 1 GB, from a file of 1 MB.
+  So did laces of one byte with 4 MB of stripped headers.
+- Every lace gets a copy of the BlockAdditions. One of 4 MB took 1 GB, and 3 MB
+  of small ones took 11 seconds. Laces without data became packets as well when
+  there was one, 256 for 17 bytes, which the parsers dropped again: 3 MB of such
+  blocks took 18 seconds in one call of av_read_frame().
+- A lace of RealAudio can complete a group of packets with one byte each. 5 MB
+  became 5 million packets with 1.8 GB.
+
+Count what they allocate, and return an error for the next lace after 16 MB.
+Lacing is for frames of audio with some hundred bytes. A block with one frame
+can still have any size. An empty lace is no frame, and gets no additions. Allow
+65535 packets in a group of RealAudio. Files have less than a thousand.
+
+Each BlockAddition is also looked for in the mappings of its track. A block with
+187,500 of them and a track with 500,000 mappings, 3 MB together, took 4 minutes
+in one call of av_read_frame(). Only look at the first 256 mappings. Files have
+a handful.
+---
+ libavformat/matroskadec.c | 34 +++++++++++++++++++++++++++++++---
+ 1 file changed, 31 insertions(+), 3 deletions(-)
+
+diff --git a/libavformat/matroskadec.c b/libavformat/matroskadec.c
+index a820227..4f3a939 100644
+--- a/libavformat/matroskadec.c
++++ b/libavformat/matroskadec.c
+@@ -2824,7 +2824,8 @@ static int mka_parse_audio_codec(MatroskaTrack *track, AVCodecParameters *par,
+         }
+         if (par->block_align <= 0 ||
+             track->audio.sub_packet_h * (unsigned)track->audio.frame_size > INT_MAX ||
+-            track->audio.frame_size * track->audio.sub_packet_h < par->block_align)
++            track->audio.frame_size * track->audio.sub_packet_h < par->block_align ||
++            track->audio.frame_size * track->audio.sub_packet_h / par->block_align > UINT16_MAX)
+             return AVERROR_INVALIDDATA;
+         track->audio.buf = av_malloc_array(track->audio.sub_packet_h,
+                                             track->audio.frame_size);
+@@ -4024,7 +4025,8 @@ static int matroska_parse_block_additional(MatroskaDemuxContext *matroska,
+             return AVERROR_INVALIDDATA;
+     }
+ 
+-    for (int i = 0; i < mappings_list->nb_elem; i++) {
++    /* Files have a handful, but this runs for every BlockAddition of a block */
++    for (int i = 0; i < FFMIN(mappings_list->nb_elem, 256); i++) {
+         if (id != mappings[i].value)
+             continue;
+         mapping = &mappings[i];
+@@ -4281,6 +4283,15 @@ fail:
+     return res;
+ }
+ 
++/* All laces of a block, up to 256, become packets before the first is returned.
++ * After those that allocated this much, no other may follow. They are for small
++ * frames, which usually refer to the buffer of the block. */
++#define MAX_LACES_SIZE    (1 << 24)
++/* What a BlockAddition of a lace counts beyond its size */
++#define ADDITION_OVERHEAD (1 << 12)
++/* What a packet of RealAudio takes beyond its size */
++#define PACKET_OVERHEAD   (1 << 9)
++
+ static int matroska_parse_block(MatroskaDemuxContext *matroska, AVBufferRef *buf, uint8_t *data,
+                                 int size, int64_t pos, uint64_t cluster_time,
+                                 uint64_t block_duration, int is_keyframe,
+@@ -4297,6 +4308,7 @@ static int matroska_parse_block(MatroskaDemuxContext *matroska, AVBufferRef *buf
+     int n, flags, laces = 0;
+     uint64_t num;
+     int trust_default_duration;
++    int64_t additions_size = 0, allocated = 0;
+ 
+     av_assert1(buf);
+ 
+@@ -4382,11 +4394,20 @@ static int matroska_parse_block(MatroskaDemuxContext *matroska, AVBufferRef *buf
+         track->end_timecode =
+             FFMAX(track->end_timecode, timecode + block_duration);
+ 
++    for (n = 0; n < nb_blockmore; n++)
++        additions_size += blockmore[n].additional.size + ADDITION_OVERHEAD;
++
+     for (n = 0; n < laces; n++) {
+         int64_t lace_duration = block_duration*(n+1) / laces - block_duration*n / laces;
+         uint8_t *out_data = data;
+         int      out_size = lace_size[n];
+ 
++        if (allocated > MAX_LACES_SIZE) {
++            av_log(matroska->ctx, AV_LOG_ERROR, "The laces of a block are too large.\n");
++            return AVERROR_INVALIDDATA;
++        }
++        allocated += additions_size;
++
+         if (track->needs_decoding) {
+             res = matroska_decode_buffer(&out_data, &out_size, track);
+             if (res < 0)
+@@ -4396,6 +4417,7 @@ static int matroska_parse_block(MatroskaDemuxContext *matroska, AVBufferRef *buf
+              * zero-length header removal compression being ignored. */
+             av_assert1(out_data != data);
+             buf = NULL;
++            allocated += out_size;
+         }
+ 
+         if (track->audio.buf) {
+@@ -4406,6 +4428,11 @@ static int matroska_parse_block(MatroskaDemuxContext *matroska, AVBufferRef *buf
+                 av_free(out_data);
+             if (res)
+                 return res;
++            /* This lace completed a group, and all of it became packets */
++            if (!track->audio.sub_packet_cnt)
++                allocated += (int64_t) track->audio.sub_packet_h * track->audio.frame_size /
++                             st->codecpar->block_align *
++                             (st->codecpar->block_align + PACKET_OVERHEAD);
+         } else if (st->codecpar->codec_id == AV_CODEC_ID_WEBVTT) {
+             res = matroska_parse_webvtt(matroska, track, st,
+                                         out_data, out_size,
+@@ -4419,7 +4446,8 @@ static int matroska_parse_block(MatroskaDemuxContext *matroska, AVBufferRef *buf
+             res = matroska_parse_frame(matroska, track, st, buf, out_data,
+                                        out_size, timecode, lace_duration,
+                                        pos, is_keyframe,
+-                                       blockmore, nb_blockmore,
++                                       /* An empty lace is no frame */
++                                       blockmore, out_size || laces == 1 ? nb_blockmore : 0,
+                                        discard_padding);
+             if (res)
+                 return res;

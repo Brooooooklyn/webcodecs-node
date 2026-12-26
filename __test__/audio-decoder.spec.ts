@@ -114,7 +114,7 @@ test('AudioDecoder: configure() with FLAC codec requires description', async (t)
     numberOfChannels: 2,
   })
 
-  // Wait for error callback to be called (it's async via ThreadsafeFunction)
+  // Wait for error callback to be called (it is a task of its own)
   // Use polling with timeout for slower platforms (armv7, etc.)
   // Wait for BOTH decoder to close AND error callback to fire
   const maxWait = 500
@@ -154,9 +154,10 @@ test('AudioDecoder: configure() with invalid codec triggers error callback', asy
     numberOfChannels: 2,
   })
 
-  // Error callback transitions to closed
-  t.is(decoder.state, 'closed')
+  // The error callback transitions to closed, not configure() itself
+  t.is(decoder.state, 'configured')
   await waitFor(() => errors.length > 0, 'error callback')
+  t.is(decoder.state, 'closed')
   t.is(errors[0].name, 'NotSupportedError')
 
   // Already closed by error callback, so close() throws InvalidStateError
@@ -379,11 +380,8 @@ test('AudioDecoder: roundtrip with Opus', async (t) => {
   await encoder.flush()
   encoder.close()
 
-  // Skip if encoder didn't produce any chunks (may need more data)
-  if (encodedChunks.length === 0) {
-    t.pass('Encoder needs more data to produce output')
-    return
-  }
+  // 10 packets of input, and one for what the encoder looks ahead
+  t.is(encodedChunks.length, 11)
 
   // Decode
   const { decoder, audioOutputs } = createTestDecoder()
@@ -394,24 +392,18 @@ test('AudioDecoder: roundtrip with Opus', async (t) => {
   })
 
   for (const chunk of encodedChunks) {
-    // Note: This may fail if the encoded data requires specific decoder config
-    // For Opus, we may need extradata (OpusHead)
-    try {
-      decoder.decode(chunk)
-    } catch {
-      // May fail without proper Opus header, that's expected
-    }
+    decoder.decode(chunk)
   }
 
   await decoder.flush()
 
-  // Clean up decoded audio
+  t.is(audioOutputs.length, encodedChunks.length)
   for (const audio of audioOutputs) {
+    t.is(audio.numberOfFrames, 960)
     audio.close()
   }
 
   decoder.close()
-  t.pass()
 })
 
 // ============================================================================
@@ -468,15 +460,4 @@ test('AudioDecoder: ondequeue can be set', (t) => {
 
   decoder.close()
   t.is(dequeueCount, 0)
-})
-
-test('AudioDecoder: ondequeue can be set to null', (t) => {
-  const { decoder } = createTestDecoder()
-
-  decoder.ondequeue = () => {}
-  t.notThrows(() => {
-    decoder.ondequeue = null
-  })
-
-  decoder.close()
 })

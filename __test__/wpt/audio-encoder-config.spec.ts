@@ -10,7 +10,7 @@
 
 import test from 'ava'
 
-import { AudioEncoder, resetHardwareFallbackState } from '../../index.js'
+import { AudioEncoder, resetHardwareFallbackState, type AudioEncoderConfig } from '../../index.js'
 import { endAfterEventLoopTurn, getDefaultCodecInit } from '../helpers/wpt-utils.js'
 
 // Reset hardware fallback state before each test
@@ -68,6 +68,38 @@ const invalidConfigs = [
       numberOfChannels: 0,
     },
   },
+  {
+    comment: 'Bit rate too big',
+    config: { codec: 'opus', sampleRate: 8000, numberOfChannels: 2, bitrate: 6e9 },
+  },
+  {
+    comment: 'Bit rate present but equal to zero',
+    config: { codec: 'opus', sampleRate: 8000, numberOfChannels: 2, bitrate: 0 },
+  },
+  {
+    comment: 'Opus complexity too big',
+    config: { codec: 'opus', sampleRate: 8000, numberOfChannels: 2, opus: { complexity: 11 } },
+  },
+  {
+    comment: 'Opus packetlossperc too big',
+    config: { codec: 'opus', sampleRate: 8000, numberOfChannels: 2, opus: { packetlossperc: 101 } },
+  },
+  {
+    comment: 'Opus frame duration too small',
+    config: { codec: 'opus', sampleRate: 8000, numberOfChannels: 2, opus: { frameDuration: 0 } },
+  },
+  {
+    comment: 'Opus frame duration too big',
+    config: { codec: 'opus', sampleRate: 8000, numberOfChannels: 2, opus: { frameDuration: 120 * 1000 + 1 } },
+  },
+  {
+    comment: 'Invalid Opus frameDuration',
+    config: { codec: 'opus', sampleRate: 8000, numberOfChannels: 2, opus: { frameDuration: 2501 } },
+  },
+  {
+    comment: 'Bitrate is too low for Opus',
+    config: { codec: 'opus', sampleRate: 48000, numberOfChannels: 2, bitrate: 1 },
+  },
 ]
 
 // Test isConfigSupported() rejects invalid configs
@@ -111,6 +143,18 @@ const validButUnsupportedConfigs = [
       sampleRate: 48000,
       numberOfChannels: 2,
     },
+  },
+  {
+    comment: 'Sample rate is too small',
+    config: { codec: 'opus', sampleRate: 1, numberOfChannels: 2 },
+  },
+  {
+    comment: 'Sample rate is too large',
+    config: { codec: 'opus', sampleRate: 10000000, numberOfChannels: 2 },
+  },
+  {
+    comment: 'Way too many channels',
+    config: { codec: 'opus', sampleRate: 8000, numberOfChannels: 1024, bitrate: 128000 },
   },
   {
     comment: 'Video codec',
@@ -167,37 +211,35 @@ for (const entry of validButUnsupportedConfigs) {
   test(`AudioEncoder.isConfigSupported() returns false for: ${entry.comment}`, async (t) => {
     const support = await AudioEncoder.isConfigSupported(entry.config)
     t.false(support.supported, `isConfigSupported should return false for: ${entry.comment}`)
+    t.is(support.config.codec, entry.config.codec)
+    t.is(support.config.sampleRate, entry.config.sampleRate)
+    t.is(support.config.numberOfChannels, entry.config.numberOfChannels)
   })
 }
 
 // Test configure() triggers error callback
 for (const entry of validButUnsupportedConfigs) {
   test(`AudioEncoder.configure() triggers error for: ${entry.comment}`, async (t) => {
-    let isErrorCallbackCalled = false
-    let errorReceived: Error | null = null
+    const errors: Error[] = []
 
     const encoder = new AudioEncoder({
       output: () => t.fail('unexpected output'),
       error: (e) => {
-        isErrorCallbackCalled = true
-        errorReceived = e
+        errors.push(e)
+        t.is(encoder.state, 'closed', 'closed before the error callback')
       },
     })
 
     encoder.configure(entry.config)
 
-    // Flush should reject
-    try {
-      await encoder.flush()
-      t.fail('flush should reject')
-    } catch (error) {
-      t.truthy(error, 'flush should reject with error')
-    }
-
-    t.true(isErrorCallbackCalled, 'error callback should be called')
-    t.truthy(errorReceived, 'error should be received')
-    t.is((errorReceived as unknown as DOMException).name, 'NotSupportedError', 'error should be NotSupportedError')
-    t.is(encoder.state, 'closed', 'encoder should be closed after error')
+    await t.throwsAsync(
+      encoder.flush().finally(() => t.is(errors.length, 1, 'the error callback runs before flush() rejects')),
+      { instanceOf: DOMException, name: 'NotSupportedError' },
+    )
+    t.true(errors[0] instanceof DOMException)
+    t.is(errors[0].name, 'NotSupportedError')
+    t.is(errors.length, 1)
+    t.is(encoder.state, 'closed')
   })
 }
 
@@ -256,11 +298,7 @@ for (const entry of validConfigs) {
   test(`AudioEncoder.isConfigSupported() supports: ${entry.comment}`, async (t) => {
     const config = entry.config
     const support = await AudioEncoder.isConfigSupported(config)
-
-    if (!support.supported) {
-      t.pass(`Codec ${config.codec} not supported on this platform`)
-      return
-    }
+    t.true(support.supported)
 
     const newConfig = support.config
     t.is(newConfig.codec, config.codec, 'codec')
@@ -269,6 +307,73 @@ for (const entry of validConfigs) {
     if (config.bitrate) {
       t.is(newConfig.bitrate, config.bitrate, 'bitrate')
     }
+  })
+}
+
+const validOpusConfigs = [
+  { sampleRate: 8000, numberOfChannels: 1 },
+  { sampleRate: 48000, numberOfChannels: 2 },
+  { sampleRate: 48000, numberOfChannels: 2, bitrate: 128000, bitrateMode: 'constant', bogus: 123 },
+  { sampleRate: 48000, numberOfChannels: 2, bitrate: 128000, bitrateMode: 'variable', bogus: 123 },
+  {
+    sampleRate: 48000,
+    numberOfChannels: 2,
+    opus: {
+      complexity: 5,
+      signal: 'music',
+      application: 'audio',
+      frameDuration: 20000,
+      packetlossperc: 10,
+      useinbandfec: true,
+    },
+  },
+  {
+    sampleRate: 48000,
+    numberOfChannels: 2,
+    opus: {
+      format: 'opus',
+      signal: 'voice',
+      application: 'lowdelay',
+      complexity: 10,
+      frameDuration: 60000,
+      packetlossperc: 20, // Irrelevant without useinbandfec, but still valid.
+      usedtx: true,
+      bogus: 456,
+    },
+  },
+  { sampleRate: 48000, numberOfChannels: 2, opus: {} }, // Use default values.
+  { sampleRate: 48000, numberOfChannels: 2, opus: { frameDuration: 7500 } }, // A multiple of a valid Opus duration
+  { sampleRate: 48000, numberOfChannels: 2, opus: { frameDuration: 120000 } },
+].map((config) => ({ codec: 'opus', ...config })) as Array<AudioEncoderConfig & { bogus?: number }>
+
+for (const config of validOpusConfigs) {
+  test(`AudioEncoder.isConfigSupported() supports: ${JSON.stringify(config)}`, async (t) => {
+    const support = await AudioEncoder.isConfigSupported(config)
+    t.true(support.supported)
+
+    const echo = support.config
+    t.is(echo.codec, config.codec)
+    t.is(echo.sampleRate, config.sampleRate)
+    t.is(echo.numberOfChannels, config.numberOfChannels)
+    if (config.bitrate) t.is(echo.bitrate, config.bitrate)
+    if (config.bitrateMode) t.is(echo.bitrateMode, config.bitrateMode)
+
+    if (config.opus) {
+      const opus = echo.opus!
+      t.is(opus.format, config.opus.format ?? 'opus')
+      t.is(opus.frameDuration, config.opus.frameDuration ?? 20000)
+      t.is(opus.packetlossperc, config.opus.packetlossperc ?? 0)
+      t.is(opus.useinbandfec, config.opus.useinbandfec ?? false)
+      t.is(opus.usedtx, config.opus.usedtx ?? false)
+      t.is(opus.signal, config.opus.signal ?? 'auto')
+      t.is(opus.application, config.opus.application ?? 'audio')
+      t.false(Object.hasOwn(opus, 'bogus'))
+      // The default is 5 for mobile/ARM platforms, and 9 otherwise.
+      t.true(config.opus.complexity ? opus.complexity === config.opus.complexity : [5, 9].includes(opus.complexity!))
+    } else {
+      t.false(Object.hasOwn(echo, 'opus'))
+    }
+    t.false(Object.hasOwn(echo, 'bogus'))
   })
 }
 
@@ -345,12 +450,6 @@ for (const entry of opusEncoderConfigs) {
     }
 
     const support = await AudioEncoder.isConfigSupported(config)
-
-    if (!support.supported) {
-      t.pass('Opus not supported on this platform')
-      return
-    }
-
     t.true(support.supported)
   })
 }
@@ -366,10 +465,7 @@ test('AudioEncoder: configure then reset then configure', async (t) => {
     numberOfChannels: 2,
   })
 
-  if (!support.supported) {
-    t.pass('Opus not supported')
-    return
-  }
+  t.true(support.supported)
 
   const encoder = new AudioEncoder({
     output: () => {},
@@ -403,10 +499,7 @@ test('AudioEncoder: reconfigure with different settings', async (t) => {
     numberOfChannels: 2,
   })
 
-  if (!support.supported) {
-    t.pass('Opus not supported')
-    return
-  }
+  t.true(support.supported)
 
   const encoder = new AudioEncoder({
     output: () => {},

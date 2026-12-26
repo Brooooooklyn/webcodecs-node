@@ -47,21 +47,60 @@ export interface CanvasLike {
   data(): Uint8Array
 }
 
+/**
+ * The colour space in a decoder config that a demuxer or an encoder gives out. Where TypeScript's `dom`
+ * library is in use, this is the type of that library, so that the config fits the `configure()` of the
+ * globals and other packages that are written for browsers. That type has fewer values: `pq`, `hlg`, `bt2020`
+ * and others are missing there, although they come out.
+ */
+export type ColorSpaceOutput = typeof globalThis extends {
+  onmessage: any
+  VideoColorSpace: { prototype: { toJSON(): infer T } }
+}
+  ? T
+  : VideoColorSpaceInit
+
+// ============================================================================
+// EventTarget Types
+// ============================================================================
+
+/** Options for addEventListener (W3C DOM spec) */
+export interface AddEventListenerOptions {
+  capture?: boolean
+  once?: boolean
+  passive?: boolean
+  /** Removes the listener when it is aborted */
+  signal?: AbortSignal
+}
+
+/** Options for removeEventListener (W3C DOM spec) */
+export interface EventListenerOptions {
+  capture?: boolean
+}
+
+// All codecs take the same options. These names are for code that uses them already.
+export type AudioDecoderAddEventListenerOptions = AddEventListenerOptions
+export type AudioDecoderEventListenerOptions = EventListenerOptions
+export type AudioEncoderAddEventListenerOptions = AddEventListenerOptions
+export type AudioEncoderEventListenerOptions = EventListenerOptions
+export type VideoDecoderAddEventListenerOptions = AddEventListenerOptions
+export type VideoDecoderEventListenerOptions = EventListenerOptions
+
 // ============================================================================
 // Muxer/Demuxer Types
 // ============================================================================
 
 /** Demuxer state */
-export type DemuxerState = 'unloaded' | 'ready' | 'demuxing' | 'ended' | 'closed'
+export type DemuxerState = 'unloaded' | 'ready' | 'demuxing' | 'ended' | 'failed' | 'closed'
 
 /** Muxer state */
-export type MuxerState = 'configuring' | 'muxing' | 'finalized' | 'closed'
+export type MuxerState = 'configuring' | 'muxing' | 'finalized' | 'failed' | 'closed'
 
 /** Init options for Mp4Demuxer */
 export interface Mp4DemuxerInit {
-  /** Callback for video chunks */
+  /** Callback for video chunks. May return a promise, see `demux()`. */
   videoOutput?: (chunk: EncodedVideoChunk) => void
-  /** Callback for audio chunks */
+  /** Callback for audio chunks. May return a promise, see `demux()`. */
   audioOutput?: (chunk: EncodedAudioChunk) => void
   /** Error callback (required) */
   error: (error: Error) => void
@@ -69,9 +108,9 @@ export interface Mp4DemuxerInit {
 
 /** Init options for WebMDemuxer */
 export interface WebMDemuxerInit {
-  /** Callback for video chunks */
+  /** Callback for video chunks. May return a promise, see `demux()`. */
   videoOutput?: (chunk: EncodedVideoChunk) => void
-  /** Callback for audio chunks */
+  /** Callback for audio chunks. May return a promise, see `demux()`. */
   audioOutput?: (chunk: EncodedAudioChunk) => void
   /** Error callback (required) */
   error: (error: Error) => void
@@ -79,9 +118,9 @@ export interface WebMDemuxerInit {
 
 /** Init options for MkvDemuxer */
 export interface MkvDemuxerInit {
-  /** Callback for video chunks */
+  /** Callback for video chunks. May return a promise, see `demux()`. */
   videoOutput?: (chunk: EncodedVideoChunk) => void
-  /** Callback for audio chunks */
+  /** Callback for audio chunks. May return a promise, see `demux()`. */
   audioOutput?: (chunk: EncodedAudioChunk) => void
   /** Error callback (required) */
   error: (error: Error) => void
@@ -163,4 +202,10 @@ export interface WebMDemuxer {
  */
 export interface MkvDemuxer {
   [Symbol.asyncIterator](): AsyncGenerator<DemuxerChunk, void, void>
+}
+
+/** The tracks of an image are in its list by their index, and can be iterated. */
+export interface ImageTrackList {
+  readonly [index: number]: ImageTrack
+  [Symbol.iterator](): IterableIterator<ImageTrack>
 }

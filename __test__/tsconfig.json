@@ -6,5 +6,5 @@
     "outDir": "lib"
   },
   "include": ["."],
-  "exclude": ["lib"]
+  "exclude": ["lib", "polyfill-types"]
 }

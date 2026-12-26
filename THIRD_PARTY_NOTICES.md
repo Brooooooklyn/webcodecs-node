@@ -1,87 +1,89 @@
 # Third-party notices
 
-The native addon uses FFmpeg and the dependencies below. Version entries are
-build-recipe references, not a verified bill of materials for each released
-binary. All platforms receive this combined notice bundle; inclusion of a
-license text does not mean that component is present on every platform.
-
-Full reference texts, copyright notices, and patent notices are in `licenses/`.
-[licenses/manifest.json](licenses/manifest.json) records where each text was
-obtained and its SHA-256 digest. A source-file header excerpt is explicitly
-marked there. Those digests identify notice files, not source archives or
-binaries. Original project source remains under [MIT](LICENSE); see
-[LICENSES.md](LICENSES.md) for the combined binary distribution.
-
-## Configured dependencies
-
-The Unix versions come from `tools/build-ffmpeg/src/main.rs`. Windows uses
-vcpkg commit `74e6536215718009aae747d86d84b78376bf9e09` plus separately built
-x265 and, on x64, a downloaded rav1e static library. The vcpkg baseline is pinned;
-its port patches and actual resolved build inputs must also be retained.
-
-| Component                  | Build reference                                                                                  | Reference terms and files in `licenses/`                                                                               |
-| -------------------------- | ------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------- |
-| FFmpeg                     | `n9.0.2`, all targets                                                                            | GPL-3.0-or-later for the configured build; `ffmpeg-LICENSE.md.txt`, `ffmpeg-COPYING.*.txt`                             |
-| x264                       | Unix: unpinned shallow clone; Windows: `0.164.3108` / `31e19f92f00c7003fa115047ce50978bc98c3a0d` | GPL-2.0-or-later; `x264-COPYING.txt`, `x264-x264.h.txt`                                                                |
-| x265                       | `Release_4.1`, multilib with alpha                                                               | GPL-2.0-or-later; `x265-COPYING.txt`, `x265-source-x265.h.txt`                                                         |
-| libvpx                     | `v1.15.2`                                                                                        | BSD-3-Clause and patent grant; `libvpx-LICENSE.txt`, `libvpx-PATENTS.txt`                                              |
-| libaom                     | `v3.13.1`; excluded from Windows x64 recipe                                                      | BSD-2-Clause and AOM patent license; `aom-LICENSE.txt`, `aom-PATENTS.txt`                                              |
-| rav1e                      | `v0.8.1`, Windows x64 prebuilt archive                                                           | BSD-2-Clause and patent grant; `rav1e-LICENSE.txt`, `rav1e-PATENTS.txt`; transitive dependencies require inventory     |
-| dav1d                      | Windows vcpkg `1.5.1`                                                                            | BSD-2-Clause; `dav1d-COPYING.txt`                                                                                      |
-| Opus                       | `v1.5.2`                                                                                         | BSD-style notice and patent references; `opus-COPYING.txt`                                                             |
-| LAME / libmp3lame / mpghip | `3.100`                                                                                          | GNU Library GPL v2 text and upstream guidance; `lame-COPYING.txt`, `lame-LICENSE.txt`; retain component-level headers  |
-| libogg                     | Unix `v1.3.5`; Windows `v1.3.6`                                                                  | BSD-3-Clause; `ogg-COPYING.txt`, `ogg-windows-COPYING.txt`                                                             |
-| libvorbis                  | `v1.3.7`                                                                                         | BSD-3-Clause; `vorbis-COPYING.txt`                                                                                     |
-| libwebp / libsharpyuv      | `v1.6.0`                                                                                         | BSD-3-Clause and patent grant; `libwebp-COPYING.txt`, `libwebp-PATENTS.txt`                                            |
-| zlib                       | `v1.3.1`                                                                                         | zlib license; `zlib-LICENSE.txt`                                                                                       |
-| JPEG XL / libjxl           | `v0.11.1`                                                                                        | BSD-3-Clause and patent grant; `libjxl-LICENSE.txt`, `libjxl-PATENTS.txt`                                              |
-| Highway                    | `1.3.0`                                                                                          | Apache-2.0 / BSD-3-Clause reference texts; `highway-LICENSE.txt`, `highway-LICENSE-BSD3.txt`; inspect file-level terms |
-| Brotli                     | `v1.1.1`                                                                                         | MIT; `brotli-LICENSE.txt`                                                                                              |
-| Little CMS 2               | Unix `lcms2.16`; Windows `lcms2.17`                                                              | MIT; `lcms2-LICENSE.txt`, `lcms2-windows-LICENSE.txt`                                                                  |
-| NVIDIA codec headers       | Linux recipe `n13.0.19.0`, except armv7                                                          | MIT; `nv-codec-headers-nvEncodeAPI.h.txt`                                                                              |
-| libjpeg-turbo              | `3.1.0` from Chrome `155.0.8059.79` DEPS, in `vendor/libjpeg-turbo`, all targets                 | IJG License, BSD-3-Clause and zlib; `libjpeg-turbo-LICENSE.md.txt`, `libjpeg-turbo-README.ijg.txt`; see below          |
-| Blink JPEG decoder         | `jpeg_image_decoder.cc` from Chrome `155.0.8059.79`, rewritten as `src/ffi/jpeg_blink.c`         | LGPL-2.1-or-later, MPL-1.1 or GPL-2.0; notice in `src/ffi/jpeg_blink.c`; `ffmpeg-COPYING.LGPLv2.1.txt`                 |
+The native packages `@napi-rs/webcodecs-*` contain the software below. The license texts are in the directory `licenses`,
+whose [`manifest.json`](licenses/manifest.json) names the origin and the digest of each file. All packages have the same
+files, also those of a component that is not on their platform. [LICENSES.md](LICENSES.md) says which license an addon has
+as a whole.
 
 This software is based in part on the work of the Independent JPEG Group.
-FFmpeg's licensing explanation identifies IJG-derived codec files requiring
-this attribution, and so does the IJG License of libjpeg-turbo. The checked-in
-build recipe does not modify FFmpeg's files. `vendor/libjpeg-turbo` is an
-unmodified copy of files from Chromium's libjpeg-turbo tree, and `build.rs`
-compiles it as is. Chromium's own changes to libjpeg-turbo (`jpeglibmangler.h`,
-included from `jpeglib.h`, and the hand-edited `jconfig.h` and `jconfigint.h`)
-are listed in `vendor/libjpeg-turbo/README.chromium`; `CHROMIUM_LICENSE` and
-`simd/nasm/jsimdext.inc` there hold the notices that `jpeglibmangler.h`,
-`jsimd.h`, `jsimddct.h` and most SIMD files refer to (the Neon files hold their
-zlib notice themselves). Byte-for-byte copies are packaged as
-`licenses/libjpeg-turbo-CHROMIUM_LICENSE.txt` and
-`licenses/libjpeg-turbo-jsimdext.inc.txt`. The SIMD code bears the zlib License,
-which `LICENSE.md` says the IJG License subsumes in the built library. Other
-builds must document any changes to these files.
 
-`src/ffi/jpeg_blink.c` is a C rewrite of Blink's `jpeg_image_decoder.cc`:
-Copyright (C) 2006 Apple Computer, Inc.; portions Copyright (C) 2001-6
-mozilla.org. A recipient may use it under the LGPL 2.1 or later, the MPL 1.1 or
-the GPL 2.0; its header holds the full notice.
+## Linked libraries
 
-## Inventory still required for release
+The files named `<component>-notices.txt` have the notices in the headers of source files that name other holders or terms
+than the license file of the component. They were collected from the files that are compiled for our targets.
 
-These reference texts are an initial notice inventory. They do not establish
-that every upstream subcomponent notice or actual linked dependency has been
-captured. In particular:
+| Component            | Version                                                         | Targets                             | License and files in `licenses`                                                                                                                                                                          |
+| -------------------- | --------------------------------------------------------------- | ----------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| FFmpeg               | `n9.0.2` with our patches                                       | All                                 | GPL-3.0-or-later as configured. Parts are under the BSD, MIT, ISC, IJG, zlib and Boost licenses: `ffmpeg-LICENSE.md.txt`, `ffmpeg-COPYING.*.txt`, `ffmpeg-notices.txt`                                   |
+| x264                 | `0480cb05` (Linux, macOS), `31e19f92` (Windows)                 | All                                 | GPL-2.0-or-later. Parts are under the ISC license and that of the Khronos Group: `x264-COPYING.txt`, `x264-x264.h.txt`, `x264-windows-x264.h.txt`, `x264-notices.txt`                                    |
+| x265                 | `Release_4.1` with our patches                                  | All                                 | GPL-2.0-or-later, x86inc.asm ISC: `x265-COPYING.txt`, `x265-source-x265.h.txt`, `x265-notices.txt`                                                                                                       |
+| LAME, with mpglib    | `3.100`                                                         | All                                 | LGPL-2.0-or-later: `lame-COPYING.txt`, `lame-LICENSE.txt`, `lame-notices.txt`                                                                                                                            |
+| libvpx               | `v1.15.2`                                                       | All                                 | BSD-3-Clause and a patent grant, x86inc.asm ISC: `libvpx-LICENSE.txt`, `libvpx-PATENTS.txt`, `libvpx-notices.txt`                                                                                        |
+| libaom               | `v3.13.1`                                                       | All but Windows x64                 | BSD-2-Clause and the AOM Patent License 1.0. Parts are under the BSD-3-Clause and BSD-3-Clause-Clear licenses: `aom-LICENSE.txt`, `aom-PATENTS.txt`, `aom-notices.txt`; x86inc.asm: `libvpx-notices.txt` |
+| rav1e                | `v0.8.1`                                                        | Windows x64                         | BSD-2-Clause and the AOM Patent License 1.0: `rav1e-LICENSE.txt`, `rav1e-PATENTS.txt`, `rav1e-notices.txt`. Its crates and Rust standard library: `rav1e-crates.txt`                                     |
+| dav1d                | `1.5.1`                                                         | All                                 | BSD-2-Clause and the AOM Patent License 1.0, x86inc.asm ISC: `dav1d-COPYING.txt`, `aom-PATENTS.txt`, `dav1d-notices.txt`                                                                                 |
+| Opus                 | `v1.5.2`                                                        | All                                 | BSD-3-Clause and patent grants: `opus-COPYING.txt`, `opus-notices.txt`                                                                                                                                   |
+| libogg               | `v1.3.5` (Linux, macOS), `v1.3.6` (Windows)                     | All                                 | BSD-3-Clause: `ogg-COPYING.txt`, `ogg-windows-COPYING.txt`                                                                                                                                               |
+| libvorbis            | `v1.3.7`                                                        | All                                 | BSD-3-Clause, and the terms of the Technische Universitaet Berlin for `lpc.c`: `vorbis-COPYING.txt`, `vorbis-notices.txt`                                                                                |
+| libwebp, libsharpyuv | `v1.6.0`                                                        | All                                 | BSD-3-Clause and a patent grant: `libwebp-COPYING.txt`, `libwebp-PATENTS.txt`                                                                                                                            |
+| zlib                 | `v1.3.1`                                                        | All                                 | zlib: `zlib-LICENSE.txt`                                                                                                                                                                                 |
+| libjxl               | `v0.11.1`                                                       | All                                 | BSD-3-Clause and a patent grant, code after xorshift MIT: `libjxl-LICENSE.txt`, `libjxl-PATENTS.txt`, `libjxl-notices.txt`                                                                               |
+| Highway              | `1.3.0`                                                         | All                                 | Apache-2.0 or BSD-3-Clause: `highway-LICENSE.txt`, `highway-LICENSE-BSD3.txt`, `highway-notices.txt`                                                                                                     |
+| Brotli               | `v1.1.1`                                                        | All                                 | MIT: `brotli-LICENSE.txt`                                                                                                                                                                                |
+| Little CMS           | `lcms2.16` (Linux, macOS), `lcms2.17` (Windows)                 | All                                 | MIT, and the terms of softSurfer for a function in `cmssm.c`: `lcms2-LICENSE.txt`, `lcms2-windows-LICENSE.txt`, `lcms2-notices.txt`                                                                      |
+| nv-codec-headers     | `n13.0.19.0`                                                    | Linux except armv7, and Windows x64 | MIT: `nv-codec-headers-nvEncodeAPI.h.txt`, `nv-codec-headers-notices.txt`                                                                                                                                |
+| AMF headers          | `v1.5.2`                                                        | Windows x64                         | MIT: `amf-LICENSE.txt`                                                                                                                                                                                   |
+| libjpeg-turbo        | `3.1.0` as in Chrome `155.0.8059.79`, in `vendor/libjpeg-turbo` | All                                 | IJG, BSD-3-Clause and zlib: `libjpeg-turbo-LICENSE.md.txt`, `libjpeg-turbo-README.ijg.txt`, `libjpeg-turbo-CHROMIUM_LICENSE.txt`, `libjpeg-turbo-jsimdext.inc.txt`                                       |
+| Rust crates          | As in `Cargo.lock`                                              | All                                 | MIT, Apache-2.0, ISC and Unlicense: `rust-crates.txt`, which is made from `Cargo.lock` and only in the npm packages                                                                                      |
 
-- Capture the exact x264 revision for every Unix build; the reference header in
-  this bundle is identified by its own commit, not asserted to be the binary's.
-- Preserve vcpkg port patches and installed `share/*/copyright` files, checking
-  their contents against the exact source trees and transitive dependencies.
-- Inventory Rust dependencies (including rav1e's), the Rust standard library,
-  statically linked C/C++/compiler runtimes, and any platform-specific notices.
-  `Cargo.lock` is currently ignored and release toolchains are not all pinned.
-- `build.rs` searches local library paths and may link additional optional
-  libraries. These custom builds need their own notice and source inventory.
-- Resolve and publish the matching source materials described in
-  [SOURCE_DISTRIBUTION.md](SOURCE_DISTRIBUTION.md).
+## Run-time libraries of the compilers
 
-Upstream entry points: [FFmpeg](https://ffmpeg.org/legal.html),
-[x264](https://code.videolan.org/videolan/x264),
-[x265](https://bitbucket.org/multicoreware/x265_git), and
-[vcpkg baseline](https://github.com/microsoft/vcpkg/tree/74e6536215718009aae747d86d84b78376bf9e09/ports).
+They are linked statically. This project takes them for System Libraries in the sense of section 1 of the GPL, so the source
+archives do not have them.
+
+| Component                       | Targets            | License and files in `licenses`                                                                                 |
+| ------------------------------- | ------------------ | --------------------------------------------------------------------------------------------------------------- |
+| Rust standard library           | All                | MIT, Unicode-3.0 and Apache-2.0 WITH LLVM-exception: `rust-std-NOTICES.txt`                                     |
+| libc++ and libc++abi of LLVM    | Linux except armv7 | Apache-2.0 WITH LLVM-exception, older code NCSA or MIT: `llvm-libcxx-LICENSE.txt`, `llvm-libcxxabi-LICENSE.txt` |
+| libunwind of LLVM               | Linux with musl    | As above: `llvm-libunwind-LICENSE.txt`                                                                          |
+| compiler-rt of LLVM             | All                | As above: `llvm-compiler-rt-LICENSE.txt`                                                                        |
+| Start files of GCC and glibc    | Linux with glibc   | GPL-3.0 with the GCC Runtime Library Exception, and LGPL-2.1 with an unlimited permission to link               |
+| C++ library of Microsoft        | Windows            | Apache-2.0 WITH LLVM-exception, with the notices in `msvc-stl-NOTICE.txt`                                       |
+| C run-time library of Microsoft | Windows x64        | The terms of Visual Studio. Its mathematical functions of AMD, MIT: `amd-win-libm-notices.txt`                  |
+
+All other run-time libraries are those of the system.
+
+## Code in this project that comes from others
+
+| Code                                                                                  | Origin                                                                                               | License and files in `licenses`                                                                                   |
+| ------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `src/ffi/jpeg_blink.c`                                                                | Blink's `jpeg_image_decoder.cc` from Chrome `155.0.8059.79`, rewritten in C                          | LGPL-2.1-or-later, MPL-1.1 or GPL-2.0, with the notice below: `ffmpeg-COPYING.LGPLv2.1.txt`                       |
+| `src/webcodecs/webp.rs`, `crates/pixel-simd/src/webp`                                 | Parts of libwebp, rewritten in Rust                                                                  | BSD-3-Clause and a patent grant: `libwebp-COPYING.txt`, `libwebp-PATENTS.txt`                                     |
+| `src/webcodecs/avif_rgb.rs`, `crates/pixel-simd/src/avif`                             | Conversions of libyuv `2dd42573` and CrabbyAvif `3da6b895`, rewritten in Rust                        | BSD-3-Clause and a patent grant: `libyuv-LICENSE.txt`, `libyuv-PATENTS.txt`; Apache-2.0: `crabbyavif-LICENSE.txt` |
+| `src/webcodecs/animation.rs`, `src/webcodecs/apng.rs`, `src/webcodecs/gif_decoder.rs` | Rules of Skia `29ed1e87a0a5` for the frames of animations, rewritten in Rust                         | BSD-3-Clause: `skia-LICENSE.txt`                                                                                  |
+| `src/webcodecs/icc.rs`                                                                | Rules of Skia and its skcms for ICC profiles, rewritten in Rust                                      | BSD-3-Clause: `skia-LICENSE.txt`                                                                                  |
+| `src/webcodecs/gif_decoder.rs`                                                        | Parts of the GIF decoder of Wuffs `v0.3.3`, rewritten in Rust and changed                            | Apache-2.0, Copyright 2017 The Wuffs Authors: `wuffs-LICENSE.txt`                                                 |
+| `src/webcodecs/webp.rs`                                                               | Rules of Blink from Chrome `155.0.8059.79` for drawing the frames of an animation, rewritten in Rust | BSD-3-Clause and BSD-2-Clause: `chromium-LICENSE.txt`, `blink-image-frame-notice.txt`                             |
+| `Bitfield` in `crates/pixel-simd/src/lib.rs`                                          | The `image` crate `0.25.10`                                                                          | MIT: `image-LICENSE.txt`                                                                                          |
+
+The notice of `jpeg_image_decoder.cc`: Copyright (C) 2006 Apple Computer, Inc. Portions are Copyright (C) 2001-6
+mozilla.org. The header of `src/ffi/jpeg_blink.c` has all of it.
+
+## Changes
+
+- **FFmpeg and x265** are built with the patches in `tools/build-ffmpeg/patches`. Each names the changed files, what
+  changes and why, and the date. The source archive has those of its release. The repository can have newer ones for the next.
+- **The JPEG code in FFmpeg**: the FFmpeg project changed the files `jfdctfst.c`, `jfdctint_template.c` and `jrevdct.c` of
+  the Independent JPEG Group in `libavcodec`. It renamed the functions, made `jfdctint` a template for several bit depths,
+  and added transforms of 2-4-8, 4x4, 2x2 and 1x1 samples. Our patches do not touch them.
+- **libjpeg-turbo** in `vendor/libjpeg-turbo` is an unmodified copy of files from Chromium. `README.chromium` there lists
+  the changes that Chromium made. The SIMD code has the zlib license, which the IJG license includes, as `LICENSE.md` says.
+- **vcpkg** applies the patches of its ports to the libraries for Windows, or those in `tools/vcpkg-overlays`.
+
+The source archive of an FFmpeg release has all these changes, see [SOURCE_DISTRIBUTION.md](SOURCE_DISTRIBUTION.md).
+
+## Notices that upstream does not have
+
+- FFmpeg names Aaron D. Gifford (SHA-2), Sebastian Gesemann (`dsd2pcm`) and Nicolas P. Rougier (filters of `libswscale`)
+  as authors of code under BSD licenses, but does not contain the text of these licenses.
+- `fft.c` of LAME has a statement of its author Ron Mayer instead of a license. It is in `lame-notices.txt`.

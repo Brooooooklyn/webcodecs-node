@@ -1,3 +1,9 @@
+// Skia's notice, for `blend_over` and the count of the frames, which follow its
+// src/codec/SkPngRustCodec.cpp:
+// Copyright 2024 Google LLC
+// Use of this source code is governed by a BSD-style license that can be found in
+// licenses/skia-LICENSE.txt.
+
 //! PNG and APNG as Chrome 155 reads and draws them.
 //!
 //! Chrome decodes PNG with Skia's SkPngRustCodec over the png crate 0.18.1, and Blink's
@@ -16,62 +22,23 @@
 //! - a frame starts from a clear canvas or from the frame it requires (Skia's
 //!   setAlphaAndRequiredFrame); blending over is Skia's blendRow, in floats, unpremultiplied
 //!
-//! Frames are unpremultiplied BGRA. `PngFrame::has_alpha` says whether Chrome labels the frame
-//! BGRA (true) or BGRX (false).
+//! Frames are unpremultiplied BGRA.
 
+use super::animation::{Dispose, FrameLink, Rect, Rows, SkiaFrames};
+use crate::webcodecs::icc::{self, Colors, SRGB};
 use crate::webcodecs::image_hints::{ImageHeader, PixelHint};
+use crate::webcodecs::orientation::Orientation;
 use std::collections::HashMap;
 
 const SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
 /// Skia's and Blink's limit on each side (SkPngRustCodec CreateEncodedInfo)
 const MAX_SIDE: u32 = 1_000_000;
 
-/// What a frame does to the canvas once it has been shown (APNG dispose_op)
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Dispose {
-  None,
-  Background,
-  Previous,
-}
-
 /// How a frame goes onto the canvas (APNG blend_op). Skia draws frame 0 as `Source`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Blend {
   Source,
   Over,
-}
-
-/// Rect with exclusive right and bottom edges
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Rect {
-  pub(crate) x0: u32,
-  pub(crate) y0: u32,
-  pub(crate) x1: u32,
-  pub(crate) y1: u32,
-}
-
-impl Rect {
-  fn is_empty(self) -> bool {
-    self.x0 >= self.x1 || self.y0 >= self.y1
-  }
-
-  /// SkIRect::contains: false when either rect is empty
-  fn contains(self, r: Rect) -> bool {
-    !r.is_empty()
-      && !self.is_empty()
-      && self.x0 <= r.x0
-      && self.y0 <= r.y0
-      && self.x1 >= r.x1
-      && self.y1 >= r.y1
-  }
-
-  fn width(self) -> u32 {
-    self.x1 - self.x0
-  }
-
-  fn height(self) -> u32 {
-    self.y1 - self.y0
-  }
 }
 
 /// Where a frame's data stands
@@ -106,10 +73,6 @@ pub(crate) struct PngFrame {
   pub(crate) duration_ms: u32,
   pub(crate) dispose: Dispose,
   pub(crate) blend: Blend,
-  /// Chrome labels the frame BGRA when true, BGRX when false
-  pub(crate) has_alpha: bool,
-  /// The frame this one is drawn on (Skia's fRequiredFrame), None for a clear canvas
-  pub(crate) required: Option<usize>,
   /// Where its compressed data is: the data of its IDAT chunks, or of its fdAT chunks after
   /// their sequence numbers
   data: Vec<(usize, usize)>,
@@ -123,15 +86,29 @@ pub(crate) struct PngLayout {
   pub(crate) height: u32,
   /// What the header says about alpha and pixels (see `image_hints`)
   pub(crate) header: ImageHeader,
+  /// The data of the iCCP chunk, from here to there. A profile that can be used counts, not `colors`.
+  pub(crate) profile: Option<(usize, usize)>,
+  pub(crate) colors: PngColors,
+  /// From the first eXIf chunk before the image data
+  pub(crate) orientation: Orientation,
   pub(crate) repetition: Repetition,
   pub(crate) frames: Vec<PngFrame>,
   /// IHDR's data
   ihdr: [u8; 13],
   /// The chunks before the image data that a still PNG of one frame keeps: PLTE, the tRNS the
-  /// png crate takes, and the colour chunks FFmpeg reads (gAMA, cHRM, sRGB, cICP). Not iCCP:
-  /// FFmpeg fails an image whose iCCP it cannot read, Chrome does not. With an iCCP, FFmpeg
-  /// ignores gAMA, cHRM and sRGB, so they are left out too.
+  /// png crate takes, and the colour chunks that FFmpeg reads for `colors`
   kept: Vec<(usize, usize)>,
+}
+
+/// What the chunks of a PNG say about its colours, other than iCCP. Like in Chrome: cICP, else an
+/// iCCP with a profile that can be used, else sRGB, else gAMA and cHRM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PngColors {
+  Known(Colors),
+  /// The gAMA and cHRM chunks that are kept say it
+  Chunks,
+  /// A gAMA chunk says how light the samples are, and nothing which primaries they have: sRGB's
+  Gamma,
 }
 
 /// The CRC checks made so far, by chunk offset. The data only grows, so each chunk is checked
@@ -234,10 +211,11 @@ pub(crate) fn parse_with(data: &[u8], memo: &mut CrcMemo) -> PngParse {
   // The type of the data chunks being read (IDAT or fdAT)
   let mut data_type: Option<[u8; 4]> = None;
   let mut kept: Vec<(usize, usize)> = Vec::new();
-  let mut iccp = false;
+  let mut iccp: Option<(usize, usize)> = None;
   // Whether a cICP and a bKGD chunk were stored (the png crate checks only the first one)
   let mut cicp = false;
   let mut bkgd = false;
+  let mut orientation: Option<Orientation> = None;
   // Set once read_info ends: the header is ready
   let mut layout: Option<PngLayout> = None;
   let mut current = Current { frame: None };
@@ -310,8 +288,7 @@ pub(crate) fn parse_with(data: &[u8], memo: &mut CrcMemo) -> PngParse {
         match seq {
           Some(s) if s.checked_add(1) == Some(number) => seq = Some(number),
           // Skia counted the frame; decoding it fails, and nothing after it is read
-          Some(_) => return fail_current(Some(layout.clone()), current),
-          None => return fail_current(Some(layout.clone()), current),
+          _ => return fail_current(Some(layout.clone()), current),
         }
       }
       b"IDAT" => {
@@ -325,13 +302,14 @@ pub(crate) fn parse_with(data: &[u8], memo: &mut CrcMemo) -> PngParse {
           return PngParse::Bad;
         };
         if layout.is_none() {
-          if iccp {
-            kept.retain(|&(at, _)| !matches!(&data[at + 4..at + 8], b"gAMA" | b"cHRM" | b"sRGB"));
-          }
-          let made = make_layout(info, palette, trns, actl, fctl, &kept);
-          let Some(made) = made else {
+          let (profile, colors) = png_colors(data, &mut kept, iccp);
+          let made = make_layout(info, trns, actl, fctl, &kept);
+          let Some(mut made) = made else {
             return PngParse::Bad;
           };
+          made.0.orientation = orientation.unwrap_or_default();
+          made.0.profile = profile;
+          made.0.colors = colors;
           raw_count = made.1;
           layout = Some(made.0);
           // Frame 0 is the IDAT image, unless acTL came without an fcTL before IDAT
@@ -437,7 +415,7 @@ pub(crate) fn parse_with(data: &[u8], memo: &mut CrcMemo) -> PngParse {
               cicp = true;
               kept.push((pos, pos + total));
             }
-            b"gAMA" | b"cHRM" | b"sRGB" | b"cICP" if layout.is_none() => {
+            b"gAMA" | b"cHRM" | b"sRGB" if layout.is_none() => {
               kept.push((pos, pos + total));
             }
             // parse_bkgd: the first one before IDAT fails the decoder in an indexed image before
@@ -451,7 +429,10 @@ pub(crate) fn parse_with(data: &[u8], memo: &mut CrcMemo) -> PngParse {
               };
               bkgd = payload.len() == expected;
             }
-            b"iCCP" if layout.is_none() => iccp = true,
+            b"iCCP" if layout.is_none() && iccp.is_none() => {
+              iccp = Some((pos + 8, pos + total - 4));
+            }
+            b"eXIf" if orientation.is_none() => orientation = Some(Orientation::from_exif(payload)),
             _ => {}
           }
         }
@@ -554,6 +535,67 @@ fn chunk_length_rule(kind: &[u8; 4], length: u32) -> Rule {
   }
 }
 
+/// Where the profile is that counts, and what the other chunks say. Leaves in `kept` only the colour
+/// chunks that FFmpeg has to read.
+fn png_colors(
+  data: &[u8],
+  kept: &mut Vec<(usize, usize)>,
+  iccp: Option<(usize, usize)>,
+) -> (Option<(usize, usize)>, PngColors) {
+  // The first one with values that the png crate takes
+  let find = |kind: &[u8; 4], takes: fn(&[u8]) -> bool| {
+    let mut chunks = kept.iter().map(|&(at, end)| (at, &data[at + 4..end - 4]));
+    chunks.find_map(|(at, chunk)| {
+      let values = chunk.strip_prefix(kind)?;
+      takes(values).then_some((at, values))
+    })
+  };
+  let gamma = find(b"gAMA", |gamma| gamma != [0; 4]);
+  let primaries = find(b"cHRM", |_| true);
+  let cicp = find(b"cICP", |_| true).and_then(|(_, codes)| icc::cicp(*codes.first_chunk()?));
+  let profile = iccp.filter(|_| cicp.is_none());
+  let colors = if let Some(colors) = cicp {
+    PngColors::Known(colors)
+  } else if find(b"sRGB", |intent| intent[0] < 4).is_some() {
+    PngColors::Known(SRGB)
+  } else {
+    match (gamma, primaries) {
+      (Some(_), Some((_, points))) if are_primaries(points) => PngColors::Chunks,
+      // libpng's threshold for the gamma of sRGB, 1 / 2.2: 5 %
+      (Some((_, gamma)), None) if !(43182..=47727).contains(&numbers(gamma)[0]) => PngColors::Gamma,
+      // Chrome ignores primaries without a gamma
+      _ => PngColors::Known(SRGB),
+    }
+  };
+  let chunks = [gamma, primaries].map(|chunk| chunk.map(|(at, _)| at));
+  kept.retain(|&(at, _)| match data[at + 4..].first_chunk() {
+    Some(b"cICP" | b"sRGB" | b"gAMA" | b"cHRM") => {
+      !matches!(colors, PngColors::Known(_)) && chunks.contains(&Some(at))
+    }
+    _ => true,
+  });
+  (profile, colors)
+}
+
+/// Whether a cHRM chunk has colours with a matrix to XYZ (skcms_PrimariesToXYZD50)
+fn are_primaries(points: &[u8]) -> bool {
+  let points = numbers(points);
+  let &[_, white_y, rx, ry, gx, gy, bx, by] = points.as_slice() else {
+    return false;
+  };
+  // The area of their triangle
+  let area = (gx - rx) * (by - ry) - (bx - rx) * (gy - ry);
+  white_y != 0 && area != 0 && points.iter().all(|&point| point <= 100_000)
+}
+
+/// Those of 32 bits in the data of a chunk
+fn numbers(data: &[u8]) -> Vec<i64> {
+  let numbers = data.as_chunks().0.iter();
+  numbers
+    .map(|bytes| u32::from_be_bytes(*bytes).into())
+    .collect()
+}
+
 /// The png crate's parse_ihdr
 fn read_ihdr(payload: &[u8]) -> Option<Ihdr> {
   let width = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
@@ -583,6 +625,20 @@ fn read_ihdr(payload: &[u8]) -> Option<Ihdr> {
   })
 }
 
+/// Whether `bytes` of deflate data are too few for a picture of this size. One bit for a length of
+/// 258 and one for its distance is the most that deflate packs.
+fn too_short(bytes: usize, width: u32, height: u32, ihdr: &[u8; 13]) -> bool {
+  let [depth, color_type] = [ihdr[8], ihdr[9]];
+  let samples = match color_type {
+    2 => 3,
+    4 => 2,
+    6 => 4,
+    _ => 1,
+  };
+  let bits = u64::from(width) * u64::from(height) * samples * u64::from(depth);
+  bits / 8 > bytes as u64 * 258 * 4
+}
+
 /// The png crate's parse_fctl (after the sequence number): None is an error
 fn read_fctl(payload: &[u8], info: &Ihdr, have_idat: bool) -> Option<Fctl> {
   let be32 =
@@ -591,7 +647,7 @@ fn read_fctl(payload: &[u8], info: &Ihdr, have_idat: bool) -> Option<Fctl> {
   let delay_num = u16::from_be_bytes([payload[20], payload[21]]);
   let delay_den = u16::from_be_bytes([payload[22], payload[23]]);
   let dispose = match payload[24] {
-    0 => Dispose::None,
+    0 => Dispose::Keep,
     1 => Dispose::Background,
     2 => Dispose::Previous,
     _ => return None,
@@ -653,13 +709,11 @@ fn read_trns(payload: &[u8], info: &Ihdr, palette: bool, have_idat: bool) -> Opt
 /// or None when Chrome fails the image
 fn make_layout(
   info: &Ihdr,
-  palette: bool,
   trns: Option<Trns>,
   actl: Option<(u32, u32)>,
   fctl: Option<Fctl>,
   kept: &[(usize, usize)],
 ) -> Option<(PngLayout, usize)> {
-  let _ = palette;
   // Skia's and Blink's size limits (CreateEncodedInfo, SkiaImageDecoderBase::SetSize,
   // ImageDecoder::SetSize: 4 bytes a pixel must fit an int32)
   if info.width > MAX_SIDE
@@ -696,6 +750,9 @@ fn make_layout(
     width: info.width,
     height: info.height,
     header,
+    profile: None,
+    colors: PngColors::Known(SRGB),
+    orientation: Orientation::default(),
     repetition,
     frames: Vec::new(),
     ihdr: info.data,
@@ -715,7 +772,7 @@ fn make_layout(
         },
         delay_num: 0,
         delay_den: 0,
-        dispose: Dispose::None,
+        dispose: Dispose::Keep,
         blend: Blend::Source,
       },
     };
@@ -735,36 +792,38 @@ fn frame_from(fc: Fctl, index: usize) -> PngFrame {
     dispose: fc.dispose,
     // Skia draws frame 0 as Source: the two are the same there
     blend: if index == 0 { Blend::Source } else { fc.blend },
-    has_alpha: false,
-    required: None,
     data: Vec::new(),
     state: DataState::Incomplete,
   }
 }
 
 impl PngLayout {
-  /// Fill in each frame's alpha and required frame (Skia's setAlphaAndRequiredFrame, run as
-  /// each frame is listed)
-  pub(crate) fn resolve(&mut self) {
-    let screen = Rect {
-      x0: 0,
-      y0: 0,
-      x1: self.width,
-      y1: self.height,
-    };
-    for i in 0..self.frames.len() {
-      let (has_alpha, required) =
-        alpha_and_required_frame(&self.frames, i, screen, self.header.alpha);
-      self.frames[i].has_alpha = has_alpha;
-      self.frames[i].required = required;
+  /// Whether the header says that the image has no colours
+  pub(crate) fn is_gray(&self) -> bool {
+    matches!(self.ihdr[9], 0 | 4)
+  }
+
+  /// What each frame is drawn on. Every PNG frame reports the image's alpha (SkPngRustCodec's
+  /// PngFrame).
+  pub(crate) fn links(&self) -> Vec<FrameLink> {
+    let mut links = SkiaFrames::new(self.width, self.height);
+    for frame in &self.frames {
+      let blend = frame.blend == Blend::Over;
+      links.push(frame.rect, frame.dispose, self.header.alpha, blend);
     }
+    links.into_links()
   }
 
   /// Frame `i` as a still PNG of its own: IHDR with the frame's size, the kept chunks, its data
-  /// as one IDAT chunk, and IEND. FFmpeg decodes it the way the png crate decodes the frame.
-  pub(crate) fn still_png(&self, data: &[u8], i: usize) -> Vec<u8> {
+  /// as one IDAT chunk, and IEND. FFmpeg decodes it the way the png crate decodes the frame. None
+  /// when it has too little data for its pixels: FFmpeg allocates them before it finds that, and a
+  /// file of 70 bytes can declare 2 GB of them.
+  pub(crate) fn still_png(&self, data: &[u8], i: usize) -> Option<Vec<u8>> {
     let frame = &self.frames[i];
     let size: usize = frame.data.iter().map(|(a, b)| b - a).sum();
+    if too_short(size, frame.rect.width(), frame.rect.height(), &self.ihdr) {
+      return None;
+    }
     let mut out = Vec::with_capacity(8 + 25 + size + 12 + 64);
     out.extend_from_slice(&SIGNATURE);
     let mut ihdr = self.ihdr;
@@ -777,46 +836,29 @@ impl PngLayout {
     let parts: Vec<&[u8]> = frame.data.iter().map(|&(a, b)| &data[a..b]).collect();
     write_chunk(&mut out, b"IDAT", &parts);
     write_chunk(&mut out, b"IEND", &[]);
-    out
+    Some(out)
   }
 
-  /// The canvas frame `i` starts from (Blink SkiaImageDecoderBase::Decode, SkCodec
-  /// handleFrameIndex): clear when it requires no frame; else a copy of `base`, the canvas of
-  /// `base_index` (the required frame, or a later decoded frame that is not restore-previous),
-  /// with the required frame's rect cleared when that frame restores the background and is the
-  /// base.
-  pub(crate) fn start(&self, i: usize, base: Option<(usize, &[u8])>) -> Vec<u8> {
-    let size = self.width as usize * self.height as usize * 4;
-    let frame = &self.frames[i];
-    let (Some(required), Some((base_index, base))) = (frame.required, base) else {
-      return vec![0; size];
-    };
-    let mut canvas = base.to_vec();
-    let prior = &self.frames[required];
-    if base_index == required && prior.dispose == Dispose::Background {
-      let stride = self.width as usize * 4;
-      let r = prior.rect;
-      for y in r.y0..r.y1 {
-        let row = y as usize * stride;
-        canvas[row + r.x0 as usize * 4..row + r.x1 as usize * 4].fill(0);
-      }
-    }
-    canvas
-  }
-
-  /// Draw frame `i` on `canvas`. `pixels`: the frame's own BGRA rows, `stride` bytes apart.
-  pub(crate) fn draw(&self, i: usize, canvas: &mut [u8], pixels: &[u8], stride: usize) {
+  /// Draw frame `i` (its own rows are `pixels`) on `canvas`, in rows `canvas_stride` bytes apart.
+  /// `has_alpha`: see `FrameLink`.
+  pub(crate) fn draw(
+    &self,
+    i: usize,
+    has_alpha: bool,
+    canvas: &mut [u8],
+    canvas_stride: usize,
+    pixels: Rows,
+  ) {
     let frame = &self.frames[i];
     let r = frame.rect;
-    let canvas_stride = self.width as usize * 4;
     let row_bytes = r.width() as usize * 4;
     for y in 0..r.height() as usize {
-      let src = &pixels[y * stride..y * stride + row_bytes];
+      let src = &pixels.pixels[y * pixels.stride..][..row_bytes];
       let at = (r.y0 as usize + y) * canvas_stride + r.x0 as usize * 4;
       let dst = &mut canvas[at..at + row_bytes];
       // Blending needs an unpremultiplied destination: a frame Chrome decodes as opaque
       // (has_alpha false) blends with no premul steps, which leaves an opaque source as it is.
-      if frame.blend == Blend::Source || !frame.has_alpha {
+      if frame.blend == Blend::Source || !has_alpha {
         dst.copy_from_slice(src);
       } else {
         for (d, s) in dst
@@ -852,62 +894,6 @@ pub(crate) fn blend_over(dst: [u8; 4], src: [u8; 4]) -> [u8; 4] {
   }
   out[3] = unorm(a);
   out
-}
-
-/// Skia's SkFrameHolder::setAlphaAndRequiredFrame (src/codec/SkCodec.cpp) for frame `i`:
-/// whether it has alpha, and the frame it is drawn on. The branch names are Skia's. Every
-/// PNG frame reports the image's alpha (SkPngRustCodec's PngFrame).
-fn alpha_and_required_frame(
-  frames: &[PngFrame],
-  i: usize,
-  screen: Rect,
-  reports_alpha: bool,
-) -> (bool, Option<usize>) {
-  let frame = &frames[i];
-  let rect = frame.rect;
-  // IND1: the first frame
-  if i == 0 {
-    return (reports_alpha || rect != screen, None);
-  }
-  let blend_with_prev = frame.blend == Blend::Over;
-  // IND2
-  if (!reports_alpha || !blend_with_prev) && rect == screen {
-    return (reports_alpha, None);
-  }
-  let mut prev = i - 1;
-  while frames[prev].dispose == Dispose::Previous {
-    // IND3
-    if prev == 0 {
-      return (true, None);
-    }
-    prev -= 1;
-  }
-  let clear_prev = frames[prev].dispose == Dispose::Background;
-  let mut prev_rect = frames[prev].rect;
-  // IND4
-  if clear_prev && (prev_rect == screen || frames[prev].required.is_none()) {
-    return (true, None);
-  }
-  // DEP5
-  if reports_alpha && blend_with_prev {
-    return (frames[prev].has_alpha || clear_prev, Some(prev));
-  }
-  while rect.contains(prev_rect) {
-    // IND6
-    let Some(required) = frames[prev].required else {
-      return (true, None);
-    };
-    prev = required;
-    prev_rect = frames[prev].rect;
-  }
-  // DEP7
-  if frames[prev].dispose == Dispose::Background {
-    return (true, Some(prev));
-  }
-  (
-    frames[prev].has_alpha || (reports_alpha && !blend_with_prev),
-    Some(prev),
-  )
 }
 
 fn write_chunk(out: &mut Vec<u8>, kind: &[u8; 4], parts: &[&[u8]]) {
@@ -1001,10 +987,7 @@ mod tests {
 
   fn ready(data: &[u8]) -> PngLayout {
     match parse(data) {
-      PngParse::Ready(mut layout) => {
-        layout.resolve();
-        layout
-      }
+      PngParse::Ready(layout) => layout,
       other => panic!("not ready: {other:?}"),
     }
   }
@@ -1379,13 +1362,39 @@ mod tests {
   fn a_frames_still_png_has_its_size_its_data_and_the_kept_chunks() {
     let data = three_frames(0);
     let layout = ready(&data);
-    let still = layout.still_png(&data, 1);
+    let still = layout.still_png(&data, 1).unwrap();
     let expected = file(&[
       ihdr(2, 2, 8, 6),
       chunk(b"IDAT", b"def"),
       chunk(b"IEND", b""),
     ]);
     assert_eq!(still, expected);
+  }
+
+  #[test]
+  fn a_frame_with_too_little_data_for_its_pixels_has_no_still_png() {
+    // 3 bytes make 3096 at most
+    for (side, fits) in [([27, 28], true), ([28, 28], false), ([5000, 5000], false)] {
+      let data = file(&[
+        ihdr(side[0], side[1], 8, 6),
+        chunk(b"IDAT", b"abc"),
+        chunk(b"IEND", b""),
+      ]);
+      assert_eq!(ready(&data).still_png(&data, 0).is_some(), fits, "{side:?}");
+    }
+    // 1 bit per pixel, and deflate's own best: 258 zeros from 2 bits
+    assert!(!too_short(
+      1000,
+      1 << 13,
+      1000,
+      &[0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0]
+    ));
+    assert!(too_short(
+      1000,
+      1 << 13,
+      1033,
+      &[0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0]
+    ));
   }
 
   #[test]
@@ -1419,26 +1428,20 @@ mod tests {
       duration_ms: 0,
       dispose,
       blend,
-      has_alpha: false,
-      required: None,
       data: Vec::new(),
       state: DataState::Complete,
     }
   }
 
-  fn resolve(mut frames: Vec<PngFrame>, alpha: bool) -> Vec<(bool, Option<usize>)> {
-    let screen = Rect {
-      x0: 0,
-      y0: 0,
-      x1: 10,
-      y1: 10,
-    };
-    for i in 0..frames.len() {
-      let (a, r) = alpha_and_required_frame(&frames, i, screen, alpha);
-      frames[i].has_alpha = a;
-      frames[i].required = r;
-    }
-    frames.iter().map(|f| (f.has_alpha, f.required)).collect()
+  fn resolve(frames: Vec<PngFrame>, alpha: bool) -> Vec<(bool, Option<usize>)> {
+    let mut layout = ready(&file(&[ihdr(10, 10, 8, 6), chunk(b"IDAT", b"abc")]));
+    layout.header.alpha = alpha;
+    layout.frames = frames;
+    let links = layout.links();
+    links
+      .iter()
+      .map(|link| (link.has_alpha, link.required))
+      .collect()
   }
 
   #[test]
@@ -1450,38 +1453,38 @@ mod tests {
     // IND1, then IND2 (opaque or Source over the whole screen)
     assert_eq!(
       resolve(
-        vec![frame(part, None, Source), frame(full, None, Over)],
+        vec![frame(part, Keep, Source), frame(full, Keep, Over)],
         false
       ),
-      [(true, Option::None), (false, Option::None)]
+      [(true, None), (false, None)]
     );
     assert_eq!(
       resolve(
-        vec![frame(full, None, Source), frame(full, None, Source)],
+        vec![frame(full, Keep, Source), frame(full, Keep, Source)],
         true
       ),
-      [(true, Option::None), (true, Option::None)]
+      [(true, None), (true, None)]
     );
     // IND3: restore-previous back to frame 0
     assert_eq!(
       resolve(
-        vec![frame(full, Previous, Source), frame(part, None, Over)],
+        vec![frame(full, Previous, Source), frame(part, Keep, Over)],
         false
       )[1],
-      (true, Option::None)
+      (true, None)
     );
     // IND4: the frame before clears the whole screen
     assert_eq!(
       resolve(
-        vec![frame(full, Background, Source), frame(part, None, Over)],
+        vec![frame(full, Background, Source), frame(part, Keep, Over)],
         false
       )[1],
-      (true, Option::None)
+      (true, None)
     );
     // DEP5: alpha and Over
     assert_eq!(
       resolve(
-        vec![frame(full, None, Source), frame(part, None, Over)],
+        vec![frame(full, Keep, Source), frame(part, Keep, Over)],
         true
       )[1],
       (true, Some(0))
@@ -1489,7 +1492,7 @@ mod tests {
     // DEP7: opaque, on the frame before
     assert_eq!(
       resolve(
-        vec![frame(full, None, Source), frame(part, None, Over)],
+        vec![frame(full, Keep, Source), frame(part, Keep, Over)],
         false
       )[1],
       (false, Some(0))
@@ -1497,7 +1500,7 @@ mod tests {
     // DEP7 with Source and alpha: the frame's own alpha counts
     assert_eq!(
       resolve(
-        vec![frame(full, None, Source), frame(part, None, Source)],
+        vec![frame(full, Keep, Source), frame(part, Keep, Source)],
         true
       )[1],
       (true, Some(0))
@@ -1506,14 +1509,14 @@ mod tests {
     assert_eq!(
       resolve(
         vec![
-          frame(full, None, Source),
+          frame(full, Keep, Source),
           frame([0, 0, 10, 10], Background, Source),
-          frame(part, None, Source),
-          frame([1, 1, 6, 6], None, Source),
+          frame(part, Keep, Source),
+          frame([1, 1, 6, 6], Keep, Source),
         ],
         false
       )[3],
-      (true, Option::None)
+      (true, None)
     );
   }
 }

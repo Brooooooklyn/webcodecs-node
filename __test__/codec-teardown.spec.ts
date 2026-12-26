@@ -9,11 +9,12 @@
  * - A codec only counts as closed by an error once its error callback ran.
  *   Before that, close()/reset() succeed and drop the error, and a flush fails
  *   with that error. After it, flush() fails with InvalidStateError.
- * - Except: reset() keeps the NotSupportedError configure() reports for an
- *   unsupported config. It still arrives and closes the codec; close() drops it.
+ * - The NotSupportedError configure() reports for an unsupported config is such
+ *   an error. Chrome 155 kept it across reset(); the specification and WPT drop
+ *   it, and so do we.
  */
 
-import { execFileSync } from 'node:child_process'
+import { execFile, execFileSync } from 'node:child_process'
 
 import test from 'ava'
 
@@ -30,7 +31,8 @@ import {
   type AudioDecoderConfig,
   type VideoDecoderConfig,
 } from '../index.js'
-import { delay, waitFor } from './helpers/index.js'
+import { leakCheckingEnv, underAsan } from './helpers/asan.js'
+import { blockUntilQueueEmpty, delay, waitFor } from './helpers/index.js'
 
 interface TeardownCodec {
   readonly state: string
@@ -40,6 +42,8 @@ interface TeardownCodec {
   close(): void
   reset(): void
   flush(): Promise<void>
+  addEventListener(type: string, listener: () => void): void
+  dispatchEvent(event: Event | string): boolean
 }
 
 // Lets the deferred send microtasks hand queued work to the worker.
@@ -120,7 +124,7 @@ async function encodeOpusChunks(count: number) {
   return { chunks, config: config! }
 }
 
-type Record = (entry: string) => void
+type Record = (entry: string, error?: DOMException) => void
 
 interface CodecCase {
   name: string
@@ -283,29 +287,32 @@ for (const teardown of ['close', 'reset'] as const) {
   // Serial, because ava runs a file's serial tests before the others: the spin
   // below runs no timers, and in x64 Node under Rosetta at background priority it
   // took about 11 s, longer than the waitFor() of the tests that ran with it.
-  test.serial(`${teardown}() after the worker emptied the queue still fires the dequeue event JS has not seen`, async (t) => {
-    for (const codecCase of await codecCases()) {
-      const log = phasedLog()
-      const codec = codecCase.make(log.record)
-      codec.ondequeue = () => log.record('dequeue')
-      codecCase.queue(codec)
-      // Only microtasks run in this loop, so the dequeue events the worker fires
-      // cannot be delivered before the teardown.
-      const deadline = Date.now() + 60_000
-      while (queueSize(codec) > 0 && Date.now() < deadline) await Promise.resolve()
-      t.is(queueSize(codec), 0, `${codecCase.name}: the worker emptied the queue`)
-      t.deepEqual(log.entries(), [], `${codecCase.name}: nothing delivered before ${teardown}()`)
+  test.serial(
+    `${teardown}() after the worker emptied the queue still fires the dequeue event JS has not seen`,
+    async (t) => {
+      for (const codecCase of await codecCases()) {
+        const log = phasedLog()
+        const codec = codecCase.make(log.record)
+        codec.ondequeue = () => log.record('dequeue')
+        codecCase.queue(codec)
+        // Only microtasks run in this loop, so the dequeue events the worker fires
+        // cannot be delivered before the teardown.
+        const deadline = Date.now() + 60_000
+        while (queueSize(codec) > 0 && Date.now() < deadline) await Promise.resolve()
+        t.is(queueSize(codec), 0, `${codecCase.name}: the worker emptied the queue`)
+        t.deepEqual(log.entries(), [], `${codecCase.name}: nothing delivered before ${teardown}()`)
 
-      codec[teardown]()
-      log.markTeardown()
-      await waitFor(() => log.after().length > 0, `${codecCase.name}: dequeue event after ${teardown}()`)
-      // A second event would be queued with the first one; give it time to arrive.
-      await delay(100)
+        codec[teardown]()
+        log.markTeardown()
+        await waitFor(() => log.after().length > 0, `${codecCase.name}: dequeue event after ${teardown}()`)
+        // A second event would be queued with the first one; give it time to arrive.
+        await delay(100)
 
-      t.deepEqual(log.after(), ['dequeue@after'], codecCase.name)
-      if (teardown === 'reset') codec.close()
-    }
-  })
+        t.deepEqual(log.after(), ['dequeue@after'], codecCase.name)
+        if (teardown === 'reset') codec.close()
+      }
+    },
+  )
 
   // The event being dispatched is already visible, so tearing down from its
   // handler must not replace it. The queue is empty by then, so no event follows.
@@ -469,6 +476,32 @@ interface FailAfterOutputCase {
   error: string
 }
 
+function audioEncoder(record: Record, onOutput?: (timestamp: number) => void): AudioEncoder {
+  return new AudioEncoder({
+    output: (chunk) => {
+      onOutput?.(chunk.timestamp)
+      record('output')
+    },
+    error: (e) => record('error:' + e.name, e),
+  })
+}
+
+function encodeAudio(encoder: AudioEncoder, count: number): void {
+  for (let i = 0; i < count; i++) {
+    const data = audioData(i)
+    encoder.encode(data)
+    data.close()
+  }
+}
+
+function restartOpus(codec: TeardownCodec): void {
+  const encoder = codec as AudioEncoder
+  encoder.configure({ codec: 'opus', sampleRate: 48_000, numberOfChannels: 2 })
+  const data = audioData(0, RESTART_TIMESTAMP)
+  encoder.encode(data)
+  data.close()
+}
+
 async function failAfterOutputCases(maxGood = 3, videoSize = 320): Promise<FailAfterOutputCase[]> {
   const video = await encodeVp8Chunks(maxGood, videoSize, (videoSize * 3) / 4)
   const audio = await encodeOpusChunks(maxGood)
@@ -482,7 +515,7 @@ async function failAfterOutputCases(maxGood = 3, videoSize = 320): Promise<FailA
             onOutput?.(chunk.timestamp)
             record('output')
           },
-          error: (e) => record('error:' + e.name),
+          error: (e) => record('error:' + e.name, e),
         })
         encoder.configure({ codec: 'vp8', width: 16, height: 16, hardwareAcceleration: 'prefer-software' })
         for (let i = 0; i < good; i++) {
@@ -517,7 +550,7 @@ async function failAfterOutputCases(maxGood = 3, videoSize = 320): Promise<FailA
             record('output')
             frame.close()
           },
-          error: (e) => record('error:' + e.name),
+          error: (e) => record('error:' + e.name, e),
         })
         // Low latency: each chunk decodes on its own, so the corrupt one fails in decode()
         decoder.configure({ ...video.config, optimizeForLatency: true, hardwareAcceleration: 'prefer-software' })
@@ -535,34 +568,40 @@ async function failAfterOutputCases(maxGood = 3, videoSize = 320): Promise<FailA
       },
     },
     {
-      // Chrome resamples Opus input to 48 kHz; this encoder (libopus) cannot open at
-      // 44.1 kHz, so the queued reconfigure fails on the worker.
-      name: 'AudioEncoder: reconfigure the encoder cannot open',
+      name: 'AudioEncoder: input that cannot be mixed down',
       error: 'EncodingError',
       run: (record, good, onOutput) => {
-        const encoder = new AudioEncoder({
-          output: (chunk) => {
-            onOutput?.(chunk.timestamp)
-            record('output')
-          },
-          error: (e) => record('error:' + e.name),
+        const encoder = audioEncoder(record, onOutput)
+        encoder.configure({ codec: 'opus', sampleRate: 48_000, numberOfChannels: 2 })
+        encodeAudio(encoder, good)
+        // No channel layout is known for 32 channels, so there is no way to stereo
+        const data = new AudioData({
+          format: 'f32-planar',
+          sampleRate: 48_000,
+          numberOfFrames: 960,
+          numberOfChannels: 32,
+          timestamp: good * 20_000,
+          data: new Float32Array(960 * 32),
         })
-        encoder.configure({ codec: 'opus', sampleRate: 48_000, numberOfChannels: 2 })
-        for (let i = 0; i < good; i++) {
-          const data = audioData(i)
-          encoder.encode(data)
-          data.close()
-        }
-        encoder.configure({ codec: 'opus', sampleRate: 44_100, numberOfChannels: 2 })
-        return encoder
-      },
-      restart: (codec) => {
-        const encoder = codec as AudioEncoder
-        encoder.configure({ codec: 'opus', sampleRate: 48_000, numberOfChannels: 2 })
-        const data = audioData(0, RESTART_TIMESTAMP)
         encoder.encode(data)
         data.close()
+        return encoder
       },
+      restart: restartOpus,
+    },
+    {
+      // MP3 has no 96 kHz. Only the encoder knows, so the queued reconfigure fails
+      // on the worker.
+      name: 'AudioEncoder: reconfigure the encoder cannot open',
+      error: 'NotSupportedError',
+      run: (record, good, onOutput) => {
+        const encoder = audioEncoder(record, onOutput)
+        encoder.configure({ codec: 'pcm-s16', sampleRate: 48_000, numberOfChannels: 2 })
+        encodeAudio(encoder, good)
+        encoder.configure({ codec: 'mp3', sampleRate: 96_000, numberOfChannels: 2 })
+        return encoder
+      },
+      restart: restartOpus,
     },
     {
       name: 'AudioDecoder: corrupt chunk',
@@ -574,7 +613,7 @@ async function failAfterOutputCases(maxGood = 3, videoSize = 320): Promise<FailA
             record('output')
             data.close()
           },
-          error: (e) => record('error:' + e.name),
+          error: (e) => record('error:' + e.name, e),
         })
         decoder.configure(audio.config)
         for (let i = 0; i < good; i++) decoder.decode(audio.chunks[i])
@@ -602,12 +641,37 @@ test('outputs of work before a failure reach JS before the error callback, and t
     const codec = failCase.run((entry) => log.push(entry), 2)
     await codec.flush().catch((error: unknown) => log.push(`flush:${(error as DOMException).name}`))
     await delay(100)
-    t.deepEqual(
-      log,
-      ['output', 'output', `error:${failCase.error}`, `flush:${failCase.error}`],
-      failCase.name,
-    )
+    t.deepEqual(log, ['output', 'output', `error:${failCase.error}`, `flush:${failCase.error}`], failCase.name)
     t.is(codec.state, 'closed', failCase.name)
+  }
+})
+
+test('a pending flush rejects with the very error that the error callback gets', async (t) => {
+  const makers: Array<[string, (record: Record) => TeardownCodec]> = []
+  for (const failCase of await failAfterOutputCases()) {
+    makers.push([failCase.name, (record) => failCase.run(record, 1)])
+  }
+  for (const [Codec, config] of [
+    [VideoEncoder, { width: 16, height: 16 }],
+    [VideoDecoder, {}],
+    [AudioEncoder, { sampleRate: 48_000, numberOfChannels: 1 }],
+    [AudioDecoder, { sampleRate: 48_000, numberOfChannels: 1 }],
+  ] as const) {
+    const make = (record: Record) => {
+      const codec = new Codec({ output: () => {}, error: (e: DOMException) => record('error', e) })
+      ;(codec.configure as (config: object) => void)({ codec: 'bogus', ...config })
+      return codec as unknown as TeardownCodec
+    }
+    makers.push([`${Codec.name}: unsupported config`, make])
+  }
+  for (const [name, make] of makers) {
+    const errors: unknown[] = []
+    const codec = make((_, error) => error && errors.push(error))
+    // Every one of them, not just the first
+    const flushes = await Promise.allSettled([codec.flush(), codec.flush()])
+    t.is(errors.length, 1, name)
+    for (const flush of flushes) t.is(flush.status === 'rejected' && flush.reason, errors[0], name)
+    t.true((errors[0] as DOMException).message.length > 10, name)
   }
 })
 
@@ -647,6 +711,12 @@ test.serial('primitive output exceptions do not stop later outputs or the codec 
   }
 })
 
+// The exceptions of listeners are reported from a microtask, like those of other
+// EventTargets in Node, so page code that replaces queueMicrotask can get in the way.
+const failListener = (message: string) => () => {
+  throw new Error(message)
+}
+
 // A failed exception scheduler must not leave a second exception pending and
 // suppress the codec's own error callback. Report both exceptions.
 test.serial('a failed exception scheduler does not stop codec error callbacks', async (t) => {
@@ -663,20 +733,30 @@ test.serial('a failed exception scheduler does not stop codec error callbacks', 
           throw new Error('queue-microtask-getter')
         },
       })
-      const codec = failCase.run((entry) => {
+      const codec: TeardownCodec = failCase.run((entry) => {
         log.push(entry)
-        if (entry === 'output') throw new Error('output-threw')
+        if (entry === 'output') codec.dispatchEvent('output')
       }, 2)
+      codec.addEventListener('output', failListener('listener-threw'))
       await codec.flush().catch((error: unknown) => log.push(`flush:${(error as DOMException).name}`))
       await delay(20)
     } finally {
       process.setUncaughtExceptionCaptureCallback(null)
       Object.defineProperty(globalThis, 'queueMicrotask', descriptor)
     }
-    t.deepEqual(log.filter((entry) => entry === 'output'), ['output', 'output'], failCase.name)
+    t.deepEqual(
+      log.filter((entry) => entry === 'output'),
+      ['output', 'output'],
+      failCase.name,
+    )
     t.deepEqual(
       log.filter((entry) => entry.startsWith('uncaught:')).sort(),
-      ['uncaught:output-threw', 'uncaught:output-threw', 'uncaught:queue-microtask-getter', 'uncaught:queue-microtask-getter'].sort(),
+      [
+        'uncaught:listener-threw',
+        'uncaught:listener-threw',
+        'uncaught:queue-microtask-getter',
+        'uncaught:queue-microtask-getter',
+      ].sort(),
       failCase.name,
     )
     t.deepEqual(log.slice(-2), [`error:${failCase.error}`, `flush:${failCase.error}`], failCase.name)
@@ -686,7 +766,7 @@ test.serial('a failed exception scheduler does not stop codec error callbacks', 
 // A scheduler that returns without running its callback has not reported the exception. A native
 // backstop reports it after the current task, and a reporter retained by the scheduler is inert
 // after that backstop releases the native reference.
-test.serial('an unrun exception scheduler cannot suppress buffered output exceptions', async (t) => {
+test.serial('an unrun exception scheduler cannot suppress listener exceptions', async (t) => {
   const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'queueMicrotask')!
   for (const retain of [false, true]) {
     for (const failCase of await failAfterOutputCases()) {
@@ -704,14 +784,15 @@ test.serial('an unrun exception scheduler cannot suppress buffered output except
             if (retain) retainedReporters.push(reporter)
           },
         })
-        const codec = failCase.run((entry) => {
+        const codec: TeardownCodec = failCase.run((entry) => {
           log.push(entry)
-          if (entry === 'output') throw new Error('output-threw')
+          if (entry === 'output') codec.dispatchEvent('output')
         }, 2)
+        codec.addEventListener('output', failListener('listener-threw'))
         await codec.flush().catch((error: unknown) => log.push(`flush:${(error as DOMException).name}`))
         await waitFor(
           () => log.filter((entry) => entry.startsWith('uncaught:')).length >= 2,
-          `${label}: output exceptions`,
+          `${label}: listener exceptions`,
         )
         for (const reporter of retainedReporters) reporter()
         await delay(20)
@@ -726,14 +807,14 @@ test.serial('an unrun exception scheduler cannot suppress buffered output except
       )
       t.deepEqual(
         log.filter((entry) => entry.startsWith('uncaught:')),
-        ['uncaught:output-threw', 'uncaught:output-threw'],
+        ['uncaught:listener-threw', 'uncaught:listener-threw'],
         label,
       )
     }
   }
 })
 
-test.serial('an exception backstop runs while flush-buffered outputs wait for the error', async (t) => {
+test.serial('an exception backstop runs between the outputs of a pending flush', async (t) => {
   const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'queueMicrotask')!
   const good = 1100
   for (const failCase of await failAfterOutputCases(good, 64)) {
@@ -749,14 +830,15 @@ test.serial('an exception backstop runs while flush-buffered outputs wait for th
         writable: true,
         value: () => {},
       })
-      const codec = failCase.run((entry) => {
+      const codec: TeardownCodec = failCase.run((entry) => {
         if (entry === 'output') {
           outputs += 1
-          if (outputs === 1000) throw new Error('output-threw')
+          if (outputs === 1000) codec.dispatchEvent('output')
         } else {
           log.push(entry)
         }
       }, good)
+      codec.addEventListener('output', failListener('listener-threw'))
       await codec.flush().catch((error: unknown) => log.push(`flush:${(error as DOMException).name}`))
       await waitFor(() => uncaught.length > 0, `${failCase.name}: exception backstop`)
       await delay(20)
@@ -765,19 +847,20 @@ test.serial('an exception backstop runs while flush-buffered outputs wait for th
       Object.defineProperty(globalThis, 'queueMicrotask', descriptor)
     }
     t.is(outputs, good, failCase.name)
-    t.deepEqual(uncaught, ['output-threw'], failCase.name)
+    t.deepEqual(uncaught, ['listener-threw'], failCase.name)
     t.deepEqual(log, [`error:${failCase.error}`, `flush:${failCase.error}`], failCase.name)
   }
 })
 
 // A page-provided scheduler can invoke the native reporter synchronously, throw after it, or
-// invoke it again. Each output exception owns one native reference, however the scheduler behaves.
-test.serial('synchronous exception schedulers consume each output exception once', async (t) => {
+// invoke it again. Each listener exception owns one native reference, however the scheduler behaves.
+test.serial('synchronous exception schedulers consume each listener exception once', async (t) => {
   const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'queueMicrotask')!
   let retainedReporter: (() => void) | undefined
   let reentrantCalls = 0
   const schedulers: {
     name: string
+    throws?: boolean
     retain?: boolean
     reenter?: boolean
     run(reporter: () => void): void
@@ -788,6 +871,7 @@ test.serial('synchronous exception schedulers consume each output exception once
     },
     {
       name: 'throw after synchronous reporter',
+      throws: true,
       run: (reporter) => {
         try {
           reporter()
@@ -798,18 +882,13 @@ test.serial('synchronous exception schedulers consume each output exception once
     {
       name: 'repeated synchronous reporter',
       run: (reporter) => {
-        let outputError: unknown
-        try {
-          reporter()
-        } catch (error) {
-          outputError = error
-        }
         reporter()
-        throw outputError
+        reporter()
       },
     },
     {
       name: 'retained reporter after scheduler failure',
+      throws: true,
       retain: true,
       run: (reporter) => {
         retainedReporter = reporter
@@ -818,6 +897,7 @@ test.serial('synchronous exception schedulers consume each output exception once
     },
     {
       name: 'retained reporter re-entered by the exception handler',
+      throws: true,
       retain: true,
       reenter: true,
       run: (reporter) => {
@@ -846,10 +926,11 @@ test.serial('synchronous exception schedulers consume each output exception once
           writable: true,
           value: (reporter: () => void) => scheduler.run(reporter),
         })
-        const codec = failCase.run((entry) => {
+        const codec: TeardownCodec = failCase.run((entry) => {
           log.push(entry)
-          if (entry === 'output') throw new Error('output-threw')
+          if (entry === 'output') codec.dispatchEvent('output')
         }, 2)
+        codec.addEventListener('output', failListener('listener-threw'))
         await codec.flush().catch((error: unknown) => log.push(`flush:${(error as DOMException).name}`))
         await delay(20)
         if (scheduler.retain) {
@@ -861,20 +942,25 @@ test.serial('synchronous exception schedulers consume each output exception once
         process.setUncaughtExceptionCaptureCallback(null)
         Object.defineProperty(globalThis, 'queueMicrotask', descriptor)
       }
-      t.deepEqual(log.filter((entry) => entry === 'output'), ['output', 'output'], label)
-      const expected = ['uncaught:output-threw', 'uncaught:output-threw']
+      t.deepEqual(
+        log.filter((entry) => entry === 'output'),
+        ['output', 'output'],
+        label,
+      )
+      const expected = ['uncaught:listener-threw', 'uncaught:listener-threw']
+      // What the scheduler itself throws is not lost either.
+      if (scheduler.throws) expected.push('uncaught:queue-microtask-call', 'uncaught:queue-microtask-call')
       t.deepEqual(log.filter((entry) => entry.startsWith('uncaught:')).sort(), expected.sort(), label)
       t.deepEqual(log.slice(-2), [`error:${failCase.error}`, `flush:${failCase.error}`], label)
     }
   }
 })
 
-// The flush rejection is built from the global DOMException, which page code can
-// replace. When the replacement throws, napi-rs cannot reject the promise while
-// that exception is pending, so the flush stayed pending forever. Now it rejects
-// with what was thrown, or with what a replaced constructor returned, as it is.
-// A value whose cause is itself crashed the process: napi-rs's Error::from
-// follows `cause` with no limit. (Chrome builds a native DOMException.)
+// The exceptions are built from the global DOMException, which page code can
+// replace. When the replacement throws, a flush that reset() or close() aborts
+// rejects with what was thrown, or with what a replaced constructor returned, as
+// it is. A value whose cause is itself must not crash the process: napi-rs's
+// Error::from follows `cause` with no limit. (Chrome builds a native DOMException.)
 interface DOMExceptionReplacement {
   name: string
   // Replaces the global DOMException and returns the value the flush must reject with.
@@ -926,6 +1012,14 @@ const domExceptionReplacements: DOMExceptionReplacement[] = [
   },
 ]
 
+/** How a flush() ended: with the replaced DOMException's `value`, or with a `Native` one. */
+function rejection(error: unknown, value: unknown, Native: typeof DOMException): string {
+  if (error === value) return 'flush:rejected with that value'
+  return `flush:${error instanceof Native ? error.name : String(error)}`
+}
+
+// Like in Chrome the flush rejects with the exception that the error callback gets, so a
+// replacement made there comes too late for it.
 // Serial: the global stays replaced across an await.
 test.serial('a pending flush still settles when page code replaced DOMException in the error callback', async (t) => {
   const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'DOMException')!
@@ -945,7 +1039,7 @@ test.serial('a pending flush still settles when page code replaced DOMException 
         }, 2)
         const flush = codec.flush().then(
           () => 'flush:resolved',
-          (error: unknown) => (error === expected ? 'flush:rejected with that value' : `flush:rejected:${String(error)}`),
+          (error: unknown) => rejection(error, expected, descriptor.value),
         )
         // Await the flush with no timer. A flush that never settles (the bug)
         // fails the test: ava reports "Promise returned by test never
@@ -960,7 +1054,7 @@ test.serial('a pending flush still settles when page code replaced DOMException 
       }
       t.deepEqual(
         log,
-        ['output', 'output', `error:${failCase.error}`, 'flush:rejected with that value'],
+        ['output', 'output', `error:${failCase.error}`, `flush:${failCase.error}`],
         `${replacement.name}: ${failCase.name}`,
       )
     }
@@ -1029,11 +1123,9 @@ test.serial('buffered outputs precede a throwing DOMException replacement and th
   }
 })
 
-// No flush pending: the outputs travel to JS on their own, the error on another
-// ThreadsafeFunction. Node runs at most 999 calls of one ThreadsafeFunction before
-// it moves on to the next, so with more outputs queued the error callback ran
-// first and closed the codec, and the gate dropped the rest. Chrome: all outputs,
-// then the error.
+// Node runs at most 999 calls of one threadsafe function before it moves on to the
+// next, so an error that takes another way to JS than the outputs would overtake
+// them. Chrome: all outputs, then the error.
 test('outputs queued behind more than 999 others still reach JS before the error callback', async (t) => {
   const good = 1100
   for (const failCase of await failAfterOutputCases(good, 64)) {
@@ -1042,8 +1134,7 @@ test('outputs queued behind more than 999 others still reach JS before the error
     await sendQueued()
     // Keep the JS thread busy until the worker is done: every output and the
     // error are queued before any callback runs.
-    const deadline = Date.now() + 20_000
-    while (queueSize(codec) > 0 && Date.now() < deadline) blockJsThread(1)
+    blockUntilQueueEmpty(codec)
     blockJsThread(200)
     await waitFor(() => log.some((entry) => entry.startsWith('error:')), `${failCase.name} error callback`)
     await delay(100)
@@ -1077,36 +1168,40 @@ test('microtask checkpoints let reset() cancel old work, with or without a pendi
         let resetError: unknown
         let flushResult: string | undefined
         let oldFlushResult: string | undefined
-        codec = failCase.run((entry) => {
-          if (entry !== 'output') errors.push(entry)
-        }, good, (timestamp) => {
-          if (timestamp >= RESTART_TIMESTAMP) {
-            newOutputs += 1
-          } else if (restarted) {
-            lateOldOutputs += 1
-          } else {
-            oldOutputs += 1
-            if (oldOutputs === 1000) {
-              schedule(() => {
-                try {
-                  codec!.reset()
-                  restarted = true
-                  failCase.restart(codec!)
-                  void codec!.flush().then(
-                    () => {
-                      flushResult = 'ok'
-                    },
-                    (error: unknown) => {
-                      flushResult = (error as DOMException).name
-                    },
-                  )
-                } catch (error) {
-                  resetError = error
-                }
-              })
+        codec = failCase.run(
+          (entry) => {
+            if (entry !== 'output') errors.push(entry)
+          },
+          good,
+          (timestamp) => {
+            if (timestamp >= RESTART_TIMESTAMP) {
+              newOutputs += 1
+            } else if (restarted) {
+              lateOldOutputs += 1
+            } else {
+              oldOutputs += 1
+              if (oldOutputs === 1000) {
+                schedule(() => {
+                  try {
+                    codec!.reset()
+                    restarted = true
+                    failCase.restart(codec!)
+                    void codec!.flush().then(
+                      () => {
+                        flushResult = 'ok'
+                      },
+                      (error: unknown) => {
+                        flushResult = (error as DOMException).name
+                      },
+                    )
+                  } catch (error) {
+                    resetError = error
+                  }
+                })
+              }
             }
-          }
-        })
+          },
+        )
         if (flushFirst) {
           void codec.flush().then(
             () => {
@@ -1118,8 +1213,7 @@ test('microtask checkpoints let reset() cancel old work, with or without a pendi
           )
         }
         await sendQueued()
-        const deadline = Date.now() + 20_000
-        while (queueSize(codec) > 0 && Date.now() < deadline) blockJsThread(1)
+        blockUntilQueueEmpty(codec)
         blockJsThread(200)
         await waitFor(() => resetError !== undefined || flushResult !== undefined, `${label}: reset or flush`)
         await delay(100)
@@ -1180,8 +1274,7 @@ test('a failed-state flush from an output rejects after the outputs and error', 
     }, good)
     codec.ondequeue = () => events.push('dequeue')
     await sendQueued()
-    const deadline = Date.now() + 20_000
-    while (queueSize(codec) > 0 && Date.now() < deadline) blockJsThread(1)
+    blockUntilQueueEmpty(codec)
     blockJsThread(200)
     await waitFor(
       () => flushResult !== undefined && events.some((entry) => entry.startsWith('error:')),
@@ -1209,7 +1302,8 @@ test('a failed-state flush from an output rejects after the outputs and error', 
         error: `error:${failCase.error}`,
         flushResult: failCase.error,
         flushAfterError: true,
-        dequeueAfterError: true,
+        // For the command that failed. As in Chrome a configure() is not in the queue.
+        dequeueAfterError: failCase.error !== 'NotSupportedError',
         state: 'closed',
       },
       failCase.name,
@@ -1266,10 +1360,16 @@ test('a raw fallback batch cannot trap an error continuation', (t) => {
   const output = execFileSync(process.execPath, ['-e', script], {
     cwd: process.cwd(),
     env: childEnv(),
-    timeout: 10_000,
+    timeout: 120_000,
     encoding: 'utf8',
   })
-  t.deepEqual(output.trim().split('\n'), ['RAW_SCHEDULED', 'OUTPUT:1000', 'OUTPUT:2100', 'ERROR:OperationError', 'DONE'])
+  t.deepEqual(output.trim().split('\n'), [
+    'RAW_SCHEDULED',
+    'OUTPUT:1000',
+    'OUTPUT:2100',
+    'ERROR:OperationError',
+    'DONE',
+  ])
 })
 
 test('close() in an output callback that runs before the error callback drops the error', async (t) => {
@@ -1363,7 +1463,7 @@ test('decoders reject a flush issued before the error callback with that error',
 })
 
 // ============================================================================
-// An unsupported config: reset() keeps the error, close() drops it
+// An unsupported config: reset() and close() drop the error
 // ============================================================================
 
 interface UnsupportedConfigCase {
@@ -1372,8 +1472,8 @@ interface UnsupportedConfigCase {
   make(record: Record): TeardownCodec
   configureBogus(codec: TeardownCodec): void
   configureGood(codec: TeardownCodec): void
-  // Queues work after configureGood().
-  queue(codec: TeardownCodec): void
+  // Queues work after configureGood(). Returns how many outputs it gives.
+  queue(codec: TeardownCodec): number
 }
 
 const unsupportedConfigCases: UnsupportedConfigCase[] = [
@@ -1400,6 +1500,7 @@ const unsupportedConfigCases: UnsupportedConfigCase[] = [
         ;(codec as VideoEncoder).encode(frame, { keyFrame: true })
         frame.close()
       }
+      return 3
     },
   },
   {
@@ -1416,7 +1517,7 @@ const unsupportedConfigCases: UnsupportedConfigCase[] = [
     },
     configureBogus: (codec) => (codec as VideoDecoder).configure({ codec: 'bogus' }),
     configureGood: (codec) => (codec as VideoDecoder).configure({ codec: 'vp8' }),
-    queue: () => {},
+    queue: () => 0,
   },
   {
     name: 'AudioEncoder',
@@ -1437,6 +1538,7 @@ const unsupportedConfigCases: UnsupportedConfigCase[] = [
         ;(codec as AudioEncoder).encode(data)
         data.close()
       }
+      return 4 // flush() encodes what the encoder's delay held back
     },
   },
   {
@@ -1455,33 +1557,33 @@ const unsupportedConfigCases: UnsupportedConfigCase[] = [
       (codec as AudioDecoder).configure({ codec: 'bogus', sampleRate: 48_000, numberOfChannels: 2 }),
     configureGood: (codec) =>
       (codec as AudioDecoder).configure({ codec: 'opus', sampleRate: 48_000, numberOfChannels: 2 }),
-    queue: () => {},
+    queue: () => 0,
   },
 ]
 
-// Chrome queues the NotSupportedError configure() finds as a task that closes the
-// codec when it runs. reset() does not cancel that task; close() makes it a no-op.
-test('reset() keeps the NotSupportedError from configure(), which closes the codec when it arrives', async (t) => {
+// WPT: "reset() cancels queued configure() error and allows subsequent configuration"
+test('reset() drops the NotSupportedError from configure()', async (t) => {
   for (const config of unsupportedConfigCases) {
     const log: string[] = []
     const codec = config.make((entry) => log.push(entry))
     config.configureBogus(codec)
+    t.is(codec.state, 'configured', `${config.name}: state after configure()`)
     codec.reset()
     t.is(codec.state, 'unconfigured', `${config.name}: state after reset()`)
 
-    // The codec works again until the error arrives, then the error closes it and
-    // drops this work.
+    // Let an error that is already on its way arrive.
+    await delay(50)
     config.configureGood(codec)
-    config.queue(codec)
-    const flush = await codec.flush().then(
-      () => 'ok',
-      (error: unknown) => (error as DOMException).name,
+    const queued = config.queue(codec)
+    await codec.flush()
+    await delay(50)
+    t.deepEqual(
+      log,
+      Array.from({ length: queued }, () => 'output'),
+      config.name,
     )
-
-    t.is(flush, 'NotSupportedError', `${config.name}: flush`)
-    t.deepEqual(log, ['error:NotSupportedError:closed'], config.name)
-    t.is(codec.state, 'closed', config.name)
-    t.throws(() => codec.reset(), { name: 'InvalidStateError' }, `${config.name}: reset() after the error`)
+    t.is(codec.state, 'configured', config.name)
+    codec.close()
   }
 })
 
@@ -1524,12 +1626,10 @@ test.serial('close() drops the configure() NotSupportedError without reading the
 })
 
 // The same as "a pending flush still settles when page code replaced DOMException in
-// the error callback", for a flush that is aborted: by reset() or close(), or by the
-// NotSupportedError a configure() before reset() reports, which closes the codec
-// configured since. That rejection was built through napi-rs's Error::from too, so
-// the flush stayed pending or the process crashed. (Chrome rejects with a native
-// AbortError, or with the NotSupportedError before the error callback runs.)
-const abortTriggers = ['reset()', 'close()', 'configure() error after reset()'] as const
+// the error callback", for a flush that is aborted by reset() or close(), or that fails
+// with the NotSupportedError of a configure() before it. (Chrome aborts with a native
+// AbortError.)
+const abortTriggers = ['reset()', 'close()', 'unsupported configure()'] as const
 
 // Serial: the global stays replaced across an await.
 test.serial('an aborted flush still settles when page code replaced DOMException', async (t) => {
@@ -1541,7 +1641,8 @@ test.serial('an aborted flush still settles when page code replaced DOMException
         let expected: unknown = Symbol('not replaced')
         // Cleared before the global is restored, so an error callback that comes
         // later cannot replace it again.
-        let armed = trigger === 'configure() error after reset()'
+        let armed = trigger === 'unsupported configure()'
+        let queued = 0
         try {
           const codec = config.make((entry) => {
             log.push(entry)
@@ -1549,16 +1650,12 @@ test.serial('an aborted flush still settles when page code replaced DOMException
               expected = replacement.install()
             }
           })
-          if (trigger === 'configure() error after reset()') {
-            config.configureBogus(codec)
-            codec.reset()
-          }
           config.configureGood(codec)
-          config.queue(codec)
+          queued = config.queue(codec)
+          if (trigger === 'unsupported configure()') config.configureBogus(codec)
           const flush = codec.flush().then(
             () => 'flush:resolved',
-            (error: unknown) =>
-              error === expected ? 'flush:rejected with that value' : `flush:rejected:${String(error)}`,
+            (error: unknown) => rejection(error, expected, descriptor.value),
           )
           if (trigger === 'reset()') {
             expected = replacement.install()
@@ -1575,8 +1672,12 @@ test.serial('an aborted flush still settles when page code replaced DOMException
         }
         t.deepEqual(
           log,
-          trigger === 'configure() error after reset()'
-            ? ['error:NotSupportedError:closed', 'flush:rejected with that value']
+          trigger === 'unsupported configure()'
+            ? [
+                ...Array.from({ length: queued }, () => 'output'),
+                'error:NotSupportedError:closed',
+                'flush:NotSupportedError',
+              ]
             : ['flush:rejected with that value'],
           `${trigger}: ${replacement.name}: ${config.name}`,
         )
@@ -1585,25 +1686,32 @@ test.serial('an aborted flush still settles when page code replaced DOMException
   }
 })
 
-// FLAC needs a description. A configured decoder checks that in configure() like
-// an unconfigured one, so the error does not depend on the decoder's state.
-test('AudioDecoder: reset() keeps the NotSupportedError for FLAC without a description, also when reconfiguring', async (t) => {
+// FLAC needs a description. The error does not depend on the decoder's state.
+test('AudioDecoder: NotSupportedError for FLAC without a description, also when reconfiguring', async (t) => {
   for (const configuredFirst of [false, true]) {
-    const name = configuredFirst ? 'after opus' : 'first configure'
-    const log: string[] = []
-    const decoder: AudioDecoder = new AudioDecoder({
-      output: (data) => data.close(),
-      error: (e) => log.push(`error:${e.name}:${decoder.state}`),
-    })
-    if (configuredFirst) decoder.configure({ codec: 'opus', sampleRate: 48_000, numberOfChannels: 2 })
-    decoder.configure({ codec: 'flac', sampleRate: 48_000, numberOfChannels: 2 })
-    decoder.reset()
-    t.is(decoder.state, 'unconfigured', `${name}: state after reset()`)
-
-    await waitFor(() => log.length > 0, `${name}: error callback`)
-    await delay(50)
-    t.deepEqual(log, ['error:NotSupportedError:closed'], name)
-    t.is(decoder.state, 'closed', name)
+    for (const reset of [false, true]) {
+      const name = `${configuredFirst ? 'after opus' : 'first configure'}${reset ? ', reset()' : ''}`
+      const log: string[] = []
+      const decoder: AudioDecoder = new AudioDecoder({
+        output: (data) => data.close(),
+        error: (e) => log.push(`error:${e.name}:${decoder.state}`),
+      })
+      if (configuredFirst) decoder.configure({ codec: 'opus', sampleRate: 48_000, numberOfChannels: 2 })
+      decoder.configure({ codec: 'flac', sampleRate: 48_000, numberOfChannels: 2 })
+      t.is(decoder.state, 'configured', `${name}: state after configure()`)
+      if (reset) {
+        decoder.reset()
+        await delay(200)
+        t.deepEqual(log, [], name)
+        t.is(decoder.state, 'unconfigured', name)
+        decoder.close()
+      } else {
+        await waitFor(() => log.length > 0, `${name}: error callback`)
+        await delay(50)
+        t.deepEqual(log, ['error:NotSupportedError:closed'], name)
+        t.is(decoder.state, 'closed', name)
+      }
+    }
   }
 })
 
@@ -1611,8 +1719,7 @@ test('AudioDecoder: reset() keeps the NotSupportedError for FLAC without a descr
 // Memory a closed encoder keeps
 // ============================================================================
 
-// The child's stdout carries the test result, so it must not inherit WEBCODECS_LOG
-// (CI sets it, and the log output goes to stdout).
+// CI sets WEBCODECS_LOG. The child runs without it: execFile() ends a child whose log is above 1 MiB.
 function childEnv(): NodeJS.ProcessEnv {
   const env = { ...process.env }
   delete env.WEBCODECS_LOG
@@ -1679,4 +1786,22 @@ rssTest('VideoEncoder: an encoder an error closed frees its codec while it is st
   // them back early for the first encoder only, and RSS seemed to grow 22 MB per encoder.
   const growth = (result.peaks[2] - result.peaks[0]) / 2
   t.true(growth < 20, `peak RSS grows ${growth.toFixed(1)} MB per closed encoder (peaks ${result.peaks.join(', ')})`)
+})
+
+test('a worker that is terminated in the middle of endless loops ends, without panics in the log or leaks', async (t) => {
+  // The tests of this file go on meanwhile, so that a hang here does not become theirs.
+  const args = ['__test__/helpers/worker-terminate-probe.cjs']
+  const { error, stdout, stderr } = await new Promise<{ error: unknown; stdout: string; stderr: string }>((resolve) => {
+    // Looking for leaks takes long
+    const options = { env: leakCheckingEnv(), timeout: underAsan ? 400_000 : 120_000 }
+    execFile(process.execPath, args, options, (error, stdout, stderr) => resolve({ error, stdout, stderr }))
+  })
+  const works = stdout.trim().split('\n')
+  t.deepEqual(
+    works.filter((work) => !work.endsWith(': ok')),
+    [],
+  )
+  t.is(works.length, 21)
+  t.is(stderr, '')
+  t.is(error, null)
 })

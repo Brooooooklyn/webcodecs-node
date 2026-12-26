@@ -5,6 +5,7 @@
   "printWidth": 120,
   "trailingComma": "all",
   "arrowParens": "always",
+  "sortPackageJson": false,
   "ignorePatterns": [
     "dist/**",
     "node_modules/**",
@@ -12,6 +13,10 @@
     "ffmpeg-build/**",
     "ffmpeg-src/**",
     "example/*.json",
-    "vendor/**"
+    "target/**",
+    "vendor/**",
+    "pnpm-lock.yaml",
+    "__test__/fixtures/**",
+    "__test__/wpt/upstream/**"
   ]
 }

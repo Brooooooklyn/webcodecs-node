@@ -118,8 +118,8 @@ runTest('Mp4Demuxer: get video decoder config', async (t) => {
   t.truthy(config, 'Should have video decoder config')
   if (config) {
     t.truthy(config.codec, 'Config should have codec string')
-    t.true(config.codedWidth > 0, 'Config should have width')
-    t.true(config.codedHeight > 0, 'Config should have height')
+    t.true(config.codedWidth! > 0, 'Config should have width')
+    t.true(config.codedHeight! > 0, 'Config should have height')
   }
 
   demuxer.close()
@@ -239,12 +239,8 @@ runTest('Mp4Demuxer: rejects overlapping callback demux sessions', async (t) => 
   // exited worker into a hung suite (observed on Windows CI). The start/finish
   // split distinguishes "worker never ran" from "delivery stalled", and a
   // short session then fails on the count instead of hanging.
-  await waitFor(
-    () => demuxer.state === 'demuxing' || outputCount > 0,
-    'callback demux session to start',
-    60_000,
-  )
-  await waitFor(() => demuxer.state !== 'demuxing', 'callback demux session to finish', 60_000)
+  await waitFor(() => demuxer.state === 'demuxing' || outputCount > 0, 'callback demux session to start')
+  await waitFor(() => demuxer.state !== 'demuxing', 'callback demux session to finish')
   t.is(demuxer.state, 'ready')
   t.is(outputCount, 100)
   await t.notThrowsAsync(() => demuxer.demuxAsync(1))
@@ -403,7 +399,7 @@ runTest('Mp4Demuxer: error on invalid file path', async (t) => {
   })
 
   await t.throwsAsync(() => demuxer.load('/nonexistent/path/file.mp4'), {
-    message: /Failed to open file/,
+    message: /^Failed to open '\/nonexistent\/path\/file\.mp4': /,
   })
 
   demuxer.close()
@@ -1173,7 +1169,10 @@ runTest('Mp4Demuxer: async iterator with for-await-of', async (t) => {
   }
 
   t.true(chunks.length > 0, 'Should have iterated over chunks')
-  t.true(chunks.every((c) => c.chunkType === 'video' || c.chunkType === 'audio'), 'All chunks should be video or audio')
+  t.true(
+    chunks.every((c) => c.chunkType === 'video' || c.chunkType === 'audio'),
+    'All chunks should be video or audio',
+  )
 
   demuxer.close()
 })
@@ -1303,7 +1302,10 @@ runTest('WebMDemuxer: async iterator with for-await-of', async (t) => {
   }
 
   t.true(chunks.length > 0, 'Should have iterated over chunks')
-  t.true(chunks.every((c) => c.chunkType === 'video'), 'All chunks should be video (VP9 only)')
+  t.true(
+    chunks.every((c) => c.chunkType === 'video'),
+    'All chunks should be video (VP9 only)',
+  )
 
   demuxer.close()
 })
@@ -1365,7 +1367,10 @@ runTest('MkvDemuxer: async iterator with for-await-of', async (t) => {
   }
 
   t.true(chunks.length > 0, 'Should have iterated over chunks')
-  t.true(chunks.every((c) => c.chunkType === 'video'), 'All chunks should be video (H.264 only)')
+  t.true(
+    chunks.every((c) => c.chunkType === 'video'),
+    'All chunks should be video (H.264 only)',
+  )
 
   demuxer.close()
 })

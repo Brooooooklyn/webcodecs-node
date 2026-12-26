@@ -6,19 +6,32 @@ This directory contains tests ported from the [W3C Web Platform Tests](https://g
 
 | Status      | Count |
 | ----------- | ----- |
-| **Passing** | 608   |
+| **Passing** | 1373  |
 | **Skipped** | 6     |
-| **Failing** | 0     |
-| **Total**   | 614   |
+| **Failing** | 18    |
+| **Total**   | 1397  |
 
 ## Test Files Overview
 
 ### VideoFrame Tests
 
-| File                              | Tests       | Status       | Notes                                                |
-| --------------------------------- | ----------- | ------------ | ---------------------------------------------------- |
-| `video-frame-wpt.spec.ts`         | 116 passing | **Complete** | All pixel formats, format conversion, security (WPT) |
-| `video-frame-orientation.spec.ts` | 6 passing   | **Complete** | Rotation, flip properties and combinations           |
+| File                                 | Tests                              | Notes                                                |
+| ------------------------------------ | ---------------------------------- | ---------------------------------------------------- |
+| `upstream.spec.ts`                   | 294 passing, 18 failing, 6 skipped | WPT's own files, unmodified (see below)              |
+| `video-frame-wpt.spec.ts`            | 128 passing                        | All pixel formats, format conversion, security (WPT) |
+| `../video-frame-orientation.spec.ts` | 30 passing                         | Rotation, flip properties and combinations           |
+
+`upstream.spec.ts` runs the files in `upstream/` with the part of testharness.js in `../helpers/testharness.ts`:
+`encoded-video-chunk`, `encoded-audio-chunk`, `audio-data`, `transfering`, `videoFrame-construction`, `videoFrame-copyTo`,
+`videoFrame-copyTo-rgb`, `videoFrame-odd-size`, `videoFrame-orientation`, `video-encoder`, `video-encoder-flush`,
+`video-decoder`, `audio-encoder` and `audio-decoder`. To update them, copy the files again and change the commit in the
+spec.
+
+- **Failing:** `I420AP12`, `I422AP12` and `I444AP12` are not supported. A frame made from data keeps the coded size it is
+  given; WPT expects the size of `visibleRect`, because Chrome copies only that part (the spec allows both).
+  The codec string `vp9` is accepted, which WPT wants refused as ambiguous. AudioEncoder converts input that differs from
+  its config, see [below](#audioencoder-input-unlike-its-config).
+- **Skipped:** tests that compare with `drawImage()` of a VideoFrame, close an ImageBitmap, or need an empty canvas.
 
 **Format Conversion (WPT `videoFrame-copyTo-rgb.any.js`):**
 
@@ -34,7 +47,7 @@ This directory contains tests ported from the [W3C Web Platform Tests](https://g
 | ------------------------------------- | ----------------------- | ------- |
 | Layout offset overflow (2³²-2)        | TypeError               | ✅ Pass |
 | Layout stride × height overflow       | TypeError               | ✅ Pass |
-| Rect alignment with format conversion | Validates source format | ✅ Pass |
+| Rect alignment with format conversion | Validates output format | ✅ Pass |
 
 **Supported Pixel Formats:**
 
@@ -47,7 +60,7 @@ This directory contains tests ported from the [W3C Web Platform Tests](https://g
 
 | File                     | Tests      | Status       | Notes                 |
 | ------------------------ | ---------- | ------------ | --------------------- |
-| `audio-data-wpt.spec.ts` | 38 passing | **Complete** | All formats supported |
+| `audio-data-wpt.spec.ts` | 67 passing | **Complete** | All formats supported |
 
 **Supported Audio Formats:**
 
@@ -58,24 +71,25 @@ This directory contains tests ported from the [W3C Web Platform Tests](https://g
 
 | File                        | Tests      | Status       | Notes                                |
 | --------------------------- | ---------- | ------------ | ------------------------------------ |
-| `encoded-chunk-wpt.spec.ts` | 20 passing | **Complete** | EncodedVideoChunk, EncodedAudioChunk |
+| `encoded-chunk-wpt.spec.ts` | 53 passing | **Complete** | EncodedVideoChunk, EncodedAudioChunk |
 
 ### ImageDecoder Tests
 
 | File                        | Tests      | Status       | Notes                                                                                        |
 | --------------------------- | ---------- | ------------ | -------------------------------------------------------------------------------------------- |
-| `image-decoder-wpt.spec.ts` | 15 passing | **Complete** | PNG, JPEG, GIF, WebP, AVIF                                                                   |
-| `image-decoder.spec.ts`     | 31 passing | **Complete** | Options: desiredWidth/Height (JPEG only, like Chrome), preferAnimation, colorSpaceConversion |
+| `image-decoder-wpt.spec.ts` | 33 passing | **Complete** | PNG, JPEG, GIF, WebP, AVIF                                                                   |
+| `../image-decoder.spec.ts`  | 56 passing | **Complete** | Options: desiredWidth/Height (JPEG only, like Chrome), preferAnimation, colorSpaceConversion |
 
 ### VideoEncoder Tests
 
-| File                                 | Tests                | Status       | Notes                              |
-| ------------------------------------ | -------------------- | ------------ | ---------------------------------- |
-| `video-encoder-behavior.spec.ts`     | 25 passing           | **Complete** | Encode, flush, reset, callbacks    |
-| `video-encoder-config.spec.ts`       | 42 passing           | **Complete** | isConfigSupported, configure       |
-| `video-encoder-orientation.spec.ts`  | 4 passing, 1 skipped | **Complete** | Rotation, flip in encoded output   |
-| `video-encoder-content-hint.spec.ts` | 7 passing            | **Complete** | contentHint config preservation    |
-| `per-frame-qp-encoding.spec.ts`      | 13 passing           | **Complete** | bitrateMode: 'quantizer', codec QP |
+| File                                 | Tests      | Status       | Notes                              |
+| ------------------------------------ | ---------- | ------------ | ---------------------------------- |
+| `video-encoder-behavior.spec.ts`     | 23 passing | **Complete** | Encode, flush, reset, callbacks    |
+| `video-encoder-config.spec.ts`       | 47 passing | **Complete** | isConfigSupported, configure       |
+| `video-encoder-orientation.spec.ts`  | 5 passing  | **Complete** | Rotation, flip in encoded output   |
+| `video-encoder-content-hint.spec.ts` | 7 passing  | **Complete** | contentHint config preservation    |
+| `video-encoder-rescaling.spec.ts`    | 10 passing | **Complete** | Frames of another size than config |
+| `per-frame-qp-encoding.spec.ts`      | 12 passing | **Complete** | bitrateMode: 'quantizer', codec QP |
 
 **Supported Video Codecs (Encoding):**
 
@@ -87,54 +101,51 @@ This directory contains tests ported from the [W3C Web Platform Tests](https://g
 
 ### VideoDecoder Tests
 
-| File                             | Tests      | Status       | Notes                                 |
-| -------------------------------- | ---------- | ------------ | ------------------------------------- |
-| `video-decoder-behavior.spec.ts` | 16 passing | **Complete** | Decode, flush, reset, callbacks       |
-| `video-decoder-config.spec.ts`   | 17 passing | **Complete** | isConfigSupported, configure          |
-| `codec-specific-decoder.spec.ts` | 24 passing | **Complete** | H.264, VP8, VP9, AV1, SEI, interlaced |
+| File                                   | Tests       | Notes                                                                          |
+| -------------------------------------- | ----------- | ------------------------------------------------------------------------------ |
+| `video-decoder-config.spec.ts`         | 42 passing  | `video-decoder.https.any.js`                                                   |
+| `video-decoder-codec-specific.spec.ts` | 186 passing | `videoDecoder-codec-specific`, `-orientation`, `-h264-sei`, `-interlaced-h264` |
+| `video-decoder-behavior.spec.ts`       | 18 passing  | Decode, flush, reset, callbacks                                                |
+| `codec-specific-decoder.spec.ts`       | 25 passing  | Codec strings, and the audio codecs                                            |
+
+Every assertion of the first two is ported, for AV1, VP8, VP9, H.264 and H.265 (AVC/HEVC and Annex B), except:
+
+- The codec strings `vp9`, `av01` and `av1` are accepted. WPT wants `vp9` refused as ambiguous.
 
 ### AudioEncoder Tests
 
-| File                             | Tests      | Status       | Notes                        |
-| -------------------------------- | ---------- | ------------ | ---------------------------- |
-| `audio-encoder-behavior.spec.ts` | 10 passing | **Complete** | Encode, flush, callbacks     |
-| `audio-encoder-config.spec.ts`   | 18 passing | **Complete** | isConfigSupported, configure |
-
-**Supported Audio Codecs (Encoding):**
-
-- AAC (`mp4a.40.2`)
-- Opus (`opus`)
-- MP3 (`mp3`)
-- FLAC (`flac`)
+| File                                   | Tests      | Status       | Notes                          |
+| -------------------------------------- | ---------- | ------------ | ------------------------------ |
+| `audio-encoder-behavior.spec.ts`       | 35 passing | **Complete** | Encode, flush, callbacks       |
+| `audio-encoder-config.spec.ts`         | 71 passing | **Complete** | isConfigSupported, configure   |
+| `audio-encoder-codec-specific.spec.ts` | 6 passing  | **Complete** | `audio-encoder-codec-specific` |
 
 ### AudioDecoder Tests
 
-| File                             | Tests      | Status       | Notes                        |
-| -------------------------------- | ---------- | ------------ | ---------------------------- |
-| `audio-decoder-behavior.spec.ts` | 12 passing | **Complete** | Decode, flush, callbacks     |
-| `audio-decoder-config.spec.ts`   | 18 passing | **Complete** | isConfigSupported, configure |
+| File                                   | Tests       | Status       | Notes                         |
+| -------------------------------------- | ----------- | ------------ | ----------------------------- |
+| `audio-decoder-behavior.spec.ts`       | 20 passing  | **Complete** | Decode, flush, callbacks      |
+| `audio-decoder-config.spec.ts`         | 42 passing  | **Complete** | isConfigSupported, configure  |
+| `audio-decoder-codec-specific.spec.ts` | 119 passing | **Complete** | `audioDecoder-codec-specific` |
 
 ### VideoColorSpace Tests
 
 | File                        | Tests      | Status       | Notes               |
 | --------------------------- | ---------- | ------------ | ------------------- |
-| `video-color-space.spec.ts` | 19 passing | **Complete** | Constructor, toJSON |
+| `video-color-space.spec.ts` | 57 passing | **Complete** | Constructor, toJSON |
 
 ### Full Cycle Tests (Encode/Decode Roundtrip)
 
-| File                      | Tests                 | Status       | Notes           |
-| ------------------------- | --------------------- | ------------ | --------------- |
-| `full-cycle-test.spec.ts` | 19 passing, 5 skipped | **Complete** | All codecs work |
+| File                      | Tests      | Status       | Notes           |
+| ------------------------- | ---------- | ------------ | --------------- |
+| `full-cycle-test.spec.ts` | 43 passing | **Complete** | All codecs work |
 
 **Test Variants:**
 
 - Basic encoding and decoding
 - Realtime latency mode
 - Stripped color space (test bitstream-embedded color space)
-
-**Skipped Tests:**
-
-- Rate control tests (dynamic bitrate reconfiguration) - covered by `reconfiguring-encoder.spec.ts`
+- Rate control (bitrate changes on the running encoder)
 
 ### Encoder Reconfiguration Tests
 
@@ -153,27 +164,15 @@ Tests dynamic encoder reconfiguration with:
 
 ### Temporal SVC Encoding Tests
 
-| File                            | Tests     | Status      | Notes                                    |
-| ------------------------------- | --------- | ----------- | ---------------------------------------- |
-| `temporal-svc-encoding.spec.ts` | 8 passing | **Passing** | L1Tx temporal layer metadata implemented |
+| File                            | Tests     | Status       | Notes                                |
+| ------------------------------- | --------- | ------------ | ------------------------------------ |
+| `temporal-svc-encoding.spec.ts` | 9 passing | **Complete** | The base layer is decoded on its own |
 
-**Implementation:**
-
-- `scalabilityMode` L1Tx modes populate `metadata.svc.temporalLayerId`
-- Temporal layer ID computed from output frame pattern per W3C spec
-- L1T2: [0, 1, 0, 1, ...], L1T3: [0, 2, 1, 2, 0, 2, 1, 2, ...]
-- Multi-spatial modes (L2T*, S*) not yet supported
-
-**Skipped WPT Assertions:**
-
-The following assertions from the original WPT are skipped because our implementation only computes temporal layer metadata. FFmpeg is NOT configured for actual SVC encoding, so base layer frames cannot be decoded independently:
-
-```javascript
-// WPT: assert_equals(frames_decoded, base_layer_frames);
-// WPT: assert_equals(corrupted_frames.length, 0, `corrupted_frames: ${corrupted_frames}`);
-```
-
-See: `src/webcodecs/video_encoder.rs` - temporal layer ID computed from frame pattern, not FFmpeg SVC
+- `metadata.svc.temporalLayerId` names real layers: L1T2 is [0, 1, 0, 1, ...], L1T3 is [0, 2, 1, 2, ...]
+- VP8 and VP9 have layers in every FFmpeg build, AV1 and H.264 only with the encoder patches, and AV1 not on Windows x64.
+  Without them the test expects `isConfigSupported()` to say no (see `helpers/ffmpeg-archive.ts`); the same goes for the per-frame
+  quantizer of AV1
+- Modes with spatial layers (L2T*, S2T*, etc.) are not supported
 
 ---
 
@@ -183,7 +182,7 @@ See: `src/webcodecs/video_encoder.rs` - temporal layer ID computed from frame pa
 
 These tests require browser APIs not available in Node.js:
 
-- `video-frame-serialization.any.js` - MessageChannel transfer
+- `video-frame-serialization.any.js` - MessageChannel transfer (`clone()` is tested in `video-frame-wpt.spec.ts`)
 - `audio-data-serialization.any.js` - MessageChannel transfer
 - `chunk-serialization.any.js` - Serialization
 - `videoFrame-texImage.any.js` - WebGL textures
@@ -197,39 +196,33 @@ These tests require browser APIs not available in Node.js:
 
 VideoFrame `rotation` and `flip` properties are fully implemented:
 
-- `videoFrame-orientation.any.js` → `video-frame-orientation.spec.ts` ✅
+- `videoFrame-orientation.any.js` → `upstream.spec.ts` ✅
 - `video-encoder-orientation.https.any.js` → `video-encoder-orientation.spec.ts` ✅
-- `videoDecoder-codec-specific-orientation.https.any.js` - Decoder orientation not yet ported
+- `videoDecoder-codec-specific-orientation.https.any.js` → `video-decoder-codec-specific.spec.ts` ✅
 
 ### Per-Frame QP and Content Hint Tests
 
 - `per-frame-qp-encoding.https.any.js` → `per-frame-qp-encoding.spec.ts` ✅
 - `video-encoder-content-hint.https.any.js` → `video-encoder-content-hint.spec.ts` ✅
+- `video-encoder-rescaling.https.any.js` → `video-encoder-rescaling.spec.ts` ✅
 
 ### H.264 Specific Tests
 
-- `videoDecoder-h264-sei.https.any.js` → `codec-specific-decoder.spec.ts` ✅
-- `videoDecoder-interlaced-h264.https.any.js` → `codec-specific-decoder.spec.ts` ✅
+- `videoDecoder-h264-sei.https.any.js` → `video-decoder-codec-specific.spec.ts` ✅
+- `videoDecoder-interlaced-h264.https.any.js` → `video-decoder-codec-specific.spec.ts` ✅
 
-### Other Missing Tests
+### Transfer Tests
 
-- `transfering.https.any.js` - Transfer ownership (browser-only, partially applicable)
+- `transfering.https.any.js` → `upstream.spec.ts` ✅, with more cases of every `transfer` member in `transfering.spec.ts`
 
 ---
 
 ## Known Implementation Gaps
 
-### Alpha Plane Extraction (8-bit)
-
-| Format  | Bit Depth     | Status                 |
-| ------- | ------------- | ---------------------- |
-| `I422A` | 8-bit + alpha | Plane extraction issue |
-| `I444A` | 8-bit + alpha | Plane extraction issue |
-
 ### Temporal SVC
 
-- L1Tx modes (L1T2, L1T3) populate `metadata.svc.temporalLayerId`
-- Multi-spatial modes (L2T*, S2T*, etc.) not yet supported
+- L1T2 and L1T3 are supported, see above
+- Modes with spatial layers (L2T*, S2T*, etc.) are not supported
 
 ---
 
@@ -237,7 +230,7 @@ VideoFrame `rotation` and `flip` properties are fully implemented:
 
 ```bash
 # Run all WPT tests
-pnpm test --match='*wpt*'
+npx ava '__test__/wpt/**'
 
 # Run specific test file
 npx ava __test__/wpt/video-frame-wpt.spec.ts --verbose
@@ -252,60 +245,9 @@ npx ava __test__/wpt/*.spec.ts --match='*VideoEncoder*'
 
 This section documents intentional deviations from browser-based W3C Web Platform Tests behavior due to Node.js/FFmpeg implementation characteristics.
 
-### AudioEncoder Error Handling Timing
+### AudioEncoder input unlike its config
 
-**Tests affected:** `audio-encoder-behavior.spec.ts` - channel number variation, sample rate variation
-
-**W3C WPT expectation:**
-
-```javascript
-encoder.encode(bad_data)
-await promise_rejects_dom(t, 'EncodingError', encoder.flush())
-```
-
-The spec expects `flush()` to reject with `EncodingError` when encoding fails.
-
-**Our implementation:**
-Due to FFmpeg worker thread timing differences, the error callback may fire and close the encoder before `flush()` can reject with the proper error. When this happens, `flush()` throws `InvalidStateError: Cannot flush a closed codec` instead of `EncodingError`.
-
-**Test adaptation:**
-
-```javascript
-encoder.encode(badData)
-await new Promise((resolve) => setTimeout(resolve, 50)) // Allow error callback to fire
-
-if (encoder.state === 'closed') {
-  // Error callback already closed the encoder - verify error was received
-  t.is(errorCount, 1)
-} else {
-  // Encoder still open - flush should throw
-  await t.throwsAsync(encoder.flush(), {
-    message: /EncodingError|InvalidStateError/,
-  })
-}
-```
-
-**Core behaviors still verified:**
-
-- Error callback fires correctly with encoding error
-- Encoder enters `closed` state after error
-- Invalid data (mismatched channels/sample rate) is rejected
-
-### AudioDecoder Configuration Error Timing
-
-**Tests affected:** `audio-decoder.spec.ts` - FLAC codec requires description
-
-**Issue:** The decoder state transitions to `closed` before the error callback fires via `ThreadsafeFunction`.
-
-**Test adaptation:**
-
-```javascript
-// Wait for BOTH decoder to close AND error callback to fire
-while ((decoder.state !== 'closed' || errors.length === 0) && elapsed < maxWait) {
-  await new Promise((resolve) => setTimeout(resolve, pollInterval))
-  elapsed += pollInterval
-}
-```
+WPT's "Channel number variation" and "Sample rate variation" tests expect an `EncodingError` for `AudioData` whose sample rate or channel count is not that of the config. This encoder converts such input, so `upstream.spec.ts` lists those tests as failing and `audio-encoder-behavior.spec.ts` tests the conversion.
 
 ---
 

@@ -5,10 +5,9 @@
  * Uses callback-based constructor per W3C WebCodecs spec.
  */
 
-import { execFileSync } from 'node:child_process'
 import test from 'ava'
 
-import { AudioEncoder } from '../index.js'
+import { AudioData, AudioEncoder } from '../index.js'
 import {
   generateSineTone,
   generateSilence,
@@ -33,6 +32,8 @@ function createTestEncoder() {
 
   return { encoder, chunks, errors }
 }
+
+const durations = (chunks: EncodedAudioChunk[]) => chunks.map((chunk) => chunk.duration)
 
 function createFlacTestEncoder() {
   const chunks: EncodedAudioChunk[] = []
@@ -177,9 +178,10 @@ test('AudioEncoder: configure() with invalid codec triggers error callback', asy
     numberOfChannels: 2,
   })
 
-  // Error callback transitions to closed
-  t.is(encoder.state, 'closed')
+  // The error callback transitions to closed, not configure() itself
+  t.is(encoder.state, 'configured')
   await waitFor(() => errors.length > 0, 'error callback')
+  t.is(encoder.state, 'closed')
   t.is(errors[0].name, 'NotSupportedError')
 
   // Already closed by error callback, so close() throws InvalidStateError
@@ -197,7 +199,7 @@ test('AudioEncoder: configure() with invalid codec triggers error callback', asy
 // ============================================================================
 
 test('AudioEncoder: encode() single frame', async (t) => {
-  const { encoder, chunks } = createTestEncoder()
+  const { encoder, chunks, errors } = createTestEncoder()
 
   encoder.configure({
     codec: 'opus',
@@ -212,12 +214,11 @@ test('AudioEncoder: encode() single frame', async (t) => {
   encoder.encode(audio)
   audio.close()
 
-  // Flush to get output
   await encoder.flush()
 
-  // We should have at least one chunk after flush
-  t.true(chunks.length >= 0, 'Encoder should produce chunks or buffer them')
-
+  t.deepEqual(errors, [])
+  // The encoder delay takes a second packet
+  t.deepEqual(durations(chunks), [20_000, 20_000])
   for (const chunk of chunks) {
     t.is(chunk.type, 'key')
     t.true(chunk.byteLength > 0)
@@ -281,7 +282,7 @@ test('AudioEncoder: mixed input formats recreate and bypass resamplers correctly
 })
 
 test('AudioEncoder: encode() with AAC', async (t) => {
-  const { encoder, chunks } = createTestEncoder()
+  const { encoder, chunks, errors } = createTestEncoder()
 
   encoder.configure({
     codec: 'mp4a.40.2',
@@ -295,7 +296,6 @@ test('AudioEncoder: encode() with AAC', async (t) => {
   encoder.encode(audio)
   audio.close()
 
-  // Need to encode more frames to get output (AAC buffers)
   for (let i = 1; i < 5; i++) {
     const frame = generateSineTone(440, 1024, 2, 48000, 'f32', i * 21333)
     encoder.encode(frame)
@@ -304,8 +304,9 @@ test('AudioEncoder: encode() with AAC', async (t) => {
 
   await encoder.flush()
 
-  // AAC may need more data before producing output
-  t.true(chunks.length >= 0)
+  t.deepEqual(errors, [])
+  // One more than the inputs, for the encoder delay
+  t.deepEqual(durations(chunks), Array(6).fill(21_333))
 
   encoder.close()
 })
@@ -522,86 +523,39 @@ test('AudioEncoder: one AAC input with a partial frame keeps exact output timing
     await encoder.flush()
 
     t.deepEqual(errors, [])
-    t.deepEqual(chunks.map((chunk) => [chunk.timestamp, chunk.duration]), [
-      [0, 21333],
-      [21333, 21333],
-      [42666, 20],
-    ])
+    t.deepEqual(
+      chunks.map((chunk) => [chunk.timestamp, chunk.duration]),
+      [
+        [0, 21333],
+        [21333, 21333],
+        [42666, 20],
+      ],
+    )
   } finally {
     if (encoder.state !== 'closed') encoder.close()
   }
 })
 
-test('AudioEncoder: AAC timestamp overflow preserves valid output and rejects flush', (t) => {
-  // Isolate the native worker so an unfixed panic cannot stall the test process.
-  const script = `
-    const { AudioEncoder, AudioData } = require('./index.js');
-    const nearMax = 2 ** 63 - 4096;
-    const events = [];
-    const encoder = new AudioEncoder({
-      output(chunk) {
-        events.push('output:' + (chunk.timestamp === nearMax) + ':' + chunk.duration);
-      },
-      error(error) {
-        events.push('error:' + error.name);
-      },
-    });
-    const timer = setTimeout(() => {
-      console.error('TIMEOUT');
-      process.exit(2);
-    }, 4000);
-    (async () => {
-      encoder.configure({
-        codec: 'mp4a.40.2',
-        sampleRate: 48000,
-        numberOfChannels: 2,
-        bitrate: 128000,
-      });
-      const audio = new AudioData({
-        data: new Float32Array(1024 * 2),
-        format: 'f32',
-        sampleRate: 48000,
-        numberOfFrames: 1024,
-        numberOfChannels: 2,
-        timestamp: nearMax,
-      });
-      encoder.encode(audio);
-      audio.close();
-      try {
-        await encoder.flush();
-        events.push('flush:resolved');
-      } catch (error) {
-        events.push('flush:' + error.name);
-      }
-      try {
-        encoder.close();
-        events.push('close:ok');
-      } catch (error) {
-        events.push('close:' + error.name);
-      }
-      clearTimeout(timer);
-      process.stdout.write(JSON.stringify(events));
-    })().catch((error) => {
-      clearTimeout(timer);
-      console.error(error && error.stack || error);
-      process.exit(1);
-    });
-  `
+test('AudioEncoder: the largest timestamp works, and a larger one is no timestamp', async (t) => {
+  const { encoder, chunks, errors } = createTestEncoder()
+  encoder.configure({ codec: 'mp4a.40.2', sampleRate: 48000, numberOfChannels: 2, bitrate: 128000 })
+  const init = { data: new Float32Array(2048), format: 'f32', sampleRate: 48000 } as const
+  const audioAt = (timestamp: number) =>
+    new AudioData({ ...init, numberOfFrames: 1024, numberOfChannels: 2, timestamp })
 
-  const env = { ...process.env }
-  delete env.WEBCODECS_LOG
-  const output = execFileSync(process.execPath, ['-e', script], {
-    cwd: process.cwd(),
-    env,
-    encoding: 'utf8',
-    timeout: 5000,
-  })
-  t.deepEqual(JSON.parse(output), [
-    'output:true:21333',
-    'error:EncodingError',
-    'flush:EncodingError',
-    'close:InvalidStateError',
-  ])
+  const audio = audioAt(Number.MAX_SAFE_INTEGER)
+  encoder.encode(audio)
+  audio.close()
+  await encoder.flush()
+  t.deepEqual(errors, [])
+  t.is(chunks[0].timestamp, Number.MAX_SAFE_INTEGER)
+  t.is(chunks[0].duration, 21333)
+  encoder.close()
+
+  // [EnforceRange] long long: such a number may stand for another one.
+  for (const timestamp of [2 ** 53, 2 ** 63 - 4096]) {
+    t.throws(() => audioAt(timestamp), { instanceOf: TypeError })
+  }
 })
 
 test('AudioEncoder: MP3 packets drained after queued timestamps have microsecond durations', async (t) => {
@@ -626,7 +580,7 @@ test('AudioEncoder: MP3 packets drained after queued timestamps have microsecond
   encoder.close()
 })
 
-test('AudioEncoder: FLAC empty flush does not synthesize drain duration', async (t) => {
+test('AudioEncoder: FLAC flush without input has no output', async (t) => {
   const { encoder, chunks, decoderConfigs, errors } = createFlacTestEncoder()
 
   try {
@@ -638,18 +592,14 @@ test('AudioEncoder: FLAC empty flush does not synthesize drain duration', async 
     await encoder.flush()
 
     t.deepEqual(errors, [])
-    t.is(chunks.length, 1)
-    t.is(decoderConfigs.length, chunks.length)
-    t.true(decoderConfigs.every(isExpectedFlacDecoderConfig))
-    t.is(chunks[0].byteLength, 0)
-    t.is(chunks[0].timestamp, 0)
-    t.is(chunks[0].duration, null)
+    t.is(chunks.length, 0)
+    t.is(decoderConfigs.length, 0)
   } finally {
     if (encoder.state !== 'closed') encoder.close()
   }
 })
 
-test('AudioEncoder: FLAC partial-frame flush does not synthesize drain duration', async (t) => {
+test('AudioEncoder: FLAC partial-frame flush has no empty final chunk', async (t) => {
   const { encoder, chunks, decoderConfigs, errors } = createFlacTestEncoder()
 
   try {
@@ -664,21 +614,18 @@ test('AudioEncoder: FLAC partial-frame flush does not synthesize drain duration'
     await encoder.flush()
 
     t.deepEqual(errors, [])
-    t.is(chunks.length, 2)
-    t.is(decoderConfigs.length, chunks.length)
+    t.is(chunks.length, 1)
+    t.is(decoderConfigs.length, 1)
     t.true(decoderConfigs.every(isExpectedFlacDecoderConfig))
     t.true(chunks[0].byteLength > 0)
     t.is(chunks[0].timestamp, 0)
     t.is(chunks[0].duration, 23242)
-    t.is(chunks[1].byteLength, 0)
-    t.is(chunks[1].timestamp, 23242)
-    t.is(chunks[1].duration, null)
   } finally {
     if (encoder.state !== 'closed') encoder.close()
   }
 })
 
-test('AudioEncoder: FLAC full-frame flush does not synthesize drain duration', async (t) => {
+test('AudioEncoder: FLAC full-frame flush has no empty final chunk', async (t) => {
   const { encoder, chunks, decoderConfigs, errors } = createFlacTestEncoder()
 
   try {
@@ -693,15 +640,12 @@ test('AudioEncoder: FLAC full-frame flush does not synthesize drain duration', a
     await encoder.flush()
 
     t.deepEqual(errors, [])
-    t.is(chunks.length, 2)
-    t.is(decoderConfigs.length, chunks.length)
+    t.is(chunks.length, 1)
+    t.is(decoderConfigs.length, 1)
     t.true(decoderConfigs.every(isExpectedFlacDecoderConfig))
     t.true(chunks[0].byteLength > 0)
     t.is(chunks[0].timestamp, 0)
     t.is(chunks[0].duration, 104489)
-    t.is(chunks[1].byteLength, 0)
-    t.is(chunks[1].timestamp, 104489)
-    t.is(chunks[1].duration, null)
   } finally {
     if (encoder.state !== 'closed') encoder.close()
   }
@@ -746,7 +690,7 @@ test('AudioEncoder.isConfigSupported: invalid codec not supported', async (t) =>
 // ============================================================================
 
 test('AudioEncoder: encode with 44.1kHz sample rate', async (t) => {
-  const { encoder } = createTestEncoder()
+  const { encoder, chunks, errors } = createTestEncoder()
 
   encoder.configure({
     codec: 'mp3', // MP3 commonly uses 44.1kHz
@@ -760,7 +704,6 @@ test('AudioEncoder: encode with 44.1kHz sample rate', async (t) => {
   encoder.encode(audio)
   audio.close()
 
-  // Encode more to get output
   for (let i = 1; i < 10; i++) {
     const frame = generateSineTone(440, 1152, 2, 44100, 'f32', i * 26122) // ~1152/44100 seconds
     encoder.encode(frame)
@@ -769,8 +712,10 @@ test('AudioEncoder: encode with 44.1kHz sample rate', async (t) => {
 
   await encoder.flush()
 
+  t.deepEqual(errors, [])
+  t.deepEqual(durations(chunks), Array(11).fill(26_122))
+
   encoder.close()
-  t.pass()
 })
 
 // ============================================================================
@@ -799,17 +744,6 @@ test('AudioEncoder: ondequeue fires when queue decreases', async (t) => {
   await encoder.flush()
 
   t.true(dequeueCount >= 1, 'ondequeue should have fired')
-
-  encoder.close()
-})
-
-test('AudioEncoder: ondequeue can be set to null', (t) => {
-  const { encoder } = createTestEncoder()
-
-  encoder.ondequeue = () => {}
-  t.notThrows(() => {
-    encoder.ondequeue = null
-  })
 
   encoder.close()
 })

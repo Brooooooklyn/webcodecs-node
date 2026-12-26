@@ -6,16 +6,17 @@
 //! using FFmpeg for video encoding/decoding.
 
 // FFmpeg C bindings (hand-written, no bindgen)
-pub mod ffi;
+mod ffi;
 
 // Safe codec wrappers (RAII)
-pub mod codec;
+mod codec;
 
 // WebCodecs API surface (NAPI classes)
-pub mod webcodecs;
+mod webcodecs;
 
 use napi_derive::module_init;
 use std::ffi::CStr;
+use std::io::Write;
 use std::os::raw::{c_char, c_int, c_void};
 
 /// FFmpeg log callback that redirects to tracing
@@ -70,6 +71,12 @@ unsafe extern "C" fn ffmpeg_log_callback(
     return;
   }
 
+  let level = if ffi::log::QuietLog::is_active() {
+    level.max(ffi::avutil::log_level::VERBOSE)
+  } else {
+    level
+  };
+
   // Dispatch to appropriate tracing level
   // FFmpeg log levels: QUIET=-8, PANIC=0, FATAL=8, ERROR=16, WARNING=24, INFO=32, VERBOSE=40, DEBUG=48, TRACE=56
   match level {
@@ -101,98 +108,209 @@ fn init() {
   use tracing_subscriber::prelude::*;
   use tracing_subscriber::util::SubscriberInitExt;
 
-  // Set FFmpeg log level to allow all messages through to our callback
-  // The tracing subscriber will handle actual filtering
+  // `WEBCODECS_LOG= node app.js` turns the log off, but an empty filter is `error`.
+  let value = std::env::var_os("WEBCODECS_LOG").filter(|value| !value.is_empty());
+  // `Targets` works without the `regex` feature.
+  // <https://github.com/tokio-rs/tracing/issues/1436#issuecomment-918528013>
+  let targets = value.map_or_else(Targets::new, |value| {
+    let value = value.to_string_lossy();
+    // A panic here would end the process, and JS could not catch it.
+    value.parse().unwrap_or_else(|error| {
+      // Fails if stderr is closed
+      let _ = writeln!(
+        std::io::stderr(),
+        "WEBCODECS_LOG={value} is ignored ({error}). It takes a level or <target>=<level>, separated \
+         by commas. Targets: ffmpeg, webcodecs. Levels: off, error, warn, info, debug, trace."
+      );
+      Targets::new()
+    })
+  });
+  // The finest level that the filter lets through, so that FFmpeg formats nothing for nobody.
+  let ffmpeg_level = if targets.would_enable("ffmpeg", &tracing::Level::TRACE) {
+    ffi::avutil::log_level::TRACE
+  } else if targets.would_enable("ffmpeg", &tracing::Level::DEBUG) {
+    ffi::avutil::log_level::VERBOSE
+  } else {
+    ffi::avutil::log_level::INFO
+  };
   unsafe {
-    ffi::avutil::av_log_set_level(ffi::avutil::log_level::INFO);
+    ffi::avutil::av_log_set_level(ffmpeg_level);
     ffi::avutil::av_log_set_callback(Some(ffmpeg_log_callback));
   }
-
-  // Usage without the `regex` feature.
-  // <https://github.com/tokio-rs/tracing/issues/1436#issuecomment-918528013>
-  tracing_subscriber::registry()
-    .with(std::env::var("WEBCODECS_LOG").map_or_else(
-      |_| Targets::new(),
-      |env_var| {
-        use std::str::FromStr;
-        Targets::from_str(&env_var).unwrap()
-      },
-    ))
-    .with(tracing_subscriber::fmt::layer())
-    .init();
+  // stdout belongs to the application, which may write media to it.
+  let log = tracing_subscriber::fmt::layer().with_writer(std::io::stderr);
+  let _ = tracing_subscriber::registry()
+    .with(targets)
+    .with(log)
+    .try_init();
 }
 
-// Re-export WebCodecs types at crate root
-pub use webcodecs::{
-  // Audio types
-  AudioData,
-  AudioDataCopyToOptions,
-  AudioDataInit,
-  AudioDecoder,
-  AudioDecoderConfig,
-  AudioDecoderConfigOutput,
-  AudioDecoderSupport,
-  AudioEncoder,
-  AudioEncoderConfig,
-  AudioEncoderEncodeOptions,
-  AudioEncoderSupport,
-  AudioSampleFormat,
-  // Video types
-  CodecState,
-  // Demuxer types
-  DemuxerAudioDecoderConfig,
-  DemuxerTrackInfo,
-  DemuxerVideoDecoderConfig,
-  EncodedAudioChunk,
-  EncodedAudioChunkInit,
-  EncodedAudioChunkMetadata,
-  EncodedAudioChunkType,
-  EncodedVideoChunk,
-  EncodedVideoChunkInit,
-  EncodedVideoChunkMetadata,
-  EncodedVideoChunkType,
-  HardwareAccelerator,
-  // Muxer types
-  MkvAudioTrackConfig,
-  MkvDemuxer,
-  MkvDemuxerInit,
-  MkvMuxer,
-  MkvMuxerOptions,
-  MkvVideoTrackConfig,
-  Mp4AudioTrackConfig,
-  Mp4Demuxer,
-  Mp4DemuxerInit,
-  Mp4Muxer,
-  Mp4MuxerOptions,
-  Mp4VideoTrackConfig,
-  VideoColorPrimaries,
-  VideoColorSpace,
-  VideoColorSpaceInit,
-  VideoDecoder,
-  VideoDecoderConfig,
-  VideoDecoderConfigOutput,
-  VideoDecoderSupport,
-  VideoEncoder,
-  VideoEncoderConfig,
-  VideoEncoderEncodeOptions,
-  VideoEncoderSupport,
-  VideoFrame,
-  VideoFrameCopyToOptions,
-  VideoFrameInit,
-  VideoFrameRect,
-  VideoMatrixCoefficients,
-  VideoPixelFormat,
-  VideoTransferCharacteristics,
-  WebMAudioTrackConfig,
-  WebMDemuxer,
-  WebMDemuxerInit,
-  WebMMuxer,
-  WebMMuxerOptions,
-  WebMVideoTrackConfig,
-  // Hardware acceleration utilities
-  get_available_hardware_accelerators,
-  get_hardware_accelerators,
-  get_preferred_hardware_accelerator,
-  is_hardware_accelerator_available,
-  reset_hardware_fallback_state,
-};
+#[cfg(test)]
+mod tests {
+  use std::sync::{Arc, Mutex};
+
+  use napi::bindgen_prelude::{MaybeTypeTag, type_tag_from_ident};
+
+  use super::*;
+
+  #[derive(Clone, Default)]
+  struct Log(Arc<Mutex<Vec<u8>>>);
+
+  impl Write for Log {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+      self.0.lock().unwrap().extend_from_slice(bytes);
+      Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+      Ok(())
+    }
+  }
+
+  /// What is logged at info level and above while `run` runs.
+  fn log_of(run: impl FnOnce()) -> String {
+    let log = Log::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+      .with_max_level(tracing::Level::INFO)
+      .with_writer(move || writer.clone())
+      .finish();
+    tracing::subscriber::with_default(subscriber, run);
+    String::from_utf8(log.0.lock().unwrap().clone()).unwrap()
+  }
+
+  #[test]
+  fn looking_for_hardware_is_silent() {
+    unsafe {
+      ffi::avutil::av_log_set_callback(Some(ffmpeg_log_callback));
+    }
+    // Hardware of another platform is missing everywhere.
+    let missing = if cfg!(target_os = "macos") {
+      ffi::AVHWDeviceType::Cuda
+    } else {
+      ffi::AVHWDeviceType::Videotoolbox
+    };
+    let log = log_of(|| assert!(!codec::HwDeviceContext::is_available(missing)));
+    assert_eq!(log, "");
+    // A CUDA device that does not exist is an error of FFmpeg, unless nobody expects it to.
+    let open = || {
+      let mut device = std::ptr::null_mut();
+      let result = unsafe {
+        ffi::hwaccel::av_hwdevice_ctx_create(
+          &mut device,
+          ffi::AVHWDeviceType::Cuda.as_raw(),
+          c"99".as_ptr(),
+          std::ptr::null_mut(),
+          0,
+        )
+      };
+      assert!(result < 0);
+    };
+    let next_type = |previous| unsafe { ffi::hwaccel::av_hwdevice_iterate_types(previous) };
+    let mut types =
+      std::iter::successors(Some(next_type(0)), |previous| Some(next_type(*previous)))
+        .take_while(|device_type| *device_type != 0);
+    let built = types.any(|device_type| device_type == ffi::AVHWDeviceType::Cuda.as_raw());
+    assert_eq!(log_of(open).contains("ERROR ffmpeg"), built);
+    let quiet = log_of(|| {
+      let _quiet = ffi::log::QuietLog::start();
+      open();
+    });
+    assert_eq!(quiet, "");
+  }
+
+  /// The tag that objects of the class must have. Only the napi8 feature of napi-rs checks tags, and
+  /// without it this does not compile.
+  fn tag<T: MaybeTypeTag>() -> (u64, u64) {
+    let tag = T::type_tag();
+    (tag.lower, tag.upper)
+  }
+
+  /// Two releases in one process lay out their objects differently, so each has its own tags.
+  /// build.ts gives the crate the version of the package.
+  #[test]
+  fn type_tags_contain_the_version_of_the_package() {
+    let package = include_str!("../package.json");
+    let (_, version) = package.split_once("\"version\": \"").unwrap();
+    let (version, _) = version.split_once('"').unwrap();
+    let class = "webcodecs_node::webcodecs::video_frame::VideoFrame";
+    let expected = type_tag_from_ident(&format!("webcodecs-node@{version}::{class}"));
+    assert_eq!(
+      tag::<webcodecs::VideoFrame>(),
+      (expected.lower, expected.upper)
+    );
+  }
+
+  /// The functions of a source file that JS calls and that do not catch panics
+  fn functions_without_catch(source: &str) -> impl Iterator<Item = &str> {
+    source.split("#[napi").skip(1).filter_map(|rest| {
+      let end = match rest.as_bytes()[0] {
+        b']' => 0,
+        b'(' => rest.find(")]")?,
+        _ => return None,
+      };
+      let (arguments, item) = rest.split_at(end);
+      let item = item
+        .lines()
+        .skip(1)
+        .map(str::trim)
+        .find(|line| !line.starts_with("//") && !line.starts_with("#["))?;
+      // napi-rs has no `catch_unwind` for the hook that runs while the module loads.
+      let catches = arguments.contains("catch_unwind") || arguments.contains("module_exports");
+      (item.contains("fn ") && !catches).then_some(item)
+    })
+  }
+
+  /// The path and the text of each source file
+  fn sources() -> Vec<(std::path::PathBuf, String)> {
+    let mut directories = vec![concat!(env!("CARGO_MANIFEST_DIR"), "/src").into()];
+    let mut sources = Vec::new();
+    while let Some(directory) = directories.pop() {
+      for entry in std::fs::read_dir::<std::path::PathBuf>(directory).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+          directories.push(path);
+        } else if path.extension().is_some_and(|extension| extension == "rs") {
+          let source = std::fs::read_to_string(&path).unwrap();
+          sources.push((path, source));
+        }
+      }
+    }
+    sources
+  }
+
+  /// Without `catch_unwind` a panic ends the process: it cannot unwind into JS.
+  #[test]
+  fn every_function_that_js_calls_catches_panics() {
+    let mut missing = Vec::new();
+    for (path, source) in &sources() {
+      let functions = functions_without_catch(source);
+      missing.extend(functions.map(|function| format!("{}: {function}", path.display())));
+    }
+    assert!(missing.is_empty(), "add catch_unwind to {missing:#?}");
+  }
+
+  /// These functions of napi-rs leak what they get when a worker is terminated. The memory of the
+  /// buffers can also be freed too early (`new_array_buffer()`).
+  #[test]
+  fn unsafe_functions_of_napi_are_not_used() {
+    let instead = [
+      (
+        concat!(".create_function_from_", "closure"),
+        "closure::function()",
+      ),
+      (
+        concat!("Uint8Array", "::new("),
+        "buffer_source::NewUint8Array",
+      ),
+      (
+        concat!("ArrayBuffer", "::from_data("),
+        "buffer_source::new_array_buffer()",
+      ),
+    ];
+    for (path, source) in &sources() {
+      for (function, instead) in instead {
+        assert!(!source.contains(function), "use {instead} in {path:?}");
+      }
+    }
+  }
+}

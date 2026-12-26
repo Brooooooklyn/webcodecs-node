@@ -16,7 +16,7 @@ function crc32(bytes: Uint8Array): number {
   return (c ^ 0xffffffff) >>> 0
 }
 
-function pngChunk(type: string, data: ArrayLike<number>): Buffer {
+export function pngChunk(type: string, data: ArrayLike<number>): Buffer {
   const body = Buffer.concat([Buffer.from(type, 'latin1'), Buffer.from(Uint8Array.from(data))])
   const out = Buffer.alloc(body.length + 8)
   out.writeUInt32BE(body.length - 4, 0)
@@ -57,7 +57,7 @@ export const be16 = (samples: number[]) => samples.flatMap((v) => [v >> 8, v & 0
 /** Little-endian bytes of 16-bit words, for 16-bit BMP rows. */
 export const le16 = (words: number[]) => words.flatMap((v) => [v & 0xff, v >> 8])
 
-export interface BmpOptions {
+interface BmpOptions {
   /** DIB header size: 40, or 56 (V3), 108 (V4), 124 (V5) */
   header?: number
   /** 0 BI_RGB, 3 BI_BITFIELDS */
@@ -153,7 +153,15 @@ export function gif(width: number, height: number, palette: number[][], frames: 
   const bits = Math.max(1, Math.ceil(Math.log2(palette.length)))
   const colors = Array.from({ length: 1 << bits }, (_, i) => palette[i] ?? [0, 0, 0])
   const u16 = (v: number) => [v & 0xff, v >> 8]
-  const out = [...Buffer.from('GIF89a'), ...u16(width), ...u16(height), 0x80 | 0x70 | (bits - 1), 0, 0, ...colors.flat()]
+  const out = [
+    ...Buffer.from('GIF89a'),
+    ...u16(width),
+    ...u16(height),
+    0x80 | 0x70 | (bits - 1),
+    0,
+    0,
+    ...colors.flat(),
+  ]
   const minCodeSize = Math.max(2, bits)
   for (const f of frames) {
     if (f.transparent !== undefined || f.dispose !== undefined || f.delay !== undefined) {

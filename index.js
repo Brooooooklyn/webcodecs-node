@@ -986,7 +986,6 @@ module.exports.DOMRectReadOnly = nativeBinding.DOMRectReadOnly
 module.exports.EncodedAudioChunk = nativeBinding.EncodedAudioChunk
 module.exports.EncodedVideoChunk = nativeBinding.EncodedVideoChunk
 module.exports.ImageDecoder = nativeBinding.ImageDecoder
-module.exports.ImageDecodeResult = nativeBinding.ImageDecodeResult
 module.exports.ImageTrack = nativeBinding.ImageTrack
 module.exports.ImageTrackList = nativeBinding.ImageTrackList
 module.exports.MkvDemuxer = nativeBinding.MkvDemuxer

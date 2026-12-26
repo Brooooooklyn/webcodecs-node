@@ -1,0 +1,248 @@
+//! What a codec is on the JS thread: its state as JS sees it, its callbacks and listeners, its
+//! pending flushes, and what keeps it alive.
+//!
+//! Like a pending `fs` call, a codec with work keeps the event loop (and itself) alive until JS has
+//! got all that comes of it: outputs, an error, dequeue events that somebody listens for, and flush()
+//! results. An idle codec does not, whatever JS waits for.
+
+use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::VecDeque;
+use std::ptr;
+use std::rc::Rc;
+use std::sync::{Arc, Weak};
+
+use napi::bindgen_prelude::*;
+use napi::threadsafe_function::UnknownReturnValue;
+use napi::{check_status, sys};
+
+use super::CodecState;
+use super::callbacks::{Callback, Callbacks};
+use super::codec_queue::{Output, Wakeups};
+use super::error::{error_value, take_pending_exception, type_error};
+use super::event_target::{DispatchedEvent, EventListeners, dispatch};
+use super::external_memory::{ExternalMemory, Keeper};
+use super::js_ref::JsRef;
+use super::wake::Wake;
+use super::webidl::{Dictionary, FromDictionary, dictionary_arguments};
+
+/// The dictionary that every codec constructor takes.
+pub struct CodecInit {
+  output: Callback,
+  error: Callback,
+}
+
+impl FromDictionary<'_> for CodecInit {
+  const NAME: &'static str = "CodecInit";
+
+  fn read(init: &Dictionary) -> Result<Self> {
+    let callback = |value: Unknown| match value.get_type()? {
+      ValueType::Function => {
+        unsafe { value.cast::<Function<Unknown, UnknownReturnValue>>() }?.create_ref()
+      }
+      _ => Err(type_error("The provided value is not a function.")),
+    };
+    let error = init.require("error", callback)?;
+    let output = init.require("output", callback)?;
+    Ok(Self { output, error })
+  }
+}
+
+dictionary_arguments!(CodecInit);
+
+const OUTPUT: u64 = 0;
+const ERROR: u64 = 1;
+
+/// Only the JS thread uses it.
+pub(crate) struct CodecObject {
+  /// The codec itself. A weak ref, and strong while the codec has work: JS may drop a codec right
+  /// after its last encode() or decode() and still gets the outputs.
+  codec: JsRef,
+  /// Changed by the codec's methods and, when an error closes the codec, right before the error
+  /// callback runs. The worker never changes it.
+  state: Cell<CodecState>,
+  callbacks: Callbacks,
+  pub(crate) listeners: EventListeners,
+  /// The queue size JS sees while the listeners of a dequeue event run: what the queue held when
+  /// the event started, plus what was queued since. The worker goes on meanwhile, but what it
+  /// takes then has an event of its own, whose listeners must see a smaller queue.
+  size_during_event: Cell<Option<u32>>,
+  /// Of the pending flushes, oldest first
+  flushes: RefCell<VecDeque<sys::napi_deferred>>,
+  /// Weak: its closure owns this object
+  wake: OnceCell<Weak<Wake>>,
+  /// `codec` is a strong ref, and `wake` keeps the env alive
+  busy: Cell<bool>,
+  memory: RefCell<ExternalMemory>,
+}
+
+impl CodecObject {
+  /// `codec` is the object under construction. For what can run, see [`Callbacks::new`]
+  pub(crate) fn new(env: &Env, codec: Object, class: &str, init: CodecInit) -> Result<Rc<Self>> {
+    let callbacks = [(OUTPUT, &init.output), (ERROR, &init.error)];
+    Ok(Rc::new(Self {
+      codec: JsRef::weak(env, codec.raw())?,
+      state: Cell::new(CodecState::Unconfigured),
+      callbacks: Callbacks::new(env, &codec, class, callbacks)?,
+      listeners: EventListeners::new(env),
+      size_during_event: Cell::default(),
+      flushes: RefCell::default(),
+      wake: OnceCell::new(),
+      busy: Cell::default(),
+      memory: RefCell::default(),
+    }))
+  }
+
+  pub(crate) fn state(&self) -> CodecState {
+    self.state.get()
+  }
+
+  pub(crate) fn set_state(&self, state: CodecState) {
+    self.state.set(state);
+  }
+
+  /// Tell V8 about how many bytes the worker keeps for this codec from now on.
+  pub(crate) fn keeps(&self, bytes: u64) {
+    let bytes = usize::try_from(bytes).unwrap_or(usize::MAX);
+    let mut memory = self.memory.borrow_mut();
+    memory.update(Keeper::Codec, bytes);
+  }
+
+  /// JS may drop the codec. Also when it goes away the codec is still the target of its events.
+  pub(crate) fn codec<'env>(&self, env: &'env Env) -> Option<Object<'env>> {
+    Some(Object::from_raw(env.raw(), self.codec.get()?))
+  }
+
+  /// close() or an error closed the codec for good. Returns its error callback; neither callback
+  /// runs any more.
+  pub(crate) fn close(&self, env: &Env) -> Option<sys::napi_value> {
+    self.state.set(CodecState::Closed);
+    let error = self.callbacks.get(ERROR);
+    self.callbacks.release(env);
+    error
+  }
+
+  /// Call the callback that `close` returned.
+  pub(crate) fn error(&self, env: &Env, callback: sys::napi_value, error: sys::napi_value) {
+    self.callbacks.call(env, callback, &[error]);
+  }
+
+  /// Hand an output to JS.
+  pub(crate) fn output(&self, env: &Env, output: Output) {
+    let Some(callback) = self.callbacks.get(OUTPUT) else {
+      return;
+    };
+    match output.into_args(env.raw()) {
+      Ok(args) => {
+        self.callbacks.call(env, callback, &args);
+      }
+      Err(error) => self.callbacks.report(env, thrown_value(env, error)),
+    }
+  }
+
+  /// Run the dequeue event. `size`: of the queue now
+  pub(crate) fn dequeue(&self, env: &Env, size: u32) {
+    self.size_during_event.set(Some(size));
+    let scope = self.callbacks.scope();
+    let event = DispatchedEvent::dequeue();
+    dispatch(env, &self.listeners, self.codec(env), &event, scope);
+    self.size_during_event.set(None);
+  }
+
+  pub(crate) fn dispatch(&self, env: &Env, event: &DispatchedEvent) {
+    dispatch(env, &self.listeners, self.codec(env), event, None);
+  }
+
+  /// The queue size to show JS. `size`: of the queue now
+  pub(crate) fn visible_size(&self, size: u32) -> u32 {
+    self.size_during_event.get().unwrap_or(size)
+  }
+
+  /// The queue got one more item, or lost all.
+  pub(crate) fn resize(&self, change: impl FnOnce(u32) -> u32) {
+    self
+      .size_during_event
+      .set(self.size_during_event.get().map(change));
+  }
+
+  pub(crate) fn add_flush(&self, flush: sys::napi_deferred) {
+    self.flushes.borrow_mut().push_back(flush);
+  }
+
+  /// The oldest flush is done.
+  pub(crate) fn resolve_flush(&self, env: &Env) {
+    let flush = self.flushes.borrow_mut().pop_front();
+    if let Some(flush) = flush {
+      let mut undefined = ptr::null_mut();
+      unsafe {
+        sys::napi_get_undefined(env.raw(), &mut undefined);
+        sys::napi_resolve_deferred(env.raw(), flush, undefined);
+      }
+    }
+  }
+
+  pub(crate) fn take_flushes(&self) -> VecDeque<sys::napi_deferred> {
+    self.flushes.take()
+  }
+
+  /// `wake` runs a closure that owns this object.
+  pub(crate) fn set_wake(&self, wake: &Arc<Wake>) {
+    let _ = self.wake.set(Arc::downgrade(wake));
+  }
+
+  pub(crate) fn wake(&self, wakeups: Wakeups) {
+    if let Some(wake) = self.wake.get().and_then(Weak::upgrade) {
+      wake_js(&wake, wakeups);
+    }
+  }
+
+  /// While the codec is busy, keep it and the env alive (see the module docs).
+  pub(crate) fn keep_alive(&self, busy: bool) {
+    if self.busy.replace(busy) == busy {
+      return;
+    }
+    if busy {
+      self.codec.hold();
+    } else {
+      self.codec.let_go();
+    }
+    if let Some(wake) = self.wake.get().and_then(Weak::upgrade) {
+      wake.keep_loop_alive(busy);
+    }
+  }
+}
+
+pub(crate) fn new_promise(env: &Env) -> Result<(sys::napi_deferred, PromiseRaw<'_, Unknown<'_>>)> {
+  let mut deferred = ptr::null_mut();
+  let mut promise = ptr::null_mut();
+  check_status!(unsafe { sys::napi_create_promise(env.raw(), &mut deferred, &mut promise) })?;
+  Ok((deferred, PromiseRaw::new(env.raw(), promise)))
+}
+
+pub(crate) fn reject(
+  env: &Env,
+  promises: impl IntoIterator<Item = sys::napi_deferred>,
+  error: sys::napi_value,
+) {
+  for promise in promises {
+    unsafe { sys::napi_reject_deferred(env.raw(), promise, error) };
+  }
+}
+
+/// Any thread
+pub(crate) fn wake_js(wake: &Wake, Wakeups(count): Wakeups) {
+  for _ in 0..count {
+    wake.call();
+  }
+}
+
+/// What JS threw, or else `error` as a JS value
+pub(crate) fn thrown_value(env: &Env, error: Error) -> sys::napi_value {
+  match take_pending_exception(env) {
+    Ok(Some(thrown)) => thrown.raw(),
+    _ => error_value(env, error),
+  }
+}
+
+pub(crate) fn report(env: &Env, exception: sys::napi_value) {
+  unsafe { sys::napi_fatal_exception(env.raw(), exception) };
+}

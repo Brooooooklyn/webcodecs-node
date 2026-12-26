@@ -8,9 +8,9 @@
  * for AudioDecoder.isConfigSupported() and AudioDecoder.configure().
  */
 
-import test from 'ava'
+import test, { type ExecutionContext } from 'ava'
 
-import { AudioDecoder, resetHardwareFallbackState } from '../../index.js'
+import { AudioDecoder, resetHardwareFallbackState, type AudioDecoderConfig } from '../../index.js'
 import { endAfterEventLoopTurn, getDefaultCodecInit } from '../helpers/wpt-utils.js'
 
 // Reset hardware fallback state before each test
@@ -21,6 +21,9 @@ test.beforeEach(() => {
 // ============================================================================
 // Invalid Configurations - Should throw TypeError
 // ============================================================================
+
+const detachedArrayBuffer = new ArrayBuffer(4)
+structuredClone(detachedArrayBuffer, { transfer: [detachedArrayBuffer] })
 
 const invalidConfigs = [
   {
@@ -35,6 +38,13 @@ const invalidConfigs = [
     config: {
       codec: '',
       sampleRate: 48000,
+      numberOfChannels: 2,
+    },
+  },
+  {
+    comment: 'Missing sampleRate',
+    config: {
+      codec: 'opus',
       numberOfChannels: 2,
     },
   },
@@ -59,6 +69,15 @@ const invalidConfigs = [
       codec: 'opus',
       sampleRate: 8000,
       numberOfChannels: 0,
+    },
+  },
+  {
+    comment: 'Valid configuration except detached description',
+    config: {
+      codec: 'opus',
+      sampleRate: 8000,
+      numberOfChannels: 1,
+      description: detachedArrayBuffer,
     },
   },
 ]
@@ -163,34 +182,31 @@ for (const entry of validButUnsupportedConfigs) {
   })
 }
 
-// Test configure() triggers error callback
+/** configure() reports NotSupportedError to the callback before flush() rejects with it */
+async function assertConfigureFails(t: ExecutionContext, config: AudioDecoderConfig) {
+  const errors: Error[] = []
+  const decoder = new AudioDecoder({
+    output: () => t.fail('unexpected output'),
+    error: (e) => {
+      errors.push(e)
+      t.is(decoder.state, 'closed', 'closed before the error callback')
+    },
+  })
+
+  decoder.configure(config)
+  await t.throwsAsync(
+    decoder.flush().finally(() => t.is(errors.length, 1, 'the error callback runs before flush() rejects')),
+    { instanceOf: DOMException, name: 'NotSupportedError' },
+  )
+  t.true(errors[0] instanceof DOMException)
+  t.is(errors[0].name, 'NotSupportedError')
+  t.is(errors.length, 1)
+  t.is(decoder.state, 'closed')
+}
+
 for (const entry of validButUnsupportedConfigs) {
   test(`AudioDecoder.configure() triggers error for: ${entry.comment}`, async (t) => {
-    let isErrorCallbackCalled = false
-    let errorReceived: Error | null = null
-
-    const decoder = new AudioDecoder({
-      output: () => t.fail('unexpected output'),
-      error: (e) => {
-        isErrorCallbackCalled = true
-        errorReceived = e
-      },
-    })
-
-    decoder.configure(entry.config)
-
-    // Flush should reject
-    try {
-      await decoder.flush()
-      t.fail('flush should reject')
-    } catch (error) {
-      t.truthy(error, 'flush should reject with error')
-    }
-
-    t.true(isErrorCallbackCalled, 'error callback should be called')
-    t.truthy(errorReceived, 'error should be received')
-    t.is((errorReceived as unknown as DOMException).name, 'NotSupportedError', 'error should be NotSupportedError')
-    t.is(decoder.state, 'closed', 'decoder should be closed after error')
+    await assertConfigureFails(t, entry.config)
   })
 }
 
@@ -236,40 +252,9 @@ const supportedButErrorOnConfiguration = [
 
 for (const entry of supportedButErrorOnConfiguration) {
   test(`AudioDecoder.configure() errors for: ${entry.comment}`, async (t) => {
-    // Check if codec is supported at all
-    const baseConfig = {
-      codec: entry.config.codec,
-      sampleRate: entry.config.sampleRate,
-      numberOfChannels: Math.min(entry.config.numberOfChannels, 2),
-    }
-
-    const support = await AudioDecoder.isConfigSupported(baseConfig)
-    if (!support.supported) {
-      t.pass(`Codec ${entry.config.codec} not supported on this platform`)
-      return
-    }
-
-    let isErrorCallbackCalled = false
-
-    const decoder = new AudioDecoder({
-      output: () => t.fail('unexpected output'),
-      error: () => {
-        isErrorCallbackCalled = true
-      },
-    })
-
-    decoder.configure(entry.config)
-
-    // Flush should reject
-    try {
-      await decoder.flush()
-      t.fail('flush should reject')
-    } catch (error) {
-      t.truthy(error, 'flush should reject with error')
-    }
-
-    t.true(isErrorCallbackCalled, 'error callback should be called')
-    t.is(decoder.state, 'closed', 'decoder should be closed after error')
+    const support = await AudioDecoder.isConfigSupported(entry.config)
+    t.true(support.supported, 'the description is not looked at')
+    await assertConfigureFails(t, entry.config)
   })
 }
 
@@ -317,15 +302,33 @@ for (const entry of validConfigs) {
     const config = entry.config
     const support = await AudioDecoder.isConfigSupported(config)
 
-    if (!support.supported) {
-      t.pass(`Codec ${config.codec} not supported on this platform`)
-      return
-    }
-
+    t.true(support.supported)
     const newConfig = support.config
     t.is(newConfig.codec, config.codec, 'codec')
     t.is(newConfig.sampleRate, config.sampleRate, 'sampleRate')
     t.is(newConfig.numberOfChannels, config.numberOfChannels, 'numberOfChannels')
+  })
+}
+
+// WPT: audio-decoder.crossOriginIsolated.https.any.js
+for (const useView of [false, true]) {
+  test(`AudioDecoder: description in a SharedArrayBuffer${useView ? ' view' : ''}`, async (t) => {
+    // AudioSpecificConfig: AAC-LC, 48 kHz, mono
+    const shared = new SharedArrayBuffer(2)
+    new Uint8Array(shared).set([0x11, 0x88])
+    const config = {
+      codec: 'mp4a.40.2',
+      sampleRate: 48000,
+      numberOfChannels: 1,
+      description: useView ? new Uint8Array(shared) : shared,
+    } as AudioDecoderConfig
+    t.true((await AudioDecoder.isConfigSupported(config)).supported)
+
+    const decoder = new AudioDecoder(getDefaultCodecInit(t))
+    decoder.configure(config)
+    await decoder.flush()
+    t.is(decoder.state, 'configured')
+    decoder.close()
   })
 }
 
@@ -356,39 +359,41 @@ test('AudioDecoder: constructor requires init dictionary', async (t) => {
 // ============================================================================
 
 test('AudioDecoder: configure then reset then configure', async (t) => {
-  const support = await AudioDecoder.isConfigSupported({
-    codec: 'opus',
-    sampleRate: 48000,
-    numberOfChannels: 2,
-  })
+  const config = { codec: 'opus', sampleRate: 48000, numberOfChannels: 2 }
+  const decoder = new AudioDecoder(getDefaultCodecInit(t))
 
-  if (!support.supported) {
-    t.pass('Opus not supported')
-    return
-  }
-
-  const decoder = new AudioDecoder({
-    output: () => {},
-    error: () => {},
-  })
-
-  decoder.configure({
-    codec: 'opus',
-    sampleRate: 48000,
-    numberOfChannels: 2,
-  })
+  decoder.configure(config)
   t.is(decoder.state, 'configured')
 
   decoder.reset()
   t.is(decoder.state, 'unconfigured')
 
-  decoder.configure({
-    codec: 'opus',
-    sampleRate: 48000,
-    numberOfChannels: 2,
-  })
+  decoder.configure(config)
+  t.is(decoder.state, 'configured')
+  await decoder.flush()
   t.is(decoder.state, 'configured')
 
+  decoder.close()
+})
+
+// WPT: "reset() aborts in-flight failing configure() and allows reconfiguration"
+test('AudioDecoder: reset() drops the failure of an earlier configure()', async (t) => {
+  const badVorbisConfig = {
+    codec: 'vorbis',
+    sampleRate: 48000,
+    numberOfChannels: 2,
+    description: new Uint8Array([1, 2, 3, 4]),
+  }
+  t.true((await AudioDecoder.isConfigSupported(badVorbisConfig)).supported)
+
+  const decoder = new AudioDecoder(getDefaultCodecInit(t))
+  decoder.configure(badVorbisConfig)
+  decoder.reset()
+  t.is(decoder.state, 'unconfigured')
+
+  decoder.configure({ codec: 'opus', sampleRate: 48000, numberOfChannels: 2 })
+  await decoder.flush()
+  t.is(decoder.state, 'configured')
   decoder.close()
 })
 

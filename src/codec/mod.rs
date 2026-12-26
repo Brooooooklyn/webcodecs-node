@@ -3,118 +3,58 @@
 //! This module provides RAII wrappers around FFmpeg's C structures,
 //! ensuring proper resource cleanup and memory safety.
 
+pub mod audio;
 pub mod audio_buffer;
 pub mod avio_context;
 pub mod context;
+pub mod decode_order;
 pub mod demuxer;
+pub mod encoder;
 pub mod frame;
 pub mod hwdevice;
 pub mod hwframes;
 pub mod io_buffer;
 pub mod jpeg;
-pub mod mp4_faststart;
+mod media_foundation;
+mod mp4_boxes;
 pub mod muxer;
 pub mod packet;
+mod picture_buffer;
+pub mod picture_times;
 pub mod resampler;
 pub mod scaler;
 
 pub use audio_buffer::AudioSampleBuffer;
-pub use context::{CodecContext, CodecType, DecoderCreationResult, EncoderCreationResult};
+pub use context::CodecContext;
 pub use frame::Frame;
 pub use hwdevice::HwDeviceContext;
-pub use hwframes::{HwFrameConfig, HwFrameContext, download_hw_frame};
-pub use packet::Packet;
-pub use resampler::Resampler;
-pub use scaler::{ScaleAlgorithm, Scaler};
+pub use hwframes::{HwFrameContext, download_hw_frame};
+pub use packet::{EncodedData, Packet};
+pub use scaler::{Scaler, ToRgb};
 
-use crate::ffi::{AVCodecID, AVPixelFormat, AVSampleFormat};
+use crate::ffi::error::{AVERROR_EAGAIN, AVERROR_ENOMEM};
+use crate::ffi::{AVCodecID, AVPixelFormat};
 
-/// Bitrate mode for video encoding
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum BitrateMode {
-  /// Constant Bitrate - maintains target bitrate
-  #[default]
-  Constant,
-  /// Variable Bitrate - allows bitrate to fluctuate for better quality
-  Variable,
-  /// Quantizer mode - uses CRF/CQ for quality-based encoding
-  Quantizer,
+/// Takes what a codec gives, one by one as it comes out
+pub trait Sink<T> {
+  fn push(&mut self, item: T);
 }
 
-/// Encoder configuration
-#[derive(Debug, Clone)]
-pub struct EncoderConfig {
-  /// Video width in pixels
-  pub width: u32,
-  /// Video height in pixels
-  pub height: u32,
-  /// Pixel format
-  pub pixel_format: AVPixelFormat,
-  /// Target bitrate in bits per second (0 for CRF mode)
-  pub bitrate: u64,
-  /// Frames per second (numerator)
-  pub framerate_num: u32,
-  /// Frames per second (denominator)
-  pub framerate_den: u32,
-  /// Group of pictures size (keyframe interval).
-  /// - Some(value): Use the specified GOP size
-  /// - None: Let the encoder use its own default (passes -1 to FFmpeg)
-  ///
-  /// Note: FFmpeg's default is 12, but when None is passed, we use -1 which
-  /// allows encoders like libx264 (default 250) and libx265 (default 250)
-  /// to use their optimized defaults.
-  pub gop_size: Option<u32>,
-  /// Maximum B-frames between non-B frames.
-  /// - Some(value): Use the specified max B-frames
-  /// - None: Let the encoder use its own default (passes -1 to FFmpeg)
-  ///
-  /// Note: FFmpeg's default is 0, but when None is passed, we use -1 which
-  /// allows encoders like libx264 (default 3) and libx265 (default 4)
-  /// to use their optimized defaults.
-  pub max_b_frames: Option<u32>,
-  /// Number of threads (0 for auto)
-  pub thread_count: u32,
-  /// Codec profile (codec-specific)
-  pub profile: Option<i32>,
-  /// Codec level (codec-specific)
-  pub level: Option<i32>,
-  /// Bitrate mode (constant, variable, or quantizer)
-  pub bitrate_mode: BitrateMode,
-  /// Maximum bitrate for VBR mode (bits per second)
-  pub rc_max_rate: Option<u64>,
-  /// Rate control buffer size in bits
-  pub rc_buffer_size: Option<u32>,
-  /// CRF/CQ value for quantizer mode (0-51 for x264/x265, 0-255 for VP9/AV1)
-  pub crf: Option<u32>,
+impl<T> Sink<T> for Vec<T> {
+  fn push(&mut self, item: T) {
+    self.push(item);
+  }
 }
 
-impl Default for EncoderConfig {
-  fn default() -> Self {
-    Self {
-      width: 1920,
-      height: 1080,
-      pixel_format: AVPixelFormat::Yuv420p,
-      bitrate: 5_000_000, // 5 Mbps
-      framerate_num: 30,
-      framerate_den: 1,
-      gop_size: None,     // Use encoder's default (e.g., 250 for x264/x265)
-      max_b_frames: None, // Use encoder's default (e.g., 3 for x264, 4 for x265)
-      thread_count: 0,    // Auto
-      profile: None,
-      level: None,
-      bitrate_mode: BitrateMode::default(),
-      rc_max_rate: None,
-      rc_buffer_size: None,
-      crf: None,
-    }
+impl<T, F: FnMut(T)> Sink<T> for F {
+  fn push(&mut self, item: T) {
+    self(item);
   }
 }
 
 /// Decoder configuration
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct DecoderConfig {
-  /// Codec ID
-  pub codec_id: AVCodecID,
   /// Number of threads (0 for auto)
   pub thread_count: u32,
   /// Extra data (codec-specific, e.g., SPS/PPS for H.264)
@@ -128,84 +68,14 @@ pub struct DecoderConfig {
   pub height: Option<u32>,
 }
 
-impl Default for DecoderConfig {
-  fn default() -> Self {
-    Self {
-      codec_id: AVCodecID::H264,
-      thread_count: 0,
-      extradata: None,
-      low_latency: false,
-      width: None,
-      height: None,
-    }
-  }
-}
-
-/// Audio encoder configuration
-#[derive(Debug, Clone)]
-pub struct AudioEncoderConfig {
-  /// Sample rate in Hz
-  pub sample_rate: u32,
-  /// Number of channels
-  pub channels: u32,
-  /// Sample format
-  pub sample_format: AVSampleFormat,
-  /// Target bitrate in bits per second (0 for default)
-  pub bitrate: u64,
-  /// Number of threads (0 for auto)
-  pub thread_count: u32,
-}
-
-impl Default for AudioEncoderConfig {
-  fn default() -> Self {
-    Self {
-      sample_rate: 48000,
-      channels: 2,
-      sample_format: AVSampleFormat::Fltp,
-      bitrate: 128_000, // 128 kbps
-      thread_count: 0,
-    }
-  }
-}
-
-/// Audio decoder configuration
-#[derive(Debug, Clone)]
-pub struct AudioDecoderConfig {
-  /// Codec ID
-  pub codec_id: AVCodecID,
-  /// Sample rate (may be 0 if unknown)
-  pub sample_rate: u32,
-  /// Number of channels (may be 0 if unknown)
-  pub channels: u32,
-  /// Number of threads (0 for auto)
-  pub thread_count: u32,
-  /// Extra data (codec-specific)
-  pub extradata: Option<Vec<u8>>,
-}
-
-impl Default for AudioDecoderConfig {
-  fn default() -> Self {
-    Self {
-      codec_id: AVCodecID::Aac,
-      sample_rate: 0,
-      channels: 0,
-      thread_count: 0,
-      extradata: None,
-    }
-  }
-}
-
 /// Codec error type
 #[derive(Debug, thiserror::Error)]
 pub enum CodecError {
-  #[error("FFmpeg error: {0}")]
+  #[error("{0}")]
   Ffmpeg(#[from] crate::ffi::FFmpegError),
 
   #[error("Codec not found: {0}")]
   CodecNotFound(String),
-
-  #[error("Encoder not found for codec: {0:?}")]
-  EncoderNotFound(AVCodecID),
 
   #[error("Decoder not found for codec: {0:?}")]
   DecoderNotFound(AVCodecID),
@@ -216,9 +86,6 @@ pub enum CodecError {
   #[error("Invalid configuration: {0}")]
   InvalidConfig(String),
 
-  #[error("Codec not configured")]
-  NotConfigured,
-
   #[error("Invalid state: {0}")]
   InvalidState(String),
 
@@ -227,6 +94,36 @@ pub enum CodecError {
 
   #[error("Hardware acceleration error: {0}")]
   HardwareError(String),
+
+  /// A container that cannot be read or written, in words for the user
+  #[error("{0}")]
+  Container(String),
+}
+
+impl CodecError {
+  /// Whether there were too few threads or too little memory, which the next attempt can have
+  pub fn is_shortage(&self) -> bool {
+    match self {
+      Self::Ffmpeg(error) => matches!(error.code, AVERROR_EAGAIN | AVERROR_ENOMEM),
+      Self::AllocationFailed(_) => true,
+      _ => false,
+    }
+  }
 }
 
 pub type CodecResult<T> = Result<T, CodecError>;
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::ffi::{FFmpegError, error::AVERROR_INVALIDDATA};
+
+  #[test]
+  fn an_ffmpeg_error_says_so_once() {
+    let error = CodecError::from(FFmpegError::from_code(AVERROR_INVALIDDATA));
+    assert_eq!(
+      error.to_string(),
+      "FFmpeg error -1094995529: Invalid data found when processing input"
+    );
+  }
+}

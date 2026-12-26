@@ -13,7 +13,8 @@
  */
 
 import { execFileSync } from 'node:child_process'
-import { readFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -38,8 +39,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url))
 const PNG = readFileSync(join(__dirname, 'fixtures/wpt/four-colors.png'))
 const H264_MP4 = readFileSync(join(__dirname, 'fixtures/wpt/h264.mp4'))
 
-// The child's stdout carries the test result, so it must not inherit WEBCODECS_LOG
-// (CI sets it, and the log output goes to stdout).
+// CI sets WEBCODECS_LOG. The child runs without it: execFile() ends a child whose log is above 1 MiB.
 function childEnv(): NodeJS.ProcessEnv {
   const env = { ...process.env }
   delete env.WEBCODECS_LOG
@@ -271,6 +271,46 @@ test('a description shrunk by a later config getter is never read from freed pag
     })();
   `)
   t.deepEqual(result, { decoder: 'configured', mp4: 'ok', webm: 'ok' })
+})
+
+test('a constructor does not read a buffer that Symbol.hasInstance shrank', (t) => {
+  // The constructors ask whether they were called with `new`, after they converted their arguments.
+  const result = runChild(`
+    ${CHILD_PRELUDE}
+    const SIZE = 4 << 20;
+    const samples = { sampleRate: 48000, numberOfFrames: SIZE / 4, numberOfChannels: 1, timestamp: 0 };
+    const cases = {
+      AudioData: (data) => [{ format: 'f32', ...samples, data }],
+      EncodedAudioChunk: (data) => [{ type: 'key', timestamp: 0, data }],
+      EncodedVideoChunk: (data) => [{ type: 'key', timestamp: 0, data }],
+      ImageDecoder: (data) => [{ type: 'image/png', data }],
+      VideoFrame: (data) => [data, { format: 'RGBA', codedWidth: 1024, codedHeight: 1024, timestamp: 0 }],
+    };
+    const results = {};
+    for (const [name, args] of Object.entries(cases)) {
+      const data = resizable(new Uint8Array(SIZE).fill(7));
+      const shrink = () => { data.buffer.resize(0); return true; };
+      Object.defineProperty(lib[name], Symbol.hasInstance, { configurable: true, value: shrink });
+      try {
+        const object = new lib[name](...args(data));
+        const copy = new Uint8Array(object.byteLength);
+        object.copyTo(copy);
+        results[name] = copy.every((byte) => byte === 7) && copy.length === SIZE;
+      } catch (error) {
+        results[name] = error.name + ': ' + error.message;
+      }
+      results[name] = [results[name], data.length];
+    }
+    print(results);
+  `)
+  t.deepEqual(result, {
+    AudioData: [`TypeError: data buffer too small: need ${4 << 20} bytes, got 0`, 0],
+    // Copied as the last step of the conversion
+    EncodedAudioChunk: [true, 0],
+    EncodedVideoChunk: [true, 0],
+    ImageDecoder: ['TypeError: No image data provided', 0],
+    VideoFrame: [`TypeError: data is too small: need ${4 << 20} bytes, got 0`, 0],
+  })
 })
 
 test('copyTo ignores an oversized own byteLength and never calls destination getters', (t) => {
@@ -531,7 +571,7 @@ test('VideoDecoder and AudioDecoder reject a description detached by a later get
           detach(videoDescription.buffer as ArrayBuffer)
           return 0
         },
-      } as VideoDecoderConfigWithRotation),
+      }),
     { instanceOf: TypeError, message: 'Invalid config, description is detached.' },
   )
   t.is(videoDecoder.state, 'unconfigured')
@@ -556,12 +596,10 @@ test('VideoDecoder and AudioDecoder reject a description detached by a later get
         numberOfChannels: 2,
         description: audioDescription,
       }),
-    { instanceOf: TypeError, message: 'Invalid config; description is detached.' },
+    { instanceOf: TypeError, message: 'Invalid config, description is detached.' },
   )
   audioDecoder.close()
 })
-
-type VideoDecoderConfigWithRotation = Parameters<VideoDecoder['configure']>[0] & { rotation?: number }
 
 test('AudioDecoder rejects description: null with a TypeError, like Chrome', async (t) => {
   const config = { codec: 'opus', sampleRate: 48000, numberOfChannels: 2 }
@@ -691,12 +729,14 @@ test('muxers take a description from isConfigSupported (an ArrayBuffer) or any o
 
   const rejects = new Mp4Muxer()
   t.throws(() => rejects.addVideoTrack({ codec, width, height, description: {} as ArrayBuffer }), {
-    message: /Expected an ArrayBuffer, SharedArrayBuffer, TypedArray or DataView/,
+    instanceOf: TypeError,
+    message: /'description'.* must be an ArrayBuffer, SharedArrayBuffer, TypedArray or DataView/,
   })
   rejects.close()
 })
 
-test('loadBuffer keeps its argument check and its rejection for every demuxer', async (t) => {
+// A Matroska file with one H.264 track.
+async function smallMkv(): Promise<Uint8Array> {
   const mkvMuxer = new MkvMuxer()
   const { codec, description } = await avcConfig()
   mkvMuxer.addVideoTrack({ codec, width: 320, height: 240, description })
@@ -704,6 +744,11 @@ test('loadBuffer keeps its argument check and its rejection for every demuxer', 
   mkvMuxer.flush()
   const mkv = mkvMuxer.finalize()
   mkvMuxer.close()
+  return mkv
+}
+
+test('loadBuffer keeps its argument check and its rejection for every demuxer', async (t) => {
+  const mkv = await smallMkv()
   for (const [Demuxer, bytes] of [
     [Mp4Demuxer, own(H264_MP4)],
     [MkvDemuxer, mkv],
@@ -712,6 +757,7 @@ test('loadBuffer keeps its argument check and its rejection for every demuxer', 
     const demuxer = new Demuxer({ videoOutput: () => {}, error: () => {} })
     // Not a Uint8Array: a synchronous throw, as before.
     t.throws(() => demuxer.loadBuffer(new Uint16Array(4) as unknown as Uint8Array), {
+      instanceOf: TypeError,
       message: 'Expected a Uint8Array',
     })
     await demuxer.loadBuffer(bytes)
@@ -724,18 +770,28 @@ test('loadBuffer keeps its argument check and its rejection for every demuxer', 
 })
 
 test('load and loadBuffer take one load at a time, and a failed load lets a later one try again', async (t) => {
-  const path = join(__dirname, 'fixtures/wpt/h264.mp4')
+  const directory = mkdtempSync(join(tmpdir(), 'webcodecs-'))
+  t.teardown(() => rmSync(directory, { recursive: true }))
+  const mkvPath = join(directory, 'h264.mkv')
+  writeFileSync(mkvPath, await smallMkv())
   const rejected = { message: 'Demuxer already loaded. Call close() first.' }
-  for (const Demuxer of [Mp4Demuxer, MkvDemuxer, WebMDemuxer]) {
+  // Each demuxer opens only its own container.
+  for (const [Demuxer, path] of [
+    [Mp4Demuxer, join(__dirname, 'fixtures/wpt/h264.mp4')],
+    [MkvDemuxer, mkvPath],
+    [WebMDemuxer, mkvPath],
+  ] as const) {
     const demuxer = new Demuxer({ videoOutput: () => {}, error: () => {} })
-    await t.throwsAsync(demuxer.load('/nonexistent/file.mp4'), { message: /^Failed to open file/ })
+    await t.throwsAsync(demuxer.load('/nonexistent/file.mp4'), {
+      message: /^Failed to open '\/nonexistent\/file\.mp4': /,
+    })
     await t.throwsAsync(demuxer.loadBuffer(new Uint8Array(16)), { message: /^Failed to open buffer/ })
     t.is(demuxer.state, 'unloaded', Demuxer.name)
     // A second call while the first still runs is rejected.
     const loading = demuxer.load(path)
     const second = [
       t.throwsAsync(demuxer.load(path), rejected),
-      t.throwsAsync(demuxer.loadBuffer(own(H264_MP4)), rejected),
+      t.throwsAsync(demuxer.loadBuffer(readFileSync(path)), rejected),
     ]
     await loading
     await Promise.all(second)
@@ -744,4 +800,50 @@ test('load and loadBuffer take one load at a time, and a failed load lets a late
     demuxer.close()
     await t.throwsAsync(demuxer.load(path), rejected)
   }
+})
+
+test('the bytes of a muxer can go to another thread and outlive the one that made them', (t) => {
+  const result = runChild(`
+    const { Worker } = require('node:worker_threads')
+    const work = async () => {
+      const { MkvMuxer, EncodedVideoChunk } = require('./index.js')
+      const { parentPort } = require('node:worker_threads')
+      const muxer = (options) => {
+        const muxer = new MkvMuxer(options)
+        muxer.addVideoTrack({ codec: 'vp8', width: 320, height: 240 })
+        for (let i = 0; i < 20; i++) {
+          const data = new Uint8Array(100_000).fill(i + 1)
+          muxer.addVideoChunk(new EncodedVideoChunk({ type: 'key', timestamp: i * 40_000, data }))
+        }
+        return muxer
+      }
+      // What the main thread gets, and a copy of it
+      const send = (way, bytes) => parentPort.postMessage([way, bytes, structuredClone(bytes)], [bytes.buffer])
+      send('finalize()', muxer().finalize())
+      send('read()', muxer({ streaming: {} }).read())
+      send('transfer()', new Uint8Array(muxer().finalize().buffer.transfer()))
+      const file = muxer().finalize()
+      const start = (controller) => {
+        controller.enqueue(file)
+        controller.close()
+      }
+      for await (const chunk of new ReadableStream({ type: 'bytes', start })) send('byte stream', chunk)
+    }
+    const worker = new Worker('(' + work + ')()', { eval: true })
+    const got = []
+    worker.on('message', (message) => got.push(message))
+    worker.on('exit', () => {
+      // Not at once: memory that was freed with the worker is used again by then
+      setTimeout(() => {
+        for (let i = 0; i < 100; i++) new Uint8Array(1 << 20).fill(255)
+        console.log(JSON.stringify(got.map(([way, bytes, copy]) => [way, bytes.length > 0, Buffer.compare(bytes, copy)])))
+      }, 20)
+    })
+  `)
+  t.deepEqual(result, [
+    ['finalize()', true, 0],
+    ['read()', true, 0],
+    ['transfer()', true, 0],
+    ['byte stream', true, 0],
+  ])
 })

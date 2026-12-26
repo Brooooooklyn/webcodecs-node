@@ -1,0 +1,42 @@
+name: Packages
+description: Makes the npm packages with the binaries of all build jobs, and collects their source
+runs:
+  using: composite
+  steps:
+    - name: setup pnpm
+      uses: pnpm/action-setup@v6
+    - name: Setup node
+      uses: actions/setup-node@v7
+      with:
+        node-version: 26
+        cache: pnpm
+    - name: Install dependencies
+      run: pnpm install
+      shell: bash
+    - name: Install Rust
+      uses: dtolnay/rust-toolchain@stable
+    - name: Download all artifacts
+      uses: actions/download-artifact@v8
+      with:
+        path: artifacts
+    - name: create npm dirs
+      run: pnpm napi create-npm-dirs
+      shell: bash
+    - name: Move artifacts
+      run: pnpm artifacts
+      shell: bash
+    # Fails if Cargo.lock does not fit, or if a binary is missing
+    - name: Collect the source of the binaries
+      run: node tools/source-archive/addon.mjs npm release-source
+      shell: bash
+    - name: Prepare license notices for every npm package
+      run: pnpm licenses:prepare
+      shell: bash
+    - name: Check packed license files
+      run: |
+        npm install -g npm
+        pnpm licenses:check
+      shell: bash
+    - name: List packages
+      run: ls -R ./npm
+      shell: bash

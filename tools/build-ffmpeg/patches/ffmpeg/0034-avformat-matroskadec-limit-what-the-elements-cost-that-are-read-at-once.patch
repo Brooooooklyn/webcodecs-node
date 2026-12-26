@@ -1,0 +1,156 @@
+Date: Fri, 25 Dec 2026 14:50:00 +0000
+Subject: avformat/matroskadec: limit what the elements cost that are
+ read at once
+
+The elements of the header stay in memory, and those of a block until it is a
+packet. An empty one has 2 or 3 bytes in the file, and can take 100 in a list or
+200 for a buffer. The same ones can also be read many times:
+
+- After an error, the demuxer goes on at the next element of the segment, also
+  at one in the contents of others that it could read. Going back is limited to
+  64 MB, but a header of 100 KB took 2 GB with that, and one with 1000 tracks 17
+  seconds.
+- The SeekHead can name 60 of them, also within each other. 1.5 MB took 2.8 GB,
+  and 3 MB of cues with 1000 tracks 42 seconds. 30 MB of empty elements took 19
+  seconds, although they are only skipped.
+
+Add up what they cost: a little for each, what it takes in a list, and what a
+buffer takes beyond its contents. Return an error when this exceeds 32 MB and
+twice the size of the input. All files that were at hand cost less than twice
+their size and 5 KB.
+
+The CodecPrivate of a track can be compressed. 100 of them became 2.7 GB, from a
+file of 1 MB. Count them as well, and leave out those behind the limit.
+
+Look at what the elements before cost, not at the next one. Otherwise, the first
+frame or attachment of a pipe could not have 32 MB, because its size is not
+known.
+---
+ libavformat/matroskadec.c | 59 ++++++++++++++++++++++++++++++++++-----
+ 1 file changed, 52 insertions(+), 7 deletions(-)
+
+diff --git a/libavformat/matroskadec.c b/libavformat/matroskadec.c
+index 8e3f71e..12330c7 100644
+--- a/libavformat/matroskadec.c
++++ b/libavformat/matroskadec.c
+@@ -394,6 +394,8 @@ typedef struct MatroskaDemuxContext {
+     uint32_t current_id;
+     int64_t  resync_pos;
+     int64_t  read_again;    ///< how far errors led back since the last seek
++    int64_t  cost;          ///< of the elements of the header or of a block
++    int64_t  input_size;    ///< known when the cost was last compared with it
+     int      unknown_count;
+ 
+     uint64_t time_scale;
+@@ -1263,6 +1265,31 @@ static MatroskaLevel1Element *matroska_find_level1_elem(MatroskaDemuxContext *ma
+     return elem;
+ }
+ 
++/* What an element and a buffer cost beyond the memory for their contents */
++#define ELEMENT_COST 16
++#define BUFFER_COST  192
++
++/*
++ * Return an error when the elements that are read before anything is returned,
++ * all of the header or those of a block, cost more than 32 MB and twice the size
++ * of the input. 2 bytes can be an entry of 100 in a list, and the same ones can
++ * be read many times. This is called before the next element is added. So one
++ * can have any size, also at the start of a pipe, whose size is not known.
++ */
++static int matroska_check_cost(MatroskaDemuxContext *matroska)
++{
++    AVIOContext *pb = matroska->ctx->pb;
++
++    if (matroska->cost / 2 - (16 << 20) > matroska->input_size) {
++        matroska->input_size = FFMAX(avio_tell(pb), avio_size(pb));
++        if (matroska->cost / 2 - (16 << 20) > matroska->input_size) {
++            av_log(matroska->ctx, AV_LOG_ERROR, "The elements take too much memory.\n");
++            return AVERROR(ENOMEM);
++        }
++    }
++    return 0;
++}
++
+ static int ebml_parse(MatroskaDemuxContext *matroska,
+                       EbmlSyntax *syntax, void *data)
+ {
+@@ -1486,13 +1513,22 @@ static int ebml_parse(MatroskaDemuxContext *matroska,
+             matroska->resync_pos = pos;
+         }
+ 
+-        if (!data && length != EBML_UNKNOWN_LENGTH)
+-            goto skip;
+-
+         /* As for what is skipped, and before all of it is allocated. */
+         if ((syntax->type == EBML_BIN || syntax->type == EBML_STR ||
+              syntax->type == EBML_UTF8) && ffio_limit(pb, length) != length)
+             return AVERROR(EIO);
++
++        if ((res = matroska_check_cost(matroska)) < 0)
++            return res;
++        matroska->cost += ELEMENT_COST;
++        if (data)
++            matroska->cost += syntax->list_elem_size;
++        if (data && (syntax->type == EBML_BIN || syntax->type == EBML_STR ||
++                     syntax->type == EBML_UTF8))
++            matroska->cost += length + BUFFER_COST;
++
++        if (!data && length != EBML_UNKNOWN_LENGTH)
++            goto skip;
+     }
+ 
+     switch (syntax->type) {
+@@ -2083,7 +2119,8 @@ static void matroska_parse_cues(MatroskaDemuxContext *matroska) {
+     matroska_add_index_entries(matroska);
+ }
+ 
+-static int matroska_parse_content_encodings(MatroskaTrackEncoding *encodings,
++static int matroska_parse_content_encodings(MatroskaDemuxContext *matroska,
++                                            MatroskaTrackEncoding *encodings,
+                                             unsigned nb_encodings,
+                                             MatroskaTrack *track,
+                                             char **key_id_base64, void *logctx)
+@@ -2124,10 +2161,15 @@ static int matroska_parse_content_encodings(MatroskaTrackEncoding *encodings,
+         av_log(logctx, AV_LOG_ERROR, "Unsupported encoding type\n");
+     } else if (track->codec_priv.size && encodings[0].scope & 2) {
+         uint8_t *codec_priv = track->codec_priv.data;
+-        int ret = matroska_decode_buffer(&track->codec_priv.data,
++        /* It can become a thousand times as large */
++        int ret = matroska_check_cost(matroska);
++        if (ret >= 0)
++            ret = matroska_decode_buffer(&track->codec_priv.data,
+                                          &track->codec_priv.size,
+                                          track);
+-        if (ret < 0) {
++        if (ret >= 0) {
++            matroska->cost += track->codec_priv.size;
++        } else {
+             track->codec_priv.data = NULL;
+             track->codec_priv.size = 0;
+             av_log(logctx, AV_LOG_ERROR,
+@@ -3272,7 +3314,7 @@ static int matroska_parse_tracks(AVFormatContext *s)
+             if (!track->audio.out_samplerate)
+                 track->audio.out_samplerate = track->audio.samplerate;
+         }
+-        ret = matroska_parse_content_encodings(track->encodings.elem,
++        ret = matroska_parse_content_encodings(matroska, track->encodings.elem,
+                                                track->encodings.nb_elem,
+                                                track, &key_id_base64, matroska->ctx);
+         if (ret < 0)
+@@ -4498,6 +4540,8 @@ static int matroska_parse_cluster(MatroskaDemuxContext *matroska)
+     MatroskaBlock     *block = &cluster->block;
+     int res;
+ 
++    matroska->cost = 0;
++
+     av_assert0(matroska->num_levels <= 2U);
+ 
+     if (matroska->num_levels == 1) {
+@@ -4576,6 +4620,7 @@ static int matroska_read_seek(AVFormatContext *s, int stream_index,
+     int i, index;
+ 
+     matroska->read_again = 0;
++    matroska->cost       = 0;
+ 
+     /* Parse the CUES now since we need the index data to seek. */
+     if (matroska->cues_parsing_deferred > 0) {

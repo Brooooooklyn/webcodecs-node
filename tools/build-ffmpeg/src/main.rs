@@ -3,46 +3,20 @@
 //! Builds FFmpeg 9.0.2 and all codec dependencies from source for Linux/FreeBSD targets.
 //! Usage: cargo run --release --bin build-ffmpeg -- [OPTIONS]
 
+mod dav1d;
+mod patches;
+mod release_build;
+mod sources;
+
 use std::env;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-// Version constants
-const DEFAULT_FFMPEG_VERSION: &str = "n9.0.2";
-const X264_REPO: &str = "https://code.videolan.org/videolan/x264.git";
-const X265_REPO: &str = "https://bitbucket.org/multicoreware/x265_git.git";
-const X265_BRANCH: &str = "Release_4.1";
-const VPX_REPO: &str = "https://chromium.googlesource.com/webm/libvpx";
-const VPX_BRANCH: &str = "v1.15.2";
-const AOM_REPO: &str = "https://aomedia.googlesource.com/aom";
-const AOM_BRANCH: &str = "v3.13.1";
-const OPUS_REPO: &str = "https://github.com/xiph/opus.git";
-const OPUS_BRANCH: &str = "v1.5.2";
-// SourceForge serves an HTML error page instead of the tarball from some
-// networks; the Debian mirror is a plain static file server.
-const LAME_URL: &str = "https://deb.debian.org/debian/pool/main/l/lame/lame_3.100.orig.tar.gz";
-const OGG_REPO: &str = "https://github.com/xiph/ogg.git";
-const OGG_BRANCH: &str = "v1.3.5";
-const VORBIS_REPO: &str = "https://github.com/xiph/vorbis.git";
-const VORBIS_BRANCH: &str = "v1.3.7";
-const WEBP_REPO: &str = "https://chromium.googlesource.com/webm/libwebp";
-const WEBP_BRANCH: &str = "v1.6.0";
-const NV_CODEC_HEADERS_REPO: &str = "https://github.com/FFmpeg/nv-codec-headers.git";
-const NV_CODEC_HEADERS_BRANCH: &str = "n13.0.19.0";
-const FFMPEG_REPO: &str = "https://github.com/FFmpeg/FFmpeg.git";
-const ZLIB_REPO: &str = "https://github.com/madler/zlib.git";
-const ZLIB_VERSION: &str = "v1.3.1";
-// JPEG XL and dependencies
-const HIGHWAY_REPO: &str = "https://github.com/google/highway.git";
-const HIGHWAY_BRANCH: &str = "1.3.0";
-const BROTLI_REPO: &str = "https://github.com/google/brotli.git";
-const BROTLI_BRANCH: &str = "v1.1.1";
-const LCMS2_REPO: &str = "https://github.com/mm2/Little-CMS.git";
-const LCMS2_BRANCH: &str = "lcms2.16";
-const LIBJXL_REPO: &str = "https://github.com/libjxl/libjxl.git";
-const LIBJXL_BRANCH: &str = "v0.11.1";
+use sha2::{Digest, Sha256};
+
+use crate::sources::GitSource;
 
 /// Build context containing all configuration
 struct BuildContext {
@@ -60,6 +34,8 @@ struct BuildContext {
   verbose: bool,
   /// Skip building dependencies
   skip_deps: bool,
+  /// Only build the dependencies that the prefix does not have
+  reuse_deps: bool,
   /// Use zig as compiler (if available and not overridden)
   use_zig: bool,
   /// Use system CC/CXX from environment variables (disables zig)
@@ -137,13 +113,17 @@ impl BuildContext {
     };
 
     Self {
-      ffmpeg_version: DEFAULT_FFMPEG_VERSION.to_string(),
+      ffmpeg_version: GitSource::of("FFmpeg")
+        .reference
+        .unwrap_or_default()
+        .to_string(),
       prefix,
       source_dir,
       target,
       jobs,
       verbose,
       skip_deps,
+      reuse_deps: false,
       use_zig,
       use_system_cc,
       zig_wrapper_dir: None,
@@ -152,6 +132,11 @@ impl BuildContext {
 
   fn with_ffmpeg_version(mut self, ffmpeg_version: String) -> Self {
     self.ffmpeg_version = ffmpeg_version;
+    self
+  }
+
+  fn with_reuse_deps(mut self, reuse_deps: bool) -> Self {
+    self.reuse_deps = reuse_deps;
     self
   }
 
@@ -415,6 +400,24 @@ set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
       }
     }
     result
+  }
+
+  /// Point all .pc files to the install directory, which may be a copy or an
+  /// unpacked archive of the directory that they were written for
+  fn relocate_pc_files(&self) -> io::Result<()> {
+    let pkgconfig_dir = self.prefix.join("lib").join("pkgconfig");
+    if !pkgconfig_dir.exists() {
+      return Ok(());
+    }
+    let prefix = self.prefix.to_string_lossy();
+    for entry in fs::read_dir(&pkgconfig_dir)? {
+      let path = entry?.path();
+      if path.extension().is_some_and(|extension| extension == "pc") {
+        let content = fs::read_to_string(&path)?;
+        fs::write(&path, relocate_pc_content(&content, &prefix))?;
+      }
+    }
+    Ok(())
   }
 
   /// Ensure a .pc file exists in pkgconfig directory
@@ -725,15 +728,7 @@ Cflags: -I${{includedir}}{}
       }
 
       // macOS-specific settings (always set deployment target, even for native builds)
-      if cross.os == "darwin" {
-        // Set deployment target for macOS
-        let deployment_target = env::var("MACOSX_DEPLOYMENT_TARGET").unwrap_or_else(|_| {
-          if cross.arch == "aarch64" {
-            "11.0".to_string()
-          } else {
-            "10.13".to_string()
-          }
-        });
+      if let Some(deployment_target) = self.macos_deployment_target() {
         args.push(format!(
           "-DCMAKE_OSX_DEPLOYMENT_TARGET={}",
           deployment_target
@@ -742,11 +737,28 @@ Cflags: -I${{includedir}}{}
         // CMAKE_OSX_ARCHITECTURES to the host arch, which would build arm64
         // objects regardless of the compiler's -arch flag.
         if !self.is_native_build() {
-          args.push(format!("-DCMAKE_OSX_ARCHITECTURES={}", cross.arch));
+          let arch = match cross.arch.as_str() {
+            "aarch64" => "arm64",
+            arch => arch,
+          };
+          args.push(format!("-DCMAKE_OSX_ARCHITECTURES={arch}"));
         }
       }
     }
     args
+  }
+
+  /// The oldest version of macOS to support, or None for another target
+  fn macos_deployment_target(&self) -> Option<String> {
+    let arch = match &self.target {
+      Some(target) if target.contains("apple-darwin") => target.split('-').next()?,
+      None if cfg!(target_os = "macos") => env::consts::ARCH,
+      _ => return None,
+    };
+    Some(
+      env::var("MACOSX_DEPLOYMENT_TARGET")
+        .unwrap_or_else(|_| if arch == "aarch64" { "11.0" } else { "10.13" }.to_string()),
+    )
   }
 
   /// Log a message if verbose mode is enabled
@@ -813,10 +825,41 @@ Cflags: -I${{includedir}}{}
     self.run_command_visible(&mut cmd)
   }
 
+  /// Get a specific commit of a repository, which needs no tag.
+  fn git_fetch_commit(&self, url: &str, commit: &str, dest: &Path) -> io::Result<()> {
+    if !dest.exists() {
+      self.run_command_visible(Command::new("git").args(["init", "--quiet"]).arg(dest))?;
+      for args in [
+        ["fetch", "--depth=1", url, commit],
+        ["checkout", "--quiet", "--detach", commit],
+      ] {
+        self.run_command_visible(Command::new("git").arg("-C").arg(dest).args(args))?;
+      }
+    }
+    self.check_revision(commit, dest)
+  }
+
+  /// Get a source that `sources.json` pins. `directory` is its name there.
+  fn checkout(&self, directory: &str) -> io::Result<PathBuf> {
+    let dest = self.source_dir.join(directory);
+    let source = GitSource::of(directory);
+    match source.reference {
+      Some(reference) => {
+        self.git_clone(source.repository, Some(reference), &dest)?;
+        self.check_revision(source.commit, &dest)?;
+      }
+      None => self.git_fetch_commit(source.repository, source.commit, &dest)?,
+    }
+    Ok(dest)
+  }
+
   /// Clone a repository at a specific revision and reject stale source reuse.
   fn git_clone_at_revision(&self, url: &str, revision: &str, dest: &Path) -> io::Result<()> {
     self.git_clone(url, Some(revision), dest)?;
+    self.check_revision(revision, dest)
+  }
 
+  fn check_revision(&self, revision: &str, dest: &Path) -> io::Result<()> {
     let resolve_revision = |revision: &str| -> io::Result<String> {
       let output = Command::new("git")
         .arg("-C")
@@ -846,8 +889,8 @@ Cflags: -I${{includedir}}{}
     Ok(())
   }
 
-  /// Download and extract a tarball
-  fn download_tarball(&self, url: &str, dest: &Path) -> io::Result<()> {
+  /// Download a tarball, check its digest and extract it
+  fn download_tarball(&self, url: &str, sha256: &str, dest: &Path) -> io::Result<()> {
     if dest.exists() {
       self.log(&format!("Source already exists: {}", dest.display()));
       return Ok(());
@@ -865,14 +908,14 @@ Cflags: -I${{includedir}}{}
       .current_dir(&self.source_dir);
     self.run_command_visible(&mut cmd)?;
 
-    // Fail fast with a clear message when the mirror returned an error page
-    // instead of the archive (tar would otherwise fail with an opaque error).
-    let bytes = fs::read(&tarball)?;
-    if bytes.len() < 2 || bytes[0] != 0x1f || bytes[1] != 0x8b {
+    let digest: String = Sha256::digest(fs::read(&tarball)?)
+      .iter()
+      .map(|byte| format!("{byte:02x}"))
+      .collect();
+    if digest != sha256 {
       fs::remove_file(&tarball)?;
       return Err(io::Error::other(format!(
-        "Downloaded file from {} is not a gzip archive",
-        url
+        "{url} has the SHA-256 digest {digest} instead of {sha256}"
       )));
     }
 
@@ -983,6 +1026,9 @@ Cflags: -I${{includedir}}{}
     // Add policy version minimum for compatibility with older CMakeLists.txt (e.g., x265)
     cmd.arg("-DCMAKE_POLICY_VERSION_MINIMUM=3.5");
 
+    // Some of the libraries have no default, and would be built without any optimization
+    cmd.arg("-DCMAKE_BUILD_TYPE=Release");
+
     cmd.args(args);
 
     // Pass CFLAGS/CXXFLAGS to cmake if set in environment
@@ -1041,8 +1087,7 @@ Cflags: -I${{includedir}}{}
   fn build_zlib(&self) -> io::Result<()> {
     self.info("Building zlib...");
 
-    let source = self.source_dir.join("zlib");
-    self.git_clone(ZLIB_REPO, Some(ZLIB_VERSION), &source)?;
+    let source = self.checkout("zlib")?;
 
     let build_dir = source.join("_build");
     fs::create_dir_all(&build_dir)?;
@@ -1067,7 +1112,7 @@ Cflags: -I${{includedir}}{}
     self.ensure_pc_file(
       "zlib",
       &build_dir,
-      ZLIB_VERSION.trim_start_matches('v'),
+      GitSource::of("zlib").version(),
       "zlib compression library",
       "",
       "",
@@ -1081,8 +1126,7 @@ Cflags: -I${{includedir}}{}
   fn build_x264(&self) -> io::Result<()> {
     self.info("Building x264...");
 
-    let source = self.source_dir.join("x264");
-    self.git_clone(X264_REPO, None, &source)?;
+    let source = self.checkout("x264")?;
 
     let prefix_str = self.prefix.to_string_lossy();
     let mut args = vec![
@@ -1118,8 +1162,7 @@ Cflags: -I${{includedir}}{}
   fn build_x265(&mut self) -> io::Result<()> {
     self.info("Building x265 (multi-lib: 8/10/12-bit)...");
 
-    let source = self.source_dir.join("x265_git");
-    self.git_clone(X265_REPO, Some(X265_BRANCH), &source)?;
+    let source = self.checkout("x265_git")?;
 
     // Fetch tags for version detection (shallow clone doesn't include tags)
     let mut cmd = Command::new("git");
@@ -1130,37 +1173,8 @@ Cflags: -I${{includedir}}{}
 
     let cmake_source = source.join("source");
 
-    // Patch CMakeLists.txt for newer CMake compatibility (CMake 4.0+ doesn't support OLD policies)
-    // x265's CMakeLists.txt uses deprecated cmake_policy(SET ... OLD) calls
-    let cmake_lists = cmake_source.join("CMakeLists.txt");
-    if cmake_lists.exists() {
-      self.info("Patching x265 CMakeLists.txt for CMake compatibility...");
-      let content = fs::read_to_string(&cmake_lists)?;
-      let patched = content
-        // Remove problematic cmake_policy(SET ... OLD) calls
-        .replace(
-          "cmake_policy(SET CMP0025 OLD)",
-          "# cmake_policy(SET CMP0025 OLD) # Removed for CMake 4.0+ compatibility",
-        )
-        .replace(
-          "cmake_policy(SET CMP0054 OLD)",
-          "# cmake_policy(SET CMP0054 OLD) # Removed for CMake 4.0+ compatibility",
-        )
-        // Update minimum version to avoid deprecation warnings
-        .replace(
-          "cmake_minimum_required(VERSION 2.8.8)",
-          "cmake_minimum_required(VERSION 3.10)",
-        )
-        // Apple clang reports CMAKE_CXX_COMPILER_ID "AppleClang", so x265's
-        // STREQUAL "Clang" check misses it, leaves CLANG/GCC unset, and
-        // silently drops the x86 SIMD intrinsic sources (vec/dct-*.cpp),
-        // leaving setupIntrinsic* symbols undefined. Match it as a substring
-        // so AppleClang is treated like Clang.
-        .replace(
-          "if(${CMAKE_CXX_COMPILER_ID} STREQUAL \"Clang\")",
-          "if(${CMAKE_CXX_COMPILER_ID} MATCHES \"Clang\")",
-        );
-      fs::write(&cmake_lists, patched)?;
+    if patches::apply(&source, &patches_directory("x265"))? {
+      self.info("Patched x265");
     }
     let multilib_dir = source.join("_build").join("multilib");
 
@@ -1384,7 +1398,7 @@ Libs.private: -lstdc++ -lm -lpthread -ldl
 Cflags: -I${{includedir}}
 "#,
       prefix_str,
-      X265_BRANCH.trim_start_matches("Release_")
+      GitSource::of("x265_git").version()
     );
     fs::write(pkgconfig_dir.join("x265.pc"), x265_pc)?;
     self.log("Generated x265.pc");
@@ -1397,8 +1411,7 @@ Cflags: -I${{includedir}}
   fn build_vpx(&self) -> io::Result<()> {
     self.info("Building libvpx...");
 
-    let source = self.source_dir.join("libvpx");
-    self.git_clone(VPX_REPO, Some(VPX_BRANCH), &source)?;
+    let source = self.checkout("libvpx")?;
 
     let prefix_str = self.prefix.to_string_lossy();
     let mut args = vec![
@@ -1459,8 +1472,7 @@ Cflags: -I${{includedir}}
   fn build_aom(&self) -> io::Result<()> {
     self.info("Building libaom...");
 
-    let source = self.source_dir.join("aom");
-    self.git_clone(AOM_REPO, Some(AOM_BRANCH), &source)?;
+    let source = self.checkout("aom")?;
 
     let build_dir = source.join("_build");
     fs::create_dir_all(&build_dir)?;
@@ -1508,7 +1520,7 @@ Cflags: -I${{includedir}}
     self.ensure_pc_file(
       "aom",
       &build_dir,
-      AOM_BRANCH.trim_start_matches('v'),
+      GitSource::of("aom").version(),
       "AV1 codec library",
       "",
       "-lm -lpthread",
@@ -1569,8 +1581,7 @@ Cflags: -I${{includedir}}
   fn build_opus(&self) -> io::Result<()> {
     self.info("Building opus...");
 
-    let source = self.source_dir.join("opus");
-    self.git_clone(OPUS_REPO, Some(OPUS_BRANCH), &source)?;
+    let source = self.checkout("opus")?;
 
     let build_dir = source.join("_build");
     fs::create_dir_all(&build_dir)?;
@@ -1595,7 +1606,7 @@ Cflags: -I${{includedir}}
     self.ensure_pc_file(
       "opus",
       &build_dir,
-      OPUS_BRANCH.trim_start_matches('v'),
+      GitSource::of("opus").version(),
       "Opus audio codec",
       "-I${includedir}/opus",
       "-lm",
@@ -1610,7 +1621,8 @@ Cflags: -I${{includedir}}
     self.info("Building lame...");
 
     let source = self.source_dir.join("lame-3.100");
-    self.download_tarball(LAME_URL, &source)?;
+    let (url, sha256) = sources::lame();
+    self.download_tarball(url, sha256, &source)?;
 
     let prefix_str = self.prefix.to_string_lossy();
     let mut args = vec![
@@ -1619,6 +1631,7 @@ Cflags: -I${{includedir}}
       "--disable-shared".to_string(),
       "--disable-frontend".to_string(),
       "--with-pic".to_string(),
+      release_cflags(),
     ];
 
     // Enable NASM assembly for x86 targets (improves encoding performance)
@@ -1668,8 +1681,7 @@ Cflags: -I${{includedir}}
   fn build_ogg(&self) -> io::Result<()> {
     self.info("Building libogg...");
 
-    let source = self.source_dir.join("ogg");
-    self.git_clone(OGG_REPO, Some(OGG_BRANCH), &source)?;
+    let source = self.checkout("ogg")?;
 
     let build_dir = source.join("_build");
     fs::create_dir_all(&build_dir)?;
@@ -1708,7 +1720,7 @@ Libs: -L${{libdir}} -logg
 Cflags: -I${{includedir}}
 "#,
       prefix_str,
-      OGG_BRANCH.trim_start_matches('v')
+      GitSource::of("ogg").version()
     );
     fs::write(pkgconfig_dir.join("ogg.pc"), ogg_pc)?;
     self.log("Generated ogg.pc");
@@ -1721,8 +1733,7 @@ Cflags: -I${{includedir}}
   fn build_vorbis(&self) -> io::Result<()> {
     self.info("Building libvorbis...");
 
-    let source = self.source_dir.join("vorbis");
-    self.git_clone(VORBIS_REPO, Some(VORBIS_BRANCH), &source)?;
+    let source = self.checkout("vorbis")?;
 
     let build_dir = source.join("_build");
     fs::create_dir_all(&build_dir)?;
@@ -1766,7 +1777,7 @@ Libs.private: -lm
 Cflags: -I${{includedir}}
 "#,
       prefix_str,
-      VORBIS_BRANCH.trim_start_matches('v')
+      GitSource::of("vorbis").version()
     );
     fs::write(pkgconfig_dir.join("vorbis.pc"), vorbis_pc)?;
 
@@ -1785,7 +1796,7 @@ Libs.private: -lm
 Cflags: -I${{includedir}}
 "#,
       prefix_str,
-      VORBIS_BRANCH.trim_start_matches('v')
+      GitSource::of("vorbis").version()
     );
     fs::write(pkgconfig_dir.join("vorbisenc.pc"), vorbisenc_pc)?;
 
@@ -1804,7 +1815,7 @@ Libs.private: -lm
 Cflags: -I${{includedir}}
 "#,
       prefix_str,
-      VORBIS_BRANCH.trim_start_matches('v')
+      GitSource::of("vorbis").version()
     );
     fs::write(pkgconfig_dir.join("vorbisfile.pc"), vorbisfile_pc)?;
     self.log("Generated vorbis .pc files with -lm dependency");
@@ -1817,8 +1828,7 @@ Cflags: -I${{includedir}}
   fn build_webp(&self) -> io::Result<()> {
     self.info("Building libwebp...");
 
-    let source = self.source_dir.join("libwebp");
-    self.git_clone(WEBP_REPO, Some(WEBP_BRANCH), &source)?;
+    let source = self.checkout("libwebp")?;
 
     let build_dir = source.join("_build");
     fs::create_dir_all(&build_dir)?;
@@ -1898,8 +1908,7 @@ Cflags: -I${{includedir}}
   fn build_highway(&self) -> io::Result<()> {
     self.info("Building highway (SIMD library)...");
 
-    let source = self.source_dir.join("highway");
-    self.git_clone(HIGHWAY_REPO, Some(HIGHWAY_BRANCH), &source)?;
+    let source = self.checkout("highway")?;
 
     // Use _build instead of build to avoid conflict with Bazel's BUILD file on case-insensitive filesystems (macOS)
     let build_dir = source.join("_build");
@@ -1943,7 +1952,9 @@ Libs: -L${{libdir}} -lhwy
 Libs.private: {} -lm
 Cflags: -I${{includedir}}
 "#,
-      prefix_str, HIGHWAY_BRANCH, cxx_lib
+      prefix_str,
+      GitSource::of("highway").version(),
+      cxx_lib
     );
     fs::write(pkgconfig_dir.join("libhwy.pc"), hwy_pc)?;
     self.log("Generated libhwy.pc");
@@ -1956,8 +1967,7 @@ Cflags: -I${{includedir}}
   fn build_brotli(&self) -> io::Result<()> {
     self.info("Building brotli...");
 
-    let source = self.source_dir.join("brotli");
-    self.git_clone_at_revision(BROTLI_REPO, BROTLI_BRANCH, &source)?;
+    let source = self.checkout("brotli")?;
 
     let build_dir = source.join("_build");
     fs::create_dir_all(&build_dir)?;
@@ -1983,7 +1993,7 @@ Cflags: -I${{includedir}}
     let pkgconfig_dir = self.prefix.join("lib").join("pkgconfig");
     fs::create_dir_all(&pkgconfig_dir)?;
 
-    let brotli_version = BROTLI_BRANCH.trim_start_matches('v');
+    let brotli_version = GitSource::of("brotli").version();
 
     // libbrotlicommon.pc
     let brotlicommon_pc = format!(
@@ -2048,8 +2058,7 @@ Cflags: -I${{includedir}}
   fn build_lcms2(&self) -> io::Result<()> {
     self.info("Building lcms2...");
 
-    let source = self.source_dir.join("lcms2");
-    self.git_clone(LCMS2_REPO, Some(LCMS2_BRANCH), &source)?;
+    let source = self.checkout("lcms2")?;
 
     let prefix_str = self.prefix.to_string_lossy().to_string();
     let mut args = vec![
@@ -2057,6 +2066,7 @@ Cflags: -I${{includedir}}
       "--enable-static".to_string(),
       "--disable-shared".to_string(),
       "--with-pic".to_string(),
+      release_cflags(),
     ];
 
     // Cross-compilation: set --host for autoconf target detection
@@ -2072,7 +2082,7 @@ Cflags: -I${{includedir}}
     // Ensure lcms2.pc exists with correct content
     let pkgconfig_dir = self.prefix.join("lib").join("pkgconfig");
     fs::create_dir_all(&pkgconfig_dir)?;
-    let lcms2_version = LCMS2_BRANCH.trim_start_matches("lcms");
+    let lcms2_version = GitSource::of("lcms2").version();
 
     let lcms2_pc = format!(
       r#"prefix={}
@@ -2100,8 +2110,7 @@ Cflags: -I${{includedir}}
   fn build_libjxl(&self) -> io::Result<()> {
     self.info("Building libjxl...");
 
-    let source = self.source_dir.join("libjxl");
-    self.git_clone(LIBJXL_REPO, Some(LIBJXL_BRANCH), &source)?;
+    let source = self.checkout("libjxl")?;
 
     let build_dir = source.join("_build");
     fs::create_dir_all(&build_dir)?;
@@ -2147,7 +2156,7 @@ Cflags: -I${{includedir}}
     // Generate .pc files for libjxl components
     let pkgconfig_dir = self.prefix.join("lib").join("pkgconfig");
     fs::create_dir_all(&pkgconfig_dir)?;
-    let jxl_version = LIBJXL_BRANCH.trim_start_matches('v');
+    let jxl_version = GitSource::of("libjxl").version();
 
     // libjxl.pc
     // Use libc++ for zig builds, libstdc++ for GCC builds
@@ -2161,7 +2170,7 @@ includedir=${{prefix}}/include
 Name: libjxl
 Description: JPEG XL image format reference implementation
 Version: {}
-Requires: libjxl_threads libhwy libbrotlidec libbrotlienc lcms2
+Requires: libjxl_cms libjxl_threads libhwy libbrotlidec libbrotlienc lcms2
 Libs: -L${{libdir}} -ljxl
 Libs.private: {} -lm
 Cflags: -I${{includedir}}
@@ -2189,11 +2198,9 @@ Cflags: -I${{includedir}}
     );
     fs::write(pkgconfig_dir.join("libjxl_threads.pc"), jxl_threads_pc)?;
 
-    // libjxl_cms.pc (optional, may not be built)
-    let jxl_cms_lib = self.prefix.join("lib").join("libjxl_cms.a");
-    if jxl_cms_lib.exists() {
-      let jxl_cms_pc = format!(
-        r#"prefix={}
+    // libjxl_cms.pc
+    let jxl_cms_pc = format!(
+      r#"prefix={}
 exec_prefix=${{prefix}}
 libdir=${{exec_prefix}}/lib
 includedir=${{prefix}}/include
@@ -2205,11 +2212,9 @@ Requires: lcms2
 Libs: -L${{libdir}} -ljxl_cms
 Cflags: -I${{includedir}}
 "#,
-        prefix_str, jxl_version
-      );
-      fs::write(pkgconfig_dir.join("libjxl_cms.pc"), jxl_cms_pc)?;
-      self.log("Generated libjxl_cms.pc");
-    }
+      prefix_str, jxl_version
+    );
+    fs::write(pkgconfig_dir.join("libjxl_cms.pc"), jxl_cms_pc)?;
 
     self.log("Generated libjxl .pc files");
     self.info("libjxl built successfully");
@@ -2220,12 +2225,7 @@ Cflags: -I${{includedir}}
   fn install_nv_codec_headers(&self) -> io::Result<()> {
     self.info("Installing nv-codec-headers...");
 
-    let source = self.source_dir.join("nv-codec-headers");
-    self.git_clone(
-      NV_CODEC_HEADERS_REPO,
-      Some(NV_CODEC_HEADERS_BRANCH),
-      &source,
-    )?;
+    let source = self.checkout("nv-codec-headers")?;
 
     // nv-codec-headers uses a simple Makefile with PREFIX
     let mut cmd = Command::new("make");
@@ -2244,7 +2244,17 @@ Cflags: -I${{includedir}}
     self.info("Building FFmpeg...");
 
     let source = self.source_dir.join("FFmpeg");
-    self.git_clone_at_revision(FFMPEG_REPO, &self.ffmpeg_version, &source)?;
+    let pinned = GitSource::of("FFmpeg");
+    if pinned.reference == Some(&self.ffmpeg_version) {
+      self.checkout("FFmpeg")?;
+    } else {
+      self.git_clone_at_revision(pinned.repository, &self.ffmpeg_version, &source)?;
+    }
+    if patches::apply(&source, &patches_directory("ffmpeg"))? {
+      self.info("Applied the patches of webcodecs-node to FFmpeg");
+    } else {
+      self.info("The patches of webcodecs-node are already applied to FFmpeg");
+    }
 
     let prefix_str = self.prefix.to_string_lossy().to_string();
     let include_dir = self.prefix.join("include");
@@ -2252,6 +2262,8 @@ Cflags: -I${{includedir}}
 
     let mut args = vec![
       format!("--prefix={}", prefix_str),
+      // The patches are a part of the version
+      "--extra-version=webcodecs-node".to_string(),
       "--enable-static".to_string(),
       "--disable-shared".to_string(),
       "--enable-pic".to_string(),
@@ -2275,6 +2287,7 @@ Cflags: -I${{includedir}}
       "--enable-libx265".to_string(),
       "--enable-libvpx".to_string(),
       "--enable-libaom".to_string(),
+      "--enable-libdav1d".to_string(),
       // Audio codecs
       "--enable-libopus".to_string(),
       "--enable-libmp3lame".to_string(),
@@ -2337,30 +2350,10 @@ Cflags: -I${{includedir}}
     }
 
     // macOS hardware acceleration via VideoToolbox
-    let is_macos = self
-      .target
-      .as_ref()
-      .map(|t| t.contains("apple-darwin"))
-      .unwrap_or(cfg!(target_os = "macos"));
-
-    if is_macos {
+    if let Some(deployment_target) = self.macos_deployment_target() {
       self.info("Enabling VideoToolbox hardware acceleration...");
       args.push("--enable-videotoolbox".to_string());
       args.push("--enable-audiotoolbox".to_string());
-
-      // Get deployment target from env or use defaults
-      let deployment_target = env::var("MACOSX_DEPLOYMENT_TARGET").unwrap_or_else(|_| {
-        if self
-          .target
-          .as_ref()
-          .map(|t| t.starts_with("aarch64"))
-          .unwrap_or(false)
-        {
-          "11.0".to_string()
-        } else {
-          "10.13".to_string()
-        }
-      });
 
       // Add deployment target to compiler flags
       let extra_cflags = format!(
@@ -2454,7 +2447,11 @@ Cflags: -I${{includedir}}
 
   /// Check prerequisites
   fn check_prerequisites(&self) -> io::Result<()> {
-    let tools = ["git", "make", "cmake", "nasm"];
+    let builds_dav1d = self.needs_dependency("libdav1d.a");
+    let mut tools = vec!["git", "make", "cmake", "nasm"];
+    if builds_dav1d {
+      tools.extend(["meson", "ninja"]);
+    }
 
     for tool in &tools {
       if Command::new("which")
@@ -2481,7 +2478,19 @@ Cflags: -I${{includedir}}
       }
     }
 
+    release_build::check_prerequisites()?;
+
+    // Now, and not after the codecs that are built before dav1d
+    if builds_dav1d && self.use_zig {
+      let output = Command::new("meson").arg("--version").output()?;
+      dav1d::check_meson_version(&String::from_utf8_lossy(&output.stdout))?;
+    }
+
     Ok(())
+  }
+
+  fn needs_dependency(&self, library: &str) -> bool {
+    !self.skip_deps && !(self.reuse_deps && self.prefix.join("lib").join(library).exists())
   }
 
   /// Build all dependencies and FFmpeg
@@ -2503,29 +2512,70 @@ Cflags: -I${{includedir}}
       self.ensure_zig_wrappers()?;
     }
 
-    if !self.skip_deps {
-      // Build dependencies in order
-      self.build_zlib()?; // Required for PNG decoder
-      self.build_x264()?;
-      self.build_x265()?;
-      self.build_vpx()?;
-      self.build_aom()?;
-      self.build_opus()?;
-      self.build_lame()?;
-      self.build_ogg()?; // Must be before vorbis
-      self.build_vorbis()?;
-      self.build_webp()?;
+    if self.reuse_deps {
+      // They stay as they are, so find out before the long build of FFmpeg
+      if self.prefix.join("lib").exists() {
+        release_build::check(&self.prefix)?;
+      }
+      self.relocate_pc_files()?;
+    }
+    // The last library that a build installs, and the build
+    type Build = fn(&mut BuildContext) -> io::Result<()>;
+    let dependencies: [(&str, Build); 15] = [
+      ("libz.a", |c| c.build_zlib()), // Required for PNG decoder
+      ("libx264.a", |c| c.build_x264()),
+      ("libx265.a", |c| c.build_x265()),
+      ("libvpx.a", |c| c.build_vpx()),
+      ("libaom.a", |c| c.build_aom()),
+      ("libdav1d.a", |c| c.build_dav1d()),
+      ("libopus.a", |c| c.build_opus()),
+      ("libmp3lame.a", |c| c.build_lame()),
+      ("libogg.a", |c| c.build_ogg()), // Must be before vorbis
+      ("libvorbisfile.a", |c| c.build_vorbis()),
+      ("libwebpmux.a", |c| c.build_webp()),
       // libjxl dependency chain (order matters)
-      self.build_highway()?; // SIMD library (no deps)
-      self.build_brotli()?; // Compression (no deps)
-      self.build_lcms2()?; // Color management (no deps)
-      self.build_libjxl()?; // JPEG XL (depends on highway, brotli, lcms2)
+      ("libhwy.a", |c| c.build_highway()), // SIMD library (no deps)
+      ("libbrotlienc.a", |c| c.build_brotli()), // Compression (no deps)
+      ("liblcms2.a", |c| c.build_lcms2()), // Color management (no deps)
+      ("libjxl_threads.a", |c| c.build_libjxl()), // JPEG XL (depends on highway, brotli, lcms2)
+    ];
+    for (library, build) in dependencies {
+      if self.needs_dependency(library) {
+        build(self)?;
+      } else {
+        self.log(&format!("Not building {library}"));
+      }
     }
 
     // Build FFmpeg
     self.build_ffmpeg()?;
 
-    Ok(())
+    release_build::check(&self.prefix)
+  }
+}
+
+/// For the configure scripts that optimize only if there are no CFLAGS in the
+/// environment, and that keep the assertions
+fn release_cflags() -> String {
+  let cflags = env::var("CFLAGS").unwrap_or_default();
+  format!("CFLAGS=-O3 -DNDEBUG {cflags}")
+}
+
+/// The changes to a project, see README.md
+fn patches_directory(project: &str) -> PathBuf {
+  Path::new(env!("CARGO_MANIFEST_DIR"))
+    .join("patches")
+    .join(project)
+}
+
+/// Replace the prefix of a .pc file, also in the paths that repeat it
+fn relocate_pc_content(content: &str, prefix: &str) -> String {
+  match content
+    .lines()
+    .find_map(|line| line.strip_prefix("prefix="))
+  {
+    Some(old) if !old.trim().is_empty() => content.replace(old.trim(), prefix),
+    _ => content.to_string(),
   }
 }
 
@@ -2536,6 +2586,7 @@ fn print_usage() {
 
 USAGE:
     build-ffmpeg [OPTIONS]
+    build-ffmpeg --check <DIR>
 
 OPTIONS:
     --ffmpeg-version <TAG>    FFmpeg git tag [default: n9.0.2]
@@ -2545,7 +2596,11 @@ OPTIONS:
     -j, --jobs <N>            Parallel build jobs [default: num_cpus]
     -v, --verbose             Enable verbose output
     --skip-deps               Skip building dependencies
+    --reuse-deps              Only build the dependencies that the output directory
+                              does not have, e.g. on top of a released archive
     --use-system-cc           Use system CC/CXX from environment instead of zig
+    --check <DIR>             Only check that the libraries of an FFmpeg directory are
+                              release builds, which every build does at its end
     -h, --help                Show this help message
 
 SUPPORTED TARGETS:
@@ -2558,8 +2613,9 @@ SUPPORTED TARGETS:
     x86_64-apple-darwin
     aarch64-apple-darwin
 
-ENVIRONMENT VARIABLES (when --use-system-cc is set):
-    CC, CXX, AR, RANLIB, AS   Override default compilers/tools
+ENVIRONMENT VARIABLES:
+    CC, CXX, AR, RANLIB, AS   Override default compilers/tools with --use-system-cc
+    OBJDUMP                   What the check uses instead of llvm-objdump
 
 EXAMPLE:
     cargo run --release --bin build-ffmpeg -- -o ./ffmpeg -v
@@ -2575,13 +2631,17 @@ EXAMPLE:
 fn parse_args_from(args: impl IntoIterator<Item = String>) -> Result<BuildContext, String> {
   let args: Vec<String> = args.into_iter().collect();
 
-  let mut ffmpeg_version = DEFAULT_FFMPEG_VERSION.to_string();
+  let mut ffmpeg_version = GitSource::of("FFmpeg")
+    .reference
+    .unwrap_or_default()
+    .to_string();
   let mut output = PathBuf::from("./ffmpeg-build");
   let mut source_dir = PathBuf::from("./ffmpeg-src");
   let mut target: Option<String> = None;
   let mut jobs = num_cpus::get();
   let mut verbose = false;
   let mut skip_deps = false;
+  let mut reuse_deps = false;
   let mut use_system_cc = false;
 
   let mut i = 1;
@@ -2630,6 +2690,9 @@ fn parse_args_from(args: impl IntoIterator<Item = String>) -> Result<BuildContex
       "--skip-deps" => {
         skip_deps = true;
       }
+      "--reuse-deps" => {
+        reuse_deps = true;
+      }
       "--use-system-cc" => {
         use_system_cc = true;
       }
@@ -2667,7 +2730,8 @@ fn parse_args_from(args: impl IntoIterator<Item = String>) -> Result<BuildContex
       skip_deps,
       use_system_cc,
     )
-    .with_ffmpeg_version(ffmpeg_version),
+    .with_ffmpeg_version(ffmpeg_version)
+    .with_reuse_deps(reuse_deps),
   )
 }
 
@@ -2676,6 +2740,19 @@ fn parse_args() -> Result<BuildContext, String> {
 }
 
 fn main() {
+  let args: Vec<String> = env::args().collect();
+  if args.get(1).is_some_and(|arg| arg == "--check") {
+    let Some(directory) = args.get(2) else {
+      eprintln!("Error: Missing argument for --check");
+      std::process::exit(1);
+    };
+    if let Err(e) = release_build::check(Path::new(directory)) {
+      eprintln!("Error: {}", e);
+      std::process::exit(1);
+    }
+    return;
+  }
+
   let mut ctx = match parse_args() {
     Ok(ctx) => ctx,
     Err(e) => {
@@ -2730,7 +2807,7 @@ mod tests {
     values.iter().map(|value| (*value).to_string()).collect()
   }
 
-  fn run_git(directory: &Path, args: &[&str]) {
+  pub fn run_git(directory: &Path, args: &[&str]) {
     let status = Command::new("git")
       .args(args)
       .current_dir(directory)
@@ -2741,7 +2818,7 @@ mod tests {
     assert!(status.success(), "git {args:?} failed");
   }
 
-  fn temporary_directory(name: &str) -> PathBuf {
+  pub fn temporary_directory(name: &str) -> PathBuf {
     let nonce = SystemTime::now()
       .duration_since(UNIX_EPOCH)
       .unwrap()
@@ -2773,6 +2850,40 @@ mod tests {
       Err(error) => error,
     };
     assert_eq!(error, "Missing argument for --ffmpeg-version");
+  }
+
+  #[test]
+  fn reuses_the_dependencies_of_the_output_directory() {
+    let root = temporary_directory("reuse-deps");
+    let output = root.to_string_lossy().to_string();
+    fs::create_dir_all(root.join("lib")).unwrap();
+    fs::write(root.join("lib").join("libaom.a"), "").unwrap();
+
+    for (flag, aom, dav1d) in [
+      (None, true, true),
+      (Some("--reuse-deps"), false, true),
+      (Some("--skip-deps"), false, false),
+    ] {
+      let mut arguments = args(&["build-ffmpeg", "--output", &output]);
+      arguments.extend(flag.map(str::to_string));
+      let context = parse_args_from(arguments).unwrap();
+      assert_eq!(context.needs_dependency("libaom.a"), aom, "{flag:?}");
+      assert_eq!(context.needs_dependency("libdav1d.a"), dav1d, "{flag:?}");
+    }
+
+    fs::remove_dir_all(root).unwrap();
+  }
+
+  #[test]
+  fn relocates_every_path_of_a_pc_file() {
+    let content = "prefix=/build/ffmpeg\nlibdir=/build/ffmpeg/lib\nincludedir=${prefix}/include\n\
+                   Libs: -L/build/ffmpeg/lib -lx264\n";
+    assert_eq!(
+      relocate_pc_content(content, "/new"),
+      "prefix=/new\nlibdir=/new/lib\nincludedir=${prefix}/include\nLibs: -L/new/lib -lx264\n"
+    );
+    // Would insert the new prefix between all characters
+    assert_eq!(relocate_pc_content("prefix=\n", "/new"), "prefix=\n");
   }
 
   #[test]
@@ -2817,6 +2928,24 @@ mod tests {
       .unwrap_err();
     assert!(error.to_string().contains("not requested revision n9.0"));
 
+    let output = Command::new("git")
+      .args(["rev-parse", "HEAD"])
+      .current_dir(&repository)
+      .output()
+      .unwrap();
+    let commit = String::from_utf8(output.stdout).unwrap();
+    let by_commit = root.join("by-commit");
+    context
+      .git_fetch_commit(&repository_url, commit.trim(), &by_commit)
+      .unwrap();
+    assert_eq!(
+      fs::read_to_string(by_commit.join("version")).unwrap(),
+      "n9.0\n"
+    );
+    assert!(context
+      .git_fetch_commit(&repository_url, commit.trim(), &checkout)
+      .is_err());
+
     fs::remove_dir_all(root).unwrap();
   }
 
@@ -2837,7 +2966,7 @@ mod tests {
     run_git(&checkout, &["tag", "--no-sign", "v1.1.0"]);
     fs::write(checkout.join("version"), "1.1.1\n").unwrap();
     run_git(&checkout, &["commit", "--quiet", "-am", "Brotli 1.1.1"]);
-    run_git(&checkout, &["tag", "--no-sign", BROTLI_BRANCH]);
+    run_git(&checkout, &["tag", "--no-sign", "v1.1.1"]);
     run_git(&checkout, &["checkout", "--quiet", "v1.1.0"]);
 
     let context = BuildContext::new(
@@ -2851,8 +2980,8 @@ mod tests {
     );
     let error = context.build_brotli().unwrap_err();
     let message = error.to_string();
-    let expected = format!("not requested revision {BROTLI_BRANCH}");
-    assert!(message.contains(expected.as_str()), "{message}");
+    let commit = GitSource::of("brotli").commit;
+    assert!(message.contains(commit), "{message}");
 
     fs::remove_dir_all(root).unwrap();
   }

@@ -1,6 +1,5 @@
-// Keep legal material in every generated native package, whose files list is
-// independent of the root package. A successful check verifies packaging only;
-// it does not verify the Corresponding Source or approve a binary release.
+// Keeps the licenses, the notices and the links to the source in every generated native package, whose
+// files list is independent of the root package.
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
@@ -8,6 +7,9 @@ import { copyFile, cp, readFile, readdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 
 import { parseTriple } from '@napi-rs/cli'
+
+import { rustNotices } from './rust-notices.mjs'
+import { ffmpegSource, packageSource } from './source-archive/links.mjs'
 
 const args = process.argv.slice(2)
 assert(
@@ -26,10 +28,17 @@ const noticePaths = noticeManifest.files.map(({ file }) => {
   assert(!file.includes('/') && !file.includes('\\') && file !== '..', `Invalid notice filename: ${file}`)
   return `licenses/${file}`
 })
-const requiredFiles = [...documents, 'licenses/manifest.json', ...noticePaths]
+// Made from Cargo.lock, so it is not in the repository
+const rustFile = 'rust-crates.txt'
+const rustPath = join(root, 'licenses', rustFile)
+if (check) assert.equal(await readFile(rustPath, 'utf8'), await rustNotices(), 'Cargo.lock has changed since')
+else await writeFile(rustPath, await rustNotices())
+const requiredFiles = [...documents, 'licenses/manifest.json', `licenses/${rustFile}`, ...noticePaths]
 assert.equal(new Set(noticePaths).size, noticePaths.length, 'Duplicate notice in manifest')
 assert.equal(pkg.license, license, 'Root package license must refer to LICENSES.md')
-const expectedNoticeNames = ['manifest.json', ...noticeManifest.files.map(({ file }) => file)].sort(compareNames)
+const expectedNoticeNames = ['manifest.json', rustFile, ...noticeManifest.files.map(({ file }) => file)].sort(
+  compareNames,
+)
 assert.deepEqual(
   (await readdir(join(root, 'licenses'))).sort(compareNames),
   expectedNoticeNames,
@@ -53,7 +62,17 @@ assert.deepEqual(
 )
 
 const marker = '\n## Licenses and source\n'
-const readmeNotice = `${marker}\nThis native addon statically links GPL-enabled FFmpeg and codec libraries.\nSee [LICENSES.md](LICENSES.md), [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md),\nand [SOURCE_DISTRIBUTION.md](SOURCE_DISTRIBUTION.md) for licensing terms and\noutstanding source-distribution work. The original project's MIT license\ndoes not by itself cover this combined binary.\n`
+const [source, ffmpeg] = [await packageSource(), await ffmpegSource()]
+const readmeNotice = `${marker}
+This package contains FFmpeg, x264, x265 and other libraries. As a whole it is under the GNU General Public
+License, version 3 or later. [LICENSES.md](LICENSES.md) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
+say more.
+
+The complete source of this version, see [SOURCE_DISTRIBUTION.md](SOURCE_DISTRIBUTION.md):
+
+- <${source.url}>
+- <${ffmpeg.url}>, SHA-256 \`${ffmpeg.sha256}\`
+`
 const packages = [{ dir: root, name: pkg.name }]
 for (const suffix of suffixes) {
   const dir = join(root, 'npm', suffix)

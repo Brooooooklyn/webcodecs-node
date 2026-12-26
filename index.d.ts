@@ -47,21 +47,60 @@ export interface CanvasLike {
   data(): Uint8Array
 }
 
+/**
+ * The colour space in a decoder config that a demuxer or an encoder gives out. Where TypeScript's `dom`
+ * library is in use, this is the type of that library, so that the config fits the `configure()` of the
+ * globals and other packages that are written for browsers. That type has fewer values: `pq`, `hlg`, `bt2020`
+ * and others are missing there, although they come out.
+ */
+export type ColorSpaceOutput = typeof globalThis extends {
+  onmessage: any
+  VideoColorSpace: { prototype: { toJSON(): infer T } }
+}
+  ? T
+  : VideoColorSpaceInit
+
+// ============================================================================
+// EventTarget Types
+// ============================================================================
+
+/** Options for addEventListener (W3C DOM spec) */
+export interface AddEventListenerOptions {
+  capture?: boolean
+  once?: boolean
+  passive?: boolean
+  /** Removes the listener when it is aborted */
+  signal?: AbortSignal
+}
+
+/** Options for removeEventListener (W3C DOM spec) */
+export interface EventListenerOptions {
+  capture?: boolean
+}
+
+// All codecs take the same options. These names are for code that uses them already.
+export type AudioDecoderAddEventListenerOptions = AddEventListenerOptions
+export type AudioDecoderEventListenerOptions = EventListenerOptions
+export type AudioEncoderAddEventListenerOptions = AddEventListenerOptions
+export type AudioEncoderEventListenerOptions = EventListenerOptions
+export type VideoDecoderAddEventListenerOptions = AddEventListenerOptions
+export type VideoDecoderEventListenerOptions = EventListenerOptions
+
 // ============================================================================
 // Muxer/Demuxer Types
 // ============================================================================
 
 /** Demuxer state */
-export type DemuxerState = 'unloaded' | 'ready' | 'demuxing' | 'ended' | 'closed'
+export type DemuxerState = 'unloaded' | 'ready' | 'demuxing' | 'ended' | 'failed' | 'closed'
 
 /** Muxer state */
-export type MuxerState = 'configuring' | 'muxing' | 'finalized' | 'closed'
+export type MuxerState = 'configuring' | 'muxing' | 'finalized' | 'failed' | 'closed'
 
 /** Init options for Mp4Demuxer */
 export interface Mp4DemuxerInit {
-  /** Callback for video chunks */
+  /** Callback for video chunks. May return a promise, see `demux()`. */
   videoOutput?: (chunk: EncodedVideoChunk) => void
-  /** Callback for audio chunks */
+  /** Callback for audio chunks. May return a promise, see `demux()`. */
   audioOutput?: (chunk: EncodedAudioChunk) => void
   /** Error callback (required) */
   error: (error: Error) => void
@@ -69,9 +108,9 @@ export interface Mp4DemuxerInit {
 
 /** Init options for WebMDemuxer */
 export interface WebMDemuxerInit {
-  /** Callback for video chunks */
+  /** Callback for video chunks. May return a promise, see `demux()`. */
   videoOutput?: (chunk: EncodedVideoChunk) => void
-  /** Callback for audio chunks */
+  /** Callback for audio chunks. May return a promise, see `demux()`. */
   audioOutput?: (chunk: EncodedAudioChunk) => void
   /** Error callback (required) */
   error: (error: Error) => void
@@ -79,9 +118,9 @@ export interface WebMDemuxerInit {
 
 /** Init options for MkvDemuxer */
 export interface MkvDemuxerInit {
-  /** Callback for video chunks */
+  /** Callback for video chunks. May return a promise, see `demux()`. */
   videoOutput?: (chunk: EncodedVideoChunk) => void
-  /** Callback for audio chunks */
+  /** Callback for audio chunks. May return a promise, see `demux()`. */
   audioOutput?: (chunk: EncodedAudioChunk) => void
   /** Error callback (required) */
   error: (error: Error) => void
@@ -163,6 +202,12 @@ export interface WebMDemuxer {
  */
 export interface MkvDemuxer {
   [Symbol.asyncIterator](): AsyncGenerator<DemuxerChunk, void, void>
+}
+
+/** The tracks of an image are in its list by their index, and can be iterated. */
+export interface ImageTrackList {
+  readonly [index: number]: ImageTrack
+  [Symbol.iterator](): IterableIterator<ImageTrack>
 }
 
 export type TypedArray =
@@ -293,17 +338,18 @@ export declare class AudioDecoder {
   set ondequeue(callback: ((event: Event) => unknown) | undefined | null)
   /** Get the dequeue event handler (per WebCodecs spec) */
   get ondequeue(): ((event: Event) => unknown) | null
-  /** Configure the decoder */
+  /**
+   * Configure the decoder
+   *
+   * On a configured decoder, the audio of every chunk decoded before comes out before the new
+   * config takes effect.
+   */
   configure(config: AudioDecoderConfig): void
   /** Decode an encoded audio chunk */
   decode(chunk: EncodedAudioChunk): void
   /**
    * Flush the decoder
    * Returns a Promise that resolves when flushing is complete
-   *
-   * Uses spawn_future_with_callback to check abort flag synchronously in the resolver.
-   * This ensures that if reset() is called from a callback, the abort flag is checked
-   * AFTER the callback returns, allowing flush() to return AbortError.
    */
   flush(): Promise<void>
   /** Reset the decoder */
@@ -318,23 +364,24 @@ export declare class AudioDecoder {
    * returns { supported: false } for valid but unsupported configs.
    */
   static isConfigSupported(config: AudioDecoderConfig): Promise<AudioDecoderSupport>
-  /**
-   * Add an event listener for the specified event type
-   * Uses separate RwLock to avoid blocking on decode operations
-   */
+  /** Add an event listener for the specified event type */
   addEventListener(
     eventType: string,
-    callback: (event: Event) => unknown,
-    options?: AudioDecoderAddEventListenerOptions | undefined | null,
+    callback: ((event: Event) => unknown) | { handleEvent(event: Event): unknown } | null | undefined,
+    options?: AddEventListenerOptions | boolean | undefined | null,
   ): void
   /** Remove an event listener for the specified event type */
   removeEventListener(
     eventType: string,
-    callback: (event: Event) => unknown,
-    options?: AudioDecoderEventListenerOptions | undefined | null,
+    callback: ((event: Event) => unknown) | { handleEvent(event: Event): unknown } | null | undefined,
+    options?: EventListenerOptions | boolean | undefined | null,
   ): void
-  /** Dispatch an event to all registered listeners */
-  dispatchEvent(eventType: string): boolean
+  /**
+   * Dispatch an event to all registered listeners. A string stands for an event of that type.
+   *
+   * Returns false if a listener canceled the event.
+   */
+  dispatchEvent(event: Event | string): boolean
 }
 
 /**
@@ -384,17 +431,18 @@ export declare class AudioEncoder {
   set ondequeue(callback: ((event: Event) => unknown) | undefined | null)
   /** Get the dequeue event handler (per WebCodecs spec) */
   get ondequeue(): ((event: Event) => unknown) | null
-  /** Configure the encoder */
+  /**
+   * Configure the encoder
+   *
+   * On a configured encoder, the chunks of all audio encoded before come out before the new
+   * config takes effect.
+   */
   configure(config: AudioEncoderConfig): void
   /** Encode audio data */
   encode(data: AudioData): void
   /**
    * Flush the encoder
    * Returns a Promise that resolves when flushing is complete
-   *
-   * Uses spawn_future_with_callback to check abort flag synchronously in the resolver.
-   * This ensures that if reset() is called from a callback, the abort flag is checked
-   * AFTER the callback returns, allowing flush() to return AbortError.
    */
   flush(): Promise<void>
   /** Reset the encoder */
@@ -409,23 +457,24 @@ export declare class AudioEncoder {
    * returns { supported: false } for valid but unsupported configs.
    */
   static isConfigSupported(config: AudioEncoderConfig): Promise<AudioEncoderSupport>
-  /**
-   * Add an event listener for the specified event type
-   * Uses separate RwLock to avoid blocking on encode operations
-   */
+  /** Add an event listener for the specified event type */
   addEventListener(
     eventType: string,
-    callback: (event: Event) => unknown,
-    options?: AudioEncoderAddEventListenerOptions | undefined | null,
+    callback: ((event: Event) => unknown) | { handleEvent(event: Event): unknown } | null | undefined,
+    options?: AddEventListenerOptions | boolean | undefined | null,
   ): void
   /** Remove an event listener for the specified event type */
   removeEventListener(
     eventType: string,
-    callback: (event: Event) => unknown,
-    options?: AudioEncoderEventListenerOptions | undefined | null,
+    callback: ((event: Event) => unknown) | { handleEvent(event: Event): unknown } | null | undefined,
+    options?: EventListenerOptions | boolean | undefined | null,
   ): void
-  /** Dispatch an event to all registered listeners */
-  dispatchEvent(eventType: string): boolean
+  /**
+   * Dispatch an event to all registered listeners. A string stands for an event of that type.
+   *
+   * Returns false if a listener canceled the event.
+   */
+  dispatchEvent(event: Event | string): boolean
 }
 
 /**
@@ -486,7 +535,7 @@ export declare class EncodedAudioChunk {
    * Copy the encoded data to a BufferSource
    * W3C spec: throws TypeError if destination is too small
    */
-  copyTo(destination: BufferSource): void
+  copyTo(destination: AllowSharedBufferSource): void
 }
 
 /**
@@ -509,133 +558,163 @@ export declare class EncodedVideoChunk {
    * Copy the encoded data to a BufferSource
    * W3C spec: throws TypeError if destination is too small
    */
-  copyTo(destination: BufferSource): void
+  copyTo(destination: AllowSharedBufferSource): void
 }
 
 /**
- * ImageDecoder - WebCodecs-compliant image decoder
+ * Decodes JPEG, PNG, WebP, GIF, BMP, AVIF and JPEG XL images, also animated ones, to VideoFrames.
  *
- * Decodes image data (JPEG, PNG, WebP, GIF, BMP) into VideoFrame objects.
- *
- * Example:
  * ```javascript
- * const decoder = new ImageDecoder({
- *   data: imageBytes,
- *   type: 'image/png'
- * });
- *
- * const result = await decoder.decode();
- * const frame = result.image;
+ * const decoder = new ImageDecoder({ data: imageBytes, type: 'image/png' })
+ * const { image } = await decoder.decode()
  * ```
  */
 export declare class ImageDecoder {
   /**
-   * Create a new ImageDecoder
-   * Supports a BufferSource (copied here) or a ReadableStream as data source per W3C spec.
-   * ReadableStream input is buffered without a fixed size limit.
+   * `data` is a BufferSource, which is copied, or a ReadableStream of Uint8Arrays, which is read
+   * at once and kept without a limit. A stream that gives no more data does not keep the process
+   * alive.
    */
   constructor(init: ImageDecoderInit)
-  /** Whether the data is fully buffered */
+  /** Whether all the data is here. False until the end of a stream. */
   get complete(): boolean
   /**
-   * Promise that resolves when data is fully loaded (per WebCodecs spec)
-   * Returns a new promise chained from the stored promise (allows multiple accesses)
+   * Resolves when all the data is here. Rejects with an AbortError when the decoder closes before,
+   * and with a NotReadableError when the stream fails.
    */
   get completed(): Promise<undefined>
-  /** Get the MIME type */
+  /** The MIME type, in lower case */
   get type(): string
-  /** Get the track list */
+  /** The tracks of the image: always the same object */
   get tracks(): ImageTrackList
-  /** Decode the image (or a specific frame) */
-  decode(this: this, options?: ImageDecodeOptions | undefined | null): Promise<ImageDecodeResult>
+  /** Decode a frame of the selected track, the first one if not told otherwise */
+  decode(options?: ImageDecodeOptions | undefined | null): Promise<ImageDecodeResult>
   /**
-   * Reset the decoder
-   * Clears cached frames - next decode() will re-decode from stored data
+   * Reject the decode() calls that are pending with an AbortError, and drop the decoded frames.
+   * The data and the tracks stay. Does nothing on a closed decoder.
    */
   reset(): void
-  /** Close the decoder */
+  /**
+   * Close the decoder: what is pending rejects with AbortError, and a ReadableStream that has not
+   * ended is cancelled.
+   */
   close(): void
-  /** Whether this ImageDecoder has been closed (W3C WebCodecs spec) */
+  /** Whether the decoder is closed. An extension: neither the specification nor Chrome has it. */
   get closed(): boolean
-  /** Check if a MIME type is supported */
+  /** Whether images of a MIME type can be decoded */
   static isTypeSupported(mimeType: string): Promise<boolean>
 }
 
-/**
- * Image decode result
- * Note: W3C spec defines this as a dictionary, but NAPI-RS doesn't support
- * class instances in objects, so we use a class with the same properties.
- */
-export declare class ImageDecodeResult {
-  /** Get the decoded image */
-  get image(): VideoFrame
-  /** Get whether the decode is complete */
-  get complete(): boolean
-}
-
-/** Image track information (W3C spec - class with writable selected property) */
+/** A track of an image: a still picture, or an animation */
 export declare class ImageTrack {
   /** Whether this track is animated */
   get animated(): boolean
-  /** Number of frames in this track */
+  /** Number of frames in this track. Grows while the data of an animation arrives. */
   get frameCount(): number
   /** Number of times the animation repeats (Infinity for infinite) */
   get repetitionCount(): number
-  /** Whether this track is currently selected (W3C spec - writable) */
+  /** Whether decode() decodes this track */
   get selected(): boolean
-  /**
-   * Set whether this track is selected (W3C spec - writable)
-   * Setting to true deselects all other tracks
-   */
-  set selected(value: boolean)
+  /** Select this track, or none. Pending decode() calls then reject with an AbortError. */
+  set selected(selected: boolean)
 }
 
-/** Image track list (W3C spec) */
+/** The tracks of an image. Empty until `ready` resolves, and once the decoder is closed. */
 export declare class ImageTrackList {
-  /** Get the number of tracks */
+  /** Number of tracks */
   get length(): number
-  /** Get the currently selected track (if any) */
+  /** The track that decode() decodes, if any */
   get selectedTrack(): ImageTrack | null
-  /** Get the selected track index (W3C spec: returns -1 if no track selected) */
+  /** The index of the selected track, or -1 */
   get selectedIndex(): number
-  /** Promise that resolves when track metadata is available (W3C spec) */
+  /** Resolves when the tracks are known */
   get ready(): Promise<void>
-  /** Get track at specified index (W3C spec) */
+  /**
+   * The same as `tracks[index]`, but null for an index without a track. An extension: neither the
+   * specification nor Chrome has it.
+   */
   item(index: number): ImageTrack | null
 }
 
 /**
  * MKV Demuxer for reading encoded video and audio from Matroska container
  *
- * MKV supports almost any video and audio codec.
- *
- * This type implements JavaScript's async iterable protocol.
- * It can be used with `for await...of` loops.
- *
- * @see https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Iteration_protocols#the_async_iterator_and_async_iterable_protocols
+ * MKV supports almost any video and audio codec. WebM files are Matroska
+ * files, so this reads them too.
  */
 export declare class MkvDemuxer {
+  /** Create a demuxer. It reads nothing before `load()` or `loadBuffer()`. */
   constructor(init: MkvDemuxerInit)
+  /**
+   * Load a file
+   *
+   * `path` is always the name of a local file. It is never read as a URL.
+   */
   load(path: string): Promise<void>
   /**
-   * Load an MKV from a buffer
+   * Load a file that is already in memory
    *
    * The bytes are copied when this is called, so the caller may reuse,
    * detach or resize the buffer afterwards.
    */
   loadBuffer(data: Uint8Array): Promise<void>
+  /** Get all tracks */
   get tracks(): Array<DemuxerTrackInfo>
+  /**
+   * When the last video or audio ends, in microseconds from zero. `null` when the file does not
+   * say it.
+   */
   get duration(): number | null
+  /** Get video decoder configuration for the selected video track */
   get videoDecoderConfig(): DemuxerVideoDecoderConfig | null
+  /** Get audio decoder configuration for the selected audio track */
   get audioDecoderConfig(): DemuxerAudioDecoderConfig | null
+  /** Select a video track by index */
   selectVideoTrack(trackIndex: number): void
+  /** Select an audio track by index */
   selectAudioTrack(trackIndex: number): void
+  /**
+   * Start demuxing packets
+   *
+   * If count is specified, reads up to that many packets.
+   * Otherwise, reads all packets until end of stream.
+   *
+   * Each chunk is passed on after the output callback has returned for the one
+   * before. A callback that needs longer can return a promise: when 64 of
+   * them are pending, no more chunks come until one is settled. A
+   * promise that is rejected ends demuxing with an error, like an exception.
+   */
   demux(count?: number | undefined | null): void
-  /** Demux packets asynchronously (awaitable version of demux) */
+  /**
+   * Demux packets asynchronously (awaitable version of demux)
+   *
+   * If count is specified, reads up to that many packets.
+   * Otherwise, reads all packets until end of stream.
+   * Returns a Promise that resolves when all chunks were passed to the
+   * output callbacks. It does not wait for promises that these returned.
+   *
+   * This method is useful when you want to wait for demuxing to finish
+   * before proceeding with other operations.
+   *
+   * Note: For streaming use cases, prefer the async iterator pattern:
+   * `for await (const chunk of demuxer) { ... }`
+   */
   demuxAsync(count?: number | undefined | null): Promise<void>
+  /**
+   * Seek to a timestamp in microseconds
+   *
+   * The next chunk of the video track is the last key frame that is shown at or before it.
+   */
   seek(timestampUs: number): void
+  /** Close the demuxer and release resources */
   close(): void
-  get state(): string
+  /**
+   * The state: `"unloaded"`, `"ready"`, `"demuxing"`, `"ended"`, `"failed"` or `"closed"`
+   *
+   * After an error of FFmpeg it is `"failed"`: `demux()`, `demuxAsync()`, `seek()` and the
+   * async iterator report that error again, and only `close()` is of use.
+   */
+  get state(): DemuxerState
 }
 
 /**
@@ -646,56 +725,90 @@ export declare class MkvDemuxer {
  * Usage:
  * ```javascript
  * const muxer = new MkvMuxer();
- * muxer.addVideoTrack({ codec: 'avc1.42001E', width: 1920, height: 1080 });
+ * muxer.addVideoTrack({ codec: 'avc1.420028', width: 1920, height: 1080 });
  * muxer.addAudioTrack({ codec: 'opus', sampleRate: 48000, numberOfChannels: 2 });
  *
- * // Add encoded chunks from VideoEncoder/AudioEncoder
- * encoder.configure({
- *   output: (chunk, metadata) => muxer.addVideoChunk(chunk, metadata)
+ * // Add the chunks of a VideoEncoder and an AudioEncoder as they are, with their metadata
+ * const encoder = new VideoEncoder({
+ *   output: (chunk, metadata) => muxer.addVideoChunk(chunk, metadata),
+ *   error: console.error,
  * });
+ * // configure() and encode() with both, then flush() them
  *
  * // Finalize and get MKV data
  * const mkvData = muxer.finalize();
  * ```
  */
 export declare class MkvMuxer {
-  /** Create a new MKV muxer */
+  /** Create a muxer. Its tracks come first, then the chunks. */
   constructor(options?: MkvMuxerOptions | undefined | null)
   /**
    * Add a video track to the muxer
    *
-   * MKV supports H.264, H.265, VP8, VP9, AV1, and many other video codecs.
+   * Must be called before adding any chunks.
    */
   addVideoTrack(config: MkvVideoTrackConfig): void
   /**
    * Add an audio track to the muxer
    *
-   * MKV supports AAC, Opus, Vorbis, FLAC, MP3, AC3, and many other audio codecs.
+   * Must be called before adding any chunks.
    */
   addAudioTrack(config: MkvAudioTrackConfig): void
-  /** Add an encoded video chunk to the muxer */
+  /**
+   * Add an encoded video chunk to the muxer
+   *
+   * Chunks come in decode order, as from a VideoEncoder's output callback.
+   * Pass the metadata of that callback too: the decoderConfig of the first
+   * chunk brings the codec description and the colour space.
+   */
   addVideoChunk(chunk: EncodedVideoChunk, metadata?: EncodedVideoChunkMetadataJs | undefined | null): void
-  /** Add an encoded audio chunk to the muxer */
+  /**
+   * Add an encoded audio chunk to the muxer
+   *
+   * The chunk and its metadata come from an AudioEncoder's output callback.
+   */
   addAudioChunk(chunk: EncodedAudioChunk, metadata?: EncodedAudioChunkMetadataJs | undefined | null): void
-  /** Flush any buffered data */
+  /**
+   * Write everything that was added so far
+   *
+   * Only needed in streaming mode, to read it at once: this ends the
+   * fragment (MP4) or cluster (WebM and Matroska), which otherwise takes
+   * about a second of media. The file header is written by then, so a
+   * track without a chunk has to have its description in the track config.
+   */
   flush(): void
-  /** Finalize the muxer and return the MKV data */
+  /**
+   * Finalize the muxer and return the file
+   *
+   * After calling this, no more chunks can be added.
+   * In streaming mode the result is empty, and `read()` returns the rest.
+   */
   finalize(): Uint8Array
   /**
    * Read available data from streaming buffer (streaming mode only)
    *
    * Returns available data, or null if no data is ready yet.
-   * Returns empty Uint8Array when streaming is finished.
+   * Returns empty Uint8Array when streaming is finished. After a failure, returns what
+   * was written before it, then throws the error of the failure.
    */
   read(): Uint8Array | null
   /** Check if muxer is in streaming mode */
   get isStreaming(): boolean
   /** Check if streaming is finished (streaming mode only) */
   get isFinished(): boolean
-  /** Close the muxer and release resources */
+  /**
+   * Close the muxer and release resources
+   *
+   * This is called automatically when the muxer is garbage collected,
+   * but can be called explicitly to release resources early.
+   */
   close(): void
-  /** Get the current state of the muxer */
-  get state(): string
+  /**
+   * The current state of the muxer: 'configuring', 'muxing', 'finalized', 'closed', or
+   * 'failed' after an error that broke the file. All methods except close() then throw
+   * this error. Other errors only refuse a chunk, and the muxer goes on.
+   */
+  get state(): MuxerState
 }
 
 /**
@@ -727,19 +840,18 @@ export declare class MkvMuxer {
  *
  * demuxer.close();
  * ```
- *
- * This type implements JavaScript's async iterable protocol.
- * It can be used with `for await...of` loops.
- *
- * @see https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Iteration_protocols#the_async_iterator_and_async_iterable_protocols
  */
 export declare class Mp4Demuxer {
-  /** Create a new MP4 demuxer */
+  /** Create a demuxer. It reads nothing before `load()` or `loadBuffer()`. */
   constructor(init: Mp4DemuxerInit)
-  /** Load an MP4 file from a path */
+  /**
+   * Load a file
+   *
+   * `path` is always the name of a local file. It is never read as a URL.
+   */
   load(path: string): Promise<void>
   /**
-   * Load an MP4 from a buffer
+   * Load a file that is already in memory
    *
    * The bytes are copied when this is called, so the caller may reuse,
    * detach or resize the buffer afterwards.
@@ -747,7 +859,10 @@ export declare class Mp4Demuxer {
   loadBuffer(data: Uint8Array): Promise<void>
   /** Get all tracks */
   get tracks(): Array<DemuxerTrackInfo>
-  /** Get container duration in microseconds */
+  /**
+   * When the last video or audio ends, in microseconds from zero. `null` when the file does not
+   * say it.
+   */
   get duration(): number | null
   /** Get video decoder configuration for the selected video track */
   get videoDecoderConfig(): DemuxerVideoDecoderConfig | null
@@ -762,6 +877,11 @@ export declare class Mp4Demuxer {
    *
    * If count is specified, reads up to that many packets.
    * Otherwise, reads all packets until end of stream.
+   *
+   * Each chunk is passed on after the output callback has returned for the one
+   * before. A callback that needs longer can return a promise: when 64 of
+   * them are pending, no more chunks come until one is settled. A
+   * promise that is rejected ends demuxing with an error, like an exception.
    */
   demux(count?: number | undefined | null): void
   /**
@@ -769,7 +889,8 @@ export declare class Mp4Demuxer {
    *
    * If count is specified, reads up to that many packets.
    * Otherwise, reads all packets until end of stream.
-   * Returns a Promise that resolves when demuxing is complete.
+   * Returns a Promise that resolves when all chunks were passed to the
+   * output callbacks. It does not wait for promises that these returned.
    *
    * This method is useful when you want to wait for demuxing to finish
    * before proceeding with other operations.
@@ -778,12 +899,21 @@ export declare class Mp4Demuxer {
    * `for await (const chunk of demuxer) { ... }`
    */
   demuxAsync(count?: number | undefined | null): Promise<void>
-  /** Seek to a timestamp in microseconds */
+  /**
+   * Seek to a timestamp in microseconds
+   *
+   * The next chunk of the video track is the last key frame that is shown at or before it.
+   */
   seek(timestampUs: number): void
   /** Close the demuxer and release resources */
   close(): void
-  /** Get the current state of the demuxer */
-  get state(): string
+  /**
+   * The state: `"unloaded"`, `"ready"`, `"demuxing"`, `"ended"`, `"failed"` or `"closed"`
+   *
+   * After an error of FFmpeg it is `"failed"`: `demux()`, `demuxAsync()`, `seek()` and the
+   * async iterator report that error again, and only `close()` is of use.
+   */
+  get state(): DemuxerState
 }
 
 /**
@@ -792,20 +922,22 @@ export declare class Mp4Demuxer {
  * Usage:
  * ```javascript
  * const muxer = new Mp4Muxer({ fastStart: true });
- * muxer.addVideoTrack({ codec: 'avc1.42001E', width: 1920, height: 1080 });
+ * muxer.addVideoTrack({ codec: 'avc1.420028', width: 1920, height: 1080 });
  * muxer.addAudioTrack({ codec: 'mp4a.40.2', sampleRate: 48000, numberOfChannels: 2 });
  *
- * // Add encoded chunks from VideoEncoder/AudioEncoder
- * encoder.configure({
- *   output: (chunk, metadata) => muxer.addVideoChunk(chunk, metadata)
+ * // Add the chunks of a VideoEncoder and an AudioEncoder as they are, with their metadata
+ * const encoder = new VideoEncoder({
+ *   output: (chunk, metadata) => muxer.addVideoChunk(chunk, metadata),
+ *   error: console.error,
  * });
+ * // configure() and encode() with both, then flush() them
  *
  * // Finalize and get MP4 data
  * const mp4Data = muxer.finalize();
  * ```
  */
 export declare class Mp4Muxer {
-  /** Create a new MP4 muxer */
+  /** Create a muxer. Its tracks come first, then the chunks. */
   constructor(options?: Mp4MuxerOptions | undefined | null)
   /**
    * Add a video track to the muxer
@@ -822,31 +954,39 @@ export declare class Mp4Muxer {
   /**
    * Add an encoded video chunk to the muxer
    *
-   * The chunk should come from a VideoEncoder's output callback.
-   * If metadata contains decoderConfig.description, it will be used to update
-   * the codec extradata (useful for extracting avcC/hvcC from the encoder).
+   * Chunks come in decode order, as from a VideoEncoder's output callback.
+   * Pass the metadata of that callback too: the decoderConfig of the first
+   * chunk brings the codec description and the colour space.
    */
   addVideoChunk(chunk: EncodedVideoChunk, metadata?: EncodedVideoChunkMetadataJs | undefined | null): void
   /**
    * Add an encoded audio chunk to the muxer
    *
-   * The chunk should come from an AudioEncoder's output callback.
+   * The chunk and its metadata come from an AudioEncoder's output callback.
    */
   addAudioChunk(chunk: EncodedAudioChunk, metadata?: EncodedAudioChunkMetadataJs | undefined | null): void
-  /** Flush any buffered data */
+  /**
+   * Write everything that was added so far
+   *
+   * Only needed in streaming mode, to read it at once: this ends the
+   * fragment (MP4) or cluster (WebM and Matroska), which otherwise takes
+   * about a second of media. The file header is written by then, so a
+   * track without a chunk has to have its description in the track config.
+   */
   flush(): void
   /**
-   * Finalize the muxer and return the MP4 data
+   * Finalize the muxer and return the file
    *
    * After calling this, no more chunks can be added.
-   * Returns the complete MP4 file as a Uint8Array.
+   * In streaming mode the result is empty, and `read()` returns the rest.
    */
   finalize(): Uint8Array
   /**
    * Read available data from streaming buffer (streaming mode only)
    *
    * Returns available data, or null if no data is ready yet.
-   * Returns empty Uint8Array when streaming is finished.
+   * Returns empty Uint8Array when streaming is finished. After a failure, returns what
+   * was written before it, then throws the error of the failure.
    */
   read(): Uint8Array | null
   /** Check if muxer is in streaming mode */
@@ -860,8 +1000,12 @@ export declare class Mp4Muxer {
    * but can be called explicitly to release resources early.
    */
   close(): void
-  /** Get the current state of the muxer */
-  get state(): string
+  /**
+   * The current state of the muxer: 'configuring', 'muxing', 'finalized', 'closed', or
+   * 'failed' after an error that broke the file. All methods except close() then throw
+   * this error. Other errors only refuse a chunk, and the muxer goes on.
+   */
+  get state(): MuxerState
 }
 
 /** Video color space parameters (WebCodecs spec) - as a class per spec */
@@ -929,10 +1073,11 @@ export declare class VideoDecoder {
   /**
    * Configure the decoder
    *
-   * Implements Chromium-aligned hardware acceleration behavior:
-   * - `prefer-hardware`: Try hardware only, report error if fails
-   * - `no-preference`: Try hardware first, silently fall back to software
-   * - `prefer-software`: Use software only
+   * On a configured decoder, the frames of every chunk decoded before come out before the new
+   * config takes effect.
+   *
+   * `hardwareAcceleration: 'prefer-hardware'` uses the platform's decoder where there is one, and
+   * software otherwise. `'no-preference'` uses software.
    */
   configure(config: VideoDecoderConfig): void
   /** Decode an encoded video chunk */
@@ -940,10 +1085,6 @@ export declare class VideoDecoder {
   /**
    * Flush the decoder
    * Returns a Promise that resolves when flushing is complete
-   *
-   * Uses spawn_future_with_callback to check abort flag synchronously in the resolver.
-   * This ensures that if reset() is called from a callback, the abort flag is checked
-   * AFTER the callback returns, allowing flush() to return AbortError.
    */
   flush(): Promise<void>
   /** Reset the decoder */
@@ -954,27 +1095,28 @@ export declare class VideoDecoder {
    * Check if a configuration is supported
    * Returns a Promise that resolves with support information
    *
-   * W3C WebCodecs spec: Throws TypeError for invalid configs,
+   * W3C WebCodecs spec: Rejects with TypeError for invalid configs,
    * returns { supported: false } for valid but unsupported configs.
    */
   static isConfigSupported(config: VideoDecoderConfig): Promise<VideoDecoderSupport>
-  /**
-   * Add an event listener for the specified event type
-   * Uses separate RwLock to avoid blocking on decode operations
-   */
+  /** Add an event listener for the specified event type */
   addEventListener(
     eventType: string,
-    callback: (event: Event) => unknown,
-    options?: VideoDecoderAddEventListenerOptions | undefined | null,
+    callback: ((event: Event) => unknown) | { handleEvent(event: Event): unknown } | null | undefined,
+    options?: AddEventListenerOptions | boolean | undefined | null,
   ): void
   /** Remove an event listener for the specified event type */
   removeEventListener(
     eventType: string,
-    callback: (event: Event) => unknown,
-    options?: VideoDecoderEventListenerOptions | undefined | null,
+    callback: ((event: Event) => unknown) | { handleEvent(event: Event): unknown } | null | undefined,
+    options?: EventListenerOptions | boolean | undefined | null,
   ): void
-  /** Dispatch an event to all registered listeners */
-  dispatchEvent(eventType: string): boolean
+  /**
+   * Dispatch an event to all registered listeners. A string stands for an event of that type.
+   *
+   * Returns false if a listener canceled the event.
+   */
+  dispatchEvent(event: Event | string): boolean
 }
 
 /**
@@ -992,7 +1134,7 @@ export declare class VideoDecoder {
  * });
  *
  * encoder.configure({
- *   codec: 'avc1.42001E',
+ *   codec: 'avc1.640028',
  *   width: 1920,
  *   height: 1080,
  *   bitrate: 5_000_000
@@ -1025,49 +1167,49 @@ export declare class VideoEncoder {
   set ondequeue(callback: ((event: Event) => unknown) | undefined | null)
   /** Get the dequeue event handler (per WebCodecs spec) */
   get ondequeue(): ((event: Event) => unknown) | null
-  /** Configure the encoder */
+  /**
+   * Configure the encoder
+   *
+   * On a configured encoder, the chunks of every frame encoded before come out before the new
+   * config takes effect. If only `bitrate` or `framerate` change, encoders that can do so take
+   * them without a key frame.
+   */
   configure(config: VideoEncoderConfig): void
   /** Encode a frame */
   encode(frame: VideoFrame, options?: VideoEncoderEncodeOptions | undefined | null): void
   /**
    * Flush the encoder
    * Returns a Promise that resolves when flushing is complete
-   *
-   * Uses spawn_future_with_callback to check abort flag synchronously in the resolver.
-   * This ensures that if reset() is called from a callback, the abort flag is checked
-   * AFTER the callback returns, allowing flush() to return AbortError.
    */
   flush(): Promise<void>
   /** Reset the encoder */
   reset(): void
   /** Close the encoder */
   close(): void
-  /**
-   * Add an event listener for the specified event type
-   * Uses separate RwLock to avoid blocking on encode operations
-   */
+  /** Add an event listener for the specified event type */
   addEventListener(
     eventType: string,
-    callback: (event: Event) => unknown,
-    options?: AddEventListenerOptions | undefined | null,
+    callback: ((event: Event) => unknown) | { handleEvent(event: Event): unknown } | null | undefined,
+    options?: AddEventListenerOptions | boolean | undefined | null,
   ): void
   /** Remove an event listener for the specified event type */
   removeEventListener(
     eventType: string,
-    callback: (event: Event) => unknown,
-    options?: EventListenerOptions | undefined | null,
+    callback: ((event: Event) => unknown) | { handleEvent(event: Event): unknown } | null | undefined,
+    options?: EventListenerOptions | boolean | undefined | null,
   ): void
-  /** Dispatch an event to all registered listeners */
-  dispatchEvent(eventType: string): boolean
+  /**
+   * Dispatch an event to all registered listeners. A string stands for an event of that type.
+   *
+   * Returns false if a listener canceled the event.
+   */
+  dispatchEvent(event: Event | string): boolean
   /**
    * Check if a configuration is supported
    * Returns a Promise that resolves with support information
    *
-   * W3C WebCodecs spec: Throws TypeError for invalid configs,
+   * W3C WebCodecs spec: Rejects with TypeError for invalid configs,
    * returns { supported: false } for valid but unsupported configs.
-   *
-   * Note: The config parameter is validated via FromNapiValue which throws
-   * native TypeError for missing required fields.
    */
   static isConfigSupported(config: VideoEncoderConfig): Promise<VideoEncoderSupport>
 }
@@ -1086,7 +1228,7 @@ export declare class VideoFrame {
    * 2. `new VideoFrame(source, init?)` - from another VideoFrame with optional VideoFrameInit
    * 3. `new VideoFrame(canvas, init)` - from @napi-rs/canvas Canvas (requires timestamp in init)
    */
-  constructor(source: VideoFrame | Uint8Array | CanvasLike, init?: VideoFrameBufferInit | VideoFrameInit)
+  constructor(source: VideoFrame | AllowSharedBufferSource | CanvasLike, init?: VideoFrameBufferInit | VideoFrameInit)
   /** Get the pixel format */
   get format(): VideoPixelFormat | null
   /** Get the coded width in pixels (returns 0 when closed per W3C spec) */
@@ -1152,18 +1294,21 @@ export declare class VideoFrame {
   /** Calculate the allocation size needed for copyTo */
   allocationSize(options?: VideoFrameCopyToOptions | undefined | null): number
   /**
-   * Copy frame data to a Uint8Array
+   * Copy frame data to an ArrayBuffer, SharedArrayBuffer, TypedArray or DataView
    *
    * Returns a Promise that resolves with an array of PlaneLayout objects.
    * Options can specify target format and rect for cropped copy.
    * Like Chrome, the bytes are written before this call returns.
    */
-  copyTo(destination: Uint8Array, options?: VideoFrameCopyToOptions | undefined | null): Promise<PlaneLayout[]>
+  copyTo(
+    destination: AllowSharedBufferSource,
+    options?: VideoFrameCopyToOptions | undefined | null,
+  ): Promise<PlaneLayout[]>
   /**
    * Clone this VideoFrame
    *
-   * This creates a new VideoFrame that shares the underlying pixel data with the original.
-   * Both frames will reference the same Arc<RwLock<Frame>>, so no pixel data is copied.
+   * The new VideoFrame shares the pixels with this one, so nothing is copied. Each of the two
+   * needs its own close().
    */
   clone(): VideoFrame
   /**
@@ -1182,34 +1327,80 @@ export declare class VideoFrame {
  * WebM Demuxer for reading encoded video and audio from WebM container
  *
  * WebM typically contains VP8, VP9, or AV1 video with Opus or Vorbis audio.
- *
- * This type implements JavaScript's async iterable protocol.
- * It can be used with `for await...of` loops.
- *
- * @see https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Iteration_protocols#the_async_iterator_and_async_iterable_protocols
  */
 export declare class WebMDemuxer {
+  /** Create a demuxer. It reads nothing before `load()` or `loadBuffer()`. */
   constructor(init: WebMDemuxerInit)
+  /**
+   * Load a file
+   *
+   * `path` is always the name of a local file. It is never read as a URL.
+   */
   load(path: string): Promise<void>
   /**
-   * Load a WebM from a buffer
+   * Load a file that is already in memory
    *
    * The bytes are copied when this is called, so the caller may reuse,
    * detach or resize the buffer afterwards.
    */
   loadBuffer(data: Uint8Array): Promise<void>
+  /** Get all tracks */
   get tracks(): Array<DemuxerTrackInfo>
+  /**
+   * When the last video or audio ends, in microseconds from zero. `null` when the file does not
+   * say it.
+   */
   get duration(): number | null
+  /** Get video decoder configuration for the selected video track */
   get videoDecoderConfig(): DemuxerVideoDecoderConfig | null
+  /** Get audio decoder configuration for the selected audio track */
   get audioDecoderConfig(): DemuxerAudioDecoderConfig | null
+  /** Select a video track by index */
   selectVideoTrack(trackIndex: number): void
+  /** Select an audio track by index */
   selectAudioTrack(trackIndex: number): void
+  /**
+   * Start demuxing packets
+   *
+   * If count is specified, reads up to that many packets.
+   * Otherwise, reads all packets until end of stream.
+   *
+   * Each chunk is passed on after the output callback has returned for the one
+   * before. A callback that needs longer can return a promise: when 64 of
+   * them are pending, no more chunks come until one is settled. A
+   * promise that is rejected ends demuxing with an error, like an exception.
+   */
   demux(count?: number | undefined | null): void
-  /** Demux packets asynchronously (awaitable version of demux) */
+  /**
+   * Demux packets asynchronously (awaitable version of demux)
+   *
+   * If count is specified, reads up to that many packets.
+   * Otherwise, reads all packets until end of stream.
+   * Returns a Promise that resolves when all chunks were passed to the
+   * output callbacks. It does not wait for promises that these returned.
+   *
+   * This method is useful when you want to wait for demuxing to finish
+   * before proceeding with other operations.
+   *
+   * Note: For streaming use cases, prefer the async iterator pattern:
+   * `for await (const chunk of demuxer) { ... }`
+   */
   demuxAsync(count?: number | undefined | null): Promise<void>
+  /**
+   * Seek to a timestamp in microseconds
+   *
+   * The next chunk of the video track is the last key frame that is shown at or before it.
+   */
   seek(timestampUs: number): void
+  /** Close the demuxer and release resources */
   close(): void
-  get state(): string
+  /**
+   * The state: `"unloaded"`, `"ready"`, `"demuxing"`, `"ended"`, `"failed"` or `"closed"`
+   *
+   * After an error of FFmpeg it is `"failed"`: `demux()`, `demuxAsync()`, `seek()` and the
+   * async iterator report that error again, and only `close()` is of use.
+   */
+  get state(): DemuxerState
 }
 
 /**
@@ -1223,53 +1414,87 @@ export declare class WebMDemuxer {
  * muxer.addVideoTrack({ codec: 'vp09.00.10.08', width: 1920, height: 1080 });
  * muxer.addAudioTrack({ codec: 'opus', sampleRate: 48000, numberOfChannels: 2 });
  *
- * // Add encoded chunks from VideoEncoder/AudioEncoder
- * encoder.configure({
- *   output: (chunk, metadata) => muxer.addVideoChunk(chunk, metadata)
+ * // Add the chunks of a VideoEncoder and an AudioEncoder as they are, with their metadata
+ * const encoder = new VideoEncoder({
+ *   output: (chunk, metadata) => muxer.addVideoChunk(chunk, metadata),
+ *   error: console.error,
  * });
+ * // configure() and encode() with both, then flush() them
  *
  * // Finalize and get WebM data
  * const webmData = muxer.finalize();
  * ```
  */
 export declare class WebMMuxer {
-  /** Create a new WebM muxer */
+  /** Create a muxer. Its tracks come first, then the chunks. */
   constructor(options?: WebMMuxerOptions | undefined | null)
   /**
    * Add a video track to the muxer
    *
-   * WebM supports VP8, VP9, and AV1 video codecs.
+   * Must be called before adding any chunks.
    */
   addVideoTrack(config: WebMVideoTrackConfig): void
   /**
    * Add an audio track to the muxer
    *
-   * WebM supports Opus and Vorbis audio codecs.
+   * Must be called before adding any chunks.
    */
   addAudioTrack(config: WebMAudioTrackConfig): void
-  /** Add an encoded video chunk to the muxer */
+  /**
+   * Add an encoded video chunk to the muxer
+   *
+   * Chunks come in decode order, as from a VideoEncoder's output callback.
+   * Pass the metadata of that callback too: the decoderConfig of the first
+   * chunk brings the codec description and the colour space.
+   */
   addVideoChunk(chunk: EncodedVideoChunk, metadata?: EncodedVideoChunkMetadataJs | undefined | null): void
-  /** Add an encoded audio chunk to the muxer */
+  /**
+   * Add an encoded audio chunk to the muxer
+   *
+   * The chunk and its metadata come from an AudioEncoder's output callback.
+   */
   addAudioChunk(chunk: EncodedAudioChunk, metadata?: EncodedAudioChunkMetadataJs | undefined | null): void
-  /** Flush any buffered data */
+  /**
+   * Write everything that was added so far
+   *
+   * Only needed in streaming mode, to read it at once: this ends the
+   * fragment (MP4) or cluster (WebM and Matroska), which otherwise takes
+   * about a second of media. The file header is written by then, so a
+   * track without a chunk has to have its description in the track config.
+   */
   flush(): void
-  /** Finalize the muxer and return the WebM data */
+  /**
+   * Finalize the muxer and return the file
+   *
+   * After calling this, no more chunks can be added.
+   * In streaming mode the result is empty, and `read()` returns the rest.
+   */
   finalize(): Uint8Array
   /**
    * Read available data from streaming buffer (streaming mode only)
    *
    * Returns available data, or null if no data is ready yet.
-   * Returns empty Uint8Array when streaming is finished.
+   * Returns empty Uint8Array when streaming is finished. After a failure, returns what
+   * was written before it, then throws the error of the failure.
    */
   read(): Uint8Array | null
   /** Check if muxer is in streaming mode */
   get isStreaming(): boolean
   /** Check if streaming is finished (streaming mode only) */
   get isFinished(): boolean
-  /** Close the muxer and release resources */
+  /**
+   * Close the muxer and release resources
+   *
+   * This is called automatically when the muxer is garbage collected,
+   * but can be called explicitly to release resources early.
+   */
   close(): void
-  /** Get the current state of the muxer */
-  get state(): string
+  /**
+   * The current state of the muxer: 'configuring', 'muxing', 'finalized', 'closed', or
+   * 'failed' after an error that broke the file. All methods except close() then throw
+   * this error. Other errors only refuse a chunk, and the muxer goes on.
+   */
+  get state(): MuxerState
 }
 
 /** AAC bitstream format (W3C WebCodecs AAC Registration) */
@@ -1279,13 +1504,6 @@ export type AacBitstreamFormat = 'aac' | 'adts'
 export interface AacEncoderConfig {
   /** Bitstream format (default: "aac") */
   format?: AacBitstreamFormat
-}
-
-/** Options for addEventListener (W3C DOM spec) */
-export interface AddEventListenerOptions {
-  capture?: boolean
-  once?: boolean
-  passive?: boolean
 }
 
 /**
@@ -1306,13 +1524,6 @@ export interface AudioDataCopyToOptions {
   format?: AudioSampleFormat
 }
 
-/** Options for addEventListener (W3C DOM spec) */
-export interface AudioDecoderAddEventListenerOptions {
-  capture?: boolean
-  once?: boolean
-  passive?: boolean
-}
-
 /** JavaScript-facing audio decoder config type */
 export interface AudioDecoderConfigJs {
   /** Codec string */
@@ -1329,48 +1540,31 @@ export interface AudioDecoderConfigJs {
 export interface AudioDecoderConfigOutput {
   /** Codec string */
   codec: string
-  /** Sample rate - W3C spec uses float */
-  sampleRate?: number
-  /** Number of channels */
-  numberOfChannels?: number
   /** Codec description (e.g., AudioSpecificConfig for AAC) - Uint8Array per spec */
   description?: Uint8Array
-}
-
-/** Options for removeEventListener (W3C DOM spec) */
-export interface AudioDecoderEventListenerOptions {
-  capture?: boolean
+  /** Number of channels */
+  numberOfChannels: number
+  /** Sample rate - W3C spec uses float */
+  sampleRate: number
 }
 
 /** Audio decoder support information */
 export interface AudioDecoderSupport {
-  /** Whether the configuration is supported */
-  supported: boolean
   /** The configuration that was tested */
   config: AudioDecoderConfig
-}
-
-/** Options for addEventListener (W3C DOM spec) */
-export interface AudioEncoderAddEventListenerOptions {
-  capture?: boolean
-  once?: boolean
-  passive?: boolean
+  /** Whether the configuration is supported */
+  supported: boolean
 }
 
 /** Encode options for audio */
 export interface AudioEncoderEncodeOptions {}
 
-/** Options for removeEventListener (W3C DOM spec) */
-export interface AudioEncoderEventListenerOptions {
-  capture?: boolean
-}
-
 /** Audio encoder support information */
 export interface AudioEncoderSupport {
-  /** Whether the configuration is supported */
-  supported: boolean
   /** The configuration that was tested */
   config: AudioEncoderConfig
+  /** Whether the configuration is supported */
+  supported: boolean
 }
 
 /** Audio sample format (WebCodecs spec) */
@@ -1391,7 +1585,7 @@ export type BitrateMode = 'variable' | 'constant'
 /** Encoder state per WebCodecs spec */
 export type CodecState = 'unconfigured' | 'configured' | 'closed'
 
-/** ColorSpaceConversion for ImageDecoder (W3C WebCodecs spec) */
+/** `ImageDecoderInit.colorSpaceConversion` */
 export type ColorSpaceConversion = 'default' | 'none'
 
 /**
@@ -1428,15 +1622,18 @@ export interface DemuxerAudioDecoderConfig {
 export interface DemuxerTrackInfo {
   /** Track index */
   index: number
-  /** Track type ("video" or "audio") */
-  trackType: string
+  /** Track type. Chunks only come from the video and audio tracks. */
+  trackType: 'video' | 'audio' | 'subtitle' | 'data'
   /** Codec string (WebCodecs format) */
   codec: string
-  /** Duration in microseconds */
+  /**
+   * When the track ends, in microseconds from zero, if the file says it. WebM and MKV only say when
+   * the whole file ends.
+   */
   duration?: number
-  /** Coded width (video only) */
+  /** Coded width (video only, and only when it is known) */
   codedWidth?: number
-  /** Coded height (video only) */
+  /** Coded height (video only, and only when it is known) */
   codedHeight?: number
   /** Sample rate (audio only) */
   sampleRate?: number
@@ -1448,12 +1645,28 @@ export interface DemuxerTrackInfo {
 export interface DemuxerVideoDecoderConfig {
   /** Codec string */
   codec: string
-  /** Coded width */
-  codedWidth: number
+  /**
+   * Coded width. Missing, like codedHeight, when nothing tells the size: that is the case for
+   * some codecs that VideoDecoder does not support.
+   */
+  codedWidth?: number
   /** Coded height */
-  codedHeight: number
+  codedHeight?: number
   /** Codec-specific description data (avcC/hvcC) */
   description?: Uint8Array
+  /** Colour space, when the container or the bitstream says it */
+  colorSpace?: ColorSpaceOutput
+  /**
+   * With displayAspectHeight the ratio in which a picture is shown, before it is rotated. Only
+   * there when the pixels are not square, or when only the container says that they are.
+   */
+  displayAspectWidth?: number
+  /** See displayAspectWidth */
+  displayAspectHeight?: number
+  /** Clockwise rotation in degrees that the pictures are shown with: 90, 180 or 270 */
+  rotation?: number
+  /** `true` when the pictures are shown mirrored, after the rotation */
+  flip?: boolean
 }
 
 /** DOMRectInit for specifying regions */
@@ -1497,7 +1710,10 @@ export interface EncodedVideoChunkMetadata {
   decoderConfig?: VideoDecoderConfigOutput
   /** SVC metadata (temporal layer info) */
   svc?: SvcOutputMetadata
-  /** Alpha channel side data (when alpha option is "keep") */
+  /**
+   * The alpha plane of a VP8 or VP9 chunk, as an encoded picture of the same codec (when the
+   * alpha option is "keep")
+   */
   alphaSideData?: Uint8Array
 }
 
@@ -1508,20 +1724,14 @@ export interface EncodedVideoChunkMetadataJs {
   /** SVC output metadata */
   svc?: SvcOutputMetadataJs
   /**
-   * Alpha channel side data (for VP9 alpha support)
-   * This contains the encoded alpha channel data that should be written
-   * as BlockAdditions in WebM/MKV containers.
+   * The encoded alpha plane of a VP8 or VP9 chunk, which WebM and MKV files
+   * have next to the picture (BlockAdditions).
    */
   alphaSideData?: Uint8Array
 }
 
 /** Type of encoded video chunk */
 export type EncodedVideoChunkType = 'key' | 'delta'
-
-/** Options for removeEventListener (W3C DOM spec) */
-export interface EventListenerOptions {
-  capture?: boolean
-}
 
 /** FLAC encoder configuration (W3C WebCodecs FLAC Registration) */
 export interface FlacEncoderConfig {
@@ -1534,10 +1744,22 @@ export interface FlacEncoderConfig {
 /** Get available hardware accelerators (only those that can be used) */
 export declare function getAvailableHardwareAccelerators(): Array<string>
 
-/** Get list of all known hardware accelerators and their availability */
+/**
+ * Get list of all known hardware accelerators and their availability
+ *
+ * "available" means that the device opens. Some of them are only reported:
+ * VideoEncoder and VideoDecoder do not use "dxva2", "vdpau" and "vulkan".
+ */
 export declare function getHardwareAccelerators(): Array<HardwareAccelerator>
 
-/** Get the preferred hardware accelerator for the current platform */
+/**
+ * Get the preferred hardware accelerator for the current platform
+ *
+ * The first available one that "prefer-hardware" makes a VideoDecoder try, or
+ * else a VideoEncoder. The two have the same order, except that on Windows
+ * decoders start with Direct3D and encoders with the interface of the GPU's
+ * vendor.
+ */
 export declare function getPreferredHardwareAccelerator(): string | null
 
 /** Hardware acceleration preference (W3C WebCodecs spec) */
@@ -1567,10 +1789,18 @@ export type HevcSampleEntryJs = 'hvc1' | 'hev1'
 
 /** Image decode options */
 export interface ImageDecodeOptions {
-  /** Frame index to decode (for animated images) */
+  /** Which frame of an animation, 0 if not given */
   frameIndex?: number
-  /** Whether to only decode complete frames */
+  /** Has no effect: every frame is complete, also with `false` */
   completeFramesOnly?: boolean
+}
+
+/** Image decode result */
+export interface ImageDecodeResult {
+  /** The decoded image as a VideoFrame */
+  image: VideoFrame
+  /** Whether the image is fully decoded */
+  complete: boolean
 }
 
 /** Check if a specific hardware accelerator is available */
@@ -1581,19 +1811,25 @@ export type LatencyMode = 'quality' | 'realtime'
 
 /** Audio track configuration for MKV muxer */
 export interface MkvAudioTrackConfig {
-  /** Codec string (e.g., "mp4a.40.2", "opus", "flac", "vorbis", "ac3") */
+  /** Codec string (e.g., "mp4a.40.2", "opus", "flac", "vorbis", "ac-3") */
   codec: string
   /** Sample rate in Hz */
   sampleRate: number
   /** Number of audio channels */
   numberOfChannels: number
-  /** Codec-specific description data */
+  /**
+   * Codec-specific description data
+   * Default: that of the decoderConfig that comes with the first chunk
+   */
   description?: AllowSharedBufferSource
 }
 
 /** MKV muxer options */
 export interface MkvMuxerOptions {
-  /** Enable live streaming mode */
+  /**
+   * Write from start to end, without duration and index (Cues), as for a
+   * live stream
+   */
   live?: boolean
   /** Enable streaming output mode */
   streaming?: StreamingMuxerOptions
@@ -1609,8 +1845,13 @@ export interface MkvVideoTrackConfig {
   height: number
   /** Frame rate (frames per second) */
   framerate?: number
-  /** Codec-specific description data */
+  /**
+   * Codec-specific description data
+   * Default: that of the decoderConfig that comes with the first chunk
+   */
   description?: AllowSharedBufferSource
+  /** Whether the video has alpha channel (VP8 and VP9) */
+  alpha?: boolean
 }
 
 /** Audio track configuration for MP4 muxer */
@@ -1621,7 +1862,10 @@ export interface Mp4AudioTrackConfig {
   sampleRate: number
   /** Number of audio channels */
   numberOfChannels: number
-  /** Codec-specific description data (esds for AAC, etc.) */
+  /**
+   * Codec-specific description data (esds for AAC, etc.)
+   * Default: that of the decoderConfig that comes with the first chunk
+   */
   description?: AllowSharedBufferSource
 }
 
@@ -1633,8 +1877,9 @@ export interface Mp4MuxerOptions {
    */
   fastStart?: boolean
   /**
-   * Use fragmented MP4 for streaming output
-   * When true, uses frag_keyframe+empty_moov+default_base_moof
+   * Write the media data in fragments. One ends before each key frame, and
+   * in streaming output mode also after about a second.
+   * Required for streaming output mode
    */
   fragmented?: boolean
   /** Enable streaming output mode */
@@ -1649,9 +1894,17 @@ export interface Mp4VideoTrackConfig {
   width: number
   /** Video height in pixels */
   height: number
-  /** Frame rate (frames per second) */
+  /**
+   * Frame rate (frames per second). All frames of a constant rate are then
+   * equally long. Without it, timestamps come out 6 microseconds off at most,
+   * and the longest time between two frames is 6 hours. With 0 they are exact
+   * to the microsecond, and it is 35 minutes.
+   */
   framerate?: number
-  /** Codec-specific description data (avcC/hvcC/av1C from encoder metadata) */
+  /**
+   * Codec-specific description data (avcC/hvcC/av1C from encoder metadata)
+   * Default: that of the decoderConfig that comes with the first chunk
+   */
   description?: AllowSharedBufferSource
   /**
    * HEVC sample-entry override. Default picks "hvc1" when the hvcC
@@ -1670,25 +1923,25 @@ export type OpusBitstreamFormat = 'opus' | 'ogg'
 
 /** Opus encoder configuration (W3C WebCodecs Opus Registration) */
 export interface OpusEncoderConfig {
-  /** Bitstream format (default: "opus") */
-  format?: OpusBitstreamFormat
-  /** Signal type hint (default: "auto") */
-  signal?: OpusSignal
   /** Application mode (default: "audio") */
   application?: OpusApplication
+  /** Encoder complexity 0-10 (default: 5 mobile, 9 desktop) */
+  complexity?: number
+  /** Bitstream format (default: "opus") */
+  format?: OpusBitstreamFormat
   /**
    * Frame duration in microseconds (default: 20000)
    * Note: W3C spec uses unsigned long long, but NAPI-RS uses f64 for JS compatibility
    */
   frameDuration?: number
-  /** Encoder complexity 0-10 (default: 5 mobile, 9 desktop) */
-  complexity?: number
   /** Expected packet loss percentage 0-100 (default: 0) */
   packetlossperc?: number
-  /** Enable in-band FEC (default: false) */
-  useinbandfec?: boolean
+  /** Signal type hint (default: "auto") */
+  signal?: OpusSignal
   /** Enable DTX (default: false) */
   usedtx?: boolean
+  /** Enable in-band FEC (default: false) */
+  useinbandfec?: boolean
 }
 
 /** Opus signal type hint (W3C WebCodecs Opus Registration) */
@@ -1711,7 +1964,8 @@ export declare function registerVideoFrameCloseObserver(frame: VideoFrame, callb
 /**
  * Reset all hardware fallback state.
  *
- * This clears all failure counts and re-enables hardware acceleration.
+ * This clears all failure counts, re-enables hardware acceleration, and
+ * forgets which hardware was not there, so that it is looked for again.
  * Useful for:
  * - Test isolation (call in beforeEach)
  * - Error recovery after fixing hardware issues
@@ -1743,13 +1997,6 @@ export interface SvcOutputMetadataJs {
 /** Video color primaries (W3C WebCodecs spec) */
 export type VideoColorPrimaries = 'bt709' | 'bt470bg' | 'smpte170m' | 'bt2020' | 'smpte432'
 
-/** Options for addEventListener (W3C DOM spec) */
-export interface VideoDecoderAddEventListenerOptions {
-  capture?: boolean
-  once?: boolean
-  passive?: boolean
-}
-
 /** JavaScript-facing decoder config type */
 export interface VideoDecoderConfigJs {
   /** Codec string */
@@ -1760,41 +2007,52 @@ export interface VideoDecoderConfigJs {
   codedWidth?: number
   /** Coded height */
   codedHeight?: number
+  /** Colour space, written into the container when this comes with the first chunk */
+  colorSpace?: VideoColorSpaceInit
+  /**
+   * With displayAspectHeight the ratio in which the pictures are shown, before they are rotated.
+   * Written into the container when this comes with the first chunk.
+   */
+  displayAspectWidth?: number
+  /** See displayAspectWidth */
+  displayAspectHeight?: number
+  /**
+   * Clockwise rotation in degrees (0, 90, 180, 270) that the pictures are shown with, written into
+   * the container when this comes with the first chunk
+   */
+  rotation?: number
+  /** Whether the pictures are shown mirrored, after the rotation. Written like that. */
+  flip?: boolean
 }
 
 /** Decoder configuration output (for passing to decoder) */
 export interface VideoDecoderConfigOutput {
   /** Codec string */
   codec: string
-  /** Coded width */
-  codedWidth?: number
   /** Coded height */
   codedHeight?: number
+  /** Coded width */
+  codedWidth?: number
+  /** Color space information for the video content */
+  colorSpace?: ColorSpaceOutput
   /** Codec description (e.g., avcC for H.264) - Uint8Array per spec */
   description?: Uint8Array
-  /** Color space information for the video content */
-  colorSpace?: VideoColorSpaceInit
-  /** Display aspect width (for non-square pixels) */
-  displayAspectWidth?: number
   /** Display aspect height (for non-square pixels) */
   displayAspectHeight?: number
-  /** Rotation in degrees clockwise (0, 90, 180, 270) per W3C spec */
-  rotation?: number
+  /** Display aspect width (for non-square pixels) */
+  displayAspectWidth?: number
   /** Horizontal flip per W3C spec */
   flip?: boolean
-}
-
-/** Options for removeEventListener (W3C DOM spec) */
-export interface VideoDecoderEventListenerOptions {
-  capture?: boolean
+  /** Rotation in degrees clockwise (0, 90, 180, 270) per W3C spec */
+  rotation?: number
 }
 
 /** Result of isConfigSupported per WebCodecs spec */
 export interface VideoDecoderSupport {
-  /** Whether the configuration is supported */
-  supported: boolean
   /** The configuration that was checked */
   config: VideoDecoderConfig
+  /** Whether the configuration is supported */
+  supported: boolean
 }
 
 /** Bitrate mode for video encoding (W3C WebCodecs spec) */
@@ -1840,10 +2098,10 @@ export interface VideoEncoderEncodeOptionsForVp9 {
 
 /** Result of isConfigSupported per WebCodecs spec */
 export interface VideoEncoderSupport {
-  /** Whether the configuration is supported */
-  supported: boolean
   /** The configuration that was checked */
   config: VideoEncoderConfig
+  /** Whether the configuration is supported */
+  supported: boolean
 }
 
 /** options for copyTo operation. */
@@ -1852,7 +2110,7 @@ export interface VideoFrameCopyToOptions {
   colorSpace?: PredefinedColorSpace
   /** Target pixel format (for format conversion) */
   format?: VideoPixelFormat
-  /** Region to copy (not yet implemented) */
+  /** The part of the coded area to copy, instead of `visibleRect` */
   rect?: DOMRectInit
   /** Layout for output planes */
   layout?: Array<PlaneLayout>
@@ -1865,7 +2123,7 @@ export interface VideoFrameInit {
   /** Duration in microseconds (optional) */
   duration?: number
   /** Alpha handling: "keep" (default) or "discard" */
-  alpha?: string
+  alpha?: AlphaOption
   /** Visible rect (optional) */
   visibleRect?: DOMRectInit
   /** Rotation in degrees clockwise (0, 90, 180, 270) - default 0 */
@@ -1922,7 +2180,7 @@ export type VideoPixelFormat =
   | 'BGRX'
 
 /** Video transfer characteristics (W3C WebCodecs spec) */
-export type VideoTransferCharacteristics = 'bt709' | 'smpte170m' | 'iec61966-2-1' | 'srgb' | 'linear' | 'pq' | 'hlg'
+export type VideoTransferCharacteristics = 'bt709' | 'smpte170m' | 'iec61966-2-1' | 'linear' | 'pq' | 'hlg'
 
 /** Audio track configuration for WebM muxer */
 export interface WebMAudioTrackConfig {
@@ -1932,13 +2190,19 @@ export interface WebMAudioTrackConfig {
   sampleRate: number
   /** Number of audio channels */
   numberOfChannels: number
-  /** Codec-specific description data */
+  /**
+   * Codec-specific description data
+   * Default: that of the decoderConfig that comes with the first chunk
+   */
   description?: AllowSharedBufferSource
 }
 
 /** WebM muxer options */
 export interface WebMMuxerOptions {
-  /** Enable live streaming mode (cluster-at-a-time output) */
+  /**
+   * Write from start to end, without duration and index (Cues), as for a
+   * live stream
+   */
   live?: boolean
   /** Enable streaming output mode */
   streaming?: StreamingMuxerOptions
@@ -1954,8 +2218,11 @@ export interface WebMVideoTrackConfig {
   height: number
   /** Frame rate (frames per second) */
   framerate?: number
-  /** Codec-specific description data */
+  /**
+   * Codec-specific description data
+   * Default: that of the decoderConfig that comes with the first chunk
+   */
   description?: AllowSharedBufferSource
-  /** Whether the video has alpha channel (VP9 alpha support) */
+  /** Whether the video has alpha channel (VP8 and VP9) */
   alpha?: boolean
 }

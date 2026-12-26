@@ -670,8 +670,14 @@ test('VideoFrame: default colorSpace', (t) => {
     timestamp: 0,
   })
 
-  t.truthy(frame.colorSpace)
   t.true(frame.colorSpace instanceof VideoColorSpace)
+  // https://w3c.github.io/webcodecs/#videoframe-pick-color-space
+  t.deepEqual(frame.colorSpace.toJSON(), {
+    primaries: 'bt709',
+    transfer: 'iec61966-2-1',
+    matrix: 'rgb',
+    fullRange: true,
+  })
 
   frame.close()
 })
@@ -684,14 +690,14 @@ test('VideoFrame: explicit colorSpace', (t) => {
     timestamp: 0,
     colorSpace: {
       primaries: 'bt709',
-      transfer: 'srgb',
+      transfer: 'iec61966-2-1',
       matrix: 'rgb',
       fullRange: true,
     },
   })
 
   t.is(frame.colorSpace.primaries, 'bt709')
-  t.is(frame.colorSpace.transfer, 'srgb')
+  t.is(frame.colorSpace.transfer, 'iec61966-2-1')
   t.is(frame.colorSpace.matrix, 'rgb')
   t.is(frame.colorSpace.fullRange, true)
 
@@ -1635,12 +1641,13 @@ test('VideoFrame: I420P10 default colorSpace', (t) => {
     timestamp: 0,
   })
 
-  // Per WebCodecs spec, unspecified color space values remain null
-  // Color space is only populated when explicitly provided or from encoded data
-  t.is(frame.colorSpace.primaries, null)
-  t.is(frame.colorSpace.transfer, null)
-  t.is(frame.colorSpace.matrix, null)
-  t.is(frame.colorSpace.fullRange, null)
+  // https://w3c.github.io/webcodecs/#videoframe-pick-color-space
+  t.deepEqual(frame.colorSpace.toJSON(), {
+    primaries: 'bt709',
+    transfer: 'bt709',
+    matrix: 'bt709',
+    fullRange: false,
+  })
 
   frame.close()
 })

@@ -7,6 +7,7 @@
  */
 
 import { execFileSync } from 'node:child_process'
+import { once } from 'node:events'
 
 import test from 'ava'
 
@@ -89,7 +90,9 @@ test('VideoEncoder: addEventListener dequeue fires when queue decreases', async 
   encoder.configure(createEncoderConfig('h264', 320, 240))
 
   // Set up the listener BEFORE encoding to ensure we don't miss the event
-  const dequeuePromise = new Promise<void>((resolve) => encoder.addEventListener('dequeue', () => resolve(), { once: true }))
+  const dequeuePromise = new Promise<void>((resolve) =>
+    encoder.addEventListener('dequeue', () => resolve(), { once: true }),
+  )
 
   const frame = generateSolidColorI420Frame(320, 240, TestColors.red, 0)
   encoder.encode(frame)
@@ -200,7 +203,9 @@ test('VideoDecoder: addEventListener dequeue fires when queue decreases', async 
   })
 
   // Set up the listener BEFORE decoding to ensure we don't miss the event
-  const dequeuePromise = new Promise<void>((resolve) => decoder.addEventListener('dequeue', () => resolve(), { once: true }))
+  const dequeuePromise = new Promise<void>((resolve) =>
+    decoder.addEventListener('dequeue', () => resolve(), { once: true }),
+  )
 
   decoder.decode(chunks[0].chunk)
 
@@ -311,7 +316,9 @@ test('AudioEncoder: addEventListener dequeue fires when queue decreases', async 
   })
 
   // Set up the listener BEFORE encoding to ensure we don't miss the event
-  const dequeuePromise = new Promise<void>((resolve) => encoder.addEventListener('dequeue', () => resolve(), { once: true }))
+  const dequeuePromise = new Promise<void>((resolve) =>
+    encoder.addEventListener('dequeue', () => resolve(), { once: true }),
+  )
 
   const audioData = createTestAudioData(0)
   encoder.encode(audioData)
@@ -422,7 +429,9 @@ test('AudioDecoder: addEventListener dequeue fires when queue decreases', async 
   })
 
   // Set up the listener BEFORE decoding to ensure we don't miss the event
-  const dequeuePromise = new Promise<void>((resolve) => decoder.addEventListener('dequeue', () => resolve(), { once: true }))
+  const dequeuePromise = new Promise<void>((resolve) =>
+    decoder.addEventListener('dequeue', () => resolve(), { once: true }),
+  )
 
   decoder.decode(encodedChunks[0])
 
@@ -531,9 +540,7 @@ test('VideoEncoder: dequeue listener receives an Event with type dequeue', async
 
   encoder.configure(createEncoderConfig('h264', 320, 240))
 
-  const eventPromise = new Promise<unknown>((resolve) =>
-    encoder.addEventListener('dequeue', resolve, { once: true }),
-  )
+  const eventPromise = new Promise<unknown>((resolve) => encoder.addEventListener('dequeue', resolve, { once: true }))
 
   const frame = generateSolidColorI420Frame(320, 240, TestColors.red, 0)
   encoder.encode(frame)
@@ -649,23 +656,16 @@ test('VideoDecoder: error callback receives a DOMException', async (t) => {
       error: resolve,
     })
 
-    decoder.configure({
-      codec: 'avc1.42001f',
-      codedWidth: 320,
-      codedHeight: 240,
-    })
+    decoder.configure({ codec: 'vp8' })
 
-    // Garbage payload makes the decoder worker fail asynchronously
-    const badChunk = new EncodedVideoChunk({
-      type: 'key',
-      timestamp: 0,
-      data: new Uint8Array([0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff]),
-    })
-    try {
-      decoder.decode(badChunk)
-    } catch {
-      // synchronous rejection also satisfies the test intent
-    }
+    // The header of a 320x240 key frame, so that decode() takes it, and nothing behind it
+    decoder.decode(
+      new EncodedVideoChunk({
+        type: 'key',
+        timestamp: 0,
+        data: new Uint8Array([0x10, 0x02, 0, 0x9d, 0x01, 0x2a, 0x40, 0x01, 0xf0, 0]),
+      }),
+    )
     void decoder.flush().catch(() => {})
   })
 
@@ -704,7 +704,10 @@ test('VideoEncoder: all listeners in one dispatch share the same Event object', 
     check()
   })
 
-  t.true(seen.every((e) => e === seen[0]), 'listeners should share one Event instance')
+  t.true(
+    seen.every((e) => e === seen[0]),
+    'listeners should share one Event instance',
+  )
   t.is(seen[0].type, 'dequeue')
   encoder.close()
 })
@@ -846,6 +849,320 @@ test('VideoEncoder: re-registering the same callback is a no-op', async (t) => {
   encoder.close()
 })
 
+for (const Codec of [VideoEncoder, VideoDecoder, AudioEncoder, AudioDecoder]) {
+  test(`${Codec.name}: ondequeue returns the function that was set, and null without one`, (t) => {
+    const codec = new Codec({ output: () => {}, error: () => {} })
+    t.is(codec.ondequeue, null)
+    for (const none of [null, undefined]) {
+      const callback = () => {}
+      codec.ondequeue = callback
+      t.is(codec.ondequeue, callback)
+      codec.ondequeue = none
+      t.is(codec.ondequeue, null)
+    }
+    codec.close()
+  })
+
+  test(`${Codec.name}: the listener options are a dictionary or the capture flag`, (t) => {
+    const codec = new Codec({ output: () => {}, error: () => {} })
+    let calls = 0
+    const listener = () => calls++
+    const callsOf = () => {
+      calls = 0
+      codec.dispatchEvent('test')
+      return calls
+    }
+    codec.addEventListener('test', listener, true)
+    // The same registration, in other words
+    codec.addEventListener('test', listener, { capture: true })
+    codec.addEventListener('test', listener, 1 as unknown as boolean)
+    t.is(callsOf(), 1)
+    for (const options of [undefined, null, false, {}]) codec.addEventListener('test', listener, options)
+    t.is(callsOf(), 2)
+    codec.removeEventListener('test', listener, false)
+    t.is(callsOf(), 1)
+    codec.removeEventListener('test', listener, {})
+    t.is(callsOf(), 1)
+    codec.removeEventListener('test', listener, true)
+    t.is(callsOf(), 0)
+    codec.addEventListener('test', listener, { once: true })
+    t.is(callsOf(), 1)
+    t.is(callsOf(), 0)
+    codec.close()
+  })
+}
+
+for (const Codec of [VideoEncoder, VideoDecoder, AudioEncoder, AudioDecoder]) {
+  test(`${Codec.name}: listeners, signals and events work as on an EventTarget`, (t) => {
+    /** What the methods do with odd and with ordinary arguments */
+    const use = (target: Pick<EventTarget, 'addEventListener' | 'removeEventListener' | 'dispatchEvent'>) => {
+      const seen: unknown[] = []
+      const add = (options?: AddEventListenerOptions) => {
+        const name = seen.length
+        target.addEventListener('test', () => seen.push(name), options)
+      }
+      const dispatch = (init?: { detail?: unknown; cancelable?: boolean }) => {
+        const event = new CustomEvent('test', init)
+        seen.push(['returned', target.dispatchEvent(event)], event.target === target, event.currentTarget)
+      }
+      const fails = (call: () => unknown) => {
+        seen.push((t.throws(call, { any: true }) as Error).constructor.name)
+      }
+
+      const controller = new AbortController()
+      const { signal } = controller
+      add({ signal })
+      add({ signal, once: true })
+      add({ signal, capture: true })
+      add()
+      dispatch()
+      controller.abort()
+      dispatch()
+      // Aborted before
+      add({ signal })
+      dispatch()
+      // Aborted while the event is under way
+      const during = new AbortController()
+      target.addEventListener('test', () => during.abort())
+      add({ signal: during.signal })
+      dispatch()
+
+      const object = {
+        handleEvent(event: Event) {
+          seen.push(this === object, event.type, (event as CustomEvent).detail)
+          event.preventDefault()
+        },
+      }
+      target.addEventListener('test', object)
+      target.addEventListener('test', object)
+      dispatch({ detail: 5 })
+      dispatch({ detail: 6, cancelable: true })
+      target.removeEventListener('test', object)
+      dispatch()
+
+      target.addEventListener('test', null as never)
+      target.addEventListener('test', undefined as never)
+      target.removeEventListener('test', null as never)
+      fails(() => target.addEventListener('test', () => {}, { signal: null as never }))
+      fails(() => target.addEventListener('test', () => {}, { signal: {} as never }))
+      fails(() => target.dispatchEvent(null as never))
+      fails(() => target.dispatchEvent({ type: 'test' } as never))
+      dispatch()
+      return seen
+    }
+    const codec = new Codec({ output: () => {}, error: () => {} })
+    t.deepEqual(use(codec), use(new EventTarget()))
+    for (const callback of [5, 'callback', true]) {
+      t.throws(() => codec.addEventListener('test', callback as never), { instanceOf: TypeError })
+    }
+
+    // The signal of a listener that was there already means nothing. (Node.js removes it.)
+    const controller = new AbortController()
+    let calls = 0
+    const listener = () => calls++
+    codec.addEventListener('again', listener)
+    codec.addEventListener('again', listener, { signal: controller.signal })
+    controller.abort()
+    codec.dispatchEvent('again')
+    t.is(calls, 1)
+    codec.close()
+  })
+
+  // As the DOM says. Node.js removes listeners in an 'abort' listener of its own, which shows here.
+  test(`${Codec.name}: aborting a signal removes its listener at once`, (t) => {
+    const codec = new Codec({ output: () => {}, error: () => {} })
+    const calls: string[] = []
+    const callsOf = () => {
+      calls.length = 0
+      codec.dispatchEvent('test')
+      return calls.join()
+    }
+    const first = () => calls.push('first')
+    const second = () => calls.push('second')
+
+    const controller = new AbortController()
+    const { signal } = controller
+    let onAbort = ''
+    signal.addEventListener('abort', () => (onAbort = callsOf()))
+    codec.addEventListener('test', first, { signal })
+    codec.addEventListener('test', second)
+    t.is(callsOf(), 'first,second')
+    controller.abort()
+    t.is(onAbort, 'second')
+    // The same callback again is a new registration, after the others and with options of its own.
+    codec.addEventListener('test', first, { once: true })
+    t.is(callsOf(), 'second,first')
+    t.is(callsOf(), 'second')
+
+    // Aborted by a listener that runs before
+    const during = new AbortController()
+    codec.addEventListener('test', () => during.abort(), { once: true })
+    codec.addEventListener('test', first, { signal: during.signal })
+    codec.addEventListener('test', first, { signal: during.signal, capture: true })
+    t.is(callsOf(), 'second')
+    t.is(callsOf(), 'second')
+
+    // A signal has nothing to do with what is added after its listener was removed.
+    const late = new AbortController()
+    codec.addEventListener('test', first, { signal: late.signal })
+    codec.removeEventListener('test', first)
+    codec.addEventListener('test', first)
+    late.abort()
+    t.is(callsOf(), 'second,first')
+    codec.close()
+  })
+
+  test(`${Codec.name}: ondequeue takes any object, and null for everything else`, (t) => {
+    const codec = new Codec({ output: () => {}, error: () => {} })
+    for (const value of [5, 'handler', true, Symbol('handler')]) {
+      codec.ondequeue = () => t.fail()
+      codec.ondequeue = value as unknown as null
+      t.is(codec.ondequeue, null)
+    }
+    const object = { handleEvent: () => t.fail('only listeners have that') }
+    codec.ondequeue = object as never
+    t.is(codec.ondequeue as unknown, object)
+    t.true(codec.dispatchEvent('dequeue'))
+    codec.close()
+  })
+}
+
+test('an event cannot be dispatched by its own listener', (t) => {
+  const codec = new VideoEncoder({ output: () => {}, error: () => {} })
+  const event = new Event('test')
+  let error: unknown
+  codec.addEventListener('test', () => {
+    error = t.throws(() => codec.dispatchEvent(event), { any: true })
+  })
+  codec.dispatchEvent(event)
+  t.true(error instanceof DOMException)
+  t.is((error as DOMException).name, 'InvalidStateError')
+  t.true(codec.dispatchEvent(event), 'and again later')
+  codec.close()
+})
+
+const unchangeable: Record<string, (event: Event) => Event> = {
+  sealed: Object.seal,
+  frozen: Object.freeze,
+  'made with a target of its own': (event) => Object.defineProperty(event, 'target', { value: {} }),
+}
+
+for (const [name, change] of Object.entries(unchangeable)) {
+  test(`every listener gets an event that is ${name}`, async (t) => {
+    // The first one was left out, and an uncaught TypeError came instead.
+    const codec = new VideoEncoder({ output: () => {}, error: () => {} })
+    const event = change(new Event('test'))
+    const seen: unknown[] = []
+    codec.addEventListener('test', (got) => seen.push(got === event), { once: true })
+    codec.addEventListener('test', { handleEvent: (got: Event) => seen.push(got === event) })
+    t.true(codec.dispatchEvent(event))
+    t.deepEqual(seen, [true, true])
+    await new Promise((resolve) => setImmediate(resolve))
+    codec.dispatchEvent('test')
+    t.is(seen.length, 3)
+    codec.close()
+  })
+}
+
+test('page code in the signal of a listener can call the codec', (t) => {
+  const codec = new VideoEncoder({ output: () => {}, error: () => {} })
+  const seen: string[] = []
+  const listener = () => seen.push('listener')
+  /** A signal that runs `read` whenever somebody asks whether it is aborted */
+  const signal = (read: () => boolean) =>
+    new Proxy(new AbortController().signal, {
+      get: (target, key) => (key === 'aborted' ? read() : Reflect.get(target, key, target)),
+    })
+  const added: string[] = []
+  let removes = false
+  codec.addEventListener('test', listener, {
+    signal: signal(() => {
+      added.push('read')
+      if (removes) codec.removeEventListener('test', listener)
+      return false
+    }),
+  })
+  t.true(added.length > 0)
+  codec.dispatchEvent('test')
+  t.deepEqual(seen, ['listener'])
+  // The listener goes away while the codec asks its signal, in a dispatch and in a registration.
+  removes = true
+  codec.dispatchEvent('test')
+  t.deepEqual(seen, ['listener'])
+  removes = false
+  codec.addEventListener('test', listener, { signal: signal(() => removes) })
+  removes = true
+  codec.addEventListener('test', listener)
+  codec.dispatchEvent('test')
+  codec.dispatchEvent('test')
+  t.deepEqual(seen, ['listener', 'listener', 'listener'])
+  codec.close()
+})
+
+test('a signal does not keep what its listeners were', async (t) => {
+  const script = `
+    const { getEventListeners } = require('node:events')
+    const { VideoEncoder } = require('./index.js')
+    const left = (signal) => getEventListeners(signal, 'abort').length
+    const make = () => new VideoEncoder({ output() {}, error() {} })
+    const turn = () => new Promise((resolve) => setImmediate(resolve))
+    let collected = 0
+    const registry = new FinalizationRegistry(() => collected++)
+    ;(async () => {
+      const { signal } = new AbortController()
+      const codec = make()
+      const result = {}
+      for (let i = 0; i < 100; i++) {
+        codec.addEventListener('test', () => {}, { once: true, signal })
+        codec.dispatchEvent('test')
+      }
+      result.once = left(signal)
+      for (let i = 0; i < 100; i++) {
+        const listener = () => {}
+        codec.addEventListener('dequeue', listener, { signal })
+        codec.removeEventListener('dequeue', listener)
+      }
+      result.removed = left(signal)
+      for (let i = 0; i < 100; i++) make().addEventListener('dequeue', () => {}, { signal })
+      gc()
+      await turn()
+      result.codecs = left(signal)
+      // Nor does the codec, when no event comes that would call them
+      for (let i = 0; i < 100; i++) {
+        const controller = new AbortController()
+        const listener = () => {}
+        registry.register(listener)
+        codec.addEventListener('test' + (i % 3), listener, { signal: controller.signal })
+        controller.abort()
+      }
+      gc()
+      await turn()
+      result.kept = 100 - collected
+      codec.close()
+      console.log(JSON.stringify(result))
+    })()
+  `
+  const output = execFileSync(process.execPath, ['--expose-gc', '-e', script], {
+    cwd: process.cwd(),
+    timeout: 60_000,
+    encoding: 'utf8',
+  })
+  const { kept, ...left } = JSON.parse(output)
+  t.deepEqual(left, { once: 0, removed: 0, codecs: 0 })
+  t.true(kept <= 5, `${kept} aborted listeners kept`)
+})
+
+test('events.once() and events.on() work with a codec', async (t) => {
+  const codec = new VideoEncoder({ output: () => {}, error: () => {} })
+  const controller = new AbortController()
+  const heard = once(codec, 'test', { signal: controller.signal })
+  codec.dispatchEvent('test')
+  t.is(((await heard) as Event[])[0].type, 'test')
+  controller.abort()
+  await t.throwsAsync(once(codec, 'test', { signal: controller.signal }), { name: 'AbortError' })
+  codec.close()
+})
+
 test('VideoEncoder: capture flag is part of listener identity', async (t) => {
   const encoder = new VideoEncoder({
     output: () => {},
@@ -859,9 +1176,13 @@ test('VideoEncoder: capture flag is part of listener identity', async (t) => {
   }
   encoder.addEventListener('dequeue', listener)
   // Same callback with capture:true is a DISTINCT registration per DOM spec
-  encoder.addEventListener('dequeue', () => {
-    capture++
-  }, { capture: true })
+  encoder.addEventListener(
+    'dequeue',
+    () => {
+      capture++
+    },
+    { capture: true },
+  )
   encoder.addEventListener('dequeue', listener, { capture: true })
 
   encoder.configure(createEncoderConfig('h264', 64, 64))
@@ -939,9 +1260,28 @@ test('VideoEncoder: throwing listener does not abort later listeners', (t) => {
   t.true(output.includes('UNCAUGHT:listener boom'), 'exception must be reported as uncaught')
 })
 
+test('VideoEncoder: an exception of a replaced Event is uncaught, and the outputs still come', (t) => {
+  const script = `
+    const { VideoEncoder, VideoFrame } = require('./index.js');
+    const log = [];
+    process.on('uncaughtException', (error) => log.push('uncaught:' + error.message));
+    process.on('warning', (warning) => log.push('warning:' + warning.code));
+    const enc = new VideoEncoder({ output: () => log.push('output'), error: () => {} });
+    enc.addEventListener('dequeue', () => log.push('dequeue'));
+    enc.configure({ codec: 'vp8', width: 64, height: 64 });
+    globalThis.Event = class {
+      constructor() {
+        throw new Error('no Event');
+      }
+    };
+    enc.encode(new VideoFrame(new Uint8Array(64 * 64 * 4), { format: 'RGBA', codedWidth: 64, codedHeight: 64, timestamp: 0 }));
+    enc.flush().then(() => setTimeout(() => console.log(log.sort().join(',')), 50));
+  `
+  const output = execFileSync(process.execPath, ['-e', script], { timeout: 15_000, encoding: 'utf8' })
+  t.is(output.trim(), 'output,uncaught:no Event')
+})
+
 test('VideoEncoder: once dequeue listener keeps the process alive until it fires', (t) => {
-  // A once listener must prevent Node from exiting before the dequeue fires —
-  // the dispatcher TSFN is ref'd while once listeners are pending.
   const script = `
     const { VideoEncoder, VideoFrame } = require('./index.js');
     const enc = new VideoEncoder({ output: () => {}, error: () => {} });
@@ -955,8 +1295,7 @@ test('VideoEncoder: once dequeue listener keeps the process alive until it fires
     });
     enc.encode(f, { keyFrame: true });
     f.close();
-    // No other handles — process would exit immediately if the dispatcher
-    // were not ref'd while the once listener is pending.
+    // No other handles: only the work of the encoder keeps the process alive.
   `
   const output = execFileSync(process.execPath, ['-e', script], {
     cwd: process.cwd(),
@@ -1107,6 +1446,36 @@ test('VideoEncoder: nested exception backstops yield to recovery microtasks', (t
   t.is(output.trim(), 'report:initial,recovery,report:nested')
 })
 
+// The page can replace `queueMicrotask`, and JS can throw anything.
+const REPORTED: [name: string, thrown: string, queueMicrotask: string, reported: string[]][] = [
+  ['an object', "new Error('boom')", 'native', ['boom']],
+  ['a string', "'boom'", 'native', ['boom']],
+  ['undefined', 'undefined', 'native', ['undefined']],
+  ['a queueMicrotask that throws', "new Error('boom')", "() => { throw new Error('own') }", ['boom', 'own']],
+  ['one that calls at once', "new Error('boom')", '(callback) => callback()', ['boom']],
+  ['one that calls twice', "new Error('boom')", '(callback) => { native(callback); native(callback) }', ['boom']],
+  ['one that never calls', "new Error('boom')", '() => {}', ['boom']],
+  ['none', "new Error('boom')", 'undefined', ['boom']],
+]
+
+for (const [name, thrown, queueMicrotask, reported] of REPORTED) {
+  test(`VideoEncoder: an exception of a listener is reported once: ${name}`, (t) => {
+    const script = `
+      const { VideoEncoder } = require('./index.js');
+      const log = [];
+      process.on('uncaughtException', (error) => log.push(error?.message ?? String(error)));
+      const encoder = new VideoEncoder({ output() {}, error() {} });
+      encoder.addEventListener('dequeue', () => { throw ${thrown} });
+      const native = globalThis.queueMicrotask;
+      globalThis.queueMicrotask = ${queueMicrotask};
+      encoder.dispatchEvent('dequeue');
+      setTimeout(() => { console.log(JSON.stringify(log)) }, 100);
+    `
+    const output = execFileSync(process.execPath, ['-e', script], { encoding: 'utf8', timeout: 60_000 })
+    t.deepEqual(JSON.parse(output), reported)
+  })
+}
+
 test('VideoEncoder: queued dequeue event survives codec GC', (t) => {
   // The dispatch payload carries a strong state reference, so a dequeue event
   // queued by the worker is still delivered even if the codec wrapper is
@@ -1143,11 +1512,7 @@ test('VideoEncoder: queued dequeue event survives codec GC', (t) => {
     encoding: 'utf8',
   })
   t.regex(output, /FIRED:[1-9]/, 'queued dispatch must still fire its listeners')
-  t.regex(
-    output,
-    /TARGET:true/,
-    'queued dispatch must retain the codec object as event.target'
-  )
+  t.regex(output, /TARGET:true/, 'queued dispatch must retain the codec object as event.target')
   t.regex(output, /THIS:true/, 'listener this must be the codec')
 })
 
@@ -1292,7 +1657,7 @@ test('VideoEncoder: extracted composedPath stays safe and forwards natively', (t
   let retained: Event | null = null
   encoder.addEventListener('dequeue', (event: Event) => {
     retained = event
-    saved = event.composedPath
+    saved = Reflect.get(event, 'composedPath') as typeof saved
     t.is(event.composedPath().length, 1, 'during dispatch: [codec]')
   })
   encoder.dispatchEvent('dequeue')
@@ -1327,6 +1692,26 @@ test('VideoEncoder: once listener for a non-emitted type does not pin the proces
     encoding: 'utf8',
   })
   t.true(output.includes('REGISTERED'), 'process must exit without waiting')
+})
+
+test('a once dequeue listener does not pin the process when no dequeue will come', (t) => {
+  // An idle codec, a closed one and one that an error closed
+  const script = `
+    const { VideoEncoder } = require('./index.js');
+    for (const end of ['idle', 'close', 'error']) {
+      const enc = new VideoEncoder({ output: () => {}, error: () => console.log(end) });
+      enc.addEventListener('dequeue', () => {}, { once: true });
+      if (end === 'close') enc.close();
+      if (end === 'error') enc.configure({ codec: 'bogus', width: 64, height: 64 });
+    }
+    setTimeout(() => console.log('LAST'), 200);
+  `
+  const output = execFileSync(process.execPath, ['-e', script], {
+    cwd: process.cwd(),
+    timeout: 20_000,
+    encoding: 'utf8',
+  })
+  t.deepEqual(output.trim().split('\n'), ['error', 'LAST'])
 })
 
 test('VideoEncoder: extracted event accessors stay valid after event GC', (t) => {
@@ -1417,7 +1802,7 @@ test('VideoEncoder: extracted stopImmediatePropagation forwards to native after 
   let retained: Event | null = null
   encoder.addEventListener('dequeue', (event: Event) => {
     retained = event
-    saved = event.stopImmediatePropagation as (this: Event) => void
+    saved = Reflect.get(event, 'stopImmediatePropagation') as typeof saved
   })
   encoder.dispatchEvent('dequeue')
 

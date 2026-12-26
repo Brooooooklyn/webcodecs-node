@@ -3,7 +3,7 @@ members = ["crates/pixel-simd", "tools/build-ffmpeg"]
 
 [package]
 name = "webcodecs-node"
-version = "0.1.0"
+version = "1.5.0"
 edition = "2024"
 authors = ["LongYinan <lynweklm@gmail.com>"]
 description = "WebCodecs API implementation for Node.js using FFmpeg"
@@ -15,7 +15,7 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
-napi = { version = "3.15.0", features = ["async", "napi7", "web_stream"] }
+napi = { version = "3.15.0", features = ["async", "napi8", "web_stream"] }
 napi-derive = { version = "3.6.13" }
 
 futures = "0.3"
@@ -26,10 +26,7 @@ tokio = { version = "1", features = ["sync", "rt-multi-thread"] }
 # Error handling
 thiserror = "2"
 
-# Concurrent data structures
-crossbeam = "0.8"
-
-# Better RwLock implementation (no poisoning, better perf)
+# Locks that a panic does not poison
 parking_lot = "0.13"
 
 # Logging
@@ -38,10 +35,6 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["s
 
 # Pixel loops with SIMD paths
 pixel-simd = { path = "crates/pixel-simd" }
-
-# Host functions (libuv) looked up at run time, as napi-sys looks up Node-API
-[target.'cfg(not(target_family = "wasm"))'.dependencies]
-libloading = "0.9"
 
 [dev-dependencies]
 sha2 = "0.11.0"

@@ -26,14 +26,6 @@ export const TestChannels = {
   surround51: 6,
 } as const
 
-/** Standard audio test durations (in samples at 48kHz) */
-export const TestDurations = {
-  short: 960, // 20ms at 48kHz (Opus frame)
-  medium: 1024, // ~21ms, common frame size
-  long: 4800, // 100ms
-  oneSecond: 48000,
-} as const
-
 // ============================================================================
 // Audio Data Generation
 // ============================================================================
@@ -99,81 +91,6 @@ export function generateSineTone(
   })
 }
 
-/**
- * Generate white noise
- */
-export function generateWhiteNoise(
-  numberOfFrames: number,
-  numberOfChannels: number,
-  sampleRate: number,
-  format: AudioSampleFormat = 'f32',
-  timestamp: number = 0,
-  amplitude: number = 0.3,
-): AudioData {
-  const bytesPerSample = getBytesPerSample(format)
-  const dataSize = numberOfFrames * numberOfChannels * bytesPerSample
-  const buffer = new Uint8Array(dataSize)
-  const view = new DataView(buffer.buffer)
-
-  for (let frame = 0; frame < numberOfFrames; frame++) {
-    for (let ch = 0; ch < numberOfChannels; ch++) {
-      const offset = (frame * numberOfChannels + ch) * bytesPerSample
-      const value = (Math.random() * 2 - 1) * amplitude
-      writeSample(view, offset, value, format)
-    }
-  }
-
-  return new AudioData({
-    format,
-    sampleRate,
-    numberOfFrames,
-    numberOfChannels,
-    timestamp,
-    data: buffer,
-  })
-}
-
-/**
- * Generate a chirp (frequency sweep)
- */
-export function generateChirp(
-  startFreq: number,
-  endFreq: number,
-  numberOfFrames: number,
-  numberOfChannels: number,
-  sampleRate: number,
-  format: AudioSampleFormat = 'f32',
-  timestamp: number = 0,
-): AudioData {
-  const bytesPerSample = getBytesPerSample(format)
-  const dataSize = numberOfFrames * numberOfChannels * bytesPerSample
-  const buffer = new Uint8Array(dataSize)
-  const view = new DataView(buffer.buffer)
-
-  const duration = numberOfFrames / sampleRate
-  const k = (endFreq - startFreq) / duration
-
-  for (let frame = 0; frame < numberOfFrames; frame++) {
-    const t = frame / sampleRate
-    const phase = 2 * Math.PI * (startFreq * t + (k * t * t) / 2)
-    const value = Math.sin(phase) * 0.5
-
-    for (let ch = 0; ch < numberOfChannels; ch++) {
-      const offset = (frame * numberOfChannels + ch) * bytesPerSample
-      writeSample(view, offset, value, format)
-    }
-  }
-
-  return new AudioData({
-    format,
-    sampleRate,
-    numberOfFrames,
-    numberOfChannels,
-    timestamp,
-    data: buffer,
-  })
-}
-
 // ============================================================================
 // Utility Functions
 // ============================================================================
@@ -197,13 +114,6 @@ export function getBytesPerSample(format: AudioSampleFormat): number {
     default:
       throw new Error(`Unknown format: ${format as string}`)
   }
-}
-
-/**
- * Check if a format is planar
- */
-export function isPlanarFormat(format: AudioSampleFormat): boolean {
-  return ['u8-planar', 's16-planar', 's32-planar', 'f32-planar'].includes(format)
 }
 
 /**
@@ -245,7 +155,7 @@ function writeSample(view: DataView, offset: number, value: number, format: Audi
 /**
  * Read a sample value from a Uint8Array
  */
-export function readSample(buffer: Uint8Array, offset: number, format: AudioSampleFormat): number {
+function readSample(buffer: Uint8Array, offset: number, format: AudioSampleFormat): number {
   const view = new DataView(buffer.buffer, buffer.byteOffset, buffer.byteLength)
   switch (format) {
     case 'u8':

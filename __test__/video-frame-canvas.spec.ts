@@ -6,7 +6,7 @@
  * Skipped on aarch64-windows where @napi-rs/canvas is not available.
  */
 
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 
 import test from 'ava'
 
@@ -55,6 +55,29 @@ runTest('VideoFrame: constructor from Canvas with valid timestamp', (t) => {
   frame.close()
 })
 
+runTest("VideoFrame: alpha 'discard' makes the pixels of a Canvas opaque, and only in the frame", async (t) => {
+  // 77 pixels: more than whole vectors
+  const canvas = createCanvas(11, 7)
+  const ctx = canvas.getContext('2d')
+  ctx.fillStyle = 'rgb(10 200 30)'
+  ctx.fillRect(0, 0, 11, 3)
+  ctx.fillStyle = 'rgb(255 0 255 / 0.4)'
+  ctx.fillRect(0, 3, 11, 2)
+  const before = canvas.data()
+
+  const frame = new VideoFrame(canvas, { timestamp: 0, alpha: 'discard' })
+  t.is(frame.format, 'RGBX')
+  const pixels = Buffer.alloc(frame.allocationSize())
+  await frame.copyTo(pixels)
+  frame.close()
+
+  t.deepEqual(
+    pixels,
+    before.map((byte, i) => (i % 4 === 3 ? 255 : byte)),
+  )
+  t.deepEqual(canvas.data(), before)
+})
+
 runTest('VideoFrame: Canvas requires timestamp in init', (t) => {
   const canvas = createCanvas(100, 100)
 
@@ -90,7 +113,7 @@ runTest('VideoFrame: Canvas with zero width throws', (t) => {
     () => {
       new VideoFrame(mockCanvas as never, { timestamp: 0 })
     },
-    { message: /Canvas width must be greater than 0/ },
+    { name: 'InvalidStateError' },
   )
 })
 
@@ -106,7 +129,7 @@ runTest('VideoFrame: Canvas with zero height throws', (t) => {
     () => {
       new VideoFrame(mockCanvas as never, { timestamp: 0 })
     },
-    { message: /Canvas height must be greater than 0/ },
+    { name: 'InvalidStateError' },
   )
 })
 
@@ -118,12 +141,11 @@ runTest('VideoFrame: Canvas with zero width and height throws', (t) => {
     data: () => Buffer.alloc(0),
   }
 
-  // Should throw for width first (checked before height)
   t.throws(
     () => {
       new VideoFrame(mockCanvas as never, { timestamp: 0 })
     },
-    { message: /Canvas width must be greater than 0/ },
+    { name: 'InvalidStateError' },
   )
 })
 
@@ -508,8 +530,7 @@ test('VideoFrame: opaque float encode rejects asynchronously and closes without 
 // RGBA16Float module exports: native lifetimes and argument checks
 // ============================================================================
 
-// The child's stdout carries the test result, so it must not inherit WEBCODECS_LOG
-// (CI sets it, and the log output goes to stdout).
+// CI sets WEBCODECS_LOG. The child runs without it: execFile() ends a child whose log is above 1 MiB.
 function childEnv(): NodeJS.ProcessEnv {
   const env = { ...process.env }
   delete env.WEBCODECS_LOG
@@ -592,7 +613,7 @@ test('VideoEncoder: opaque float error releases the hardware encoder slot while 
     const encoder = new VideoEncoder({
       output: () => {},
       error: (error) => {
-        fs.writeSync(1, 'MARKER:' + error.name + '\\n');
+        fs.writeSync(2, 'MARKER:' + error.name + '\\n');
         process.exit(0);
       },
     });
@@ -603,13 +624,18 @@ test('VideoEncoder: opaque float error releases the hardware encoder slot while 
       encoder.configure({ codec: 'avc1.42001f', width: 640, height: 480, hardwareAcceleration: 'prefer-hardware' });
       encoder.encode(frame);
     } catch (error) {
-      fs.writeSync(1, 'THREW:' + error.name + '\\n');
+      fs.writeSync(2, 'THREW:' + error.name + '\\n');
       process.exit(0);
     }
     frame.close();
   `
-  const output = runChild(script, { ...process.env, WEBCODECS_LOG: 'webcodecs=debug' })
-  const [beforeError, marker = ''] = output.split('MARKER:')
+  const { stderr } = spawnSync(process.execPath, ['-e', script], {
+    env: { ...process.env, WEBCODECS_LOG: 'webcodecs=debug' },
+    timeout: 30_000,
+    encoding: 'utf8',
+  })
+  t.regex(stderr, /MARKER:|THREW:/)
+  const [beforeError, marker = ''] = stderr.split('MARKER:')
   const slots = [...beforeError.matchAll(/hardware encoder slot \((\d+)\/\d+\)/g)].map((match) => Number(match[1]))
   if (!marker.startsWith('OperationError') || !beforeError.includes('Acquired hardware encoder slot')) {
     t.log('No hardware encoder slot was taken on this machine; nothing to check')
@@ -631,6 +657,28 @@ test('createVideoFrameFromRGBA16Float: data detached by an init getter throws Ty
   }
   t.throws(() => createVideoFrameFromRGBA16Float(data, init), { instanceOf: TypeError })
   t.is(data.length, 0)
+})
+
+test('createVideoFrameFromRGBA16Float: takes shared and unaligned parts of a buffer, and no other array', async (t) => {
+  const samples = [0x3c00, 0, 0x3800, 0x3c00, 0, 0x3c00, 0, 0x3c00]
+  const init = { codedWidth: 2, codedHeight: 1, timestamp: 0 }
+  for (const buffer of [new ArrayBuffer(32), new SharedArrayBuffer(32)]) {
+    const data = new Uint16Array(buffer, 2, 8)
+    data.set(samples)
+    const frame = createVideoFrameFromRGBA16Float(data, init)
+    data.fill(0)
+    t.deepEqual([...copyVideoFrameRGBA16Float(frame)], samples)
+    frame.close()
+  }
+  for (const data of [
+    new Uint8Array(16),
+    new Int16Array(8),
+    new DataView(new ArrayBuffer(16)),
+    new ArrayBuffer(16),
+    {},
+  ]) {
+    t.throws(() => createVideoFrameFromRGBA16Float(data as Uint16Array, init), { instanceOf: TypeError })
+  }
 })
 
 test('createVideoFrameFromRGBA16Float: validation errors are TypeErrors and rotation/flip are accepted', (t) => {

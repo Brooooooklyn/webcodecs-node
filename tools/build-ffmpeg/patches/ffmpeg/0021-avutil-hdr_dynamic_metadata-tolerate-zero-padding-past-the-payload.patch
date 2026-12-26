@@ -1,0 +1,67 @@
+Date: Fri, 25 Dec 2026 03:28:16 +0000
+Subject: avutil/hdr_dynamic_metadata: tolerate zero padding past the
+ payload
+
+Backport of commit df1bb639853d577296972ed41ccf2eb6c398f262 of FFmpeg by
+luoye-cpu <3412829159@qq.com>, without its test, which 9.0.2 does not have.
+
+Some phones fill every HDR10+ message with zeros up to 1024 bytes. The parser
+refused all that is longer than the largest message that it knows, 907 bytes.
+Accept more if it is only zeros.
+
+Signed-off-by: luoye-cpu <3412829159@qq.com>
+---
+ libavutil/hdr_dynamic_metadata.c | 11 +++++++++--
+ libavutil/hdr_dynamic_metadata.h |  8 +++++++-
+ 2 files changed, 16 insertions(+), 3 deletions(-)
+
+diff --git a/libavutil/hdr_dynamic_metadata.c b/libavutil/hdr_dynamic_metadata.c
+index 9c89625..8505ba1 100644
+--- a/libavutil/hdr_dynamic_metadata.c
++++ b/libavutil/hdr_dynamic_metadata.c
+@@ -61,13 +61,20 @@ int av_dynamic_hdr_plus_from_t35(AVDynamicHDRPlus *s, const uint8_t *data,
+ {
+     uint8_t padded_buf[AV_HDR_PLUS_MAX_PAYLOAD_SIZE + AV_INPUT_BUFFER_PADDING_SIZE];
+     GetBitContext gbc, *gb = &gbc;
++    size_t i;
+     int ret;
+ 
+     if (!s)
+         return AVERROR(ENOMEM);
+ 
+-    if (size > AV_HDR_PLUS_MAX_PAYLOAD_SIZE)
+-        return AVERROR(EINVAL);
++    if (size > AV_HDR_PLUS_MAX_PAYLOAD_SIZE) {
++        /* Tolerate an all-zero excess beyond the maximum payload size. */
++        for (i = AV_HDR_PLUS_MAX_PAYLOAD_SIZE; i < size; i++) {
++            if (data[i])
++                return AVERROR_INVALIDDATA;
++        }
++        size = AV_HDR_PLUS_MAX_PAYLOAD_SIZE;
++    }
+ 
+     memcpy(padded_buf, data, size);
+     // Zero-initialize the buffer padding to avoid overreads into uninitialized data.
+diff --git a/libavutil/hdr_dynamic_metadata.h b/libavutil/hdr_dynamic_metadata.h
+index a051ac7..ed926d1 100644
+--- a/libavutil/hdr_dynamic_metadata.h
++++ b/libavutil/hdr_dynamic_metadata.h
+@@ -348,11 +348,17 @@ AVDynamicHDRPlus *av_dynamic_hdr_plus_create_side_data(AVFrame *frame);
+  * @param data The byte array containing the raw ITU-T T.35 data.
+  * @param size Size of the data array in bytes.
+  *
+- * @return >= 0 on success. Otherwise, returns the appropriate AVERROR.
++ * @return >= 0 on success, otherwise an AVERROR. A payload longer than
++ *         AV_HDR_PLUS_MAX_PAYLOAD_SIZE is parsed only when every byte
++ *         beyond that limit is zero; unparsed bytes are not validated.
+  */
+ int av_dynamic_hdr_plus_from_t35(AVDynamicHDRPlus *s, const uint8_t *data,
+                                  size_t size);
+ 
++/** Maximum HDR10+ payload size in bytes the parser and serializer support,
++ *  derived from the largest field combination (7249 bits), not a fixed
++ *  length mandated by CTA-861, which defines no padding element for this
++ *  syntax. */
+ #define AV_HDR_PLUS_MAX_PAYLOAD_SIZE 907
+ 
+ /**

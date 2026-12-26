@@ -2,9 +2,14 @@
 //! buffers fenced by an inaccessible page (Linux and macOS: a read or write past either end
 //! crashes the test) and by canary bytes (everywhere: they must stay, and changing them must not
 //! change the output).
+//!
+//! Miri runs them too (tools/miri.sh). It sees every access outside of a slice, also between the
+//! canaries, but takes a few hundred times as long: it gets fewer sizes, one run of each, and none
+//! of the tests that go through all values.
 
 use crate::isa::{Isa, Level};
 use crate::webp::{Plane, Yuva420, yuva420_to_bgra_with};
+use crate::yuv420::{ChromaRow, RgbToYuv, fourth_bytes};
 use crate::*;
 
 /// splitmix64
@@ -59,12 +64,19 @@ fn levels() -> (Isa, Vec<Isa>) {
 /// Pixel counts: every count up to past the widest block (64 pixels) and its tails, then
 /// around larger powers of two.
 fn widths() -> impl Iterator<Item = usize> {
-  (0..=140).chain([
+  let long = [
     255, 256, 257, 511, 512, 513, 1023, 1024, 1025, 4000, 4001, 4099,
-  ])
+  ];
+  (0..=140).chain(long).filter(fits_miri)
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+/// With Miri, the counts around every block size: they take every path and every tail.
+fn fits_miri(width: &usize) -> bool {
+  const COUNTS: [usize; 14] = [0, 1, 2, 3, 7, 8, 15, 17, 31, 33, 63, 65, 128, 131];
+  !cfg!(miri) || COUNTS.contains(width)
+}
+
+#[cfg(all(any(target_os = "linux", target_os = "macos"), not(miri)))]
 mod pages {
   //! Memory with inaccessible pages (64 KiB, a multiple of any page size) around a body.
   use core::ffi::c_void;
@@ -135,6 +147,25 @@ mod pages {
   }
 }
 
+#[cfg(any(miri, not(any(target_os = "linux", target_os = "macos"))))]
+mod pages {
+  //! Memory without inaccessible pages.
+
+  pub(super) struct Pages(Vec<u128>);
+
+  impl Pages {
+    /// At least `len` bytes, aligned like those between inaccessible pages.
+    pub(super) fn new(len: usize) -> Pages {
+      Pages(vec![0; len.div_ceil(size_of::<u128>())])
+    }
+
+    pub(super) fn body(&mut self) -> &mut [u8] {
+      // SAFETY: any initialized memory is bytes.
+      unsafe { self.0.align_to_mut().1 }
+    }
+  }
+}
+
 /// Where a buffer sits in its fence.
 #[derive(Clone, Copy)]
 enum Side {
@@ -146,10 +177,7 @@ enum Side {
 
 /// A copy of some bytes, fenced (see the module comment).
 struct Fenced {
-  #[cfg(any(target_os = "linux", target_os = "macos"))]
   memory: pages::Pages,
-  #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-  memory: Vec<u8>,
   start: usize,
   len: usize,
   canary: u8,
@@ -161,14 +189,8 @@ impl Fenced {
   fn new(data: &[u8], side: Side, canary: u8) -> Fenced {
     let len = data.len();
     let room = len + 2 * CANARIES + 16;
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let mut memory = pages::Pages::new(room);
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    let mut memory = vec![0; room];
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let body = memory.body();
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    let body = &mut memory[..];
     body.fill(canary);
     let start = match side {
       Side::Head(n) => n,
@@ -183,16 +205,9 @@ impl Fenced {
     }
   }
 
-  fn body(&mut self) -> &mut [u8] {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    return self.memory.body();
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    return &mut self.memory[..];
-  }
-
   fn bytes(&mut self) -> &mut [u8] {
     let (start, len) = (self.start, self.len);
-    &mut self.body()[start..start + len]
+    &mut self.memory.body()[start..start + len]
   }
 
   /// The bytes as 16-bit words (`fenced_at` with `align` 2).
@@ -209,7 +224,7 @@ impl Fenced {
   /// The bytes, after checking that every canary is still there.
   fn into_bytes(mut self) -> Vec<u8> {
     let (start, len, canary) = (self.start, self.len, self.canary);
-    let body = self.body();
+    let body = self.memory.body();
     let outside = body[..start].iter().chain(&body[start + len..]);
     assert!(
       outside.into_iter().all(|&b| b == canary),
@@ -239,8 +254,10 @@ fn fenced_at(
     (Side::Tail(0), 0xA5),
     (Side::Head(off), 0x00),
   ];
+  // For Miri the sides are the same: it knows where each buffer ends.
+  let runs = if cfg!(miri) { &runs[2..] } else { &runs };
   let mut first: Option<Vec<Vec<u8>>> = None;
-  for (side, canary) in runs {
+  for &(side, canary) in runs {
     let mut fenced: Vec<Fenced> = bufs.iter().map(|b| Fenced::new(b, side, canary)).collect();
     kernel(&mut fenced);
     let out: Vec<Vec<u8>> = fenced.into_iter().map(Fenced::into_bytes).collect();
@@ -334,7 +351,8 @@ fn all_fields(bits: u32) -> Vec<Bitfield> {
 }
 
 #[test]
-fn bitfields_match_scalar() {
+#[cfg_attr(miri, ignore = "goes through all values")]
+fn every_bitfield_matches_scalar() {
   let (scalar, simd) = levels();
   let mut rng = Rng(3);
   for size in [2, 4] {
@@ -367,7 +385,15 @@ fn bitfields_match_scalar() {
         }
       }
     }
-    // random fields and words, fenced
+  }
+}
+
+#[test]
+fn bitfields_match_scalar() {
+  let (scalar, simd) = levels();
+  let mut rng = Rng(35);
+  for size in [2, 4] {
+    let fields = all_fields(8 * size as u32);
     for px in widths() {
       let fields = [0; 4].map(|_| fields[rng.below(fields.len())]);
       let alpha = rng.below(2) == 0;
@@ -452,12 +478,13 @@ fn palette_matches_scalar() {
   ];
   for px in widths() {
     for bits in [1, 2, 4, 8] {
-      let lens = if bits == 8 {
-        &lens[..]
-      } else {
-        &lens[rng.below(lens.len())..][..1]
+      // All of them, some, or one
+      let step = match bits {
+        8 if cfg!(miri) => 5,
+        8 => 1,
+        _ => lens.len(),
       };
-      for &len in lens {
+      for &len in lens.iter().skip(rng.below(step)).step_by(step) {
         let colors = rng.bytes(3 * len);
         let palette = Palette::new(colors.as_chunks().0.iter().copied());
         // whole bytes, and up to 2 more
@@ -534,6 +561,7 @@ impl Frame {
 
 /// Every (y, u, v), with alpha: constant chroma planes make every upsampled sample the constant.
 #[test]
+#[cfg_attr(miri, ignore = "goes through all values")]
 fn webp_converts_every_yuv_like_scalar() {
   let (scalar, simd) = levels();
   let (width, height) = (256, 3);
@@ -591,7 +619,8 @@ fn webp_frames_match_scalar() {
       (1023, 9),
       (4000, 3),
       (4001, 4),
-    ]);
+    ])
+    .filter(|(width, height)| fits_miri(width) && (!cfg!(miri) || *height < 4));
   for (width, height) in sizes {
     let frame = Frame::random(&mut rng, width, height);
     for alpha in [false, true] {
@@ -755,7 +784,7 @@ fn constant_sets() -> Vec<avif::Constants> {
 /// bits half the time.
 fn words(rng: &mut Rng, len: usize, depth: u32) -> Vec<u16> {
   let mask = if rng.below(2) == 0 {
-    (1 << depth) - 1
+    u16::MAX >> (16 - depth)
   } else {
     u16::MAX
   };
@@ -772,6 +801,7 @@ fn words(rng: &mut Rng, len: usize, depth: u32) -> Vec<u16> {
 
 /// Every 8-bit (y, u, v), 4:0:0 and the 10 and 12-bit rows, with every constant set
 #[test]
+#[cfg_attr(miri, ignore = "goes through all values")]
 fn avif_matrix_rows_give_the_c_bytes() {
   let sets = constant_sets();
   let mut rng = Rng(20);
@@ -835,6 +865,7 @@ fn avif_matrix_rows_give_the_c_bytes() {
 /// The chroma rows and upsampling: rows of random widths, every pair of 8-bit samples next to
 /// 64 others, and 16-bit samples above the bit depth
 #[test]
+#[cfg_attr(miri, ignore = "goes through all values")]
 fn avif_upsampling_gives_the_c_bytes() {
   let mut rng = Rng(21);
   let mut hash = FNV;
@@ -880,6 +911,7 @@ fn avif_upsampling_gives_the_c_bytes() {
 
 /// Every 16-bit sample shifted to 8 bits, every alpha sample, every premultiplied pixel
 #[test]
+#[cfg_attr(miri, ignore = "goes through all values")]
 fn avif_sample_rows_give_the_c_bytes() {
   let all: Vec<u16> = (0..=u16::MAX).collect();
   let mut out = vec![0; 65536];
@@ -941,6 +973,7 @@ impl<T: avif::Sample> RgbFrame<T> {
 /// The f32 rows: every transform the converter uses, depth, layout, range and alpha, on frames of
 /// random sizes and samples
 #[test]
+#[cfg_attr(miri, ignore = "goes through all values")]
 fn avif_rgb_impl_gives_the_c_bytes() {
   use avif::Transform::*;
   let transforms = [
@@ -1114,7 +1147,7 @@ impl Rng {
 /// Pixel counts for the AVIF rows: every count up to past the widest vectors and their tails,
 /// then long rows.
 fn row_widths() -> impl Iterator<Item = usize> {
-  (0..=300).chain([4095, 4096, 4097, 8191])
+  (0..=300).chain([4095, 4096, 4097, 8191]).filter(fits_miri)
 }
 
 /// The bytes of 16-bit words, as memory holds them.
@@ -1137,6 +1170,7 @@ type Row16 = fn(Isa, &[u16], &[u16], &[u16], Option<&[u8]>, &avif::Constants, &m
 /// Every 8-bit (y, u, v) and gray y, and every 16-bit y, u and v of the 10 and 12-bit rows
 /// (within their depth and above it), with every constant set
 #[test]
+#[cfg_attr(miri, ignore = "goes through all values")]
 fn avif_matrix_rows_match_scalar() {
   let (scalar, simd) = levels();
   let n = 65536;
@@ -1258,11 +1292,45 @@ fn avif_matrix_rows_fenced_match_scalar() {
   }
 }
 
+/// The rows of copyTo(): with 8-bit luma those of `yuv8_to_bgra`, to either order of bytes, and
+/// with any expanded luma like the scalar code
+#[test]
+fn expanded_rows_match_scalar_and_8_bit_rows() {
+  let (scalar, simd) = levels();
+  let sets = constant_sets();
+  let mut rng = Rng(31);
+  for w in row_widths() {
+    let k = sets[rng.below(6)];
+    let [y, u, v, a] = [0; 4].map(|_| rng.bytes(w));
+    let y16: Vec<u16> = y.iter().map(|&y| y as u16 * 0x0101).collect();
+    let (mut want, mut got) = (vec![0; 4 * w], vec![0; 4 * w]);
+    avif::yuv8_to_bgra_with(scalar, &y, &u, &v, Some(&a), &k, &mut want);
+    avif::expanded_to_bgra(&y16, &u, &v, &a, &k, &mut got);
+    assert_bytes(&got, &want, format_args!("{w} px"));
+    avif::expanded_to_rgba(&y16, &u, &v, &a, &k, &mut got);
+    edit_bgra(&mut got, true, Alpha::Keep);
+    assert_bytes(&got, &want, format_args!("{w} px to RGBA"));
+
+    let y16 = words(&mut rng, w, 16);
+    avif::expanded_to_bgra_with(scalar, &y16, &u, &v, &a, &k, &mut want);
+    for &isa in &simd {
+      let bufs: [&[u8]; 5] = [&word_bytes(&y16), &u, &v, &a, &vec![7; 4 * w]];
+      let got = fenced_at(&bufs, 2, &mut rng, |b| {
+        let [y16, u, v, a, d] = b else { unreachable!() };
+        let (y16, u, v) = (y16.words(), u.bytes(), v.bytes());
+        avif::expanded_to_bgra_with(isa, y16, u, v, a.bytes(), &k, d.bytes());
+      });
+      assert_bytes(&got[4], &want, format_args!("{isa:?} {w} px"));
+    }
+  }
+}
+
 /// The upsampling: every pair of 8-bit samples next to 64 others; rows of every width, fenced,
 /// with one chroma row or two, at every depth with samples above it; and 16-bit rows of the
 /// largest sums
 #[test]
-fn avif_upsampling_matches_scalar() {
+#[cfg_attr(miri, ignore = "goes through all values")]
+fn avif_upsamples_all_samples_like_scalar() {
   let (scalar, simd) = levels();
   let near = debruijn();
   let (mut want, mut got) = (vec![0; 2 * 65536], vec![0; 2 * 65536]);
@@ -1274,6 +1342,34 @@ fn avif_upsampling_matches_scalar() {
       assert_bytes(&got, &want, format_args!("{isa:?} far {p}"));
     }
   }
+  // every (near, near, far, far) of samples around the largest of each depth
+  for depth in 9..=12 {
+    let max = (1u16 << depth) - 1;
+    let values = [0, 1, max - 1, max, max + 1, 0x8000, u16::MAX];
+    let row = |a: u16, b: u16| -> Vec<u16> { (0..300).map(|i| [a, b][i % 2]).collect() };
+    let (mut want, mut got) = (vec![0; 599], vec![0; 599]);
+    for (a, b, c, d) in values
+      .iter()
+      .flat_map(|&a| values.map(move |b| (a, b)))
+      .flat_map(|(a, b)| {
+        values
+          .iter()
+          .flat_map(move |&c| values.map(move |d| (a, b, c, d)))
+      })
+    {
+      let (near, far) = (row(a, b), row(c, d));
+      avif::upsample16_with(scalar, &near, &far, depth, &mut want);
+      for &isa in &simd {
+        avif::upsample16_with(isa, &near, &far, depth, &mut got);
+        assert_eq!(got, want, "{isa:?} {depth}-bit {a} {b} {c} {d}");
+      }
+    }
+  }
+}
+
+#[test]
+fn avif_upsampling_matches_scalar() {
+  let (scalar, simd) = levels();
   let mut rng = Rng(31);
   for w in row_widths() {
     let cw = w.div_ceil(2);
@@ -1313,29 +1409,6 @@ fn avif_upsampling_matches_scalar() {
         &word_bytes(&want),
         format_args!("{isa:?} {depth}-bit {w}"),
       );
-    }
-  }
-  // every (near, near, far, far) of samples around the largest of each depth
-  for depth in 9..=12 {
-    let max = (1u16 << depth) - 1;
-    let values = [0, 1, max - 1, max, max + 1, 0x8000, u16::MAX];
-    let row = |a: u16, b: u16| -> Vec<u16> { (0..300).map(|i| [a, b][i % 2]).collect() };
-    let (mut want, mut got) = (vec![0; 599], vec![0; 599]);
-    for (a, b, c, d) in values
-      .iter()
-      .flat_map(|&a| values.map(move |b| (a, b)))
-      .flat_map(|(a, b)| {
-        values
-          .iter()
-          .flat_map(move |&c| values.map(move |d| (a, b, c, d)))
-      })
-    {
-      let (near, far) = (row(a, b), row(c, d));
-      avif::upsample16_with(scalar, &near, &far, depth, &mut want);
-      for &isa in &simd {
-        avif::upsample16_with(isa, &near, &far, depth, &mut got);
-        assert_eq!(got, want, "{isa:?} {depth}-bit {a} {b} {c} {d}");
-      }
     }
   }
 }
@@ -1411,7 +1484,8 @@ fn avif_10bit_matrix_every_yuv_like_scalar() {
 
 /// Convert16To8: every sample at every shift, then rows of every width, fenced
 #[test]
-fn avif_convert16_matches_scalar() {
+#[cfg_attr(miri, ignore = "goes through all values")]
+fn avif_converts_every_16_bit_sample_like_scalar() {
   let (scalar, simd) = levels();
   let all: Vec<u16> = (0..=u16::MAX).collect();
   let (mut want, mut got) = (vec![0; 65536], vec![0; 65536]);
@@ -1422,6 +1496,11 @@ fn avif_convert16_matches_scalar() {
       assert_bytes(&got, &want, format_args!("{isa:?} shift {shift}"));
     }
   }
+}
+
+#[test]
+fn avif_convert16_matches_scalar() {
+  let (scalar, simd) = levels();
   let mut rng = Rng(32);
   for w in row_widths() {
     let shift = rng.below(16) as u32;
@@ -1621,7 +1700,10 @@ fn avif_rgb_impl_matches_scalar() {
                 alpha_limited: alpha == Some(true),
                 unpremultiply,
               };
-              let w = if rng.below(40) == 0 {
+              if cfg!(miri) && rng.below(30) != 0 {
+                continue;
+              }
+              let w = if rng.below(40) == 0 && !cfg!(miri) {
                 4097
               } else {
                 rng.below(41)
@@ -1647,6 +1729,9 @@ fn avif_rgb_impl_matches_scalar() {
     let alpha = rng.below(2) == 0;
     rgb_impl_row_matches::<u8>(paths, &mut rng, &p, w, chroma, alpha);
     rgb_impl_row_matches::<u16>(paths, &mut rng, &p, w, chroma, alpha);
+  }
+  if cfg!(miri) {
+    return;
   }
   // 4:4:4 rows of every 8-bit (y, u), for v in steps of 17, with alpha that is unpremultiplied
   // in every other one
@@ -1676,5 +1761,184 @@ fn avif_rgb_impl_matches_scalar() {
         }
       }
     }
+  }
+}
+
+// RGB to 4:2:0
+
+/// The weights of red and blue in the luma of BT.601, BT.709 and BT.2020
+const LUMA_WEIGHTS: [(f64, f64); 3] = [(0.299, 0.114), (0.2126, 0.0722), (0.2627, 0.0593)];
+
+/// Y, U and V of a color from 0 to 255, in real numbers
+fn yuv([r, g, b]: [f64; 3], (kr, kb): (f64, f64), full_range: bool) -> [f64; 3] {
+  let y = kr * r + (1.0 - kr - kb) * g + kb * b;
+  let (u, v) = ((b - y) / (1.0 - kb) / 2.0, (r - y) / (1.0 - kr) / 2.0);
+  if full_range {
+    [y, u + 128.0, v + 128.0]
+  } else {
+    let chroma = 224.0 / 255.0;
+    [
+      y * 219.0 / 255.0 + 16.0,
+      u * chroma + 128.0,
+      v * chroma + 128.0,
+    ]
+  }
+}
+
+/// How far `got` is from the real number, which only full-range chroma can exceed.
+fn error(got: u8, want: f64) -> f64 {
+  (f64::from(got) - want.min(255.0)).abs()
+}
+
+/// Colors over the whole cube, as rows of 256 pixels with every value of the first byte
+fn colors() -> impl Iterator<Item = Vec<u8>> {
+  let steps = || (0..=255).step_by(15);
+  steps().flat_map(move |g| {
+    steps().map(move |b| {
+      let row = (0..=255).flat_map(move |r| [r, g as u8, b as u8, r ^ 0x55]);
+      row.collect()
+    })
+  })
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "goes through all values")]
+fn yuv420_of_a_color_is_the_rounded_matrix() {
+  let isa = Isa::best();
+  for weights in LUMA_WEIGHTS {
+    for full_range in [false, true] {
+      let [rgb, bgr] =
+        [false, true].map(|bgr| RgbToYuv::new(weights.0, weights.1, full_range, bgr));
+      for row in colors() {
+        let (mut y, mut uv) = ([0; 256], [0; 256]);
+        rgb.luma_with(isa, &row, &mut y);
+        for (i, px) in row.as_chunks::<4>().0.iter().enumerate() {
+          let real = [px[0], px[1], px[2]].map(f64::from);
+          let want = yuv(real, weights, full_range);
+          assert!(error(y[i], want[0]) < 0.52, "{px:?}: {} {want:?}", y[i]);
+        }
+        // 2x2 pixels of two colors
+        rgb.chroma_with(isa, [&row, &row], 256, ChromaRow::Interleaved(&mut uv));
+        for (i, pair) in row.as_chunks::<8>().0.iter().enumerate() {
+          let mean = [0, 1, 2].map(|c| (f64::from(pair[c]) + f64::from(pair[c + 4])) / 2.0);
+          let want = yuv(mean, weights, full_range);
+          for c in 0..2 {
+            let got = uv[2 * i + c];
+            assert!(error(got, want[c + 1]) < 0.52, "{pair:?}: {got} {want:?}");
+          }
+        }
+        // The same colors with red and blue the other way round
+        let (mut other, mut y2, mut uv2) = (row.clone(), [0; 256], [0; 256]);
+        edit_bgra_with(isa, &mut other, true, Alpha::Keep);
+        bgr.luma_with(isa, &other, &mut y2);
+        bgr.chroma_with(isa, [&other, &other], 256, ChromaRow::Interleaved(&mut uv2));
+        assert_eq!((y, uv), (y2, uv2));
+      }
+      // Gray has no color, and black and white are the ends of the range.
+      let gray: Vec<u8> = (0..=255).flat_map(|v| [v; 4]).collect();
+      let (mut y, mut uv) = ([0; 256], [0; 256]);
+      rgb.luma_with(isa, &gray, &mut y);
+      rgb.chroma_with(isa, [&gray, &gray], 256, ChromaRow::Interleaved(&mut uv));
+      assert_eq!(
+        [y[0], y[255]],
+        if full_range { [0, 255] } else { [16, 235] }
+      );
+      assert_eq!(uv, [128; 256]);
+    }
+  }
+}
+
+#[test]
+fn yuv420_takes_the_mean_of_2x2_pixels() {
+  let matrix = RgbToYuv::new(0.0, 1.0 / 3.0, true, false);
+  // With these weights U is blue / 2 - green / 2 + 128.
+  let row = |blue: [u8; 5]| -> Vec<u8> { blue.iter().flat_map(|&b| [9, 0, b, 77]).collect() };
+  let (top, bottom) = (row([0, 200, 100, 100, 40]), row([0, 0, 104, 104, 80]));
+  let u = |rows: [&[u8]; 2], width: usize| {
+    let (mut u, mut v) = (vec![0; width.div_ceil(2)], vec![0; width.div_ceil(2)]);
+    matrix.chroma(rows, width, ChromaRow::Planar(&mut u, &mut v));
+    u
+  };
+  assert_eq!(u([&top, &bottom], 5), [128 + 25, 128 + 51, 128 + 30]);
+  assert_eq!(
+    u([&top, &top], 5),
+    [128 + 50, 128 + 50, 128 + 20],
+    "last row"
+  );
+  assert_eq!(u([&bottom, &bottom], 1), [128]);
+  assert_eq!(u([&top, &bottom], 0), []);
+}
+
+#[test]
+fn yuv420_matches_scalar() {
+  let (scalar, simd) = levels();
+  let mut rng = Rng(60);
+  for width in row_widths() {
+    let (kr, kb) = LUMA_WEIGHTS[rng.below(3)];
+    let matrix = RgbToYuv::new(kr, kb, rng.below(2) == 0, rng.below(2) == 0);
+    let rows = [0; 2].map(|_| rng.bytes(4 * width));
+    let chroma = width.div_ceil(2);
+    let mut want = [
+      vec![0; width],
+      vec![0; chroma],
+      vec![0; chroma],
+      vec![0; 2 * chroma],
+    ];
+    let run = |isa, rows: [&[u8]; 2], [y, u, v, uv]: [&mut [u8]; 4]| {
+      matrix.luma_with(isa, rows[0], y);
+      matrix.chroma_with(isa, rows, width, ChromaRow::Planar(u, v));
+      matrix.chroma_with(isa, rows, width, ChromaRow::Interleaved(uv));
+    };
+    run(
+      scalar,
+      rows.each_ref().map(Vec::as_slice),
+      want.each_mut().map(Vec::as_mut_slice),
+    );
+    let pairs: Vec<u8> = want[1]
+      .iter()
+      .zip(&want[2])
+      .flat_map(|(u, v)| [*u, *v])
+      .collect();
+    assert_eq!(want[3], pairs);
+    let [top, bottom] = &rows;
+    let out = [0; 4].map(|_| vec![7; 2 * chroma]);
+    let bufs = [
+      top,
+      bottom,
+      &out[0][..width],
+      &out[1][..chroma],
+      &out[2][..chroma],
+      &out[3],
+    ];
+    for &isa in &simd {
+      let got = fenced(&bufs, &mut rng, |b| {
+        let [top, bottom, y, u, v, uv] = b else {
+          unreachable!()
+        };
+        let out = [y, u, v, uv].map(Fenced::bytes);
+        run(isa, [top.bytes(), bottom.bytes()], out);
+      });
+      for (plane, (got, want)) in got[2..].iter().zip(&want).enumerate() {
+        assert_bytes(
+          got,
+          want,
+          format_args!("{isa:?} {width} px, buffer {plane}"),
+        );
+      }
+    }
+  }
+}
+
+#[test]
+fn fourth_bytes_are_the_alpha() {
+  let mut rng = Rng(61);
+  for width in widths() {
+    let pixels = rng.bytes(4 * width);
+    let want: Vec<u8> = pixels.chunks(4).map(|px| px[3]).collect();
+    let got = fenced(&[&pixels, &vec![1; width]], &mut rng, |b| {
+      let (pixels, out) = b.split_at_mut(1);
+      fourth_bytes(pixels[0].bytes(), out[0].bytes());
+    });
+    assert_eq!(got[1], want, "{width} px");
   }
 }

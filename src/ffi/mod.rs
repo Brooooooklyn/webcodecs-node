@@ -10,9 +10,13 @@ pub mod avutil;
 pub mod error;
 pub mod hwaccel;
 pub mod jpeg_blink;
+pub mod jxl;
+pub mod log;
+pub mod picture_buffer;
 pub mod swresample;
 pub mod swscale;
 pub mod types;
+pub mod zlib;
 
-pub use error::{FFmpegError, FFmpegResult, check_error};
+pub use error::{FFmpegError, check_error};
 pub use types::*;

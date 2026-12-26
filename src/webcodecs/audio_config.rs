@@ -1,0 +1,653 @@
+//! Resolution of audio codec configurations
+//!
+//! The one place that turns an `AudioEncoderConfig` or `AudioDecoderConfig` into
+//! codec settings. `configure()` and `isConfigSupported()` both use it, so they
+//! cannot disagree.
+
+use crate::codec::audio::{
+  AacFormat, AudioDecoderSession, AudioDecoderSettings, AudioEncoderCodec, AudioEncoderSettings,
+  MAX_CHANNELS, OpusApplication, OpusEncoderSettings, OpusHead, OpusSignal, PcmFormat,
+  SAMPLE_RATES, explain_decoder,
+};
+use crate::ffi::AVCodecID;
+
+use super::encoded_audio_chunk::{
+  AacBitstreamFormat, AacEncoderConfig, AudioDecoderConfig, AudioEncoderConfig, BitrateMode,
+  FlacEncoderConfig, OpusBitstreamFormat, OpusEncoderConfig,
+};
+use super::encoded_audio_chunk::{
+  OpusApplication as OpusApplicationOption, OpusSignal as OpusSignalOption,
+};
+
+/// Why a configuration cannot be used
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigError {
+  /// Not a valid configuration: TypeError
+  Invalid(String),
+  /// A valid configuration this library does not implement: NotSupportedError
+  Unsupported(String),
+}
+
+impl ConfigError {
+  fn invalid(message: impl Into<String>) -> Self {
+    Self::Invalid(message.into())
+  }
+
+  fn unsupported(message: impl Into<String>) -> Self {
+    Self::Unsupported(message.into())
+  }
+}
+
+/// Bitrate used when the configuration has none
+const DEFAULT_BITRATE: u64 = 128_000;
+/// Lowest bitrate libopus takes
+const OPUS_MIN_BITRATE: u64 = 500;
+
+/// Codec a codec string names
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AudioCodec {
+  Aac {
+    /// MPEG-4 audio object type
+    object_type: u32,
+  },
+  Opus,
+  Mp3,
+  Flac,
+  Vorbis,
+  Alac,
+  Ac3,
+  Pcm(PcmFormat),
+}
+
+impl AudioCodec {
+  fn parse(codec: &str) -> Option<Self> {
+    let codec = codec.to_ascii_lowercase();
+    if let Some(object_type) = codec.strip_prefix("mp4a.40.") {
+      if object_type.is_empty() || !object_type.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+      }
+      return Some(Self::Aac {
+        object_type: object_type.parse().ok()?,
+      });
+    }
+    Some(match codec.as_str() {
+      "aac" | "mp4a.40" | "mp4a.67" => Self::Aac {
+        object_type: object_type::LC,
+      },
+      "mp4a.66" => Self::Aac {
+        object_type: object_type::MAIN,
+      },
+      "opus" => Self::Opus,
+      "mp3" | "mp4a.69" | "mp4a.6b" => Self::Mp3,
+      "flac" => Self::Flac,
+      "vorbis" => Self::Vorbis,
+      "alac" => Self::Alac,
+      "ac3" | "ac-3" => Self::Ac3,
+      "ulaw" => Self::Pcm(PcmFormat::Mulaw),
+      "alaw" => Self::Pcm(PcmFormat::Alaw),
+      "pcm-u8" => Self::Pcm(PcmFormat::U8),
+      "pcm-s16" | "pcm_s16le" => Self::Pcm(PcmFormat::S16),
+      "pcm-s24" => Self::Pcm(PcmFormat::S24),
+      "pcm-s32" => Self::Pcm(PcmFormat::S32),
+      "pcm-f32" | "pcm_f32le" => Self::Pcm(PcmFormat::F32),
+      _ => return None,
+    })
+  }
+
+  fn id(self) -> AVCodecID {
+    match self {
+      Self::Aac { .. } => AVCodecID::Aac,
+      Self::Opus => AVCodecID::Opus,
+      Self::Mp3 => AVCodecID::Mp3,
+      Self::Flac => AVCodecID::Flac,
+      Self::Vorbis => AVCodecID::Vorbis,
+      Self::Alac => AVCodecID::Alac,
+      Self::Ac3 => AVCodecID::Ac3,
+      Self::Pcm(PcmFormat::U8) => AVCodecID::PcmU8,
+      Self::Pcm(PcmFormat::S16) => AVCodecID::PcmS16le,
+      Self::Pcm(PcmFormat::S24) => AVCodecID::PcmS24le,
+      Self::Pcm(PcmFormat::S32) => AVCodecID::PcmS32le,
+      Self::Pcm(PcmFormat::F32) => AVCodecID::PcmF32le,
+      Self::Pcm(PcmFormat::Mulaw) => AVCodecID::PcmMulaw,
+      Self::Pcm(PcmFormat::Alaw) => AVCodecID::PcmAlaw,
+    }
+  }
+}
+
+/// MPEG-4 audio object types
+mod object_type {
+  pub const MAIN: u32 = 1;
+  pub const LC: u32 = 2;
+
+  /// The object types FFmpeg's decoder implements: Main, LC, LTP, SBR (HE-AAC),
+  /// ER LC, ER LTP, ER LD, PS (HE-AACv2), ER ELD and USAC (xHE-AAC)
+  pub fn is_decodable(object_type: u32) -> bool {
+    matches!(object_type, 1 | 2 | 4 | 5 | 17 | 19 | 23 | 29 | 39 | 42)
+  }
+}
+
+/// The members every audio configuration has
+struct Format<'a> {
+  codec_string: &'a str,
+  /// None when the string names no known codec
+  codec: Option<AudioCodec>,
+  sample_rate: u32,
+  channels: u32,
+}
+
+impl<'a> Format<'a> {
+  fn validate(codec: &'a str, sample_rate: u32, channels: u32) -> Result<Self, ConfigError> {
+    if codec.trim().is_empty() {
+      return Err(ConfigError::invalid("codec is required"));
+    }
+    if sample_rate == 0 {
+      return Err(ConfigError::invalid("sampleRate must be greater than 0"));
+    }
+    if channels == 0 {
+      return Err(ConfigError::invalid(
+        "numberOfChannels must be greater than 0",
+      ));
+    }
+    Ok(Self {
+      codec_string: codec,
+      codec: AudioCodec::parse(codec),
+      sample_rate,
+      channels,
+    })
+  }
+
+  /// Checks that are about support, not validity
+  fn supported_codec(&self) -> Result<AudioCodec, ConfigError> {
+    let codec = self.codec.ok_or_else(|| self.unknown_codec())?;
+    if self.channels > MAX_CHANNELS {
+      return Err(ConfigError::unsupported(format!(
+        "numberOfChannels must be at most {MAX_CHANNELS}, not {}",
+        self.channels
+      )));
+    }
+    if !SAMPLE_RATES.contains(&self.sample_rate) {
+      return Err(ConfigError::unsupported(format!(
+        "sampleRate must be {} to {}, not {}",
+        SAMPLE_RATES.start(),
+        SAMPLE_RATES.end(),
+        self.sample_rate
+      )));
+    }
+    Ok(codec)
+  }
+
+  fn unknown_codec(&self) -> ConfigError {
+    ConfigError::unsupported(format!("Unknown codec: {}", self.codec_string))
+  }
+}
+
+/// Fill in the defaults of the members that have one, so that a configuration
+/// echoed by `isConfigSupported()` says what an encoder would use
+pub fn fill_encoder_defaults(config: &mut AudioEncoderConfig) {
+  if let Some(opus) = &mut config.opus {
+    opus.format.get_or_insert_default();
+    opus.signal.get_or_insert_default();
+    opus.application.get_or_insert_default();
+    opus
+      .frame_duration
+      .get_or_insert(OPUS_DEFAULT_FRAME_DURATION);
+    opus.complexity.get_or_insert(OPUS_DEFAULT_COMPLEXITY);
+    opus.packetlossperc.get_or_insert(0);
+    opus.useinbandfec.get_or_insert(false);
+    opus.usedtx.get_or_insert(false);
+  }
+  if let Some(aac) = &mut config.aac {
+    aac.format.get_or_insert_default();
+  }
+  if let Some(flac) = &mut config.flac {
+    flac.block_size.get_or_insert(0);
+    flac.compress_level.get_or_insert(FLAC_DEFAULT_LEVEL);
+  }
+}
+
+const OPUS_DEFAULT_FRAME_DURATION: f64 = 20_000.0;
+/// The registration asks for 5 on mobile platforms and 9 elsewhere
+const OPUS_DEFAULT_COMPLEXITY: u32 = if cfg!(any(target_os = "android", target_os = "ios")) {
+  5
+} else {
+  9
+};
+const FLAC_DEFAULT_LEVEL: u32 = 5;
+
+/// Settings for an encoder configuration. A combination that only the encoder
+/// itself can judge is found out by opening it.
+pub fn resolve_encoder(config: &AudioEncoderConfig) -> Result<AudioEncoderSettings, ConfigError> {
+  let format = Format::validate(&config.codec, config.sample_rate, config.number_of_channels)?;
+  let bitrate = config.bitrate.map(validate_bitrate).transpose()?;
+  let constant_bitrate = config.bitrate_mode == BitrateMode::Constant;
+
+  // The dictionaries of other codecs are ignored
+  let codec = match format.codec {
+    Some(AudioCodec::Opus) => {
+      if bitrate.is_some_and(|bitrate| bitrate < OPUS_MIN_BITRATE) {
+        return Err(ConfigError::invalid(format!(
+          "bitrate must be at least {OPUS_MIN_BITRATE} for Opus"
+        )));
+      }
+      AudioEncoderCodec::Opus(validate_opus(config.opus.as_ref())?)
+    }
+    Some(AudioCodec::Flac) => validate_flac(config.flac.as_ref())?,
+    Some(AudioCodec::Aac { .. }) => AudioEncoderCodec::Aac(aac_format(config.aac.as_ref())),
+    Some(AudioCodec::Mp3) => AudioEncoderCodec::Mp3,
+    Some(AudioCodec::Vorbis) => AudioEncoderCodec::Vorbis,
+    Some(AudioCodec::Alac) => AudioEncoderCodec::Alac,
+    Some(AudioCodec::Ac3) => AudioEncoderCodec::Ac3,
+    Some(AudioCodec::Pcm(pcm)) => AudioEncoderCodec::Pcm(pcm),
+    None => return Err(format.unknown_codec()),
+  };
+
+  match format.supported_codec()? {
+    AudioCodec::Aac { object_type } => {
+      if object_type != object_type::LC {
+        return Err(ConfigError::unsupported(format!(
+          "codec must be 'mp4a.40.2' to encode AAC, not object type {object_type}"
+        )));
+      }
+      // FFmpeg's encoder averages the rate, and is up to a third off for seconds.
+      // Its strict mode (bt=0) can loop forever on noise at low rates.
+      if constant_bitrate {
+        return Err(no_constant_bitrate(&codec));
+      }
+    }
+    // Lower rates open, but fail once the side information alone fills a frame
+    AudioCodec::Ac3 if format.channels > 2 && bitrate.is_some_and(|bitrate| bitrate < 64_000) => {
+      return Err(ConfigError::unsupported(
+        "bitrate must be at least 64000 for AC-3 with more than 2 channels",
+      ));
+    }
+    // The size of lossless audio follows from its content
+    AudioCodec::Flac | AudioCodec::Alac => {
+      if constant_bitrate {
+        return Err(no_constant_bitrate(&codec));
+      }
+      if bitrate.is_some() {
+        let codec = codec.name();
+        tracing::warn!(target: "webcodecs", codec, "Lossless encoding ignores the bitrate");
+      }
+    }
+    _ => {}
+  }
+
+  let default_bitrate = match &codec {
+    // Its range depends on the rate and channels, and no one value fits all
+    AudioEncoderCodec::Vorbis if !constant_bitrate => 0,
+    _ => DEFAULT_BITRATE,
+  };
+
+  Ok(AudioEncoderSettings {
+    codec,
+    sample_rate: format.sample_rate,
+    channels: format.channels,
+    bitrate: bitrate.unwrap_or(default_bitrate),
+    constant_bitrate,
+    high_depth: false,
+  })
+}
+
+fn no_constant_bitrate(codec: &AudioEncoderCodec) -> ConfigError {
+  let codec = codec.name();
+  ConfigError::unsupported(format!("bitrateMode must be 'variable' for {codec}"))
+}
+
+fn validate_bitrate(bitrate: i64) -> Result<u64, ConfigError> {
+  if bitrate == 0 {
+    return Err(ConfigError::invalid("bitrate must be greater than 0"));
+  }
+  if bitrate > i64::from(i32::MAX) {
+    return Err(ConfigError::invalid(format!(
+      "bitrate must be at most {}",
+      i32::MAX
+    )));
+  }
+  Ok(bitrate as u64)
+}
+
+fn validate_opus(config: Option<&OpusEncoderConfig>) -> Result<OpusEncoderSettings, ConfigError> {
+  let default = OpusEncoderConfig::default();
+  let config = config.unwrap_or(&default);
+
+  let frame_duration = config.frame_duration.unwrap_or(OPUS_DEFAULT_FRAME_DURATION);
+  if !(2_500.0..=120_000.0).contains(&frame_duration) || frame_duration % 2_500.0 != 0.0 {
+    return Err(ConfigError::invalid(
+      "opus.frameDuration must be a multiple of 2500 from 2500 to 120000",
+    ));
+  }
+  let complexity = config.complexity.unwrap_or(OPUS_DEFAULT_COMPLEXITY);
+  if complexity > 10 {
+    return Err(ConfigError::invalid("opus.complexity must be 0 to 10"));
+  }
+  let packet_loss_percent = config.packetlossperc.unwrap_or(0);
+  if packet_loss_percent > 100 {
+    return Err(ConfigError::invalid("opus.packetlossperc must be 0 to 100"));
+  }
+  // Both formats have the same chunks. The description that "ogg" needs is
+  // always given, because it also holds the pre-skip.
+  match config.format.unwrap_or_default() {
+    OpusBitstreamFormat::Opus | OpusBitstreamFormat::Ogg => {}
+  }
+
+  Ok(OpusEncoderSettings {
+    application: match config.application.unwrap_or_default() {
+      OpusApplicationOption::Voip => OpusApplication::Voip,
+      OpusApplicationOption::Audio => OpusApplication::Audio,
+      OpusApplicationOption::Lowdelay => OpusApplication::LowDelay,
+    },
+    signal: match config.signal.unwrap_or_default() {
+      OpusSignalOption::Auto => OpusSignal::Auto,
+      OpusSignalOption::Voice => OpusSignal::Voice,
+      OpusSignalOption::Music => OpusSignal::Music,
+    },
+    frame_duration: frame_duration as u32,
+    complexity,
+    packet_loss_percent,
+    in_band_fec: config.useinbandfec.unwrap_or(false),
+    dtx: config.usedtx.unwrap_or(false),
+  })
+}
+
+fn validate_flac(config: Option<&FlacEncoderConfig>) -> Result<AudioEncoderCodec, ConfigError> {
+  let block_size = config.and_then(|flac| flac.block_size).unwrap_or(0);
+  // 0 lets the encoder choose; the others are the format's limits
+  if !matches!(block_size, 0 | 16..=65_535) {
+    return Err(ConfigError::invalid(
+      "flac.blockSize must be 0 or from 16 to 65535",
+    ));
+  }
+  let compression_level = config
+    .and_then(|flac| flac.compress_level)
+    .unwrap_or(FLAC_DEFAULT_LEVEL);
+  if compression_level > 8 {
+    return Err(ConfigError::invalid("flac.compressLevel must be 0 to 8"));
+  }
+  Ok(AudioEncoderCodec::Flac {
+    block_size: (block_size > 0).then_some(block_size),
+    compression_level,
+  })
+}
+
+fn aac_format(config: Option<&AacEncoderConfig>) -> AacFormat {
+  match config.and_then(|aac| aac.format).unwrap_or_default() {
+    AacBitstreamFormat::Aac => AacFormat::Raw,
+    AacBitstreamFormat::Adts => AacFormat::Adts,
+  }
+}
+
+/// Is the decoder configuration one that `isConfigSupported()` says yes to? The web platform tests
+/// want that to leave out whether the description is there and fits, which `configure()` finds out.
+pub fn check_decoder(config: &AudioDecoderConfig) -> Result<(), ConfigError> {
+  let settings = AudioDecoderSettings {
+    description: None,
+    ..decoder_settings(config)?
+  };
+  if settings.needs_description() {
+    return Ok(());
+  }
+  AudioDecoderSession::open(&settings)
+    .map(drop)
+    .map_err(|error| ConfigError::Unsupported(explain_decoder(&settings, error)))
+}
+
+/// Settings for a decoder configuration. What only the decoder itself can judge is found out by
+/// opening it.
+pub fn resolve_decoder(config: &AudioDecoderConfig) -> Result<AudioDecoderSettings, ConfigError> {
+  let settings = decoder_settings(config)?;
+  let description = settings.description.as_deref().unwrap_or_default();
+  if settings.needs_description() && description.is_empty() {
+    let channels = match settings.codec {
+      AVCodecID::Opus => " with more than 2 channels",
+      _ => "",
+    };
+    let codec = settings.codec_name();
+    return Err(ConfigError::unsupported(format!(
+      "description is required for {codec}{channels}"
+    )));
+  }
+  if settings.codec == AVCodecID::Opus
+    && !description.is_empty()
+    && OpusHead::parse(description).is_none()
+  {
+    return Err(ConfigError::unsupported(
+      "description is not an Opus identification header",
+    ));
+  }
+  Ok(settings)
+}
+
+fn decoder_settings(config: &AudioDecoderConfig) -> Result<AudioDecoderSettings, ConfigError> {
+  let format = Format::validate(&config.codec, config.sample_rate, config.number_of_channels)?;
+  let codec = format.supported_codec()?;
+  if let AudioCodec::Aac { object_type } = codec
+    && !object_type::is_decodable(object_type)
+  {
+    return Err(ConfigError::unsupported(format!(
+      "codec has the AAC object type {object_type}, which cannot be decoded"
+    )));
+  }
+  if !AudioDecoderSettings::is_codec_available(codec.id()) {
+    return Err(ConfigError::unsupported(format!(
+      "This build has no {codec:?} decoder"
+    )));
+  }
+  Ok(AudioDecoderSettings {
+    codec: codec.id(),
+    sample_rate: format.sample_rate,
+    channels: format.channels,
+    description: config.description.clone(),
+  })
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn encoder(codec: &str) -> AudioEncoderConfig {
+    AudioEncoderConfig {
+      codec: codec.into(),
+      sample_rate: 48_000,
+      number_of_channels: 2,
+      bitrate: None,
+      bitrate_mode: BitrateMode::default(),
+      opus: None,
+      aac: None,
+      flac: None,
+    }
+  }
+
+  fn decoder(codec: &str, channels: u32, description: Option<&[u8]>) -> AudioDecoderConfig {
+    AudioDecoderConfig {
+      codec: codec.into(),
+      sample_rate: 48_000,
+      number_of_channels: channels,
+      description: description.map(<[u8]>::to_vec),
+    }
+  }
+
+  fn is_invalid<T>(result: Result<T, ConfigError>) -> bool {
+    matches!(result, Err(ConfigError::Invalid(_)))
+  }
+
+  fn is_unsupported<T>(result: Result<T, ConfigError>) -> bool {
+    matches!(result, Err(ConfigError::Unsupported(_)))
+  }
+
+  #[test]
+  fn aac_strings() {
+    let object_type = |codec| match AudioCodec::parse(codec) {
+      Some(AudioCodec::Aac { object_type }) => Some(object_type),
+      _ => None,
+    };
+    for codec in ["mp4a.40.2", "mp4a.40.02", "MP4A.40.2", "mp4a.67", "aac"] {
+      assert_eq!(object_type(codec), Some(2), "{codec}");
+      assert!(resolve_encoder(&encoder(codec)).is_ok(), "{codec}");
+    }
+    for codec in ["mp4a.40.5", "mp4a.40.05", "mp4a.40.29", "mp4a.40.42"] {
+      assert!(is_unsupported(resolve_encoder(&encoder(codec))), "{codec}");
+      assert!(resolve_decoder(&decoder(codec, 2, None)).is_ok(), "{codec}");
+    }
+    for codec in [
+      "mp4a.40.",
+      "mp4a.40.+2",
+      "mp4a.40.2.1",
+      "mp4a.40x",
+      "mp4a.FF.9",
+    ] {
+      assert_eq!(object_type(codec), None, "{codec}");
+      assert!(is_unsupported(resolve_encoder(&encoder(codec))), "{codec}");
+    }
+    assert!(is_unsupported(resolve_decoder(&decoder(
+      "mp4a.40.3",
+      2,
+      None
+    ))));
+  }
+
+  #[test]
+  fn numbers_out_of_range() {
+    let mut config = encoder("opus");
+    config.sample_rate = 0;
+    assert!(is_invalid(resolve_encoder(&config)));
+    for sample_rate in [1, 10_000_000] {
+      let mut config = encoder("opus");
+      config.sample_rate = sample_rate;
+      assert!(is_unsupported(resolve_encoder(&config)), "{sample_rate}");
+    }
+    for bitrate in [0, 1, 6_000_000_000] {
+      let mut config = encoder("opus");
+      config.bitrate = Some(bitrate);
+      assert!(is_invalid(resolve_encoder(&config)), "{bitrate}");
+    }
+    let mut config = encoder("opus");
+    config.number_of_channels = 1024;
+    assert!(is_unsupported(resolve_encoder(&config)));
+  }
+
+  #[test]
+  fn opus_options() {
+    let with = |change: fn(&mut OpusEncoderConfig)| {
+      let mut opus = OpusEncoderConfig::default();
+      change(&mut opus);
+      let mut config = encoder("opus");
+      config.opus = Some(opus);
+      config
+    };
+    for config in [
+      with(|opus| opus.complexity = Some(11)),
+      with(|opus| opus.packetlossperc = Some(101)),
+      with(|opus| opus.frame_duration = Some(2_499.0)),
+      with(|opus| opus.frame_duration = Some(3_000.0)),
+      with(|opus| opus.frame_duration = Some(2_500.5)),
+      with(|opus| opus.frame_duration = Some(122_500.0)),
+      with(|opus| opus.frame_duration = Some(f64::NAN)),
+    ] {
+      assert!(is_invalid(resolve_encoder(&config)), "{config:?}");
+      // Another codec does not look at them
+      let other = AudioEncoderConfig {
+        codec: "mp4a.40.2".into(),
+        ..config
+      };
+      assert!(resolve_encoder(&other).is_ok());
+    }
+    let settings = resolve_encoder(&with(|opus| opus.frame_duration = Some(7_500.0))).unwrap();
+    let AudioEncoderCodec::Opus(opus) = settings.codec else {
+      panic!("{settings:?}");
+    };
+    assert_eq!(opus.frame_duration, 7_500);
+    assert_eq!(opus.complexity, OPUS_DEFAULT_COMPLEXITY);
+  }
+
+  #[test]
+  fn flac_options() {
+    let with = |block_size, compress_level| {
+      let mut config = encoder("flac");
+      config.flac = Some(FlacEncoderConfig {
+        block_size,
+        compress_level,
+      });
+      resolve_encoder(&config)
+    };
+    assert_eq!(
+      with(Some(512), Some(8)).unwrap().codec,
+      AudioEncoderCodec::Flac {
+        block_size: Some(512),
+        compression_level: 8,
+      }
+    );
+    assert_eq!(
+      with(Some(0), None).unwrap().codec,
+      AudioEncoderCodec::Flac {
+        block_size: None,
+        compression_level: 5,
+      }
+    );
+    assert!(is_invalid(with(Some(15), None)));
+    assert!(is_invalid(with(Some(65_536), None)));
+    assert!(is_invalid(with(None, Some(9))));
+  }
+
+  #[test]
+  fn constant_bitrate_is_for_codecs_that_keep_it() {
+    for (codec, supported) in [
+      ("opus", true),
+      ("mp3", true),
+      ("vorbis", true),
+      ("ac-3", true),
+      ("pcm-s16", true),
+      ("mp4a.40.2", false),
+      ("flac", false),
+      ("alac", false),
+    ] {
+      let mut config = encoder(codec);
+      config.bitrate_mode = BitrateMode::Constant;
+      let settings = resolve_encoder(&config);
+      assert_eq!(settings.is_ok(), supported, "{codec}");
+      assert_eq!(is_unsupported(settings), !supported, "{codec}");
+    }
+  }
+
+  #[test]
+  fn descriptions_are_judged_by_configure_only() {
+    let head = b"OpusHead\x01\x03\x38\x01\x80\xbb\x00\x00\x00\x00\x01\x02\x01\x00\x02\x01";
+    let refused = [
+      decoder("flac", 2, None),
+      decoder("vorbis", 2, Some(&[])),
+      decoder("opus", 3, None),
+      decoder("opus", 2, Some(b"OpusHead\x01")),
+    ];
+    for config in refused {
+      assert_eq!(check_decoder(&config), Ok(()));
+      assert!(is_unsupported(resolve_decoder(&config)));
+    }
+    assert!(resolve_decoder(&decoder("opus", 3, Some(head))).is_ok());
+    assert!(resolve_decoder(&decoder("opus", 2, None)).is_ok());
+  }
+
+  #[test]
+  fn every_registered_codec_has_a_decoder() {
+    for codec in [
+      "opus", "vorbis", "mp3", "mp4a.69", "mp4a.6B", "flac", "alac", "ac-3", "ulaw", "alaw",
+      "pcm-u8", "pcm-s16", "pcm-s24", "pcm-s32", "pcm-f32",
+    ] {
+      assert_eq!(check_decoder(&decoder(codec, 2, None)), Ok(()), "{codec}");
+    }
+    for codec in [
+      "bogus",
+      "  mp3  ",
+      "opus.123",
+      "vp8",
+      "audio/webm; codecs=\"opus\"",
+    ] {
+      assert!(
+        is_unsupported(check_decoder(&decoder(codec, 2, None))),
+        "{codec}"
+      );
+    }
+    for codec in ["", " "] {
+      assert!(is_invalid(check_decoder(&decoder(codec, 2, None))));
+    }
+  }
+}
