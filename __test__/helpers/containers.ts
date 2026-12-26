@@ -157,8 +157,13 @@ interface MatroskaCluster {
   }[]
 }
 
-/** A Matroska file made by hand, valid only as far as its parts are. */
-export function matroska(tracks: MatroskaTrack[], clusters: MatroskaCluster[], timestampScale = 1_000_000): Buffer {
+/** A Matroska file made by hand, valid only as far as its parts are. `extra` is between the tracks and the clusters. */
+export function matroska(
+  tracks: MatroskaTrack[],
+  clusters: MatroskaCluster[],
+  timestampScale = 1_000_000,
+  extra: Uint8Array = new Uint8Array(),
+): Buffer {
   const header = element(0x1a45dfa3, element(0x4282, Buffer.from('matroska')))
   const entries = tracks.map(({ number, type, codec, private: codecPrivate, extra = [] }) =>
     element(
@@ -188,5 +193,5 @@ export function matroska(tracks: MatroskaTrack[], clusters: MatroskaCluster[], t
     ),
   )
   const info = element(0x1549a966, uintElement(0x2ad7b1, timestampScale))
-  return Buffer.concat([header, element(0x18538067, info, element(0x1654ae6b, ...entries), ...media)])
+  return Buffer.concat([header, element(0x18538067, info, element(0x1654ae6b, ...entries), extra, ...media)])
 }

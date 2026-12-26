@@ -97,8 +97,8 @@ Changes to x265:
   other encoders and the decoders of Opus and JPEG XL need as well. An encoder that does not open frees what it has, and
   keeps the stats and analysis files of an earlier encode.
 
-The release `ffmpeg-n9.0.2-webcodecs2` has the patches for FFmpeg up to `0020` and those for x265 up to `0003`. The later ones
-wait for the next release.
+The release `ffmpeg-n9.0.2-webcodecs3` has all patches, and `ffmpeg-n9.0.2-webcodecs2` those for FFmpeg up to `0020` and for
+x265 up to `0003`.
 
 ### Change a patch
 

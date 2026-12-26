@@ -29,6 +29,7 @@ import {
   uintElement,
 } from './helpers/containers.js'
 import { underAsan } from './helpers/asan.js'
+import { limitsMatroska } from './helpers/ffmpeg-archive.js'
 import { encodeAudio, encodeVideo, FRAME_DURATION, HEIGHT, WIDTH } from './helpers/media.js'
 
 const FIXTURES = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fixtures')
@@ -573,6 +574,65 @@ test('a file of many tracks needs no decoder for each', async (t) => {
       t.deepEqual(seen, [100, codec, 1920, 1080, true, 1])
       // Several times that with a decoder for each track
       t.true(peakMiB - before < 200, `${codec}: ${peakMiB - before} MiB`)
+    }
+  } finally {
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+// Without the patches, FFmpeg takes a minute or more for each of these, or a gigabyte
+const testSmallMatroska = limitsMatroska() ? test : test.skip
+testSmallMatroska('a small Matroska file does not take minutes or gigabytes', (t) => {
+  // Tags in each other. All that is in one with a language and TagDefault was kept twice.
+  let tag: Buffer = Buffer.alloc(0)
+  for (let i = 0; i < 12; i++) {
+    const [name, language, value] = [`${i}`, 'eng', 'value'].map((text) => Buffer.from(text))
+    const own = [element(0x45a3, name), element(0x447a, language), uintElement(0x4484, 1), element(0x4487, value)]
+    tag = element(0x67c8, ...own, tag)
+  }
+  // From the end of the file to its start
+  const cue = Buffer.from([0xbb, 0x8e, 0xb3, 0x84, 0, 0, 0, 0, 0xb7, 0x86, 0xf7, 0x81, 1, 0xf1, 0x81, 0])
+  const cues = Buffer.alloc(500_000 * cue.length, cue)
+  for (let i = 0; i < 500_000; i++) cues.writeUInt32BE(500_000 - i, i * cue.length + 4)
+  // Each of the 256 laces gets the 4 MB that are added to their block
+  const laces = element(0xa1, Buffer.from([0x81, 0, 0, 0x04, 255]), Buffer.alloc(256))
+  const addition = element(0x75a1, element(0xa6, element(0xa5, Buffer.alloc(4 << 20))))
+
+  const video: MatroskaTrack = { number: 1, type: 'video', codec: 'V_VP8' }
+  const blocks = [{ track: 1, data: Buffer.from([0x10, 2, 0, 0x9d, 1, 0x2a, 64, 0, 64, 0, 0, 0, 0, 0]) }]
+  const withHeader = (extra: Buffer) => matroska([video], [{ time: 0, blocks }], undefined, extra)
+  const files = {
+    tags: withHeader(element(0x1254c367, element(0x7373, tag))),
+    cues: withHeader(element(0x1c53bb6b, cues)),
+    laces: matroska(
+      [video],
+      [
+        { time: 0, blocks },
+        { time: 1, extra: element(0xa0, laces, addition), blocks: [] },
+        { time: 2, blocks },
+      ],
+    ),
+  }
+
+  const directory = mkdtempSync(path.join(tmpdir(), 'webcodecs-small-'))
+  try {
+    for (const [name, data] of Object.entries(files)) {
+      const file = path.join(directory, `${name}.mkv`)
+      writeFileSync(file, data)
+      const { result, peakMiB } = inChild(`
+        const before = process.resourceUsage().maxRSS / 1024
+        const start = performance.now()
+        const d = new lib.MkvDemuxer({ error() {} })
+        await d.load(${JSON.stringify(file)})
+        let chunks = 0
+        const ended = await messageOf((async () => { for await (const _ of d) chunks++ })())
+        return { before, seconds: (performance.now() - start) / 1000, chunks, ended }
+      `)
+      const { before, seconds, chunks, ended } = result as Record<string, unknown>
+      // FFmpeg gives up on a block after 16 MB. That costs the rest of its cluster, not of the file.
+      t.deepEqual([chunks, ended], [name === 'laces' ? 6 : 1, 'resolved'], name)
+      t.true((seconds as number) < 20, `${name}: ${String(seconds)} s`)
+      t.true(peakMiB - (before as number) < 400, `${name}: ${peakMiB - (before as number)} MiB`)
     }
   } finally {
     rmSync(directory, { recursive: true, force: true })

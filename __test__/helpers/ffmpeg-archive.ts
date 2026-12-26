@@ -36,6 +36,9 @@ export const hasPatchesAfterWebcodecs2 = (): boolean => addonHas('Ignoring inval
 /** Whether x265 has an error for a thread that does not start, a patch of the same age, instead of waiting for it. */
 export const reportsMissingHevcThreads = (): boolean => addonHas('Unable to start the thread of a frame encoder')
 
+/** Whether a small Matroska file cannot take gigabytes or hours, by patches of the same age. */
+export const limitsMatroska = (): boolean => addonHas('The elements take too much memory')
+
 /** Whether libopus can encode a packet that a decoder can start with. */
 export const hasOpusPrediction = (): boolean => addonHas('Let packets depend on the ones before')
 
