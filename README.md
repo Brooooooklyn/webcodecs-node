@@ -666,7 +666,7 @@ ImageDecoder supports all W3C spec options:
 
 **Note:** `desiredWidth` and `desiredHeight` follow Chrome, not the spec. A missing one, or a 0, is no error: the desired size is then ignored. Chrome decodes a JPEG at M/8 of its size (rounded up), where M = ⌊8 × √(desired area / image area)⌋, at least 1 and at most 8. A JPEG scaled this way is BGRX. Like Chrome, libjpeg-turbo scales the JPEG while it decodes it.
 
-**Note:** A JPEG of more than 16 million pixels fails to decode when it has less than one bit of data for each block of 8x8 pixels. Nearly all of the picture is missing then. Chrome decodes it, mostly gray, but a file of a few hundred bytes can take gigabytes that way.
+**Note:** A JPEG of more than 16 million pixels fails to decode when its file is so small that at least 15/16 of the picture must be missing: less than one byte for 128 blocks of 8x8 samples, counted over all colour components. Chrome decodes it, mostly gray, but a file of a few hundred bytes can take gigabytes that way.
 
 **Note:** GIF and BMP are not decoded by FFmpeg, but by decoders that follow Chrome: Wuffs' rules for GIF, the `image` crate's for BMP. A GIF frame lasts its delay (0 too) and starts when the frames before it end. A frame that fails to decode rejects with `RangeError`; once every frame failed, `decode()` rejects with `EncodingError` and the decoder closes.
 

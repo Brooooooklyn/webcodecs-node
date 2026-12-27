@@ -1786,3 +1786,36 @@ void ffframe_set_crop(AVFrame *frame, int x, int y, int width, int height) {
   frame->crop_right = frame->width - x - width;
   frame->crop_bottom = frame->height - y - height;
 }
+
+// The functions of libjxl's thread pool (jxl/thread_parallel_runner.h) that FFmpeg's libjxl decoder
+// uses, for the pool in src/codec/jxl_threads.rs. They are hidden: on Linux, functions that Rust
+// exports for C can be replaced by those of the same name in another library of the process, and an
+// addon that loads the system's libvips brings libjxl's own ones along.
+#if defined(__GNUC__) && !defined(_WIN32)
+#define HIDDEN __attribute__((visibility("hidden")))
+#else
+#define HIDDEN
+#endif
+
+typedef int (*JxlInit)(void *opaque, size_t threads);
+typedef void (*JxlFunction)(void *opaque, uint32_t task, size_t thread);
+
+int webcodecs_jxl_threads_run(void *pool, void *opaque, JxlInit init, JxlFunction function,
+                              uint32_t start, uint32_t end);
+void *webcodecs_jxl_threads_create(size_t threads);
+void webcodecs_jxl_threads_destroy(void *pool);
+
+HIDDEN int JxlThreadParallelRunner(void *pool, void *opaque, JxlInit init, JxlFunction function,
+                                   uint32_t start, uint32_t end) {
+  return webcodecs_jxl_threads_run(pool, opaque, init, function, start, end);
+}
+
+// The memory manager is only for the few bytes of the pool itself, which come from Rust.
+HIDDEN void *JxlThreadParallelRunnerCreate(const void *memory_manager, size_t threads) {
+  (void)memory_manager;
+  return webcodecs_jxl_threads_create(threads);
+}
+
+HIDDEN void JxlThreadParallelRunnerDestroy(void *pool) {
+  webcodecs_jxl_threads_destroy(pool);
+}

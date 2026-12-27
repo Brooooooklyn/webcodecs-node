@@ -14,10 +14,10 @@ import test from 'ava'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { leakCheckingEnv } from './helpers/asan.js'
 import { ImageDecoder, type VideoFrame } from '../index.js'
 
 const fixtures = join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'jxl')
@@ -248,12 +248,40 @@ const decode = async (data) => {
 // libjxl's own threads end the process then
 test('a picture needs no thread of its own', (t) => {
   const files = Object.keys(chrome).map((name) => join(fixtures, name))
-  const stdout = execFileSync(process.execPath, ['-e', WITHOUT_THREADS, ...files], {
-    encoding: 'utf8',
-    env: leakCheckingEnv(),
-  })
+  // Not leakCheckingEnv(): to look for leaks takes a thread, too
+  const { WEBCODECS_LOG: _, ...env } = process.env
+  const stdout = execFileSync(process.execPath, ['-e', WITHOUT_THREADS, ...files], { encoding: 'utf8', env })
   const { limited, before, after } = JSON.parse(stdout) as { limited: boolean; before: string[]; after: string[] }
   t.is(before.length, files.length)
   t.deepEqual(after, before)
   if (!limited) t.log('There is no way here to limit the threads')
+})
+
+/** The names in the table of an ELF library for the dynamic linker: what it has for others, and needs of them */
+function dynamicSymbols(elf: Buffer) {
+  const sections = Array.from({ length: elf.readUInt16LE(60) }, (_, i) => {
+    const at = Number(elf.readBigUInt64LE(40)) + i * elf.readUInt16LE(58)
+    const [offset, size] = [24, 32].map((field) => Number(elf.readBigUInt64LE(at + field)))
+    return { type: elf.readUInt32LE(at + 4), link: elf.readUInt32LE(at + 40), offset, size }
+  })
+  // SHT_DYNSYM
+  const table = sections.find(({ type }) => type === 11)!
+  return Array.from({ length: table.size / 24 }, (_, i) => {
+    const name = sections[table.link].offset + elf.readUInt32LE(table.offset + i * 24)
+    return elf.toString('latin1', name, elf.indexOf(0, name))
+  })
+}
+
+// Else those of a library that is there already come first: the system's libvips brings libjxl's
+test('the threads of a picture do not come from another library', (t) => {
+  const file = Object.keys(createRequire(import.meta.url).cache).find((name) => name.endsWith('.node'))!
+  const addon = readFileSync(file)
+  // 64-bit ELF
+  if (addon.readUInt32BE(0) !== 0x7f454c46 || addon[4] !== 2) return t.pass('only for Linux')
+  const names = dynamicSymbols(addon)
+  t.true(names.includes('napi_create_object'))
+  t.deepEqual(
+    names.filter((name) => /jxl/i.test(name) && !name.startsWith('webcodecs_')),
+    [],
+  )
 })

@@ -106,7 +106,7 @@ Version 2.0 does what the WebCodecs specification and Chrome do in many places w
 - `preferAnimation: false` keeps all frames of a GIF or a JPEG XL. It only chooses between the tracks of an AVIF.
 - Images without colour information are labelled sRGB, and others by what they say, also with an ICC profile. The pixels are not converted. `colorSpaceConversion: 'none'` keeps the matrix and range of YUV frames.
 - A JPEG never gets smaller than 1/8 of its size, however small `desiredWidth` and `desiredHeight` are.
-- A JPEG of more than 16 million pixels fails to decode when it has less than one bit of data for each block of 8x8 pixels. 1.5 gave a picture that was mostly gray, and took gigabytes for it.
+- A JPEG of more than 16 million pixels fails to decode when its file is so small that at least 15/16 of the picture must be missing. 1.5 gave a picture that was mostly gray, and could take gigabytes for it.
 - `completed` rejects with `NotReadableError` when the stream fails; the error of the stream is its `cause`. For a type that is not supported, `tracks.ready` and `decode()` reject with `NotSupportedError` at once, and a stream is not read.
 - `reset()` on a closed decoder does nothing.
 - Small files that declare gigantic pictures fail at once, with the limits of Chrome.

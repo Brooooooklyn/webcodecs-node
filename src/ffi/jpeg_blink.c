@@ -253,21 +253,23 @@ static int all_components_seen(j_decompress_ptr info) {
   return 1;
 }
 
-// Whether the data is far too short for the picture: each block (each sample of a lossless JPEG) of
-// each component takes a bit at least. The rest would be gray, or the color of the last block, and
-// a few hundred bytes would take gigabytes. Chrome decodes that; here only pictures of up to 16M
-// pixels.
+// Whether nearly all of the picture is missing: each block (each sample of a lossless JPEG) of each
+// component takes a bit at least, and here is not even data for a 16th of them. The rest would be
+// gray, or the color of the last block, and a few hundred bytes would take gigabytes. Chrome decodes
+// that; here only pictures of up to 16M pixels.
 static int lacks_data(const Decoder *d) {
   const struct jpeg_decompress_struct *info = &d->info;
   uint64_t blocks = 0;
   for (int c = 0; c < info->num_components; c++)
     blocks += (uint64_t)info->comp_info[c].width_in_blocks * info->comp_info[c].height_in_blocks;
-  return (uint64_t)info->image_width * info->image_height > 1 << 24 && d->size < blocks / 8;
+  return (uint64_t)info->image_width * info->image_height > 1 << 24 && d->size < blocks / 8 / 16;
 }
 
 // decode() read the whole file and found the scan of the last output pass, d->last_scan. It has to
 // read it again to show it.
 #define DECODE_AGAIN 1
+// To read the file again takes about as long as some passes.
+#define MAX_PASSES 4
 
 // JPEGImageReader::Decode from kJpegStartDecompress on, into d->dst.
 static int decode(Decoder *d) {
@@ -301,12 +303,17 @@ static int decode(Decoder *d) {
     dummy = info->mem->alloc_sarray((j_common_ptr)info, JPOOL_IMAGE, c[0].width_in_blocks * DCTSIZE, 1)[0];
   if (!jpeg_start_decompress(info)) return AVERROR(EAGAIN);
 
-  int ret, lacking = lacks_data(d);
+  if (lacks_data(d)) {
+    // Blink outputs rows once it has seen a scan of each component. That can only be the first scan
+    // here, because there is not even the data for that one.
+    d->rows = !info->buffered_image || all_components_seen(info);
+    // The first row fails then (JERR_BAD_PRECISION)
+    if (d->rows && info->data_precision > 8) return AVERROR_INVALIDDATA;
+    return AVERROR(EAGAIN);
+  }
+
+  int ret;
   if (!info->buffered_image) {
-    if (lacking) {
-      d->rows = 1;
-      return AVERROR(EAGAIN);
-    }
     if ((ret = output_rows(d, dummy)) < 0) return ret;
   } else {
     // kJpegDecompressBufferedImage: read the scans (stopping at a corrupt-data warning), then
@@ -319,27 +326,24 @@ static int decode(Decoder *d) {
       if ((status == JPEG_REACHED_SOS || status == JPEG_REACHED_EOI || status == JPEG_SUSPENDED) &&
           !first_scan && all_components_seen(info))
         first_scan = info->input_scan_number;
-      if (first_scan) {
-        if (lacking) break;
-        // Blink reads all the scans before its first output pass fails for this
-        progress_monitor((j_common_ptr)info);
-      }
+      // Blink reads all the scans before its first output pass fails for this. Without a scan of
+      // each component it waits for more, in vain.
+      progress_monitor((j_common_ptr)info);
     } while (status != JPEG_SUSPENDED && status != JPEG_REACHED_EOI);
     if (!first_scan) return AVERROR(EAGAIN);
-    d->rows = 1;
-    if (lacking) return AVERROR(EAGAIN);
     // After a corrupt-data warning Blink outputs the whole image once for every scan that follows,
     // each time over the last one. Only the last pass shows, and whether a pass is the last one is
-    // known after it. So this runs the passes without their rows, and then starts again. (Rows of
-    // the last scan that are output after all the data was read can differ: libjpeg smooths blocks
-    // by the last good row that it has read so far.) No pass changes how the data is read.
+    // known after it. So after the first MAX_PASSES, this runs the passes without their rows, and
+    // then starts again. (Rows of the last scan that are output after all the data was read can
+    // differ: libjpeg smooths blocks by the last good row that it has read so far.) No pass changes
+    // how the data is read.
     int shown;
-    for (;;) {
+    for (int pass = 0;; pass++) {
       int scan = info->input_scan_number;
       // Nothing out yet: show the last complete scan rather than one still arriving.
       if (!info->output_scan_number && scan > first_scan && status != JPEG_REACHED_EOI) --scan;
       if (!jpeg_start_output(info, scan)) return AVERROR(EAGAIN);
-      shown = status == JPEG_REACHED_EOI || scan == d->last_scan;
+      shown = d->last_scan ? scan == d->last_scan : pass < MAX_PASSES;
       if (!shown)
         progress_monitor((j_common_ptr)info);
       else if ((ret = output_rows(d, dummy)) < 0)

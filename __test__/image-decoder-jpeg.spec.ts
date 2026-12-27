@@ -1109,6 +1109,40 @@ function resized(name: string, side: number) {
   return data
 }
 
+const segment = (marker: number, data: number[]) => [0xff, marker, 0, data.length + 2, ...data]
+/** A Huffman table that has as many codes of each length */
+const huffman = (id: number, lengths: number[], symbols: number[]) =>
+  segment(0xc4, [id, ...lengths, ...Array(16 - lengths.length).fill(0), ...symbols])
+const scan = (components: number[], from: number, to: number, data: Uint8Array) =>
+  Buffer.concat([
+    Buffer.from(segment(0xda, [components.length, ...components.flatMap((id) => [id, 0]), from, to, 0])),
+    data,
+  ])
+
+/** A square JPEG with quantizers of 1. The table for DC has the code 0 for 0. */
+function jpeg(marker: number, side: number, components: number[], ac: number[], scans: Buffer[]) {
+  const size = [side >> 8, side & 255]
+  return Buffer.concat([
+    Buffer.from([0xff, 0xd8, ...segment(0xdb, [0, ...Array<number>(64).fill(1)]), ...huffman(0, [1], [0]), ...ac]),
+    Buffer.from(
+      segment(marker, [8, ...size, ...size, components.length, ...components.flatMap((id) => [id, 0x11, 0])]),
+    ),
+    ...scans,
+    Buffer.from([0xff, 0xd9]),
+  ])
+}
+
+/** A few bytes for each scan: the AC scans say that all their blocks are empty, 32767 with 15 bits. DC is last */
+function hollowScans(side: number, count: number) {
+  const runs = Math.ceil((side / 8) ** 2 / 32_767)
+  const bits = `0${'1'.repeat(14)}`.repeat(runs)
+  const bytes = bits.padEnd(Math.ceil(bits.length / 8) * 8, '1').match(/.{8}/g)!
+  const empty = Buffer.from(bytes.flatMap((byte) => (byte === '11111111' ? [0xff, 0] : [parseInt(byte, 2)])))
+  const scans = Array.from({ length: count }, (_, i) => scan([1 + (i % 3)], 1, 63, empty))
+  // 0xE0: a run of 2^14 blocks and as many as the next 14 bits say
+  return jpeg(0xc2, side, [1, 2, 3], huffman(0x10, [1], [0xe0]), [...scans, scan([1, 2, 3], 0, 0, Buffer.alloc(1))])
+}
+
 /** In a process of its own: what decode() gives, and how far the peak RSS rose, in MiB */
 const HOLLOW = `
 const { ImageDecoder } = require('./index.js');
@@ -1140,10 +1174,11 @@ const { ImageDecoder } = require('./index.js');
 
 // Chrome decodes them, in seconds and with up to 2 GB: gray, but for the first blocks
 test('ImageDecoder: a giant JPEG without its data fails at once and takes no memory', (t) => {
-  const files = ['420-37x9.jpg', '444-progressive-33x17.jpg'].map((name) => resized(name, 16_000).toString('base64'))
-  const stdout = execFileSync(process.execPath, ['-e', HOLLOW, ...files], { encoding: 'utf8' })
+  const files = [resized('420-37x9.jpg', 16_000), resized('444-progressive-33x17.jpg', 16_000), hollowScans(16_000, 9)]
+  const args = files.map((data) => data.toString('base64'))
+  const stdout = execFileSync(process.execPath, ['-e', HOLLOW, ...args], { encoding: 'utf8' })
   const { seen, grown } = JSON.parse(stdout) as { seen: unknown[]; grown: number }
-  t.deepEqual(seen, Array(4).fill([0, true, 'EncodingError: Failed to decode frame at index 0']))
+  t.deepEqual(seen, Array(6).fill([0, true, 'EncodingError: Failed to decode frame at index 0']))
   t.true(grown < 100, `${grown} MiB`)
 })
 
@@ -1156,4 +1191,19 @@ test('ImageDecoder: a smaller JPEG without its data decodes, like in Chrome', as
     t.deepEqual([image.codedWidth, image.codedHeight, image.format], [1000, 1000, format])
     image.close()
   }
+  const image = await decodeBuffer(hollowScans(1000, 9))
+  t.is(image.codedWidth, 1000)
+  image.close()
+})
+
+test('ImageDecoder: a giant JPEG with a part of its data decodes, like in Chrome', async (t) => {
+  const side = 4200
+  // Gray, with 2 bits for each block. A quarter of them is there: 1, then as before
+  const blocks = (side / 8) ** 2
+  const data = Buffer.alloc((blocks * 2) / 8 / 4)
+  const flat = jpeg(0xc0, side, [1], huffman(0x10, [1], [0]), [scan([1], 0, 63, data)])
+  t.true(flat.length < side * 5)
+  const image = await decodeBuffer(flat)
+  t.deepEqual([image.codedWidth, image.codedHeight], [side, side])
+  image.close()
 })

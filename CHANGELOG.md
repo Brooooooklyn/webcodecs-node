@@ -90,7 +90,7 @@ Contents: [Breaking changes](#breaking-changes) · [Specification and Chrome com
 - For a type that is not supported, `tracks.ready` rejects with a `NotSupportedError`. It resolved, and only `decode()` rejected.
 - When a stream fails, `completed` rejects with a `NotReadableError` that has the error of the stream as its `cause`. 1.5.0 rejected with the error itself.
 - `close()` cancels a stream that has not ended, and everything that is pending rejects with an `AbortError`.
-- A JPEG of more than 16 million pixels fails to decode when nearly all of its data is missing (less than one bit for each block of 8x8 pixels). 1.5.0 and Chrome give a picture that is mostly gray.
+- A JPEG of more than 16 million pixels fails to decode when its file is so small that at least 15/16 of the picture must be missing. For 16000x16000 pixels in 4:2:0, that is below 47 KB. 1.5.0 and Chrome give the picture, mostly gray.
 
 #### Demuxers and muxers
 
@@ -156,7 +156,7 @@ Beside what is listed as breaking:
 - **VP9 superframes** with spatial layers, as WebRTC sends them, give one frame, not one for each layer.
 - **`AudioData`** drops the low bits when it converts integers to fewer bits, as the tests require. 1.5.0 rounded.
 - **Channels**: mono becomes stereo and back at the same level, as in the Web Audio specification. Mono was 3 dB too quiet, and stereo in a mono encoder 3 dB too loud for Opus, AAC, Vorbis, AC-3 and `pcm-f32`.
-- **Images** follow Chrome's rules for colours, ICC profiles, orientation, limits and damaged files. A picture without colour information is sRGB. JPEG XL animations have their times, durations and repetitions. One difference: pixels are never converted, so a picture whose profile has no name in WebCodecs, such as Adobe RGB, has `null` in its `colorSpace`.
+- **Images** follow Chrome's rules for colours, ICC profiles, orientation, limits and damaged files, except that a giant JPEG without its data is refused. A picture without colour information is sRGB. JPEG XL animations have their times, durations and repetitions. Another difference: pixels are never converted, so a picture whose profile has no name in WebCodecs, such as Adobe RGB, has `null` in its `colorSpace`.
 - **Objects**: `tracks`, `selectedTrack`, `completed` and `ready` of an `ImageDecoder` are the same object each time. All classes have a `Symbol.toStringTag`, getters on wrong objects throw `Illegal invocation`, and static methods can be replaced by mocks.
 - **Events**: `addEventListener()` takes an object with `handleEvent()` or `null` as the listener, and honours `signal`. `dispatchEvent()` takes `Event` objects.
 
@@ -297,7 +297,7 @@ Both versions were asked for the same bitrate, but the settings behind the modes
 - A `desiredWidth` and `desiredHeight` below 1/8 of the size of a JPEG, for thumbnails for example, give it at 1/8. In 1.5.0 `decode()` failed.
 - A still JPEG XL is no longer called animated.
 - A JPEG XL is decoded with the threads that the system allows. When there was none for it, the process ended.
-- A damaged JPEG with many scans is drawn once, not again for each scan. One of 4000x4000 pixels and 90 scans takes 0.4 seconds instead of 5.
+- A damaged JPEG with many scans is drawn at most five times, not once for each scan. One of 4000x4000 pixels and 90 scans takes 0.6 seconds instead of 5.
 - `colorSpaceConversion: 'none'` keeps the matrix and range of YUV pictures, so that converting them to RGB gives the right colours.
 
 #### Lifetime
@@ -313,7 +313,7 @@ Both versions were asked for the same bitrate, but the settings behind the modes
 ### Security and memory safety
 
 - **Files cannot open other files.** In 1.5.0 a small text file with a playlist, given to a demuxer or to `ImageDecoder`, could open other media files on the machine and give out their contents.
-- **Many small files that are broken or lie about their contents no longer hang the process or take gigabytes.** Examples from 1.5.0: a PNG of 67 bytes took 2 GB, a damaged JPEG of 6 KB 2 GB and more than a minute, a WebM file of 1 KB kept `load()` busy for more than 40 seconds, and an H.265 stream of a few hundred bytes or a cut JPEG XL never let the decoder finish. A picture still takes what the size in its header needs, if its data can be all there. With 16000x16000 pixels, a WebP of 36 bytes takes 2 GB, and the last of 24 frames in an animated WebP of 1 KB almost a minute. Limit the time and memory for files that you do not trust.
+- **Many small files that are broken or lie about their contents no longer hang the process or take gigabytes.** Examples from 1.5.0: a PNG of 67 bytes took 2 GB, a damaged JPEG of 6 KB 2 GB and more than a minute, a WebM file of 1 KB kept `load()` busy for more than 40 seconds, and an H.265 stream of a few hundred bytes or a cut JPEG XL never let the decoder finish. A picture still takes what the size in its header needs, except a JPEG whose data is far too short for it. With 16000x16000 pixels, a WebP of 36 bytes takes 2 GB, and the last of 24 frames in an animated WebP of 1 KB almost a minute. Limit the time and memory for files that you do not trust.
 - **Chunks of 2 GiB and more are refused.** 1.5.0 cut the size to 32 bits, and could write behind the memory that it had allocated.
 - **The functions of a demuxer's iterator keep the demuxer alive.** In 1.5.0 a program that kept only `next`, as in `const { next } = demuxer[Symbol.asyncIterator]()`, crashed after a garbage collection. `for await` was not affected.
 - **Objects of another version of the package** are refused. A copy of 1.5.0 in the same project still reads their memory with the wrong layout and can crash, so update every copy.

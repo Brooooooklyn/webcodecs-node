@@ -395,14 +395,24 @@ mod tests {
     }
   }
 
+  /// Where the marker of the frame header is: SOF0 or SOF2
+  fn frame_header(data: &[u8]) -> usize {
+    let is_frame = |w: &[u8]| w == [0xFF, 0xC0] || w == [0xFF, 0xC2];
+    data.windows(2).position(is_frame).unwrap()
+  }
+
   /// The JPEG with another size in its header
   fn resized(data: &[u8], width: u16, height: u16) -> Vec<u8> {
     let mut data = data.to_vec();
-    let is_frame = |w: &[u8]| w == [0xFF, 0xC0] || w == [0xFF, 0xC2];
-    let frame = data.windows(2).position(is_frame).unwrap();
+    let frame = frame_header(&data);
     data[frame + 5..frame + 7].copy_from_slice(&height.to_be_bytes());
     data[frame + 7..frame + 9].copy_from_slice(&width.to_be_bytes());
     data
+  }
+
+  fn set_precision(data: &mut [u8], bits: u8) {
+    let frame = frame_header(data);
+    data[frame + 4] = bits;
   }
 
   // Each block of a picture takes a bit at least. Chrome decodes also what has far less data, but
@@ -420,23 +430,46 @@ mod tests {
           Ok(JpegDecode::Incomplete { rows_started: true })
         ));
       }
+      // Blink fails 12 bits at the first row
+      let mut deep = giant.clone();
+      set_precision(&mut deep, 12);
+      assert!(decode_jpeg(&deep, 8, true).is_err());
       // Up to 16M pixels it is decoded
       let large = resized(data, 65500, 256);
       assert!(matches!(
         decode_jpeg(&large, 1, true),
         Ok(JpegDecode::Frame { .. })
       ));
-      // A picture with a byte for 8 blocks can be whole
-      let mut enough = resized(data, 65500, 264);
-      assert!(matches!(
-        decode_jpeg(&enough, 1, true),
-        Ok(JpegDecode::Incomplete { .. })
-      ));
-      enough.resize(3 * 65504 * 264 / 64 / 8, 0);
-      assert!(matches!(
-        decode_jpeg(&enough, 1, true),
-        Ok(JpegDecode::Frame { .. })
-      ));
+      // There can be a 16th of a picture with a byte for 128 blocks, here 4:2:0 or 4:4:4
+      let components = if data[..].starts_with(fixture!("420-37x9.jpg")) {
+        1.5
+      } else {
+        3.0
+      };
+      let blocks = 65504.0 / 8.0 * 272.0 / 8.0 * components;
+      for (size, decodes) in [(blocks / 128.0 - 2.0, false), (blocks / 128.0 + 2.0, true)] {
+        let mut data = resized(data, 65500, 272);
+        data.resize(size as usize, 0);
+        let result = decode_jpeg(&data, 1, true).unwrap();
+        assert_eq!(matches!(result, JpegDecode::Frame { .. }), decodes);
+      }
+    }
+  }
+
+  // Also when the data ends inside of the first scan, and while a stream is open
+  #[test]
+  fn twelve_bits_fail_at_the_first_row() {
+    let mut data = fixture!("444-progressive-33x17.jpg").to_vec();
+    set_precision(&mut data, 12);
+    let sos = data.windows(2).position(|w| w == [0xFF, 0xDA]).unwrap();
+    assert!(matches!(
+      decode_jpeg(&data[..sos], 8, true),
+      Ok(JpegDecode::Incomplete {
+        rows_started: false
+      })
+    ));
+    for end in [sos + 20, data.len() / 2, data.len()] {
+      assert!(decode_jpeg(&data[..end], 8, true).is_err(), "{end}");
     }
   }
 

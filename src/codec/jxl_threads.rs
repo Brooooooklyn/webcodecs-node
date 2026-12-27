@@ -3,17 +3,16 @@
 //! libjxl leaves the threads to its user: FFmpeg gives it those of libjxl's own thread pool
 //! (`JxlThreadParallelRunner`, thread_parallel_runner.h). That pool throws a C++ exception when the
 //! system has no thread left, as in a container that limits them, and nobody catches it: the
-//! process ends. So this module defines the functions of that pool itself, and works with the
-//! threads that it gets, which can be none but the caller's.
+//! process ends. So FFmpeg gets this pool instead, which works with the threads that it gets, and
+//! these can be none but the caller's.
 //!
-//! build.rs does not link libjxl's own ones (jxl_threads), so a function that is missing here is an
-//! error of the linker.
+//! build.rs does not link libjxl's pool (jxl_threads). The functions that FFmpeg calls are at the end
+//! of accessors.c.
 
 use parking_lot::{Condvar, Mutex};
 use std::ffi::{c_int, c_void};
 use std::io;
 use std::num::NonZero;
-use std::ptr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread::{Builder, JoinHandle, available_parallelism};
@@ -233,11 +232,10 @@ impl Drop for Pool {
 /// JxlThreadParallelRunner
 ///
 /// # Safety
-/// `runner` has to be from `JxlThreadParallelRunnerCreate`, and the rest as libjxl gives it.
+/// `pool` has to be null or from `webcodecs_jxl_threads_create`, and the rest as libjxl gives it.
 #[unsafe(no_mangle)]
-#[allow(non_snake_case)]
-unsafe extern "C" fn JxlThreadParallelRunner(
-  runner: *mut c_void,
+unsafe extern "C" fn webcodecs_jxl_threads_run(
+  pool: *mut c_void,
   opaque: *mut c_void,
   init: Init,
   function: Function,
@@ -246,49 +244,37 @@ unsafe extern "C" fn JxlThreadParallelRunner(
 ) -> c_int {
   // SAFETY: the caller's
   unsafe {
-    match runner.cast::<Pool>().as_ref() {
+    match pool.cast::<Pool>().as_ref() {
       Some(pool) => pool.run(opaque, init, function, start, end),
       None => RUNNER_ERROR,
     }
   }
 }
 
-/// JxlThreadParallelRunnerCreate. 0 threads are the caller alone. The memory manager is only for the
-/// few bytes of the pool itself, which come from Rust here.
+/// JxlThreadParallelRunnerCreate. 0 threads are the caller alone.
 #[unsafe(no_mangle)]
-#[allow(non_snake_case)]
-extern "C" fn JxlThreadParallelRunnerCreate(
-  _memory_manager: *const c_void,
-  threads: usize,
-) -> *mut c_void {
-  let most = threads.min(JxlThreadParallelRunnerDefaultNumWorkerThreads());
-  Box::into_raw(Box::new(Pool::new(most, spawn))).cast()
+extern "C" fn webcodecs_jxl_threads_create(threads: usize) -> *mut c_void {
+  let cores = available_parallelism().map_or(1, NonZero::get);
+  Box::into_raw(Box::new(Pool::new(threads.min(cores), spawn))).cast()
 }
 
 /// JxlThreadParallelRunnerDestroy
 ///
 /// # Safety
-/// `runner` has to be null or from `JxlThreadParallelRunnerCreate`, and is gone after this.
+/// `pool` has to be null or from `webcodecs_jxl_threads_create`, and is gone after this.
 #[unsafe(no_mangle)]
-#[allow(non_snake_case)]
-unsafe extern "C" fn JxlThreadParallelRunnerDestroy(runner: *mut c_void) {
-  if !ptr::eq(runner, ptr::null()) {
+unsafe extern "C" fn webcodecs_jxl_threads_destroy(pool: *mut c_void) {
+  if !pool.is_null() {
     // SAFETY: the caller's
-    drop(unsafe { Box::from_raw(runner.cast::<Pool>()) });
+    drop(unsafe { Box::from_raw(pool.cast::<Pool>()) });
   }
-}
-
-/// JxlThreadParallelRunnerDefaultNumWorkerThreads
-#[unsafe(no_mangle)]
-#[allow(non_snake_case)]
-extern "C" fn JxlThreadParallelRunnerDefaultNumWorkerThreads() -> usize {
-  available_parallelism().map_or(1, NonZero::get)
 }
 
 #[cfg(test)]
 mod tests {
   use super::*;
   use std::cell::Cell;
+  use std::ptr;
   use std::sync::atomic::AtomicUsize;
   use std::thread::{ThreadId, current};
 
