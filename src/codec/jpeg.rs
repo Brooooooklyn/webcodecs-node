@@ -434,7 +434,7 @@ mod tests {
       let mut deep = giant.clone();
       set_precision(&mut deep, 12);
       assert!(decode_jpeg(&deep, 8, true).is_err());
-      // Up to 16M pixels it is decoded
+      // Up to 4096x4096 pixels it is decoded
       let large = resized(data, 65500, 256);
       assert!(matches!(
         decode_jpeg(&large, 1, true),

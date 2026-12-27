@@ -20,6 +20,10 @@
  *   CMYK or YCCK file, or an RGB or gray profile that Skia cannot hold exactly (a table TRC).
  *   Other profiles change only Chrome's color tags. ICC profiles are ignored here: the tags are
  *   sRGB, and the caller sets those of the profile (webcodecs/icc.rs).
+ * - a picture of more than 4096x4096 pixels with less than a byte for 128 blocks (lacks_data()).
+ *   Chrome decodes it, mostly gray; here it is an error like one that is cut.
+ * One more file is an error in both, but here before the end of a stream: 100 scans or more that do
+ * not have all the components.
  *
  * This file is a C rewrite of the decode parts of Blink's jpeg_image_decoder.cc at Chrome
  * 155.0.8059.79, changed in 2026 to decode from one buffer into an AVFrame. That file's notice
@@ -256,7 +260,7 @@ static int all_components_seen(j_decompress_ptr info) {
 // Whether nearly all of the picture is missing: each block (each sample of a lossless JPEG) of each
 // component takes a bit at least, and here is not even data for a 16th of them. The rest would be
 // gray, or the color of the last block, and a few hundred bytes would take gigabytes. Chrome decodes
-// that; here only pictures of up to 16M pixels.
+// that; here only pictures of up to 4096x4096 pixels.
 static int lacks_data(const Decoder *d) {
   const struct jpeg_decompress_struct *info = &d->info;
   uint64_t blocks = 0;

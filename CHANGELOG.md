@@ -90,7 +90,7 @@ Contents: [Breaking changes](#breaking-changes) · [Specification and Chrome com
 - For a type that is not supported, `tracks.ready` rejects with a `NotSupportedError`. It resolved, and only `decode()` rejected.
 - When a stream fails, `completed` rejects with a `NotReadableError` that has the error of the stream as its `cause`. 1.5.0 rejected with the error itself.
 - `close()` cancels a stream that has not ended, and everything that is pending rejects with an `AbortError`.
-- A JPEG of more than 16 million pixels fails to decode when its file is so small that at least 15/16 of the picture must be missing. For 16000x16000 pixels in 4:2:0, that is below 47 KB. 1.5.0 and Chrome give the picture, mostly gray.
+- A JPEG of more than 4096x4096 pixels fails to decode when its file is so small that at least 15/16 of the picture must be missing. For 16000x16000 pixels in 4:2:0, that is below 47 KB. 1.5.0 and Chrome give the picture, mostly gray.
 
 #### Demuxers and muxers
 

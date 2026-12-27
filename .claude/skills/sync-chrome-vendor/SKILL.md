@@ -162,6 +162,10 @@ table below follows one Chrome stable version: the `chrome:` line of
 
 - ICC profiles that Chrome applies at decode time with skcms (a CMYK profile on CMYK/YCCK,
   an RGB or gray profile Skia cannot hold exactly). Matching them needs skcms.
+- JPEGs of more than 4096x4096 pixels whose data is less than a byte for 128 blocks. They are
+  refused on purpose (`lacks_data`), because a few hundred bytes would take gigabytes.
+- When a JPEG with 100 scans or more that lack a component fails on an open stream: at once here,
+  at the end of the stream in Chrome.
 
 `src/webcodecs/image_decoder` has these, outside the JPEG decoder:
 

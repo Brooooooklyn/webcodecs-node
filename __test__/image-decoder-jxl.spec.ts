@@ -274,12 +274,12 @@ function dynamicSymbols(elf: Buffer) {
 
 // Else those of a library that is there already come first: the system's libvips brings libjxl's
 test('the threads of a picture do not come from another library', (t) => {
-  const file = Object.keys(createRequire(import.meta.url).cache).find((name) => name.endsWith('.node'))!
+  const file = Object.keys(createRequire(import.meta.url).cache).find((name) => /webcodecs[^/\\]*\.node$/.test(name))!
   const addon = readFileSync(file)
   // 64-bit ELF
   if (addon.readUInt32BE(0) !== 0x7f454c46 || addon[4] !== 2) return t.pass('only for Linux')
   const names = dynamicSymbols(addon)
-  t.true(names.includes('napi_create_object'))
+  t.true(names.includes('napi_register_module_v1'))
   t.deepEqual(
     names.filter((name) => /jxl/i.test(name) && !name.startsWith('webcodecs_')),
     [],
