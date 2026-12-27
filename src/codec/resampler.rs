@@ -375,7 +375,6 @@ mod tests {
   fn a_frame_in_pieces_gives_the_same_samples() {
     for format in [AVSampleFormat::S16, AVSampleFormat::S16p] {
       let source = spec(2, 44_100, format);
-      let target = spec(2, 48_000, AVSampleFormat::S16);
       let mut input = frame(source, 5_000);
       for plane in 0..plane_count(source) {
         let bytes = input.audio_channel_data_mut(plane).unwrap();
@@ -383,21 +382,41 @@ mod tests {
           *byte = (i * 7 + plane) as u8;
         }
       }
-      let convert = |pieces: usize| {
+      let convert = |target_format: AVSampleFormat, pieces: usize| {
+        let target = spec(2, 48_000, target_format);
+        let bytes_per_frame = target_format.bytes_per_sample() * 2;
         let mut resampler = Resampler::new(source, target, None).unwrap();
         let mut bytes = Vec::new();
         for start in (0..5_000).step_by(pieces) {
           let end = (start + pieces).min(5_000);
           let output = resampler.convert(&input, start..end).unwrap();
-          let length = output.nb_samples() as usize * 4;
+          let length = output.nb_samples() as usize * bytes_per_frame;
           bytes.extend_from_slice(&output.audio_channel_data(0).unwrap()[..length]);
         }
         let rest = resampler.drain().unwrap();
-        let length = rest.nb_samples() as usize * 4;
+        let length = rest.nb_samples() as usize * bytes_per_frame;
         bytes.extend_from_slice(&rest.audio_channel_data(0).unwrap()[..length]);
         bytes
       };
-      assert!(convert(5_000) == convert(333), "{format:?}");
+
+      // Float output avoids libswresample's AArch64 NEON fltp->s16 2ch path, which truncates
+      // 16-sample SIMD blocks while the C tail uses lrintf, so slicing must be bit-identical.
+      assert!(
+        convert(AVSampleFormat::Flt, 5_000) == convert(AVSampleFormat::Flt, 333),
+        "{format:?} -> Flt"
+      );
+
+      // S16 output still has the exact same length and differs by at most 1 LSB at NEON tails.
+      let whole = convert(AVSampleFormat::S16, 5_000);
+      let pieces = convert(AVSampleFormat::S16, 333);
+      assert_eq!(whole.len(), pieces.len(), "{format:?} -> S16 length");
+      let (whole_samples, whole_rem) = whole.as_chunks::<2>();
+      let (pieces_samples, pieces_rem) = pieces.as_chunks::<2>();
+      assert!(whole_rem.is_empty() && pieces_rem.is_empty());
+      for (&a, &b) in whole_samples.iter().zip(pieces_samples.iter()) {
+        let diff = (i32::from(i16::from_ne_bytes(a)) - i32::from(i16::from_ne_bytes(b))).abs();
+        assert!(diff <= 1, "{format:?} -> S16 sample diff {diff} > 1");
+      }
     }
   }
 }

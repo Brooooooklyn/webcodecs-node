@@ -605,9 +605,11 @@ test('VideoEncoder: opaque float error releases the hardware encoder slot while 
   // The slot counter is only visible in the debug log. The marker is written to
   // the same fd as the native log lines, so lines before it were logged before
   // the error callback ran, while the script still references the encoder.
+  // A valid frame runs first so the lazily opened encoder takes a hardware slot
+  // before the opaque float frame triggers the OperationError.
   const script = `
     const fs = require('node:fs');
-    const { VideoEncoder, createVideoFrameFromRGBA16Float } = require('./index.js');
+    const { VideoEncoder, VideoFrame, createVideoFrameFromRGBA16Float } = require('./index.js');
     // Keeps the process alive until the error callback runs; only fires on failure.
     setTimeout(() => process.exit(0), 10000);
     const encoder = new VideoEncoder({
@@ -617,32 +619,74 @@ test('VideoEncoder: opaque float error releases the hardware encoder slot while 
         process.exit(0);
       },
     });
-    const frame = createVideoFrameFromRGBA16Float(new Uint16Array(640 * 480 * 4), {
-      codedWidth: 640, codedHeight: 480, timestamp: 0,
+    const seed = new VideoFrame(new Uint8Array(640 * 480 * 3 / 2), {
+      format: 'I420', codedWidth: 640, codedHeight: 480, timestamp: 0,
     });
+    const frame = createVideoFrameFromRGBA16Float(new Uint16Array(640 * 480 * 4), {
+      codedWidth: 640, codedHeight: 480, timestamp: 33333,
+    });
+    let sentOpaque = false;
+    encoder.ondequeue = () => {
+      if (sentOpaque || encoder.encodeQueueSize !== 0) return;
+      sentOpaque = true;
+      fs.writeSync(2, 'AFTER_SEED\\n');
+      try {
+        encoder.encode(frame);
+      } catch (error) {
+        fs.writeSync(2, 'THREW:' + error.name + '\\n');
+        process.exit(0);
+      } finally {
+        frame.close();
+      }
+    };
     try {
       encoder.configure({ codec: 'avc1.42001f', width: 640, height: 480, hardwareAcceleration: 'prefer-hardware' });
-      encoder.encode(frame);
+      encoder.encode(seed, { keyFrame: true });
     } catch (error) {
       fs.writeSync(2, 'THREW:' + error.name + '\\n');
+      frame.close();
       process.exit(0);
+    } finally {
+      seed.close();
     }
-    frame.close();
   `
+  const parseSlots = (text: string): number[] => {
+    const slots: number[] = []
+    const needle = 'hardware encoder slot ('
+    let pos = 0
+    while (true) {
+      const idx = text.indexOf(needle, pos)
+      if (idx === -1) break
+      const start = idx + needle.length
+      const slash = text.indexOf('/', start)
+      if (slash !== -1) {
+        const value = Number(text.slice(start, slash))
+        if (Number.isInteger(value)) slots.push(value)
+      }
+      pos = start
+    }
+    return slots
+  }
   const { stderr } = spawnSync(process.execPath, ['-e', script], {
     env: { ...process.env, WEBCODECS_LOG: 'webcodecs=debug' },
     timeout: 30_000,
     encoding: 'utf8',
   })
-  t.regex(stderr, /MARKER:|THREW:/)
+  t.true(stderr.includes('MARKER:') || stderr.includes('THREW:'), stderr)
   const [beforeError, marker = ''] = stderr.split('MARKER:')
-  const slots = [...beforeError.matchAll(/hardware encoder slot \((\d+)\/\d+\)/g)].map((match) => Number(match[1]))
-  if (!marker.startsWith('OperationError') || !beforeError.includes('Acquired hardware encoder slot')) {
+  const [beforeSeed, afterSeed = ''] = beforeError.split('AFTER_SEED')
+  const slotsBeforeSeed = parseSlots(beforeSeed)
+  const slotsAfterSeed = parseSlots(afterSeed)
+  if (
+    !beforeError.includes('AFTER_SEED') ||
+    !marker.startsWith('OperationError') ||
+    (slotsBeforeSeed.at(-1) ?? 0) === 0
+  ) {
     t.log('No hardware encoder slot was taken on this machine; nothing to check')
     t.pass()
     return
   }
-  t.is(slots.at(-1), 0, 'the slot must be released before the error callback runs')
+  t.is(slotsAfterSeed.at(-1), 0, 'the slot must be released before the error callback runs')
 })
 
 test('createVideoFrameFromRGBA16Float: data detached by an init getter throws TypeError', (t) => {

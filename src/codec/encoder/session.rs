@@ -1055,6 +1055,24 @@ mod tests {
     assert!(!encoder.takes_live_rate(&old, &frame_rate));
     encoder.capabilities.live_frame_rate = true;
     assert!(encoder.takes_live_rate(&old, &frame_rate));
+
+    // Quality mode uses rc-lookahead, so NVENC must drain and reopen on actual rate changes,
+    // while reapplying the same rates keeps the open session alive.
+    let mut quality_old = old.clone();
+    quality_old.realtime = false;
+    let mut quality_bitrate = bitrate.clone();
+    quality_bitrate.realtime = false;
+    let mut quality_frame_rate = quality_old.clone();
+    quality_frame_rate.frame_rate = Some(AVRational::new(60, 1));
+    let mut quality_unset_rate = quality_old.clone();
+    quality_unset_rate.frame_rate = None;
+    encoder.capabilities.live_frame_rate = false;
+    assert!(encoder.takes_live_rate(&quality_old, &quality_old));
+    assert!(!encoder.takes_live_rate(&quality_old, &quality_bitrate));
+    assert!(!encoder.takes_live_rate(&quality_old, &quality_frame_rate));
+    assert!(!encoder.takes_live_rate(&quality_unset_rate, &quality_old));
+    assert!(!encoder.takes_live_rate(&quality_old, &bitrate));
+    assert!(!encoder.takes_live_rate(&old, &quality_bitrate));
   }
 
   /// An uploaded frame is a new one that has nothing but samples.

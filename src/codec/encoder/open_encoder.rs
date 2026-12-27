@@ -60,6 +60,12 @@ impl EncoderCandidate {
       EncoderBackend::X264 => true,
       // At a variable rate VP8 gets neither to another bit rate nor to another frame rate.
       EncoderBackend::Vpx8 if !new.holds_rate() => false,
+      // Quality mode enables rc-lookahead on NVENC; FFmpeg's live reconfigure resets NVENC
+      // without draining queued surfaces, stranding lookahead surfaces until send_frame and
+      // receive_packet both return EAGAIN. Keep the open session only when neither rate changed.
+      EncoderBackend::Nvenc if !old.realtime || !new.realtime => {
+        old.realtime == new.realtime && same_bit_rate && old.frame_rate == new.frame_rate
+      }
       _ if self.follows_time() => same_bit_rate || self.capabilities.live_rate,
       _ => {
         self.capabilities.live_rate
@@ -255,9 +261,11 @@ impl OpenEncoder {
     old: &VideoEncoderSettings,
     settings: &VideoEncoderSettings,
   ) -> Result<(), SessionError> {
-    // x264 gets its rates with every frame.
+    // x264 gets its rates with every frame. If neither rate nor frame rate changed, keep the
+    // live context untouched so NVENC quality mode does not trigger a reconfigure.
     if self.encoder.backend == EncoderBackend::X264
-      || self.encoder.follows_time() && old.rate_control == settings.rate_control
+      || (old.rate_control == settings.rate_control
+        && (self.encoder.follows_time() || old.frame_rate == settings.frame_rate))
     {
       return Ok(());
     }

@@ -314,7 +314,11 @@ test('the error names the container that was given', async (t) => {
 test('a demuxer can load again after a refused input', async (t) => {
   const demuxer = new Mp4Demuxer({ error: (error) => t.fail(error.message) })
   await t.throwsAsync(demuxer.loadBuffer(webm))
-  await t.throwsAsync(demuxer.load(path.join(directory, 'missing.mp4')), { message: /No such file|cannot find/ })
+  const missing = path.join(directory, 'missing.mp4')
+  const error = await t.throwsAsync(demuxer.load(missing))
+  t.true(error?.message.startsWith(`Failed to open '${missing}': `), error?.message)
+  // OS error messages are localized on Windows; error 2 is ENOENT / ERROR_FILE_NOT_FOUND everywhere.
+  t.true(error?.message.includes('(os error 2)'), error?.message)
   t.is(demuxer.state, 'unloaded')
   await demuxer.load(MP4)
   t.is(demuxer.state, 'ready')

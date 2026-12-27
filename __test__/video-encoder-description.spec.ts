@@ -192,3 +192,48 @@ for (const codec of ['hvc1.1.6.L93.B0', 'avc1.64001F']) {
     }
   })
 }
+
+// Quality mode has a lookahead window (20 frames on NVENC). Changing bitrate inside that window
+// (before the first packet or twice within 20 frames) must drain and reopen cleanly without stalling
+// or losing frames.
+for (const codec of ['avc1.64001F', 'hvc1.1.6.L93.B0', 'av01.0.04M.08']) {
+  test(`${codec} on hardware in quality mode: repeated bitrate changes keep every frame`, async (t) => {
+    const [width, height] = [320, 240]
+    const schedule: Array<[number, number]> = [
+      [2_000_000, 25],
+      [400_000, 14],
+      [1_500_000, 15],
+    ]
+    const total = schedule.reduce((sum, [, count]) => sum + count, 0)
+    const base: VideoEncoderConfig = {
+      codec,
+      width,
+      height,
+      bitrate: schedule[0][0],
+      framerate: 30,
+      latencyMode: 'quality',
+      hardwareAcceleration: 'prefer-hardware',
+    }
+    const { encoder, outputs, errors, encode } = openEncoder(base)
+    let index = 0
+    for (let part = 0; part < schedule.length; part++) {
+      const [bitrate, count] = schedule[part]
+      if (part > 0) encoder.configure({ ...base, bitrate })
+      for (let k = 0; k < count; k++, index++) {
+        const init = { format: 'I420', codedWidth: width, codedHeight: height, timestamp: index * 33_333 } as const
+        encode(new VideoFrame(picture(width, height, index), init))
+      }
+    }
+    await encoder.flush()
+    encoder.close()
+    t.deepEqual(errors, [])
+    t.is(outputs.length, total)
+    const decoded = await decodeOutputs(outputs)
+    t.is(decoded.length, total)
+    for (const check of [0, 24, 25, 38, 39, total - 1]) {
+      t.is(decoded[check].timestamp, check * 33_333)
+      const psnr = samplePsnr(decoded[check].data, picture(width, height, check), 8)
+      t.true(psnr > 25, `picture ${check} has ${psnr} dB`)
+    }
+  })
+}

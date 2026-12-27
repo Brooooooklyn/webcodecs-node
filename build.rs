@@ -318,13 +318,18 @@ fn download_ffmpeg_from_release(target: &str) -> Option<PathBuf> {
     give_up(format!("{} is not empty: {error}", ffmpeg_dir.display()));
   }
   let unpacked = if is_windows {
-    let command = format!(
-      "Expand-Archive -Path '{}' -DestinationPath '{}' -Force",
-      archive_path.display(),
-      ffmpeg_dir.display()
-    );
+    // PowerShell 7 sets PSModulePath in a way that stops child Windows PowerShell 5.1 from
+    // autoloading Microsoft.PowerShell.Archive. Clearing it lets 5.1 rebuild its default path,
+    // and passing paths through env vars avoids quoting or wildcard issues in -LiteralPath.
     Command::new("powershell")
-      .args(["-NoProfile", "-Command", &command])
+      .env_remove("PSModulePath")
+      .env("WEBCODECS_ARCHIVE", &archive_path)
+      .env("WEBCODECS_DEST", &ffmpeg_dir)
+      .args([
+        "-NoProfile",
+        "-Command",
+        "Expand-Archive -LiteralPath $env:WEBCODECS_ARCHIVE -DestinationPath $env:WEBCODECS_DEST -Force",
+      ])
       .status()
   } else {
     Command::new("tar")
