@@ -1098,3 +1098,62 @@ test('ImageDecoder: a streamed JPEG with a bad header rejects completed only bef
     t.true(decoder.closed, name)
   }
 })
+
+/** The JPEG with another size in its header, so that nearly all of its data is missing */
+function resized(name: string, side: number) {
+  const data = Buffer.from(fixture(name))
+  // SOF0 or SOF2: its length, the precision, the height, the width
+  const frame = Math.max(data.indexOf('ffc0', 'hex'), data.indexOf('ffc2', 'hex'))
+  data.writeUInt16BE(side, frame + 5)
+  data.writeUInt16BE(side, frame + 7)
+  return data
+}
+
+/** In a process of its own: what decode() gives, and how far the peak RSS rose, in MiB */
+const HOLLOW = `
+const { ImageDecoder } = require('./index.js');
+(async () => {
+  const start = process.resourceUsage().maxRSS;
+  const seen = [];
+  for (const base64 of process.argv.slice(1)) {
+    const data = Buffer.from(base64, 'base64');
+    const stream = () => new ReadableStream({
+      start(controller) {
+        controller.enqueue(data.subarray(0, -2));
+        setTimeout(() => {
+          try {
+            controller.enqueue(data.subarray(-2));
+            controller.close();
+          } catch {}
+        }, 30);
+      },
+    });
+    for (const source of [data, stream()]) {
+      const decoder = new ImageDecoder({ type: 'image/jpeg', data: source });
+      decoder.completed.catch(() => {});
+      const error = await decoder.decode().then(({ image }) => image.codedWidth, ({ name, message }) => name + ': ' + message);
+      seen.push([decoder.tracks.length, decoder.closed, error]);
+    }
+  }
+  console.log(JSON.stringify({ seen, grown: Math.round((process.resourceUsage().maxRSS - start) / 1024) }));
+})();`
+
+// Chrome decodes them, in seconds and with up to 2 GB: gray, but for the first blocks
+test('ImageDecoder: a giant JPEG without its data fails at once and takes no memory', (t) => {
+  const files = ['420-37x9.jpg', '444-progressive-33x17.jpg'].map((name) => resized(name, 16_000).toString('base64'))
+  const stdout = execFileSync(process.execPath, ['-e', HOLLOW, ...files], { encoding: 'utf8' })
+  const { seen, grown } = JSON.parse(stdout) as { seen: unknown[]; grown: number }
+  t.deepEqual(seen, Array(4).fill([0, true, 'EncodingError: Failed to decode frame at index 0']))
+  t.true(grown < 100, `${grown} MiB`)
+})
+
+test('ImageDecoder: a smaller JPEG without its data decodes, like in Chrome', async (t) => {
+  for (const [name, format] of [
+    ['420-37x9.jpg', 'I420'],
+    ['444-progressive-33x17.jpg', 'I444'],
+  ] as const) {
+    const image = await decodeBuffer(resized(name, 1000))
+    t.deepEqual([image.codedWidth, image.codedHeight, image.format], [1000, 1000, format])
+    image.close()
+  }
+})

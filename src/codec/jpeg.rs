@@ -395,6 +395,51 @@ mod tests {
     }
   }
 
+  /// The JPEG with another size in its header
+  fn resized(data: &[u8], width: u16, height: u16) -> Vec<u8> {
+    let mut data = data.to_vec();
+    let is_frame = |w: &[u8]| w == [0xFF, 0xC0] || w == [0xFF, 0xC2];
+    let frame = data.windows(2).position(is_frame).unwrap();
+    data[frame + 5..frame + 7].copy_from_slice(&height.to_be_bytes());
+    data[frame + 7..frame + 9].copy_from_slice(&width.to_be_bytes());
+    data
+  }
+
+  // Each block of a picture takes a bit at least. Chrome decodes also what has far less data, but
+  // that takes gigabytes for a few hundred bytes.
+  #[test]
+  fn a_giant_picture_needs_data() {
+    for data in [
+      fixture!("420-37x9.jpg"),
+      fixture!("444-progressive-33x17.jpg"),
+    ] {
+      let giant = resized(data, 16000, 16000);
+      for end in [giant.len(), giant.len() - 2] {
+        assert!(matches!(
+          decode_jpeg(&giant[..end], 8, true),
+          Ok(JpegDecode::Incomplete { rows_started: true })
+        ));
+      }
+      // Up to 16M pixels it is decoded
+      let large = resized(data, 65500, 256);
+      assert!(matches!(
+        decode_jpeg(&large, 1, true),
+        Ok(JpegDecode::Frame { .. })
+      ));
+      // A picture with a byte for 8 blocks can be whole
+      let mut enough = resized(data, 65500, 264);
+      assert!(matches!(
+        decode_jpeg(&enough, 1, true),
+        Ok(JpegDecode::Incomplete { .. })
+      ));
+      enough.resize(3 * 65504 * 264 / 64 / 8, 0);
+      assert!(matches!(
+        decode_jpeg(&enough, 1, true),
+        Ok(JpegDecode::Frame { .. })
+      ));
+    }
+  }
+
   // Blink's frame turns partial once its output loop runs: right after the header for a
   // sequential JPEG, once the first scan has begun for a progressive one. Chrome's ImageDecoder
   // stays with RGB once a decode of part of the data got that far.

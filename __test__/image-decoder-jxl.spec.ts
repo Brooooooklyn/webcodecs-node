@@ -11,11 +11,13 @@
  */
 
 import test from 'ava'
+import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
+import { leakCheckingEnv } from './helpers/asan.js'
 import { ImageDecoder, type VideoFrame } from '../index.js'
 
 const fixtures = join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'jxl')
@@ -212,4 +214,46 @@ test('damaged frames settle', async (t) => {
       }
     }
   }
+})
+
+/** Decodes the first frame of each file while the process may not start another thread */
+const WITHOUT_THREADS = `
+const { execFileSync, spawnSync } = require('node:child_process');
+const { createHash } = require('node:crypto');
+const { readFileSync } = require('node:fs');
+const { ImageDecoder } = require('./index.js');
+const files = process.argv.slice(1).map((name) => readFileSync(name));
+const decode = async (data) => {
+  const decoder = new ImageDecoder({ type: 'image/jxl', data });
+  const { image } = await decoder.decode();
+  const bytes = Buffer.alloc(image.allocationSize());
+  await image.copyTo(bytes);
+  return createHash('sha256').update(bytes).digest('hex');
+};
+(async () => {
+  // Now there is the thread that decodes
+  const before = [];
+  for (const data of files) before.push(await decode(data));
+  try {
+    execFileSync('prlimit', ['--pid', String(process.pid), '--nproc=1:1']);
+    // The limit is not for root
+    if (process.getuid() === 0) process.setuid(65534);
+  } catch {}
+  const limited = spawnSync('true').error?.code === 'EAGAIN';
+  const after = [];
+  for (const data of files) after.push(await decode(data));
+  console.log(JSON.stringify({ limited, before, after }));
+})();`
+
+// libjxl's own threads end the process then
+test('a picture needs no thread of its own', (t) => {
+  const files = Object.keys(chrome).map((name) => join(fixtures, name))
+  const stdout = execFileSync(process.execPath, ['-e', WITHOUT_THREADS, ...files], {
+    encoding: 'utf8',
+    env: leakCheckingEnv(),
+  })
+  const { limited, before, after } = JSON.parse(stdout) as { limited: boolean; before: string[]; after: string[] }
+  t.is(before.length, files.length)
+  t.deepEqual(after, before)
+  if (!limited) t.log('There is no way here to limit the threads')
 })

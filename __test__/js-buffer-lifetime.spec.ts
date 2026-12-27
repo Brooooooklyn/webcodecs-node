@@ -755,14 +755,13 @@ test('loadBuffer keeps its argument check and its rejection for every demuxer', 
     [WebMDemuxer, mkv],
   ] as const) {
     const demuxer = new Demuxer({ videoOutput: () => {}, error: () => {} })
-    // Not a Uint8Array: a synchronous throw, as before.
-    t.throws(() => demuxer.loadBuffer(new Uint16Array(4) as unknown as Uint8Array), {
+    await t.throwsAsync(demuxer.loadBuffer(new Uint16Array(4) as unknown as Uint8Array), {
       instanceOf: TypeError,
       message: 'Expected a Uint8Array',
     })
     await demuxer.loadBuffer(bytes)
     t.truthy(demuxer.videoDecoderConfig, Demuxer.name)
-    t.throws(() => demuxer.loadBuffer({} as Uint8Array), { message: 'Expected a Uint8Array' })
+    await t.throwsAsync(demuxer.loadBuffer({} as Uint8Array), { message: 'Expected a Uint8Array' })
     await t.throwsAsync(demuxer.loadBuffer(bytes), { message: 'Demuxer already loaded. Call close() first.' })
     demuxer.close()
     await t.throwsAsync(demuxer.loadBuffer(bytes), { message: 'Demuxer already loaded. Call close() first.' })

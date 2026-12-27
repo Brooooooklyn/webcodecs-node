@@ -7,8 +7,8 @@
 use napi::bindgen_prelude::*;
 
 use super::error::{
-  dom_exception_for_rejection, native_type_error, take_pending_exception, throw_as_native_error,
-  type_error, undefined, unless_env_ends,
+  dom_exception_for_rejection, error_value, native_type_error, take_pending_exception,
+  throw_as_native_error, type_error, undefined, unless_env_ends,
 };
 use super::intrinsics::{self, Intrinsic};
 
@@ -236,10 +236,14 @@ pub(crate) fn no_promise_when_env_ends<'env, T>(
 fn rejected<T>(env: &Env, error: Error) -> Result<PromiseRaw<'_, T>> {
   let rejection = match take_pending_exception(env)? {
     Some(exception) => exception,
-    None => match error.reason.strip_prefix("TypeError:") {
-      Some(message) => native_type_error(env, message.trim_start())?,
+    None => match error.reason.split_once(':') {
+      Some(("TypeError", message)) => native_type_error(env, message.trim_start())?,
+      // `native_range_error()` holds the error itself
+      Some(("RangeError", _)) => unsafe {
+        Unknown::from_raw_unchecked(env.raw(), error_value(env, error))
+      },
       // Page code can break the global DOMException; that still rejects, never throws.
-      None => dom_exception_for_rejection(env, error)?,
+      _ => dom_exception_for_rejection(env, error)?,
     },
   };
   let promise = PromiseRaw::<Unknown>::reject(env, rejection)?;

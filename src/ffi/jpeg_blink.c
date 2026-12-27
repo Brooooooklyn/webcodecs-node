@@ -84,10 +84,12 @@ typedef struct {
   ErrorMgr err;
   struct jpeg_source_mgr src;
   struct jpeg_progress_mgr progress;
+  size_t size;   // of the data
   int scale_num; // JPEGImageDecoder::DesiredScaleNumerator, 1-8 (8: full size)
   int allow_yuv; // 0: BGRA even where YUV planes would do (see blink_jpeg_info)
   int yuv;       // decode to YUV planes (raw data out)
-  int rows;      // output_rows() ran: Blink's frame is partial, no longer empty
+  int rows;      // Blink got to output rows: its frame is partial, no longer empty
+  int last_scan; // the scan of the last output pass, once decode() found it
   AVFrame *dst;  // NULL: read the header only
   uint8_t *exif; // with dst: where the Exif data goes
   size_t *exif_size;
@@ -251,6 +253,22 @@ static int all_components_seen(j_decompress_ptr info) {
   return 1;
 }
 
+// Whether the data is far too short for the picture: each block (each sample of a lossless JPEG) of
+// each component takes a bit at least. The rest would be gray, or the color of the last block, and
+// a few hundred bytes would take gigabytes. Chrome decodes that; here only pictures of up to 16M
+// pixels.
+static int lacks_data(const Decoder *d) {
+  const struct jpeg_decompress_struct *info = &d->info;
+  uint64_t blocks = 0;
+  for (int c = 0; c < info->num_components; c++)
+    blocks += (uint64_t)info->comp_info[c].width_in_blocks * info->comp_info[c].height_in_blocks;
+  return (uint64_t)info->image_width * info->image_height > 1 << 24 && d->size < blocks / 8;
+}
+
+// decode() read the whole file and found the scan of the last output pass, d->last_scan. It has to
+// read it again to show it.
+#define DECODE_AGAIN 1
+
 // JPEGImageReader::Decode from kJpegStartDecompress on, into d->dst.
 static int decode(Decoder *d) {
   j_decompress_ptr info = &d->info;
@@ -283,8 +301,12 @@ static int decode(Decoder *d) {
     dummy = info->mem->alloc_sarray((j_common_ptr)info, JPOOL_IMAGE, c[0].width_in_blocks * DCTSIZE, 1)[0];
   if (!jpeg_start_decompress(info)) return AVERROR(EAGAIN);
 
-  int ret;
+  int ret, lacking = lacks_data(d);
   if (!info->buffered_image) {
+    if (lacking) {
+      d->rows = 1;
+      return AVERROR(EAGAIN);
+    }
     if ((ret = output_rows(d, dummy)) < 0) return ret;
   } else {
     // kJpegDecompressBufferedImage: read the scans (stopping at a corrupt-data warning), then
@@ -297,16 +319,37 @@ static int decode(Decoder *d) {
       if ((status == JPEG_REACHED_SOS || status == JPEG_REACHED_EOI || status == JPEG_SUSPENDED) &&
           !first_scan && all_components_seen(info))
         first_scan = info->input_scan_number;
+      if (first_scan) {
+        if (lacking) break;
+        // Blink reads all the scans before its first output pass fails for this
+        progress_monitor((j_common_ptr)info);
+      }
     } while (status != JPEG_SUSPENDED && status != JPEG_REACHED_EOI);
     if (!first_scan) return AVERROR(EAGAIN);
+    d->rows = 1;
+    if (lacking) return AVERROR(EAGAIN);
+    // After a corrupt-data warning Blink outputs the whole image once for every scan that follows,
+    // each time over the last one. Only the last pass shows, and whether a pass is the last one is
+    // known after it. So this runs the passes without their rows, and then starts again. (Rows of
+    // the last scan that are output after all the data was read can differ: libjpeg smooths blocks
+    // by the last good row that it has read so far.) No pass changes how the data is read.
+    int shown;
     for (;;) {
       int scan = info->input_scan_number;
       // Nothing out yet: show the last complete scan rather than one still arriving.
       if (!info->output_scan_number && scan > first_scan && status != JPEG_REACHED_EOI) --scan;
       if (!jpeg_start_output(info, scan)) return AVERROR(EAGAIN);
-      if ((ret = output_rows(d, dummy)) < 0) return ret;
+      shown = status == JPEG_REACHED_EOI || scan == d->last_scan;
+      if (!shown)
+        progress_monitor((j_common_ptr)info);
+      else if ((ret = output_rows(d, dummy)) < 0)
+        return ret;
       if (!jpeg_finish_output(info)) return AVERROR(EAGAIN);
       if (jpeg_input_complete(info) && info->input_scan_number == info->output_scan_number) break;
+    }
+    if (!shown) {
+      d->last_scan = info->output_scan_number;
+      return DECODE_AGAIN;
     }
   }
   // kJpegDone. Without the EOI marker this suspends.
@@ -346,28 +389,45 @@ static int run(Decoder *d) {
   return decode(d);
 }
 
+// Sets up everything but info itself, which jpeg_create_decompress() does.
+static void prepare(Decoder *d, const uint8_t *data) {
+  memset(&d->info, 0, sizeof(d->info));
+  memset(&d->err, 0, sizeof(d->err));
+  memset(&d->src, 0, sizeof(d->src));
+  memset(&d->progress, 0, sizeof(d->progress));
+  d->info.err = jpeg_std_error(&d->err.pub);
+  d->err.pub.error_exit = error_exit;
+  d->err.pub.output_message = output_message;
+  d->src.next_input_byte = data;
+  d->src.bytes_in_buffer = d->size;
+  d->src.init_source = init_source;
+  d->src.fill_input_buffer = fill_input_buffer;
+  d->src.skip_input_data = skip_input_data;
+  d->src.resync_to_restart = jpeg_resync_to_restart;
+  d->src.term_source = term_source;
+  d->progress.progress_monitor = progress_monitor;
+}
+
 static int run_decoder(const uint8_t *data, size_t size, int scale_num, int allow_yuv, AVFrame *dst,
                        int *out, int *rows, uint8_t *exif, size_t *exif_size) {
   Decoder d;
   if (!data || scale_num < 1 || scale_num > 8) return AVERROR(EINVAL);
   memset(&d, 0, sizeof(d));
-  d.info.err = jpeg_std_error(&d.err.pub);
-  d.err.pub.error_exit = error_exit;
-  d.err.pub.output_message = output_message;
-  d.src.next_input_byte = data;
-  d.src.bytes_in_buffer = size;
-  d.src.init_source = init_source;
-  d.src.fill_input_buffer = fill_input_buffer;
-  d.src.skip_input_data = skip_input_data;
-  d.src.resync_to_restart = jpeg_resync_to_restart;
-  d.src.term_source = term_source;
-  d.progress.progress_monitor = progress_monitor;
+  d.size = size;
   d.scale_num = scale_num;
   d.allow_yuv = allow_yuv;
   d.dst = dst;
   d.exif = exif;
   d.exif_size = exif_size;
+  prepare(&d, data);
   int ret = run(&d);
+  if (ret == DECODE_AGAIN) {
+    jpeg_destroy_decompress(&d.info);
+    prepare(&d, data);
+    ret = run(&d);
+    // The same data has the same last scan
+    if (ret == DECODE_AGAIN) ret = AVERROR_BUG;
+  }
   if (ret >= 0 && out) {
     out[0] = (int)d.info.image_width;
     out[1] = (int)d.info.image_height;

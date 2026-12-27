@@ -1,6 +1,6 @@
 # Upgrading from 1.5
 
-This version does what the WebCodecs specification and Chrome do in many places where 1.5 did something else. Most programs run unchanged. This page lists what can make a difference, the changes that are most likely to matter first. The [changelog](../CHANGELOG.md) also has what is new, fixed and faster.
+Version 2.0 does what the WebCodecs specification and Chrome do in many places where 1.5 did something else. Most programs run unchanged. This page lists what can make a difference, the changes that are most likely to matter first. The [changelog](../CHANGELOG.md) also has what is new, fixed and faster.
 
 - [Configurations that are refused now](#configurations-that-are-refused-now)
 - [Video encoding](#video-encoding)
@@ -106,6 +106,7 @@ This version does what the WebCodecs specification and Chrome do in many places 
 - `preferAnimation: false` keeps all frames of a GIF or a JPEG XL. It only chooses between the tracks of an AVIF.
 - Images without colour information are labelled sRGB, and others by what they say, also with an ICC profile. The pixels are not converted. `colorSpaceConversion: 'none'` keeps the matrix and range of YUV frames.
 - A JPEG never gets smaller than 1/8 of its size, however small `desiredWidth` and `desiredHeight` are.
+- A JPEG of more than 16 million pixels fails to decode when it has less than one bit of data for each block of 8x8 pixels. 1.5 gave a picture that was mostly gray, and took gigabytes for it.
 - `completed` rejects with `NotReadableError` when the stream fails; the error of the stream is its `cause`. For a type that is not supported, `tracks.ready` and `decode()` reject with `NotSupportedError` at once, and a stream is not read.
 - `reset()` on a closed decoder does nothing.
 - Small files that declare gigantic pictures fail at once, with the limits of Chrome.
@@ -120,7 +121,7 @@ This version does what the WebCodecs specification and Chrome do in many places 
 - Audio starts at a negative timestamp when the file says that the start is not to be heard (6.5 ms for Opus, 21.3 ms for AAC, 23 ms for MP3, at 48 kHz). 1.5 did the same, in whole milliseconds for WebM and MKV. But its muxers did not write this, and now they do, so audio and video stay together. Video that was cut without encoding starts at one as well, as in 1.5: decode the chunks before 0, but do not show their frames.
 - `codec` in the configs is a full codec string (`avc1.64001f`), and video configs have a `colorSpace` when the file or stream names one. In MP4 it has the name of the sample entry, `hvc1` or `hev1`. WebM and MKV have none, so H.265 is `hev1` there.
 - When a read of the input fails in the middle of a file, for example because a network drive is gone, that is an error, not the end of the file.
-- After an error in the middle of a file `state` is `'failed'`, and `demux()`, `seek()` and the iterator report the same error until you call `close()`. After a `load()` that failed you can call it again. `loadBuffer()`, `seek()`, `demux()` and the track selection throw `TypeError` for arguments of a wrong type or range, for example `demux(-1)`.
+- After an error in the middle of a file `state` is `'failed'`, and `demux()`, `seek()` and the iterator report the same error until you call `close()`. After a `load()` that failed you can call it again. `seek()`, `demux()` and the track selection throw `TypeError` for arguments of a wrong type or range, for example `demux(-1)`. `load()`, `loadBuffer()` and `demuxAsync()` reject with it.
 - `demux()` keeps the process alive until it ends, and an output callback may return a promise to slow it down. When that promise rejects, demuxing ends and the error callback gets the error. 1.5 did not look at the promise, so it was an unhandled rejection.
 - `Mp4Demuxer` refuses AVIF and HEIF pictures. Use `ImageDecoder` for AVIF.
 - `seek()` starts at the last key frame that is shown at or before the time, also in MP4. 1.5 could go one too far back, for example with the exact `timestamp` of a key frame in a file that was cut without encoding, and one too far ahead in H.265 files with open GOPs, as FFmpeg makes them. Only fragmented files that were cut without encoding and have a global index (`sidx`) can still start at an earlier key frame than needed. In H.264 with intra refresh it goes back to a picture that decoding can start from, however far that is. Often it is the first one of the file.
@@ -191,7 +192,7 @@ This version does what the WebCodecs specification and Chrome do in many places 
 - The garbage collector knows how much memory frames, `AudioData`, chunks, codecs, muxers, demuxers and image decoders keep. It frees the ones that nobody closed sooner.
 - Encoding needs less memory. On Linux with glibc, up to 64 MB of the memory of closed frames stays for the next ones, and the rest goes back to the system.
 - The log goes to stderr instead of stdout. A `WEBCODECS_LOG` that does not parse is reported and ignored; it ended the process. An empty one is no log; it logged errors. `ffmpeg=debug` and `ffmpeg=trace` show the finer messages of FFmpeg, which never came.
-- `isConfigSupported()`, `ImageDecoder.decode()` and `ImageDecoder.isTypeSupported()` reject for every wrong argument; some made them throw. `load()`, `loadBuffer()` and `demuxAsync()` of the demuxers throw.
+- Methods that return a promise reject for every wrong argument. In 1.5 `isConfigSupported()`, `ImageDecoder.decode()`, `ImageDecoder.isTypeSupported()`, and `load()`, `loadBuffer()` and `demuxAsync()` of the demuxers could throw.
 
 ## Types and platforms
 

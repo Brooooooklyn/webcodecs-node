@@ -168,15 +168,32 @@ for (const Demuxer of [Mp4Demuxer, WebMDemuxer, MkvDemuxer]) {
     t.notThrows(() => new Demuxer({ error, videoOutput: undefined, audioOutput: null } as never).close())
   })
 
-  test(`${Demuxer.name}: arguments of a wrong type are TypeErrors`, (t) => {
+  test(`${Demuxer.name}: arguments of a wrong type are TypeErrors`, async (t) => {
     const demuxer = new Demuxer({ error: () => {} })
-    const calls: [() => unknown, RegExp][] = [
+    const thrown = new Error('valueOf')
+    const throwing = {
+      valueOf() {
+        throw thrown
+      },
+    }
+    // What returns a promise rejects it, and throws nothing
+    const promises: [() => Promise<void>, RegExp][] = [
       [() => demuxer.load(5 as never), /not a string/],
-      [() => demuxer.load(undefined as never), /not a string/],
+      [() => (demuxer.load as () => Promise<void>)(), /not a string/],
       [() => demuxer.loadBuffer('x' as never), /Expected a Uint8Array/],
+      [() => (demuxer.loadBuffer as () => Promise<void>)(), /Expected a Uint8Array/],
+      [() => demuxer.demuxAsync({} as never), /not of type 'unsigned long'/],
+      [() => demuxer.demuxAsync(-1), /outside the 'unsigned long' value range/],
+    ]
+    for (const [call, message] of promises) {
+      const promise = call()
+      t.is(Object.getPrototypeOf(promise), Promise.prototype, String(call))
+      await t.throwsAsync(promise, { instanceOf: TypeError, message }, String(call))
+    }
+    t.is(await t.throwsAsync(demuxer.demuxAsync(throwing as never)), thrown)
+    const calls: [() => unknown, RegExp][] = [
       [() => demuxer.demux('many' as never), /not of type 'unsigned long'/],
       [() => demuxer.demux(-1), /outside the 'unsigned long' value range/],
-      [() => demuxer.demuxAsync({} as never), /not of type 'unsigned long'/],
       [() => demuxer.seek(undefined as never), /not of type 'long long'/],
       [() => demuxer.seek(Infinity), /infinite/],
       [() => demuxer.selectVideoTrack('first' as never), /not of type 'unsigned long'/],

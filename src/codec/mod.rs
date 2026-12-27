@@ -15,6 +15,7 @@ pub mod hwdevice;
 pub mod hwframes;
 pub mod io_buffer;
 pub mod jpeg;
+mod jxl_threads;
 mod media_foundation;
 mod mp4_boxes;
 pub mod muxer;

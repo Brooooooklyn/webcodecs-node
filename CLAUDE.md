@@ -2,7 +2,7 @@
 
 The W3C WebCodecs API for Node.js: a native addon in Rust (napi-rs) with a statically linked FFmpeg. Behaviour follows the specification and, where that leaves room or Chrome differs, Chrome.
 
-- **For users**: [README.md](README.md) (API, examples, supported codecs and options, limits), [CHANGELOG.md](CHANGELOG.md) and [docs/upgrading-from-1.5.md](docs/upgrading-from-1.5.md). Do not repeat their contents here; keep them right when behaviour changes. What users notice goes under "Unreleased" in the changelog, compared with the last published version, not with an earlier commit. `__test__/readme.spec.ts` runs every TypeScript example of the README.
+- **For users**: [README.md](README.md) (API, examples, supported codecs and options, limits), [CHANGELOG.md](CHANGELOG.md) and [docs/upgrading-from-1.5.md](docs/upgrading-from-1.5.md). Do not repeat their contents here; keep them right when behaviour changes. What users notice goes into the changelog, under the version that is not published yet (or "Unreleased"), compared with the last published version, not with an earlier commit. `__test__/readme.spec.ts` runs every TypeScript example of the README.
 - **FFmpeg build**: [tools/build-ffmpeg/README.md](tools/build-ffmpeg/README.md) (tool, patches, how to make a release and move the pins).
 - **Web Platform Tests**: [`__test__/wpt/README.md`](__test__/wpt/README.md) (results and known differences).
 - **Licences**: [LICENSES.md](LICENSES.md). The source is MIT; the published binaries contain GPL code, so their complete source is published with them ([SOURCE_DISTRIBUTION.md](SOURCE_DISTRIBUTION.md)). See "Licences" below for what a change of dependencies needs.
@@ -31,7 +31,8 @@ src/
 │   ├── picture_times.rs  # Whether pictures come at an even rate, by their timestamps
 │   ├── mp4_boxes.rs      # What FFmpeg does not tell of an MP4 file: whether it is an image, when its tracks end
 │   ├── hwdevice.rs, hwframes.rs, media_foundation.rs                          # Hardware
-│   └── jpeg.rs           # Blink's JPEG decoder on Chrome's libjpeg-turbo (vendor/)
+│   ├── jpeg.rs           # Blink's JPEG decoder on Chrome's libjpeg-turbo (vendor/)
+│   └── jxl_threads.rs    # The thread pool that FFmpeg's libjxl decoder gets, in place of libjxl's own
 ├── webcodecs/            # The classes that JS sees
 │   ├── webidl.rs         # Conversion of every argument and dictionary, as WebIDL defines it
 │   ├── buffer_source.rs  # Reads and writes ArrayBuffers and views safely
@@ -189,7 +190,7 @@ The modules `ffi`, `codec` and `webcodecs` are private, so rustc finds unused co
 - The threads of a decoder are set when it is opened, for 1080p as long as no size is known. Each frame thread more is one more frame that FFmpeg holds back, so `session.rs` waits for those that are more than the size of the pictures needs (`limit_delay()`). For more threads it opens the decoder again, but only at a key frame, after the old one gave all its frames, and where no parameter set gets lost (`follow_picture_size()`, `follow_sps()`). If that fails, the old one goes on.
 - Colours: a complete `colorSpace` in the config, else the stream, else BT.709 limited range.
 - VP8/VP9 alpha is a second stream (`alphaSideData`), decoded when its picture comes out.
-- Images: ported rules name the Chrome or library file that they follow. Frames are decoded on demand; at most 64 MiB of them are kept. An ICC profile only names the colours of a frame (`icc.rs`), by the rules of skcms and Skia; Chrome also converts pixels where no name fits.
+- Images: ported rules name the Chrome or library file that they follow. libjxl's own thread pool ends the process when it gets no thread, so build.rs does not link it, and `codec/jxl_threads.rs` defines its functions. A JPEG with damage in one of its scans is read twice (`decode()` in `jpeg_blink.c`): Blink draws it once for each scan after the damage, and only the last pass shows. Frames are decoded on demand; at most 64 MiB of them are kept. An ICC profile only names the colours of a frame (`icc.rs`), by the rules of skcms and Skia; Chrome also converts pixels where no name fits.
 
 ## Containers: what is not obvious
 

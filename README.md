@@ -583,7 +583,7 @@ WebM and MKV store the alpha picture: create the muxer's track with `alpha: true
 ## Queues, Backpressure and Lifetime
 
 - `encode()` and `decode()` only queue work; each codec has a thread of its own. Watch `encodeQueueSize` or `decodeQueueSize` and the `dequeue` event so that the queue does not grow without limit.
-- FFmpeg and the encoders start more threads, up to a few per core. Where the number of threads is limited, as in many containers, leave room for them: a codec that cannot start one reports an `OperationError`, or its `configure()` throws. A JPEG XL image that cannot start one ends the process.
+- FFmpeg and the encoders start more threads, up to a few per core. Where the number of threads is limited, as in many containers, leave room for them: a codec that cannot start one reports an `OperationError`, or its `configure()` throws.
 - Outputs arrive while a `flush()` is pending. `flush()` resolves after the last of them.
 - When 32 MB or more in at least 4 outputs wait for their callback, the codec pauses until your code lets the event loop run. So never wait for a queue in a blocking loop. A callback cannot wait for a codec, demuxer or image either by running the event loop itself, as the package `deasync` does.
 - `close()` and `reset()` drop all work that is queued. Call `flush()` first if you want its results.
@@ -665,6 +665,8 @@ ImageDecoder supports all W3C spec options:
 **Note:** The pixels are never converted to another colour space. An ICC profile gives the frame its `primaries` and `transfer` if they have a name, as with sRGB, Display P3 or BT.2020, and `null` for what has none, as with Adobe RGB. A profile that has only tables for whole colours gives `null` for both. A damaged profile is not used: the frame is sRGB, or for a PNG what its other chunks say. With a profile for CMYK, or one for gray in a picture with colours, the frame is sRGB, except for a BMP, where such a profile counts as well.
 
 **Note:** `desiredWidth` and `desiredHeight` follow Chrome, not the spec. A missing one, or a 0, is no error: the desired size is then ignored. Chrome decodes a JPEG at M/8 of its size (rounded up), where M = ⌊8 × √(desired area / image area)⌋, at least 1 and at most 8. A JPEG scaled this way is BGRX. Like Chrome, libjpeg-turbo scales the JPEG while it decodes it.
+
+**Note:** A JPEG of more than 16 million pixels fails to decode when it has less than one bit of data for each block of 8x8 pixels. Nearly all of the picture is missing then. Chrome decodes it, mostly gray, but a file of a few hundred bytes can take gigabytes that way.
 
 **Note:** GIF and BMP are not decoded by FFmpeg, but by decoders that follow Chrome: Wuffs' rules for GIF, the `image` crate's for BMP. A GIF frame lasts its delay (0 too) and starts when the frames before it end. A frame that fails to decode rejects with `RangeError`; once every frame failed, `decode()` rejects with `EncodingError` and the decoder closes.
 

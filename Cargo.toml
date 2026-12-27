@@ -3,7 +3,7 @@ members = ["crates/pixel-simd", "tools/build-ffmpeg"]
 
 [package]
 name = "webcodecs-node"
-version = "1.5.0"
+version = "2.0.0"
 edition = "2024"
 authors = ["LongYinan <lynweklm@gmail.com>"]
 description = "WebCodecs API implementation for Node.js using FFmpeg"

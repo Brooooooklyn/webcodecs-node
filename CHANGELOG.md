@@ -2,7 +2,7 @@
 
 Changes that users of `@napi-rs/webcodecs` can notice. For version 1.5.0 and older see the [releases on GitHub](https://github.com/Brooooooklyn/webcodecs-node/releases).
 
-## Unreleased
+## 2.0.0
 
 Most of the code behind the API is new. The classes and methods are the same, but in many places where 1.5.0 did something else, they now do what the WebCodecs specification says and what Chrome does. Most programs run unchanged.
 
@@ -45,7 +45,7 @@ Contents: [Breaking changes](#breaking-changes) · [Specification and Chrome com
 - An exception in an `output` callback is an uncaught exception, which ends the process unless you handle `uncaughtException`. `flush()` resolves. In 1.5.0 `flush()` rejected with it, and the process went on. So catch errors inside the callback.
 - A codec with work, and a demuxer that is running, keep the process alive until your code has all results. 1.5.0 could end without them, with exit code 0.
 - Wrong arguments are `TypeError`s, as WebIDL defines them: unknown enum values, `NaN`, numbers that do not fit, a `description` that is no buffer, options for a codec out of range. 1.5.0 threw plain `Error`s for some and accepted others. `null` counts as 0 where a number is wanted. An index beyond the data is a `RangeError`, and the muxers throw a plain `Error` for a track that they cannot write. Most messages are new, many in the words of Chrome.
-- The methods of WebCodecs that return a promise reject for wrong arguments. `isConfigSupported()`, `ImageDecoder.decode()` and `ImageDecoder.isTypeSupported()` could throw. `load()`, `loadBuffer()` and `demuxAsync()` of the demuxers still throw.
+- Methods that return a promise reject for wrong arguments. In 1.5.0 `isConfigSupported()`, `ImageDecoder.decode()`, `ImageDecoder.isTypeSupported()`, and `load()`, `loadBuffer()` and `demuxAsync()` of the demuxers could throw.
 - An unsupported `configure()` reports its error after the outputs of earlier work. Until then `state` is `'configured'`, and `reset()` cancels the error. 1.5.0 closed the codec at once and dropped the earlier work.
 - Errors while encoding video are always `OperationError`s. Some were `EncodingError`s, for example when a frame could not be scaled.
 - Objects of another version of the package are refused with a `TypeError`. 1.5.0 does not check: a frame of this version that is given to 1.5.0 can crash the process. So update every copy of the package in your project at once. `npm ls @napi-rs/webcodecs` lists them.
@@ -90,6 +90,7 @@ Contents: [Breaking changes](#breaking-changes) · [Specification and Chrome com
 - For a type that is not supported, `tracks.ready` rejects with a `NotSupportedError`. It resolved, and only `decode()` rejected.
 - When a stream fails, `completed` rejects with a `NotReadableError` that has the error of the stream as its `cause`. 1.5.0 rejected with the error itself.
 - `close()` cancels a stream that has not ended, and everything that is pending rejects with an `AbortError`.
+- A JPEG of more than 16 million pixels fails to decode when nearly all of its data is missing (less than one bit for each block of 8x8 pixels). 1.5.0 and Chrome give a picture that is mostly gray.
 
 #### Demuxers and muxers
 
@@ -295,6 +296,8 @@ Both versions were asked for the same bitrate, but the settings behind the modes
 - AVIF pictures that are made of tiles are decoded completely, with their alpha. 1.5.0 gave the first tile.
 - A `desiredWidth` and `desiredHeight` below 1/8 of the size of a JPEG, for thumbnails for example, give it at 1/8. In 1.5.0 `decode()` failed.
 - A still JPEG XL is no longer called animated.
+- A JPEG XL is decoded with the threads that the system allows. When there was none for it, the process ended.
+- A damaged JPEG with many scans is drawn once, not again for each scan. One of 4000x4000 pixels and 90 scans takes 0.4 seconds instead of 5.
 - `colorSpaceConversion: 'none'` keeps the matrix and range of YUV pictures, so that converting them to RGB gives the right colours.
 
 #### Lifetime
@@ -310,7 +313,7 @@ Both versions were asked for the same bitrate, but the settings behind the modes
 ### Security and memory safety
 
 - **Files cannot open other files.** In 1.5.0 a small text file with a playlist, given to a demuxer or to `ImageDecoder`, could open other media files on the machine and give out their contents.
-- **Many small files that are broken or lie about their contents no longer hang the process or take gigabytes.** Examples from 1.5.0: a PNG of 67 bytes took 2 GB, a WebM file of 1 KB kept `load()` busy for more than 40 seconds, and an H.265 stream of a few hundred bytes or a cut JPEG XL never let the decoder finish. A picture still takes what the size in its header needs, and a JPEG does so even when most of its data is missing. With 16000x16000 pixels, a WebP of 36 bytes takes 2 GB, a damaged JPEG of 6 KB 2 GB and a minute, and the last of 24 frames in an animated WebP of 1 KB almost a minute. Limit the time and memory for files that you do not trust.
+- **Many small files that are broken or lie about their contents no longer hang the process or take gigabytes.** Examples from 1.5.0: a PNG of 67 bytes took 2 GB, a damaged JPEG of 6 KB 2 GB and more than a minute, a WebM file of 1 KB kept `load()` busy for more than 40 seconds, and an H.265 stream of a few hundred bytes or a cut JPEG XL never let the decoder finish. A picture still takes what the size in its header needs, if its data can be all there. With 16000x16000 pixels, a WebP of 36 bytes takes 2 GB, and the last of 24 frames in an animated WebP of 1 KB almost a minute. Limit the time and memory for files that you do not trust.
 - **Chunks of 2 GiB and more are refused.** 1.5.0 cut the size to 32 bits, and could write behind the memory that it had allocated.
 - **The functions of a demuxer's iterator keep the demuxer alive.** In 1.5.0 a program that kept only `next`, as in `const { next } = demuxer[Symbol.asyncIterator]()`, crashed after a garbage collection. `for await` was not affected.
 - **Objects of another version of the package** are refused. A copy of 1.5.0 in the same project still reads their memory with the wrong layout and can crash, so update every copy.

@@ -748,9 +748,9 @@ fn link_static_ffmpeg(lib_dir: &Path, target_os: &str, extra_lib_dir: Option<&Pa
     ("webpdemux", false), // WebP demuxer
     ("sharpyuv", false),  // WebP YUV conversion
     // JPEG XL support - built on all platforms via build-ffmpeg tool
-    // Link order matters: jxl depends on jxl_threads, hwy, brotli, lcms2
+    // Link order matters: jxl depends on hwy, brotli, lcms2. FFmpeg also uses the thread pool of
+    // jxl_threads, but gets the one in src/codec/jxl_threads.rs.
     ("jxl", true),          // libjxl core
-    ("jxl_threads", true),  // libjxl threading
     ("jxl_cms", false),     // libjxl color management - optional
     ("hwy", true),          // Highway SIMD library
     ("brotlienc", true),    // Brotli encoder

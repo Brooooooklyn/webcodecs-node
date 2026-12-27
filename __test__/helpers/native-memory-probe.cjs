@@ -233,6 +233,7 @@ const scenarios = {
       'chunk of shared memory': await errorOf(() => new EncodedVideoChunk({ type: 'key', timestamp: 0, data: shared })),
       'copyTo() to shared memory': await errorOf(() => chunk.copyTo(shared)),
       loadBuffer: await errorOf(() => demuxer.loadBuffer(data)),
+      isConfigSupported: await errorOf(() => VideoDecoder.isConfigSupported({ codec: 'vp8', description: data })),
       image: await errorOf(() => new ImageDecoder({ type: 'image/png', data })),
       finalize: await errorOf(() => muxer.finalize()),
     }

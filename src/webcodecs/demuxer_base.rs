@@ -1346,12 +1346,11 @@ macro_rules! demuxer_members {
         ts_args_type = "path: string",
         ts_return_type = "Promise<void>"
       )]
-      pub fn load<'env>(
-        &self,
-        env: &'env Env,
-        path: webidl::StrictString,
-      ) -> Result<PromiseRaw<'env, ()>> {
-        webidl::no_promise_when_env_ends(env, self.inner.load_file(env, path.0))
+      pub fn load<'env>(&self, env: &'env Env, path: Unknown) -> Result<PromiseRaw<'env, ()>> {
+        webidl::promise(env, || {
+          let path = webidl::StrictString::from_unknown(path)?;
+          self.inner.load_file(env, path.0)
+        })
       }
 
       /// Load a file that is already in memory
@@ -1368,7 +1367,7 @@ macro_rules! demuxer_members {
         env: &'env Env,
         data: Unknown,
       ) -> Result<PromiseRaw<'env, ()>> {
-        webidl::no_promise_when_env_ends(env, self.inner.load_buffer(env, data))
+        webidl::promise(env, || self.inner.load_buffer(env, data))
       }
 
       /// The next chunk for the async iterator, null at the end. class_shape.js makes the iterator
@@ -1461,11 +1460,13 @@ macro_rules! demuxer_members {
       pub fn demux_async<'env>(
         &self,
         env: &'env Env,
-        count: Option<webidl::UnsignedLong>,
+        count: Unknown,
       ) -> Result<PromiseRaw<'env, ()>> {
-        let session = self.inner.demux(count.map(|count| count.0));
-        let promise = env.spawn_future(async move { session?.await });
-        webidl::no_promise_when_env_ends(env, promise)
+        webidl::promise(env, || {
+          let count = Option::<webidl::UnsignedLong>::from_unknown(count)?;
+          let session = self.inner.demux(count.map(|count| count.0));
+          env.spawn_future(async move { session?.await })
+        })
       }
 
       /// Seek to a timestamp in microseconds
