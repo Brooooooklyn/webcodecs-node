@@ -2,7 +2,7 @@
 
 The W3C WebCodecs API for Node.js: a native addon in Rust (napi-rs) with a statically linked FFmpeg. Behaviour follows the specification and, where that leaves room or Chrome differs, Chrome.
 
-- **For users**: [README.md](README.md) (API, examples, supported codecs and options, limits) and [docs/upgrading-from-1.5.md](docs/upgrading-from-1.5.md). Do not repeat their contents here; keep them right when behaviour changes. `__test__/readme.spec.ts` runs every TypeScript example of the README.
+- **For users**: [README.md](README.md) (API, examples, supported codecs and options, limits), [CHANGELOG.md](CHANGELOG.md) and [docs/upgrading-from-1.5.md](docs/upgrading-from-1.5.md). Do not repeat their contents here; keep them right when behaviour changes. What users notice goes under "Unreleased" in the changelog, compared with the last published version, not with an earlier commit. `__test__/readme.spec.ts` runs every TypeScript example of the README.
 - **FFmpeg build**: [tools/build-ffmpeg/README.md](tools/build-ffmpeg/README.md) (tool, patches, how to make a release and move the pins).
 - **Web Platform Tests**: [`__test__/wpt/README.md`](__test__/wpt/README.md) (results and known differences).
 - **Licences**: [LICENSES.md](LICENSES.md). The source is MIT; the published binaries contain GPL code, so their complete source is published with them ([SOURCE_DISTRIBUTION.md](SOURCE_DISTRIBUTION.md)). See "Licences" below for what a change of dependencies needs.

@@ -142,8 +142,8 @@ export interface VideoEncoderConfig {
   latencyMode?: LatencyMode
   /**
    * What the frames show, as the `contentHint` of a MediaStreamTrack: 'text' and 'detail' make
-   * the software encoders use the tools and settings for screen content. 'motion' and all other
-   * values stand for camera pictures.
+   * the software encoders of VP8, VP9 and AV1 use the tools and settings for screen content.
+   * 'motion' and all other values stand for camera pictures.
    */
   contentHint?: string
   /** AVC-specific configuration */

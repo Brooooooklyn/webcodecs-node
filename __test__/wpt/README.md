@@ -32,6 +32,7 @@ spec.
   The codec string `vp9` is accepted, which WPT wants refused as ambiguous. AudioEncoder converts input that differs from
   its config, see [below](#audioencoder-input-unlike-its-config).
 - **Skipped:** tests that compare with `drawImage()` of a VideoFrame, close an ImageBitmap, or need an empty canvas.
+  They are 540 tests in 6 entries, because two patterns stand for the 536 of `videoFrame-copyTo-rgb`.
 
 **Format Conversion (WPT `videoFrame-copyTo-rgb.any.js`):**
 

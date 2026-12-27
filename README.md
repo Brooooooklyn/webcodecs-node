@@ -15,7 +15,7 @@ The [W3C WebCodecs API](https://w3c.github.io/webcodecs/) for Node.js, with FFmp
 - **Hardware acceleration** - with automatic fallback to software, see [Hardware Acceleration](#hardware-acceleration)
 - **Nothing to install** - prebuilt for macOS, Windows and Linux (glibc and musl; x64, arm64 and armv7)
 
-Coming from version 1.5? See [Upgrading from 1.5](docs/upgrading-from-1.5.md).
+See the [changelog](CHANGELOG.md) for what is new. Coming from version 1.5? See [Upgrading from 1.5](docs/upgrading-from-1.5.md).
 
 ## Installation
 
@@ -462,11 +462,11 @@ JPEG, PNG and APNG, WebP, GIF, BMP, AVIF and JPEG XL (`image/jpeg`, `image/png`,
 
 ### Containers
 
-| Container | Video codecs                | Audio codecs                                   | Demuxer       | Muxer       |
-| --------- | --------------------------- | ---------------------------------------------- | ------------- | ----------- |
-| MP4       | H.264, H.265, AV1           | AAC, Opus, MP3, FLAC; reading only: ALAC, AC-3 | `Mp4Demuxer`  | `Mp4Muxer`  |
-| WebM      | VP8, VP9, AV1               | Opus, Vorbis                                   | `WebMDemuxer` | `WebMMuxer` |
-| MKV       | H.264, H.265, VP8, VP9, AV1 | AAC, Opus, Vorbis, FLAC, MP3, ALAC, AC-3, PCM  | `MkvDemuxer`  | `MkvMuxer`  |
+| Container | Video codecs                              | Audio codecs                                        | Demuxer       | Muxer       |
+| --------- | ----------------------------------------- | --------------------------------------------------- | ------------- | ----------- |
+| MP4       | H.264, H.265, AV1; reading only: VP8, VP9 | AAC, Opus, MP3, FLAC; reading only: ALAC, AC-3, PCM | `Mp4Demuxer`  | `Mp4Muxer`  |
+| WebM      | VP8, VP9, AV1                             | Opus, Vorbis                                        | `WebMDemuxer` | `WebMMuxer` |
+| MKV       | H.264, H.265, VP8, VP9, AV1               | AAC, Opus, Vorbis, FLAC, MP3, ALAC, AC-3, PCM       | `MkvDemuxer`  | `MkvMuxer`  |
 
 ## Platform Support
 
@@ -515,12 +515,12 @@ The hardware encoders and decoders of Linux and Windows are written against FFmp
 
 ### Latency Mode
 
-- `latencyMode: 'quality'` (the default) takes more time for better pictures at the same rate: about 3 times the CPU time of `'realtime'` for VP9, several times for VP8, 1.4 times for H.264 in Main and High profile, and hardly more in Baseline. H.265 also looks ahead and uses B-frames, so its chunks come some frames later, and in the order in which they are decoded: their timestamps go back at times. The muxers of this package and mediabunny expect that. For libraries that need rising timestamps, such as mp4-muxer and @remotion/webcodecs, use `'realtime'`. The chunks of the other codecs come right after their frames, in the order of the timestamps.
-- `latencyMode: 'realtime'` is for live video: every chunk comes right after its frame, for every codec but [AV1 on Windows x64](#platform-support), and there are no key frames but the first one and those that you ask for.
+- `latencyMode: 'quality'` (the default) takes more time for better pictures at the same rate: about 3 times the CPU time of `'realtime'` for VP9, several times for VP8, 1.4 times for H.264 in Main and High profile, and hardly more in Baseline. H.265 also looks ahead and uses B-frames, so its chunks come some frames later, and in the order in which they are decoded: their timestamps go back at times. The muxers of this package and mediabunny expect that. For libraries that need rising timestamps, such as mp4-muxer and @remotion/webcodecs, use `'realtime'`. The first H.265 frame after a `flush()` is a key frame in this mode. The chunks of the other codecs come right after their frames, in the order of the timestamps, except for [AV1 on Windows x64](#platform-support), which is 13 frames late, and for H.264 in Main and High profile from the hardware encoder of macOS, which uses B-frames too.
+- `latencyMode: 'realtime'` is for live video: every chunk comes right after its frame, for every codec but [AV1 on Windows x64](#platform-support), and there are no key frames at fixed distances. Besides the first one and those that you ask for, H.264 and VP9 can make one where the scene changes, and H.265 when the frames come at another rate than `framerate` says.
 
 A player can only seek to key frames. In quality mode there is one at least every 250 frames, every 128 for VP8, but none for AV1. Ask for more with `encode(frame, { keyFrame: true })`.
 
-`contentHint: 'text'` or `'detail'` tells the software encoders that the video shows a screen. Everything else is encoded as camera pictures.
+`contentHint: 'text'` or `'detail'` tells the software encoders of VP8, VP9 and AV1 (not on Windows x64) that the video shows a screen. H.264 has no settings for that, and H.265 only leaves out B-frames, at a constant bitrate. Everything else is encoded as camera pictures.
 
 ### Bitrate
 
@@ -541,7 +541,7 @@ encoder.close()
 
 ### Changes While Encoding
 
-`configure()` can be called again at any time; the frames before it are encoded with the old config first. When only `bitrate` or `framerate` change, H.264, VP9, AV1 (not on Windows x64) and VP8 with `bitrateMode: 'constant'` go on without a key frame. Every other change starts with a key frame.
+`configure()` can be called again at any time; the frames before it are encoded with the old config first. When only `bitrate` or `framerate` change, the software encoders of H.264, VP9, AV1 (not on Windows x64) and VP8 with `bitrateMode: 'constant'` go on without a key frame. Every other change starts with a key frame. For hardware, the default on macOS, see [Hardware Acceleration](#hardware-acceleration).
 
 ### Codec Strings and Levels
 
@@ -583,7 +583,7 @@ WebM and MKV store the alpha picture: create the muxer's track with `alpha: true
 ## Queues, Backpressure and Lifetime
 
 - `encode()` and `decode()` only queue work; each codec has a thread of its own. Watch `encodeQueueSize` or `decodeQueueSize` and the `dequeue` event so that the queue does not grow without limit.
-- FFmpeg and the encoders start more threads, up to a few per core. Where the number of threads is limited, as in many containers, leave room for them: an H.265 encoder that cannot start one never answers. Nor do the encoders for VP8, VP9, AV1, H.265, Opus, MP3 and Vorbis, the Opus decoders and the JPEG XL images that the process opens after it.
+- FFmpeg and the encoders start more threads, up to a few per core. Where the number of threads is limited, as in many containers, leave room for them: a codec that cannot start one reports an `OperationError`, or its `configure()` throws. A JPEG XL image that cannot start one ends the process.
 - Outputs arrive while a `flush()` is pending. `flush()` resolves after the last of them.
 - When 32 MB or more in at least 4 outputs wait for their callback, the codec pauses until your code lets the event loop run. So never wait for a queue in a blocking loop. A callback cannot wait for a codec, demuxer or image either by running the event loop itself, as the package `deasync` does.
 - `close()` and `reset()` drop all work that is queued. Call `flush()` first if you want its results.
