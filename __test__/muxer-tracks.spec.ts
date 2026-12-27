@@ -32,7 +32,17 @@ import {
   WebMDemuxer,
   WebMMuxer,
 } from '../index.js'
-import { boxes, chunkData, demuxAll, element, findBox, matroska, uintElement } from './helpers/containers.js'
+import {
+  boxes,
+  chunkData,
+  demuxAll,
+  element,
+  findBox,
+  matroska,
+  matroskaElement,
+  matroskaTrackNumber,
+  uintElement,
+} from './helpers/containers.js'
 import { hasPatchedEncoders } from './helpers/ffmpeg-archive.js'
 import { h264Stream } from './helpers/h264-stream.js'
 import { decodeAudio, decodeVideo, encodeAudio, encodeVideo, FRAME_DURATION, HEIGHT, WIDTH } from './helpers/media.js'
@@ -707,7 +717,7 @@ for (const { name, Muxer, Demuxer, options, codec } of [
     }
     demuxer.close()
     // Cues are the index of Matroska
-    if (Demuxer !== Mp4Demuxer) t.true(Buffer.from(file).includes(Buffer.from([0x1c, 0x53, 0xbb, 0x6b])))
+    if (Demuxer !== Mp4Demuxer) t.truthy(matroskaElement(file, 0x1c53bb6b)?.length)
   })
 }
 
@@ -888,10 +898,7 @@ test('chunks of a video in Matroska without a frame rate have no duration', asyn
 // ============================================================================
 
 /** The Matroska element BitDepth, or undefined */
-function bitDepth(file: Uint8Array): number | undefined {
-  const at = Buffer.from(file).indexOf(Buffer.from([0x62, 0x64, 0x81]))
-  return at < 0 ? undefined : file[at + 3]
-}
+const bitDepth = (file: Uint8Array) => matroskaTrackNumber(file, 0xe1, 0x6264)
 
 test('The sample size of FLAC is in the sample entry and in Matroska', async (t) => {
   // Chrome refuses an MP4 file where STREAMINFO says something else

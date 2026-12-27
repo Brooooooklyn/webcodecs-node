@@ -16,7 +16,7 @@ import {
   WebMDemuxer,
   WebMMuxer,
 } from '../index.js'
-import { boxes, chunkData, type Demuxed, demuxAll } from './helpers/containers.js'
+import { boxes, chunkData, type Demuxed, demuxAll, matroskaTrackNumber } from './helpers/containers.js'
 import { hasPatchesAfterWebcodecs2 } from './helpers/ffmpeg-archive.js'
 import { silentAvcc } from './helpers/h264-stream.js'
 import { encodeAudio, encodeVideo, FRAME_DURATION, HEIGHT, WIDTH } from './helpers/media.js'
@@ -85,10 +85,10 @@ for (const Muxer of [MkvMuxer, WebMMuxer]) {
         const muxer = new Muxer({ live: true })
         muxer.addVideoTrack({ codec, ...size, alpha })
         for (const { chunk, metadata } of video) muxer.addVideoChunk(chunk, metadata)
-        const file = Buffer.from(muxer.finalize())
+        const file = muxer.finalize()
         muxer.close()
-        t.true(file.includes(Buffer.from([0x53, 0xc0, 0x81, 1])), 'AlphaMode')
-        t.true(file.includes(Buffer.from([0x55, 0xee, 0x81, 1])), 'MaxBlockAdditionID')
+        t.is(matroskaTrackNumber(file, 0xe0, 0x53c0), 1, 'AlphaMode')
+        t.is(matroskaTrackNumber(file, 0x55ee), 1, 'MaxBlockAdditionID')
       }
     })
   }

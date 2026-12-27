@@ -195,3 +195,36 @@ export function matroska(
   const info = element(0x1549a966, uintElement(0x2ad7b1, timestampScale))
   return Buffer.concat([header, element(0x18538067, info, element(0x1654ae6b, ...entries), extra, ...media)])
 }
+
+/**
+ * The content of the first Matroska element at a path of ids below the segment, or undefined. A search for the
+ * bytes of an id would also find them in the random ids and checksums of the file, in one of about 2000.
+ */
+export function matroskaElement(file: Uint8Array, ...path: number[]): Buffer | undefined {
+  const find = (data: Buffer, [id, ...rest]: number[]): Buffer | undefined => {
+    for (let at = 0; at < data.length;) {
+      const idLength = Math.clz32(data[at]) - 23
+      const sizeLength = Math.clz32(data[at + idLength]) - 23
+      const start = at + idLength + sizeLength
+      if (start > data.length) return undefined
+      const size = BigInt.asUintN(7 * sizeLength, BigInt(`0x${data.toString('hex', at + idLength, start)}`))
+      // All bits are set when nobody knows the size yet
+      const isOpen = size === (1n << BigInt(7 * sizeLength)) - 1n
+      const end = isOpen ? data.length : start + Number(size)
+      if (data.readUIntBE(at, idLength) === id) {
+        const content = data.subarray(start, end)
+        const found = rest.length === 0 ? content : find(content, rest)
+        if (found) return found
+      }
+      at = end
+    }
+    return undefined
+  }
+  return find(Buffer.from(file), [0x18538067, ...path])
+}
+
+/** The same for a number in a track entry. */
+export function matroskaTrackNumber(file: Uint8Array, ...path: number[]): number | undefined {
+  const content = matroskaElement(file, 0x1654ae6b, 0xae, ...path)
+  return content && Number.parseInt(content.toString('hex'), 16)
+}

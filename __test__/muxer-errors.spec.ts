@@ -17,7 +17,7 @@ import {
   WebMDemuxer,
   WebMMuxer,
 } from '../index.js'
-import { demuxAll } from './helpers/containers.js'
+import { demuxAll, matroskaTrackNumber } from './helpers/containers.js'
 import { silentAvcc } from './helpers/h264-stream.js'
 import { encodeVideo, HEIGHT, vorbisFixture, WIDTH } from './helpers/media.js'
 
@@ -238,10 +238,7 @@ test('streamed MKV: AAC that starts long after the video keeps its delay', async
   muxer.addAudioChunk(audio(30_000_000, undefined, 21_333))
   const file = finish(muxer)
   // CodecDelay in nanoseconds
-  const at = Buffer.from(file).indexOf(Buffer.from([0x56, 0xaa]))
-  t.true(at > 0)
-  const length = file[at + 2] & 0x0f
-  t.is(Number.parseInt(Buffer.from(file.subarray(at + 3, at + 3 + length)).toString('hex'), 16), 21_333_333)
+  t.is(matroskaTrackNumber(file, 0x56aa), 21_333_333)
   const result = await demuxAll(MkvDemuxer, file)
   const times = result.audio.map(({ timestamp }) => timestamp)
   t.deepEqual(

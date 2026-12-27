@@ -18,7 +18,7 @@ import {
   WebMDemuxer,
   WebMMuxer,
 } from '../index.js'
-import { box, chunkData, demuxAll, findBox, replaceBox } from './helpers/containers.js'
+import { box, chunkData, demuxAll, findBox, matroskaTrackNumber, replaceBox } from './helpers/containers.js'
 import { type EncodedAudio, encodeAudio, encodeVideo, HEIGHT, WIDTH } from './helpers/media.js'
 
 const SAMPLE_RATE = 48_000
@@ -122,14 +122,6 @@ for (const codec of ['mp4a.40.2', 'opus', 'mp3', 'flac']) {
   }
 }
 
-/** The value of the first unsigned Matroska element with this id of two bytes. */
-function matroskaNumber(file: Uint8Array, id: number): number | undefined {
-  const at = Buffer.from(file).indexOf(Buffer.from([id >> 8, id & 0xff]))
-  if (at < 0) return undefined
-  const length = file[at + 2] & 0x7f
-  return Buffer.from(file).readUIntBE(at + 3, length)
-}
-
 for (const [codec, delay] of [
   ['opus', 312],
   ['mp4a.40.2', 1024],
@@ -145,9 +137,9 @@ for (const [codec, delay] of [
     }
     for (const options of [{}, { live: true }]) {
       const file = mux(new MkvMuxer(options))
-      const codecDelay = matroskaNumber(file, 0x56aa)
+      const codecDelay = matroskaTrackNumber(file, 0x56aa)
       t.true(Math.abs(codecDelay! - (delay / SAMPLE_RATE) * 1e9) <= 1, `${codecDelay}`)
-      t.is(matroskaNumber(file, 0x56bb), codec === 'opus' ? 80_000_000 : undefined, 'SeekPreRoll')
+      t.is(matroskaTrackNumber(file, 0x56bb), codec === 'opus' ? 80_000_000 : undefined, 'SeekPreRoll')
     }
     for (const options of [{}, { fragmented: true }]) {
       const file = mux(new Mp4Muxer(options))
