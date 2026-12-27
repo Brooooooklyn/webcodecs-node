@@ -16,6 +16,8 @@ const execFileAsync = promisify(execFile)
 async function probe<T>(scenario: string, ...args: string[]): Promise<T> {
   // CI sets WEBCODECS_LOG. The child runs without it: execFile() ends a child whose log is above 1 MiB.
   const { WEBCODECS_LOG: _, ...env } = process.env
+  // Else glibc keeps freed buffers of V8 in its heap, which would count as memory of the muxer
+  if (scenario === 'stalled') env.MALLOC_MMAP_THRESHOLD_ = '131072'
   const child = ['__test__/helpers/native-memory-probe.cjs', scenario, ...args]
   const { stdout } = await execFileAsync(process.execPath, child, { env, timeout: 120_000 })
   return JSON.parse(stdout) as T
@@ -91,7 +93,7 @@ for (const format of ['I420', 'RGBA']) {
 testLinux('a streaming muxer that was read late does not keep the memory that it needed', async (t) => {
   const { read, left } = await probe<{ read: number; left: number }>('stalled')
   t.true(read > 200 * 2 ** 20)
-  t.true(underAsan || left < 100, `${left} MB more in use after ${read >> 20} MB were read`)
+  t.true(underAsan || left < 50, `${left} MB more in use after ${read >> 20} MB were read`)
 })
 
 // AddressSanitizer reserves far more address space than any limit, and an emulator would get the limit too.

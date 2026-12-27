@@ -1500,11 +1500,14 @@ test('VideoEncoder: queued dequeue event survives codec GC', (t) => {
       enc.encode(f, { keyFrame: true });
       f.close();
     })();
-    globalThis.gc();
-    setTimeout(() => {
+    // The event may have to wait for a hardware encoder to answer
+    const deadline = Date.now() + 10_000;
+    const check = () => {
       globalThis.gc();
+      if (!fired && Date.now() < deadline) return setTimeout(check, 10);
       console.log('FIRED:' + fired + ' TARGET:' + targetOk + ' THIS:' + thisOk);
-    }, 1500);
+    };
+    check();
   `
   const output = execFileSync(process.execPath, ['--expose-gc', '-e', script], {
     cwd: process.cwd(),

@@ -158,42 +158,61 @@ for (const [name, type, make] of [
 /** In a process of its own: how far the peak RSS rose, in MiB, by many pictures at the same time */
 const AT_ONCE = `
 const { ImageDecoder } = require('./index.js');
+const { readFileSync } = require('node:fs');
+// On Linux, the other number starts with that of the parent
+const peak = () => process.platform === 'linux'
+  ? Number(/VmHWM:\\s*(\\d+)/.exec(readFileSync('/proc/self/status', 'latin1'))[1])
+  : process.resourceUsage().maxRSS;
 (async () => {
-  const [count, base64] = process.argv.slice(1);
+  const [count, side, base64] = process.argv.slice(1);
   const data = Buffer.from(base64, 'base64');
-  const start = process.resourceUsage().maxRSS;
-  const decode = async () => {
-    const decoder = new ImageDecoder({ type: 'image/png', data });
+  const start = peak();
+  const widths = await Promise.all(Array.from({ length: Number(count) }, async () => {
+    const init = { type: 'image/jpeg', data, desiredWidth: Number(side), desiredHeight: Number(side) };
+    const decoder = new ImageDecoder(init);
     const { image } = await decoder.decode();
+    const { codedWidth } = image;
     image.close();
     decoder.close();
-  };
-  await Promise.all(Array.from({ length: Number(count) }, decode));
-  console.log(Math.round((process.resourceUsage().maxRSS - start) / 1024));
+    return codedWidth;
+  }));
+  console.log(JSON.stringify({ widths: [...new Set(widths)], grown: Math.round((peak() - start) / 1024) }));
 })();`
 
 test('ImageDecoder: many pictures at the same time take the memory of as many as there are cores', async (t) => {
   if (underAsan) return t.pass('it keeps freed memory')
-  // 16 MiB each
-  const side = 2048
-  const row = Array.from({ length: side / 8 }, (_, x) => x & 255)
-  const data = png(
-    side,
-    side,
-    0,
-    1,
-    Array.from({ length: side }, () => row),
-  )
+  // A progressive JPEG takes 15 MiB while it is decoded, for the coefficients of all its blocks, and its picture in
+  // an eighth of the size only half a MiB. So those that are decoded but wait for a slow JS thread do not count.
+  const side = 2816
+  const size = [side >> 8, side & 255]
+  const blocks = (side / 8) ** 2
+  const segment = (marker: number, ...data: number[]) => Buffer.from([0xff, marker, 0, data.length + 2, ...data])
+  /** A Huffman table with one symbol, for the code 0 */
+  const table = (id: number, symbol: number) => segment(0xc4, id, 1, ...Array<number>(15).fill(0), symbol)
+  // 14 bits for 8192 blocks without coefficients
+  const empty = Buffer.alloc(Math.ceil((Math.ceil(blocks / 8192) * 14) / 8))
+  // A scan for each coefficient, so that the decodes last long enough to be there at the same time
+  const scans = Array.from({ length: 63 }, (_, i) => [segment(0xda, 1, 1, 0, i + 1, i + 1, 0), empty])
+  const data = Buffer.concat([
+    Buffer.from([0xff, 0xd8]),
+    segment(0xdb, 0, ...Array<number>(64).fill(1)),
+    table(0, 0),
+    table(0x10, 0xd0),
+    segment(0xc2, 8, ...size, ...size, 1, 1, 0x11, 0),
+    segment(0xda, 1, 1, 0, 0, 0, 0),
+    Buffer.alloc(blocks / 8),
+    ...scans.flat(),
+    Buffer.from([0xff, 0xd9]),
+  ])
   const count = 16 * Math.max(2, availableParallelism())
-  const base64 = Buffer.from(data).toString('base64')
-  const isLittle = (grown: number) => grown > 0 && grown < (count * 16) / 2
-  const grown: number[] = []
-  // On a busy machine JS can get its turn only after most were decoded. They are still there then.
-  while (grown.length < 5 && !grown.some(isLittle)) {
-    const { stdout } = await promisify(execFile)(process.execPath, ['-e', AT_ONCE, String(count), base64])
-    grown.push(Number(stdout))
-  }
-  t.true(grown.some(isLittle), `${grown} MiB for ${count} pictures`)
+  const args = ['-e', AT_ONCE, String(count), String(side / 8), data.toString('base64')]
+  // Else glibc keeps the memory of every thread that decoded, not only of those that do at the same time
+  const env = { ...process.env, MALLOC_MMAP_THRESHOLD_: '131072' }
+  const { stdout } = await promisify(execFile)(process.execPath, args, { env })
+  const { widths, grown } = JSON.parse(stdout) as { widths: number[]; grown: number }
+  t.deepEqual(widths, [side / 8])
+  const limit = (count * 15) / (process.platform === 'linux' ? 4 : 2)
+  t.true(grown < limit, `${grown} MiB for ${count} pictures`)
 })
 
 /** A gray AVIF of 256x256 pixels, 263 bytes: one tile whose blocks all skip */

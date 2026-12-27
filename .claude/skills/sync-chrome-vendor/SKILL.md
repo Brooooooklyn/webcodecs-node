@@ -183,6 +183,9 @@ table below follows one Chrome stable version: the `chrome:` line of
   1442 bytes); here the frame fails once all of its data is here. A lossy (VP8) WebP frame that
   libwebp can not finish waits for more data in Chrome and fails at the stream's end; here it
   fails at once.
+- A PNG row with a filter type above 4 is an error in Chrome. FFmpeg's decoder leaves such a row
+  out: it is black here, or like a row before it. A check would have to inflate every PNG twice;
+  `ff_png_filter_row()` needs a patch.
 - Lossy (VP8) WebP frames that libwebp and FFmpeg read differently: libwebp rejects a frame whose
   first partition is too short for its macroblock modes, FFmpeg decodes it (here the frame
   decodes); and libwebp can finish a frame without the last byte of its data, so Chrome answers

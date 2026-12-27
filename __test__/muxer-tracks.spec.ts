@@ -643,8 +643,8 @@ test('MkvDemuxer: seek() does not read the same part of a file for minutes', asy
     return seconds
   }
   // It gives up after 256 MiB, which is 64 times that part. Seconds alone would tell how slow the machine is
-  const [few, many] = [await seek(6), await seek(1000)]
-  t.true(many < few * 50, `${many} s for 1000 pictures, ${few} s for 6`)
+  const [few, many] = [await seek(6), await seek(4000)]
+  t.true(many < few * 200, `${many} s for 4000 pictures, ${few} s for 6`)
 })
 
 test('Mp4Demuxer: a key frame has the same time after any seeks before', async (t) => {

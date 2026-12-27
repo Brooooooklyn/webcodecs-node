@@ -620,13 +620,15 @@ testLinux('a file is closed after every kind of end', async (t) => {
   }
 
   writeFileSync(file, whole)
+  // A file of its own, because the thread may open it after the promise is settled
+  const cancelled = path.join(directory, 'cancelled.mkv')
+  writeFileSync(cancelled, whole)
   const loading = new MkvDemuxer(init)
   // It may be done already
-  const loaded = loading.load(file).catch(() => {})
+  const loaded = loading.load(cancelled).catch(() => {})
   loading.close()
   await loaded
-  // The thread that opened it may need a moment
-  while (open() > 0) await new Promise((resolve) => setTimeout(resolve, 5))
+  while (openHandles(cancelled) > 0) await new Promise((resolve) => setTimeout(resolve, 5))
 
   const idle = await load()
   t.is(open(), 1)

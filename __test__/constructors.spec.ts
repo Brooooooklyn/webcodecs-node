@@ -242,7 +242,7 @@ test('a second file of the package can change what the event loop waits for', as
   // It has variables of its own, where it looked for the env of the codec in vain. So the process
   // ended before the event, or never.
   const directory = mkdtempSync(join(tmpdir(), 'webcodecs-copy-'))
-  t.teardown(() => rmSync(directory, { recursive: true, force: true }))
+  t.teardown(() => rmSync(directory, { recursive: true, force: true, maxRetries: 10 }))
   for (const what of ['set', 'clear']) {
     const script = `
       const { AudioDecoder, EncodedAudioChunk } = require('./index.js')
@@ -272,7 +272,7 @@ test('observers of one copy of the package on a frame of the other', async (t) =
   // A frame has observers from all, and is collected or closed after the env of either one ended. The
   // third copy is another file, as in the node_modules of another package, with variables of its own.
   const directory = mkdtempSync(join(tmpdir(), 'webcodecs-copy-'))
-  t.teardown(() => rmSync(directory, { recursive: true, force: true }))
+  t.teardown(() => rmSync(directory, { recursive: true, force: true, maxRetries: 10 }))
   const script = `
     const loaded = [require('./index.js')]
     const file = Object.keys(require.cache).find((name) => name.endsWith('.node'))

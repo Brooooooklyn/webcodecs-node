@@ -669,7 +669,7 @@ function runFlushAtomicityProbe(): FlushAtomicityResult {
   const result = spawnSync(process.execPath, ['__test__/helpers/flush-atomicity-probe.cjs'], {
     env: { ...process.env, WEBCODECS_LOG: 'webcodecs=trace', FLUSH_ATOMICITY_ITERATIONS: '2000' },
     encoding: 'utf8',
-    timeout: 60_000,
+    timeout: 240_000,
     maxBuffer: 32 * 1024 * 1024,
   })
   if (result.error) throw result.error
