@@ -17,7 +17,7 @@ use napi::bindgen_prelude::*;
 use napi::tokio::sync::Notify;
 use napi::tokio::sync::mpsc::WeakUnboundedSender;
 use parking_lot::Mutex;
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
@@ -195,6 +195,10 @@ pub(super) struct ImageDecoderInner {
   pub(super) cache_epoch: u64,
   /// `cache_epoch` when JS last selected a track
   pub(super) track_epoch: u64,
+  /// Cross-env aborts (`(ticket_cutoff, message)`) waiting to settle `owner_env`'s `DECODE_CALLS`
+  /// in exact call order before any later owner-side `decode()`, `reset()`, `close()`, or worker
+  /// settlement runs.
+  pub(super) pending_aborts: VecDeque<(u64, &'static str)>,
   /// See `ImageDecoderInit`, also for the next three
   pub(super) color_space_conversion: ColorSpaceConversion,
   pub(super) desired_width: Option<u32>,
@@ -213,6 +217,21 @@ impl ImageDecoderInner {
       || (self.collecting && (self.closed || self.unhandled > 0))
   }
 
+  /// Record a cross-env abort cutoff for `owner_env` without duplicating an already-covered ticket
+  /// cutoff, so repeated aborts preserve the earliest reason and stay bounded by pending decodes.
+  pub(super) fn record_pending_abort(&mut self, made: u64, message: &'static str) -> bool {
+    if self
+      .pending_aborts
+      .back()
+      .is_none_or(|&(last_made, _)| made > last_made)
+    {
+      self.pending_aborts.push_back((made, message));
+      true
+    } else {
+      false
+    }
+  }
+
   /// Whether a closed decoder is done for good: decode() rejects at once from now on.
   fn finished(&self) -> bool {
     self.closed
@@ -220,6 +239,7 @@ impl ImageDecoderInner {
       && self.calls == 0
       && !self.collecting
       && !self.busy()
+      && self.pending_aborts.is_empty()
       // Page code that runs while one of them is rejected can call decode() again, which then waits
       // for its turn.
       && !(self.ops.0.has_calls)(self.id)
@@ -448,5 +468,30 @@ pub(super) async fn wait_until(
       return;
     }
     notified.await;
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::ImageDecoderInner;
+
+  #[test]
+  fn pending_aborts_keep_first_reason_and_deduplicate_cutoffs() {
+    let mut inner = ImageDecoderInner::default();
+    assert!(inner.record_pending_abort(1, "Aborted by track change"));
+    // Repeated abort with the same cutoff does not overwrite or duplicate.
+    assert!(!inner.record_pending_abort(1, "Aborted by reset."));
+    assert!(!inner.record_pending_abort(0, "Aborted by failure."));
+    // A later cutoff records in FIFO order.
+    assert!(inner.record_pending_abort(2, "Aborted by reset."));
+    assert_eq!(
+      inner.pending_aborts.pop_front(),
+      Some((1, "Aborted by track change"))
+    );
+    assert_eq!(
+      inner.pending_aborts.pop_front(),
+      Some((2, "Aborted by reset."))
+    );
+    assert_eq!(inner.pending_aborts.pop_front(), None);
   }
 }

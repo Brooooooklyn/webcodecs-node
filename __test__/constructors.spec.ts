@@ -315,32 +315,89 @@ test('a second file of the package can change an ImageTrack selection and settle
   const other = join(directory, 'image-decoder-copy.node')
   const gif = join(import.meta.dirname, 'fixtures', 'animated.gif')
   const script = `
-    const fs = require('node:fs')
-    const { ImageDecoder } = require('./index.js')
-    const file = Object.keys(require.cache).find((name) => name.endsWith('.node'))
-    const other = ${JSON.stringify(other)}
-    fs.copyFileSync(file, other)
-    const copy = { exports: {} }
-    process.dlopen(copy, other)
-    const gif = fs.readFileSync(${JSON.stringify(gif)})
-    const stream = new ReadableStream({
-      start(controller) {
-        controller.enqueue(gif.subarray(0, 200))
-      },
-    })
-    const decoder = new ImageDecoder({ type: 'image/gif', data: stream })
-    decoder.tracks.ready.then(async () => {
+    (async () => {
+      const fs = require('node:fs')
+      const { ImageDecoder } = require('./index.js')
+      const file = Object.keys(require.cache).find((name) => name.endsWith('.node'))
+      const other = ${JSON.stringify(other)}
+      fs.copyFileSync(file, other)
+      const copy = { exports: {} }
+      process.dlopen(copy, other)
+      const gif = fs.readFileSync(${JSON.stringify(gif)})
+      const makeDecoder = () => {
+        const stream = new ReadableStream({
+          start(controller) {
+            controller.enqueue(gif.subarray(0, 200))
+          },
+        })
+        return new ImageDecoder({ type: 'image/gif', data: stream })
+      }
+      const { set } = Object.getOwnPropertyDescriptor(copy.exports.ImageTrack.prototype, 'selected')
+
+      // Case 1: cross-copy track deselection settles pending decode() with track-change AbortError.
+      const decoder = makeDecoder()
+      await decoder.tracks.ready
       const pending = decoder.decode({ frameIndex: 999 }).then(
         () => 'resolved',
         (error) => error.name + ': ' + error.message,
       )
-      const { set } = Object.getOwnPropertyDescriptor(copy.exports.ImageTrack.prototype, 'selected')
       set.call(decoder.tracks[0], false)
       const settled = await pending
       const selected = decoder.tracks[0].selected
       decoder.close()
       await decoder.completed.catch(() => {})
-      console.log(JSON.stringify({ settled, selected, closed: decoder.closed }))
+
+      // Case 2: immediate owner decode() (valid and invalid options) after cross-copy deselection
+      // preserves FIFO order.
+      const decoder2 = makeDecoder()
+      await decoder2.tracks.ready
+      const order = []
+      const first = decoder2.decode({ frameIndex: 999 }).then(
+        () => order.push('first:ok'),
+        (error) => order.push('first:' + error.name + ': ' + error.message),
+      )
+      set.call(decoder2.tracks[0], false)
+      const second = decoder2.decode({ frameIndex: -1 }).then(
+        () => order.push('second:ok'),
+        (error) => order.push('second:' + error.name),
+      )
+      const third = decoder2.decode({ frameIndex: 0 }).then(
+        () => order.push('third:ok'),
+        (error) => order.push('third:' + error.name + ': ' + error.message),
+      )
+      await Promise.all([first, second, third])
+      decoder2.close()
+      await decoder2.completed.catch(() => {})
+
+      // Case 3: immediate owner reset() after cross-copy deselection keeps the track-change reason.
+      const decoder3 = makeDecoder()
+      await decoder3.tracks.ready
+      const beforeReset = decoder3.decode({ frameIndex: 999 }).then(
+        () => 'resolved',
+        (error) => error.name + ': ' + error.message,
+      )
+      set.call(decoder3.tracks[0], false)
+      decoder3.reset()
+      const afterReset = await beforeReset
+      decoder3.close()
+      await decoder3.completed.catch(() => {})
+
+      // Case 4: immediate owner close() after cross-copy deselection keeps the track-change reason.
+      const decoder4 = makeDecoder()
+      await decoder4.tracks.ready
+      const beforeClose = decoder4.decode({ frameIndex: 999 }).then(
+        () => 'resolved',
+        (error) => error.name + ': ' + error.message,
+      )
+      set.call(decoder4.tracks[0], false)
+      decoder4.close()
+      const afterClose = await beforeClose
+      await decoder4.completed.catch(() => {})
+
+      console.log(JSON.stringify({ settled, selected, closed: decoder.closed, order, afterReset, afterClose }))
+    })().catch((error) => {
+      console.error(error)
+      process.exitCode = 1
     })
   `
   const { stdout } = await runScript(script)
@@ -348,5 +405,12 @@ test('a second file of the package can change an ImageTrack selection and settle
     settled: 'AbortError: Aborted by track change',
     selected: false,
     closed: true,
+    order: [
+      'first:AbortError: Aborted by track change',
+      'second:TypeError',
+      'third:InvalidStateError: No selected track.',
+    ],
+    afterReset: 'AbortError: Aborted by track change',
+    afterClose: 'AbortError: Aborted by track change',
   })
 })

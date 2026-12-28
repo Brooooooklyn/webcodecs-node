@@ -8,6 +8,14 @@ use parking_lot::Mutex;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+fn abort_message(guard: &ImageDecoderInner, epoch: u64) -> &'static str {
+  if guard.track_epoch > epoch {
+    "Aborted by track change"
+  } else {
+    "Aborted by reset."
+  }
+}
+
 /// Like Chrome, a reset() made after a decode() call rejects it with AbortError, in every format.
 /// The reset() rejects it at once (`ImageDecoder::reset`); its work ends here, on the call's turn,
 /// with what it found dropped, and gives the turn to the next call, so the calls made after the
@@ -16,7 +24,7 @@ use std::sync::atomic::Ordering;
 pub(super) fn abort_if_reset(inner: &Arc<Mutex<ImageDecoderInner>>, epoch: u64) -> Result<()> {
   let guard = inner.lock();
   if !guard.closed && guard.cache_epoch != epoch {
-    return Err(abort_error("Aborted by reset."));
+    return Err(abort_error(abort_message(&guard, epoch)));
   }
   Ok(())
 }
@@ -118,7 +126,7 @@ pub(super) fn apply_frame_failure(
   let mut guard = inner.lock();
   if !guard.closed {
     if guard.cache_epoch != epoch {
-      return abort_error("Aborted by reset.");
+      return abort_error(abort_message(&guard, epoch));
     }
     if guard.frame_failed.is_none() && !guard.frames_failed {
       return error;

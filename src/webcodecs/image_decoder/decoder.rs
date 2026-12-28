@@ -63,6 +63,28 @@ fn settle_listed_call_raw(
   settle_listed_call(&Env::from_raw(env), id, ticket, value);
 }
 
+/// Drain any cross-env aborts queued for `owner_env`, popping one entry at a time so re-entrant
+/// JS inside a replaced `DOMException` constructor still observes remaining aborts in FIFO order.
+fn drain_pending_aborts(env: &Env, inner: &Arc<Mutex<ImageDecoderInner>>) {
+  let key = env.raw() as usize;
+  loop {
+    let next = {
+      let mut guard = inner.lock();
+      if guard.env != key {
+        return;
+      }
+      guard
+        .pending_aborts
+        .pop_front()
+        .map(|(made, message)| (guard.id, made, message))
+    };
+    let Some((id, made, message)) = next else {
+      return;
+    };
+    reject_calls(env, id, made, message);
+  }
+}
+
 fn reject_decoder_calls(
   env: napi::sys::napi_env,
   inner: &Arc<Mutex<ImageDecoderInner>>,
@@ -71,6 +93,7 @@ fn reject_decoder_calls(
   message: &'static str,
 ) {
   let env = Env::from_raw(env);
+  drain_pending_aborts(&env, inner);
   reject_calls(&env, id, made, message);
   let (owner_env, js) = {
     let guard = inner.lock();
@@ -81,11 +104,14 @@ fn reject_decoder_calls(
     && has_calls_for_env_raw(owner_env, id, made)
     && let Some(js) = js
   {
-    let wake_inner = inner.clone();
-    js.run(Box::new(move |owner_env| {
-      reject_calls(owner_env, id, made, message);
-      update_loop(&wake_inner);
-    }));
+    let queued = inner.lock().record_pending_abort(made, message);
+    if queued {
+      let wake_inner = inner.clone();
+      js.run(Box::new(move |owner_env| {
+        drain_pending_aborts(owner_env, &wake_inner);
+        update_loop(&wake_inner);
+      }));
+    }
   }
 }
 
@@ -102,6 +128,7 @@ fn close_on_owning_module(
     (guard.id, guard.env, guard.js.clone())
   };
   if owner_env == 0 || env.raw() as usize == owner_env {
+    drain_pending_aborts(&env, inner);
     update_list(&env, inner);
     if incomplete && has_promise_for_env(&env, id, Promised::Completed) {
       let error = abort_value(&env, ABORTED_BY_CLOSE);
@@ -116,15 +143,19 @@ fn close_on_owning_module(
     return;
   }
   // Cross-env close(): immediately mark tracks unlisted and reject calls owned by the caller's
-  // env, then settle owning-env promises, clear track-list properties, and cancel the stream on
-  // the owning env via `js` (`Wake`).
+  // env, then record the abort cutoff and settle owning-env promises, clear track-list properties,
+  // and cancel the stream on the owning env via `js` (`Wake`).
   let tracks = inner.lock().tracks.clone();
   hide_tracks(&env, &tracks);
   reject_calls(&env, id, made, ABORTED_BY_CLOSE);
+  if has_calls_for_env_raw(owner_env, id, made) {
+    inner.lock().record_pending_abort(made, ABORTED_BY_CLOSE);
+  }
   if let Some(js) = js {
     let wake_inner = inner.clone();
     let wake_stream = stream.cloned();
     js.run(Box::new(move |owner_env| {
+      drain_pending_aborts(owner_env, &wake_inner);
       update_list(owner_env, &wake_inner);
       if incomplete && has_promise_for_env(owner_env, id, Promised::Completed) {
         let error = abort_value(owner_env, ABORTED_BY_CLOSE);
@@ -424,6 +455,7 @@ impl ImageDecoder {
     options: Unknown,
   ) -> Result<PromiseRaw<'env, ImageDecodeResult>> {
     promise(env, || {
+      drain_pending_aborts(env, &self.inner);
       let promise = self.start_decode(env, ImageDecodeOptions::convert(options)?);
       update_loop(&self.inner);
       promise
@@ -437,6 +469,7 @@ impl ImageDecoder {
   ) -> Result<PromiseRaw<'env, ImageDecodeResult>> {
     let id = self.id;
     let inner = self.inner.clone();
+    drain_pending_aborts(env, &inner);
     let frame_index = options.frame_index.unwrap_or(0) as usize;
     let (owner_env, ops) = {
       let guard = inner.lock();
@@ -533,6 +566,7 @@ impl ImageDecoder {
         result.map_err(|error| apply_frame_failure(&settle_inner, epoch, frame_index, error));
       drop(turn);
       settle_inner.lock().calls -= 1;
+      drain_pending_aborts(env, &settle_inner);
       // The call's promise, unless a reset() or a close() rejected it first: like Chrome, which
       // drops the result of a decode in flight, the result is dropped here, with its frame
       // (never given to JS)
@@ -575,6 +609,7 @@ impl ImageDecoder {
   /// The data and the tracks stay. Does nothing on a closed decoder.
   #[napi(catch_unwind)]
   pub fn reset(&self, env: Env) -> Result<()> {
+    drain_pending_aborts(&env, &self.inner);
     let (id, made, ops) = {
       let mut inner = self.inner.lock();
       if inner.closed {
@@ -596,6 +631,7 @@ impl ImageDecoder {
   /// ended is cancelled.
   #[napi(catch_unwind)]
   pub fn close(&self, env: Env) -> Result<()> {
+    drain_pending_aborts(&env, &self.inner);
     // Like Chrome (ImageDecoderExternal::close), the list loses its tracks, and `tracks.ready`,
     // `completed` and then every decode() call not settled yet reject now, in call order. Not when
     // a failure closed the decoder first: those calls reject with EncodingError on their turns
