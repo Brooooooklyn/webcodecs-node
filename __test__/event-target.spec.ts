@@ -1568,14 +1568,15 @@ test('VideoEncoder: re-dispatching Event between codec and native EventTarget pr
   const other = new EventTarget()
   const event = new Event('dequeue')
 
-  let seenDuringCodec: EventTarget | null = null
+  const seenDuringCodec: Array<EventTarget | null> = []
   encoder.addEventListener('dequeue', (e) => {
-    seenDuringCodec = e.target
+    seenDuringCodec.push(e.target)
   })
 
   // Codec dispatch first: target stays encoder after dispatch.
   encoder.dispatchEvent(event)
-  t.is(seenDuringCodec, encoder as unknown as EventTarget)
+  t.is(seenDuringCodec.length, 1)
+  t.is(seenDuringCodec[0], encoder as unknown as EventTarget)
   t.is(event.target, encoder as unknown as EventTarget)
 
   // Native EventTarget dispatch: target and srcElement become `other`.
@@ -1586,9 +1587,10 @@ test('VideoEncoder: re-dispatching Event between codec and native EventTarget pr
   // Codec dispatch again: target is `encoder` during dispatch, then forwards native `other`
   // without mutating the native slot (so a subsequent same-target native dispatch with zero
   // listeners or listeners that don't read `event.target` still sees `other`).
-  seenDuringCodec = null
+  seenDuringCodec.length = 0
   encoder.dispatchEvent(event)
-  t.is(seenDuringCodec, encoder as unknown as EventTarget)
+  t.is(seenDuringCodec.length, 1)
+  t.is(seenDuringCodec[0], encoder as unknown as EventTarget)
   t.is(event.currentTarget, null)
   t.is(event.eventPhase, 0)
   t.is(event.srcElement, other)

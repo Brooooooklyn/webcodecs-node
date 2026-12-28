@@ -1147,10 +1147,10 @@ impl DemuxerInner {
     let settling = self.is_iterator_settling();
     let early = {
       let status = self.status.lock();
-      if status.callback_demux_active {
-        Some(Err(callback_active_error()))
-      } else if let Err(error) = status.check_loaded() {
+      if let Err(error) = status.check_loaded() {
         Some(Err(error))
+      } else if status.callback_demux_active {
+        Some(Err(callback_active_error()))
       } else if status.state == DemuxerState::EndOfStream && !waiting {
         Some(Ok(None))
       } else {
