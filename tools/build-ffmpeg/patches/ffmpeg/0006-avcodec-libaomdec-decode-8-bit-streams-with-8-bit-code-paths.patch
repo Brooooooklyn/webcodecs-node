@@ -1,0 +1,24 @@
+Date: Wed, 23 Dec 2026 05:50:24 +0000
+Subject: avcodec/libaomdec: decode 8-bit streams with 8-bit code paths
+
+Without allow_lowbitdepth, libaom stores and processes all streams with 16
+bits per sample. The decoded pictures are the same, but an 8-bit stream
+takes more time and twice the memory.
+---
+ libavcodec/libaomdec.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/libavcodec/libaomdec.c b/libavcodec/libaomdec.c
+index 33925d4..5ddb983 100644
+--- a/libavcodec/libaomdec.c
++++ b/libavcodec/libaomdec.c
+@@ -48,7 +48,8 @@ static av_cold int aom_init(AVCodecContext *avctx,
+ {
+     AV1DecodeContext *ctx           = avctx->priv_data;
+     struct aom_codec_dec_cfg deccfg = {
+-        .threads = FFMIN(avctx->thread_count ? avctx->thread_count : av_cpu_count(), 16)
++        .threads = FFMIN(avctx->thread_count ? avctx->thread_count : av_cpu_count(), 16),
++        .allow_lowbitdepth = 1,
+     };
+ 
+     av_log(avctx, AV_LOG_VERBOSE, "%s\n", aom_codec_version_str());

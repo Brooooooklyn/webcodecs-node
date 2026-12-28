@@ -1,0 +1,280 @@
+Notices in the files of dav1d 1.5.1 that are linked into the addon
+and that its license files do not repeat
+
+================================================================================
+src/, include/, COPYING
+Targets: all 9 (src/x86 on x86-64, src/arm/64 on arm64, src/arm/32 on armv7)
+--------------------------------------------------------------------------------
+
+Copyright notices of dav1d 1.5.1 that its COPYING file does not have
+===================================================================
+
+COPYING names "VideoLAN and dav1d authors" only. These files, which are part of
+the library on x86-64, ARM64 or ARMv7, name other holders in addition or
+instead. The lines are those of the files, the terms are the same in all.
+
+Copyright © 2018, VideoLAN and dav1d authors
+Copyright © 2018, Two Orioles, LLC
+  include/common/attributes.h include/common/bitdepth.h include/common/dump.h
+  include/common/intops.h include/common/validate.h include/dav1d/common.h
+  include/dav1d/data.h src/arm/loopfilter.h src/arm/looprestoration.h
+  src/arm/mc.h src/cdef.h src/cdef_apply.h src/cdef_apply_tmpl.c
+  src/cdef_tmpl.c src/cdf.h src/cpu.c src/ctx.h src/data.c src/decode.h
+  src/dequant_tables.c src/env.h src/fg_apply.h src/getbits.c src/getbits.h
+  src/ipred_prepare.h src/ipred_prepare_tmpl.c src/ipred_tmpl.c src/levels.h
+  src/lf_apply.h src/lf_apply_tmpl.c src/lf_mask.c src/lib.c src/loopfilter.h
+  src/loopfilter_tmpl.c src/looprestoration_tmpl.c src/lr_apply.h
+  src/lr_apply_tmpl.c src/mc.h src/mc_tmpl.c src/mem.h src/msac.c src/msac.h
+  src/obu.h src/picture.c src/qm.c src/qm.h src/ref.c src/ref.h src/scan.c
+  src/thread_data.h src/thread_task.c src/warpmv.c src/warpmv.h src/wedge.c
+  src/wedge.h src/x86/cdef.h src/x86/cdef_avx2.asm src/x86/cpu.c src/x86/cpu.h
+  src/x86/cpuid.asm src/x86/loopfilter_avx512.asm src/x86/looprestoration.h
+  src/x86/looprestoration_avx2.asm
+
+Copyright © 2018-2021, VideoLAN and dav1d authors
+Copyright © 2018, Two Orioles, LLC
+  include/dav1d/dav1d.h src/cdf.c src/data.h src/decode.c src/dequant_tables.h
+  src/filmgrain.h src/internal.h src/ipred.h src/itx.h src/lf_mask.h
+  src/looprestoration.h src/obu.c src/picture.h src/recon.h src/recon_tmpl.c
+  src/scan.h src/tables.c src/tables.h src/thread.h src/thread_task.h
+  src/win32/thread.c src/x86/ipred.h src/x86/ipred_avx2.asm
+  src/x86/ipred_sse.asm src/x86/itx_avx2.asm src/x86/itx_sse.asm
+  src/x86/loopfilter.h src/x86/loopfilter_avx2.asm src/x86/loopfilter_sse.asm
+
+Copyright © 2021, VideoLAN and dav1d authors
+Copyright © 2021, Two Orioles, LLC
+  src/arm/refmvs.h src/x86/cdef16_avx2.asm src/x86/filmgrain16_sse.asm
+  src/x86/ipred16_avx2.asm src/x86/ipred16_sse.asm
+  src/x86/loopfilter16_avx2.asm src/x86/loopfilter16_sse.asm
+  src/x86/looprestoration16_avx2.asm src/x86/looprestoration16_avx512.asm
+  src/x86/looprestoration16_sse.asm src/x86/looprestoration_avx512.asm
+  src/x86/mc16_avx2.asm src/x86/mc16_sse.asm src/x86/refmvs.asm
+  src/x86/refmvs.h
+
+Copyright © 2018, VideoLAN and dav1d authors
+Copyright © 2019, Martin Storsjo
+  src/arm/32/cdef.S src/arm/32/loopfilter.S src/arm/32/looprestoration.S
+  src/arm/32/looprestoration_common.S src/arm/32/looprestoration_tmpl.S
+  src/arm/64/cdef.S src/arm/64/ipred.S src/arm/64/ipred16.S src/arm/64/itx.S
+  src/arm/64/loopfilter.S src/arm/itx.h
+
+Copyright © 2018, VideoLAN and dav1d authors
+Copyright © 2020, Martin Storsjo
+  src/arm/32/cdef16.S src/arm/32/cdef_tmpl.S src/arm/32/itx.S
+  src/arm/32/itx16.S src/arm/32/loopfilter16.S src/arm/32/looprestoration16.S
+  src/arm/64/cdef16.S src/arm/64/cdef_tmpl.S src/arm/64/itx16.S
+  src/arm/64/loopfilter16.S src/arm/64/looprestoration16.S
+
+Copyright © 2020, VideoLAN and dav1d authors
+Copyright © 2020, Two Orioles, LLC
+  src/mem.c src/refmvs.c src/refmvs.h src/x86/cdef_avx512.asm
+  src/x86/ipred_avx512.asm src/x86/mc16_avx512.asm src/x86/mc_avx512.asm
+
+Copyright © 2021, VideoLAN and dav1d authors
+Copyright © 2021, Martin Storsjo
+  src/arm/32/filmgrain.S src/arm/32/filmgrain16.S src/arm/32/refmvs.S
+  src/arm/64/filmgrain.S src/arm/64/filmgrain16.S src/arm/64/refmvs.S
+
+Copyright © 2022, VideoLAN and dav1d authors
+Copyright © 2022, Two Orioles, LLC
+  src/x86/cdef16_avx512.asm src/x86/filmgrain16_avx512.asm
+  src/x86/filmgrain_avx512.asm src/x86/loopfilter16_avx512.asm
+
+Copyright © 2023, VideoLAN and dav1d authors
+Copyright © 2023, Two Orioles, LLC
+  src/pal.c src/pal.h src/x86/pal.asm src/x86/pal.h
+
+Copyright © 2018, VideoLAN and dav1d authors
+Copyright © 2018, Janne Grunau
+  src/arm/asm.S src/arm/cpu.c src/arm/cpu.h
+
+Copyright © 2018, VideoLAN and dav1d authors
+Copyright © 2018, Martin Storsjo
+  src/arm/64/looprestoration.S src/arm/64/looprestoration_common.S
+  src/arm/64/looprestoration_tmpl.S
+
+Copyright © 2018-2019, VideoLAN and dav1d authors
+Copyright © 2018-2019, Two Orioles, LLC
+  src/itx_1d.c src/itx_1d.h src/itx_tmpl.c
+
+Copyright © 2018-2023, VideoLAN and dav1d authors
+Copyright © 2018-2023, Two Orioles, LLC
+  src/intra_edge.c src/intra_edge.h src/x86/itx.h
+
+Copyright © 2019, VideoLAN and dav1d authors
+Copyright © 2019, Two Orioles, LLC
+  src/arm/msac.h src/x86/msac.asm src/x86/msac.h
+
+Copyright © 2018, Niklas Haas
+Copyright © 2018, VideoLAN and dav1d authors
+Copyright © 2018, Two Orioles, LLC
+  src/fg_apply_tmpl.c src/filmgrain_tmpl.c
+
+Copyright © 2018, VideoLAN and dav1d authors
+Copyright © 2015 Martin Storsjo
+Copyright © 2015 Janne Grunau
+  src/arm/32/util.S src/arm/64/util.S
+
+Copyright © 2018, VideoLAN and dav1d authors
+Copyright © 2018, Janne Grunau
+Copyright © 2018, Martin Storsjo
+  src/arm/32/mc.S src/arm/64/mc.S
+
+Copyright © 2018, VideoLAN and dav1d authors
+Copyright © 2018, Janne Grunau
+Copyright © 2020, Martin Storsjo
+  src/arm/32/mc16.S src/arm/64/mc16.S
+
+Copyright © 2018, VideoLAN and dav1d authors
+Copyright © 2018, Two Orioles, LLC
+Copyright © 2018, VideoLabs
+  src/x86/looprestoration_sse.asm src/x86/mc_sse.asm
+
+Copyright © 2018-2020, VideoLAN and dav1d authors
+Copyright © 2018, Two Orioles, LLC
+  include/dav1d/headers.h include/dav1d/picture.h
+
+Copyright © 2018-2021, VideoLAN and dav1d authors
+Copyright © 2018-2021, Two Orioles, LLC
+  src/x86/mc.h src/x86/mc_avx2.asm
+
+Copyright © 2018-2022, VideoLAN and dav1d authors
+Copyright © 2018-2022, Two Orioles, LLC
+  src/cpu.h src/x86/filmgrain.h
+
+Copyright © 2019-2022, VideoLAN and dav1d authors
+Copyright © 2019-2022, Two Orioles, LLC
+  src/x86/filmgrain_avx2.asm src/x86/filmgrain_common.asm
+
+Copyright © 2018, Niklas Haas
+Copyright © 2018, VideoLAN and dav1d authors
+Copyright © 2018, Two Orioles, LLC
+Copyright © 2021, Martin Storsjo
+  src/arm/filmgrain.h
+
+Copyright © 2018, VideoLAN and dav1d authors
+Copyright © 2018, Two Orioles, LLC
+Copyright © 2019, VideoLabs
+  src/x86/cdef_sse.asm
+
+Copyright © 2018, VideoLAN and dav1d authors
+Copyright © 2019, B Krishnan Iyer
+Copyright © 2020, Martin Storsjo
+  src/arm/32/ipred16.S
+
+Copyright © 2018, VideoLAN and dav1d authors
+Copyright © 2020, Martin Storsjo
+Copyright © 2019, B Krishnan Iyer
+  src/arm/32/ipred.S
+
+Copyright © 2019, VideoLAN and dav1d authors
+Copyright © 2019, Martin Storsjo
+  src/arm/64/msac.S
+
+Copyright © 2019, VideoLAN and dav1d authors
+Copyright © 2020, Martin Storsjo
+  src/arm/32/msac.S
+
+Copyright © 2019-2021, VideoLAN and dav1d authors
+Copyright © 2019, Two Orioles, LLC
+  src/x86/filmgrain_sse.asm
+
+Copyright © 2020-2023, VideoLAN and dav1d authors
+Copyright © 2020-2023, Two Orioles, LLC
+  src/x86/itx_avx512.asm
+
+Copyright © 2021, VideoLAN and dav1d authors
+Copyright © 2021, Two Orioles, LLC
+Copyright (c) 2017-2021, The rav1e contributors
+Copyright (c) 2021, Nathan Egge
+  src/x86/cdef16_sse.asm
+
+Copyright © 2021, VideoLAN and dav1d authors
+Copyright © 2021, Two Orioles, LLC
+Copyright © 2017-2021, The rav1e contributors
+Copyright © 2020, Nathan Egge
+Copyright © 2021, Matthias Dressel
+  src/x86/itx16_sse.asm
+
+Copyright © 2021, VideoLAN and dav1d authors
+Copyright © 2021, Two Orioles, LLC
+Copyright © 2021, Matthias Dressel
+  src/x86/itx16_avx2.asm
+
+Copyright © 2021-2022, VideoLAN and dav1d authors
+Copyright © 2021-2022, Two Orioles, LLC
+  src/x86/filmgrain16_avx2.asm
+
+Copyright © 2022-2023, VideoLAN and dav1d authors
+Copyright © 2022-2023, Two Orioles, LLC
+  src/x86/itx16_avx512.asm
+
+Copyright © 2022-2024, VideoLAN and dav1d authors
+Copyright © 2022-2024, Two Orioles, LLC
+  src/x86/ipred16_avx512.asm
+
+Copyright © 2024, Arm Limited
+  src/arm/64/mc16_sve.S
+
+Copyright © 2024, VideoLAN and dav1d authors
+Copyright © 2024, Janne Grunau
+Copyright © 2024, Martin Storsjo
+Copyright © 2024, Arm Limited
+  src/arm/64/mc_dotprod.S
+
+Copyright © 2024, VideoLAN and dav1d authors
+Copyright © 2024, Two Orioles, LLC
+  src/ctx.c
+
+Terms of all these files:
+
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR
+ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND
+ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+================================================================================
+src/ext/x86/x86inc.asm
+Targets: the 4 x86-64 targets (Linux gnu and musl, macOS, Windows)
+--------------------------------------------------------------------------------
+
+;*****************************************************************************
+;* x86inc.asm: x86 abstraction layer
+;*****************************************************************************
+;* Copyright (C) 2005-2024 x264 project
+;*
+;* Authors: Loren Merritt <lorenm@u.washington.edu>
+;*          Henrik Gramner <henrik@gramner.com>
+;*          Anton Mitrofanov <BugMaster@narod.ru>
+;*          Fiona Glaser <fiona@x264.com>
+;*
+;* Permission to use, copy, modify, and/or distribute this software for any
+;* purpose with or without fee is hereby granted, provided that the above
+;* copyright notice and this permission notice appear in all copies.
+;*
+;* THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+;* WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+;* MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+;* ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+;* WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+;* ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+;* OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+;*****************************************************************************

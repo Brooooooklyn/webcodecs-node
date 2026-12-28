@@ -1,0 +1,40 @@
+Date: Fri, 25 Dec 2026 15:00:00 +0000
+Subject: avformat/matroskadec: read what the SeekHead names only once
+
+The demuxer parses what is at a position of the SeekHead, whatever its ID is. It
+only looked whether it had parsed one with the ID in the SeekHead. So one wrong
+byte there made all tracks or attachments of the file appear twice, or an error
+that marks the cues as broken, and seeking led to a wrong place.
+
+Skip a position that was parsed already, under any ID.
+---
+ libavformat/matroskadec.c | 9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/libavformat/matroskadec.c b/libavformat/matroskadec.c
+index 12330c7..2f6762e 100644
+--- a/libavformat/matroskadec.c
++++ b/libavformat/matroskadec.c
+@@ -2013,7 +2013,7 @@ static int matroska_parse_seekhead_entry(MatroskaDemuxContext *matroska,
+ static void matroska_execute_seekhead(MatroskaDemuxContext *matroska)
+ {
+     EbmlList *seekhead_list = &matroska->seekhead;
+-    int i;
++    int i, j;
+ 
+     // we should not do any seeking in the streaming case
+     if (!(matroska->ctx->pb->seekable & AVIO_SEEKABLE_NORMAL))
+@@ -2028,6 +2028,13 @@ static void matroska_execute_seekhead(MatroskaDemuxContext *matroska)
+         if (id != seekheads[i].id || pos < matroska->segment_start)
+             continue;
+ 
++        /* What is there is parsed whatever its ID, but only once */
++        for (j = 0; j < matroska->num_level1_elems; j++)
++            if (matroska->level1_elems[j].parsed && matroska->level1_elems[j].pos == pos)
++                break;
++        if (j < matroska->num_level1_elems)
++            continue;
++
+         elem = matroska_find_level1_elem(matroska, id, pos);
+         if (!elem || elem->parsed)
+             continue;

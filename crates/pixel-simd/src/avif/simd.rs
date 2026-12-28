@@ -1,3 +1,11 @@
+// Notices of libyuv and CrabbyAvif, for the code this file ports from them, changed in 2026:
+// Copyright 2011 The LibYuv Project Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be found in
+// licenses/libyuv-LICENSE.txt. An additional intellectual property rights grant can be found
+// in licenses/libyuv-PATENTS.txt.
+// Copyright 2024 Google LLC
+// Licensed under the Apache License, Version 2.0, in licenses/crabbyavif-LICENSE.txt.
+
 //! What the SIMD paths of `avif` share.
 
 use super::{Constants, RgbImpl, Transform};

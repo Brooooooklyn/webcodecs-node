@@ -1,4 +1,4 @@
 {
   "$schema": "./node_modules/oxlint/configuration_schema.json",
-  "ignorePatterns": ["/index.d.ts"]
+  "ignorePatterns": ["/index.d.ts", "/__test__/wpt/upstream/"]
 }

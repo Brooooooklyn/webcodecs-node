@@ -1,0 +1,67 @@
+Date: Fri, 25 Dec 2026 13:10:00 +0000
+Subject: avformat/mov: limit the samples of a fragment from a pipe
+
+A trun box can declare samples without a byte for each of them, and each takes
+36 bytes in the index. The size of the input limits their number, but that of a
+pipe is not known: a file of 7.5 KB took 1.8 GB.
+
+Without a size, allow 4 million samples up to the next mdat box. That is more
+than a minute of PCM audio at 48 kHz when each sample is one frame of it, and
+muxers write fragments of some seconds.
+---
+ libavformat/isom.h | 1 +
+ libavformat/mov.c  | 8 +++++++-
+ 2 files changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/libavformat/isom.h b/libavformat/isom.h
+index 7a4e04d..4890b88 100644
+--- a/libavformat/isom.h
++++ b/libavformat/isom.h
+@@ -365,6 +365,7 @@ typedef struct MOVContext {
+     int use_tfdt;
+     MOVFragmentIndex frag_index;
+     int64_t index_changes;       ///< later changes to entries of the indexes
++    int64_t nb_new_samples;      ///< in trun boxes since the last mdat box
+     int atom_depth;
+     unsigned int aax_mode;  ///< 'aax' file has been detected
+     uint8_t file_key[20];
+diff --git a/libavformat/mov.c b/libavformat/mov.c
+index f2f3fb5..796474f 100644
+--- a/libavformat/mov.c
++++ b/libavformat/mov.c
+@@ -1423,6 +1423,7 @@ static int mov_read_mdat(MOVContext *c, AVIOContext *pb, MOVAtom atom)
+     if (atom.size == 0) /* wrong one (MP4) */
+         return 0;
+     c->found_mdat=1;
++    c->nb_new_samples = 0;
+     return 0; /* now go for moov */
+ }
+ 
+@@ -6013,6 +6014,10 @@ static int mov_read_tfdt(MOVContext *c, AVIOContext *pb, MOVAtom atom)
+     return 0;
+ }
+ 
++/* The samples of one fragment, when it is not known how many the input can
++ * hold. This is more than a minute of PCM audio with a sample for each frame. */
++#define MAX_NEW_SAMPLES (1 << 22)
++
+ static int mov_read_trun(MOVContext *c, AVIOContext *pb, MOVAtom atom)
+ {
+     MOVFragment *frag = &c->fragment;
+@@ -6087,7 +6092,7 @@ static int mov_read_trun(MOVContext *c, AVIOContext *pb, MOVAtom atom)
+                     + !!(flags & MOV_TRUN_SAMPLE_FLAGS)    * 4
+                     + !!(flags & MOV_TRUN_SAMPLE_CTS)      * 4;
+     int64_t sample_data_size = avio_size(sc->pb);
+-    int64_t max_entries = INT64_MAX;
++    int64_t max_entries = MAX_NEW_SAMPLES - c->nb_new_samples;
+ 
+     if (sample_data_size > 0)
+         max_entries = sample_data_size - sti->nb_index_entries;
+@@ -6106,6 +6111,7 @@ static int mov_read_trun(MOVContext *c, AVIOContext *pb, MOVAtom atom)
+                "samples the input can hold\n", entries, max_entries);
+         return AVERROR_INVALIDDATA;
+     }
++    c->nb_new_samples += entries;
+ 
+     frag_stream_info = get_current_frag_stream_info(&c->frag_index);
+     if (frag_stream_info) {

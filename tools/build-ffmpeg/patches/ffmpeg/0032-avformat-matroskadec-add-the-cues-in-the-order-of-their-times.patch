@@ -1,0 +1,73 @@
+Date: Fri, 25 Dec 2026 14:30:00 +0000
+Subject: avformat/matroskadec: add the cues in the order of their
+ times
+
+Each new entry of an index moves all entries with a later time. Cues from the
+end of a file to its start moved the whole index for each: 3 MB of them took 24
+seconds when the file was opened, or at the first seek.
+
+Sort them before they are added. Of two with the same time, the last one still
+stays in the index. Leave out cues with times next to INT64_MAX, which
+av_add_index_entry() takes for relative ones and moves to the start.
+---
+ libavformat/matroskadec.c | 27 +++++++++++++++++++++++----
+ 1 file changed, 23 insertions(+), 4 deletions(-)
+
+diff --git a/libavformat/matroskadec.c b/libavformat/matroskadec.c
+index 92e45da..dd86aff 100644
+--- a/libavformat/matroskadec.c
++++ b/libavformat/matroskadec.c
+@@ -2005,10 +2005,20 @@ static void matroska_execute_seekhead(MatroskaDemuxContext *matroska)
+     }
+ }
+ 
++static int compare_index(const void *a, const void *b)
++{
++    const MatroskaIndex *index_a = *(MatroskaIndex **) a;
++    const MatroskaIndex *index_b = *(MatroskaIndex **) b;
++
++    /* Of those with the same time, the last one stays in the index */
++    return index_a->time == index_b->time ? FFDIFFSIGN(index_a, index_b)
++                                          : FFDIFFSIGN(index_a->time, index_b->time);
++}
++
+ static void matroska_add_index_entries(MatroskaDemuxContext *matroska)
+ {
+     EbmlList *index_list;
+-    MatroskaIndex *index;
++    MatroskaIndex *index, **sorted;
+     uint64_t index_scale = 1;
+     int i, j;
+ 
+@@ -2023,8 +2033,16 @@ static void matroska_add_index_entries(MatroskaDemuxContext *matroska)
+         av_log(matroska->ctx, AV_LOG_WARNING, "Dropping apparently-broken index.\n");
+         return;
+     }
+-    for (i = 0; i < index_list->nb_elem; i++) {
+-        EbmlList *pos_list    = &index[i].pos;
++    /* Each entry moves all with a later time, so add them in the right order */
++    sorted = av_malloc_array(index_list->nb_elem, sizeof(*sorted));
++    if (!sorted)
++        return;
++    for (i = 0; i < index_list->nb_elem; i++)
++        sorted[i] = &index[i];
++    qsort(sorted, index_list->nb_elem, sizeof(*sorted), compare_index);
++    /* What is larger is no time, and av_add_index_entry() would change some of it */
++    for (i = 0; i < index_list->nb_elem && sorted[i]->time < INT64_MAX / 2; i++) {
++        EbmlList *pos_list    = &sorted[i]->pos;
+         MatroskaIndexPos *pos = pos_list->elem;
+         for (j = 0; j < pos_list->nb_elem; j++) {
+             MatroskaTrack *track = matroska_find_track_by_num(matroska,
+@@ -2032,10 +2050,11 @@ static void matroska_add_index_entries(MatroskaDemuxContext *matroska)
+             if (track && track->stream)
+                 av_add_index_entry(track->stream,
+                                    pos[j].pos + matroska->segment_start,
+-                                   index[i].time / index_scale, 0, 0,
++                                   sorted[i]->time / index_scale, 0, 0,
+                                    AVINDEX_KEYFRAME);
+         }
+     }
++    av_free(sorted);
+ }
+ 
+ static void matroska_parse_cues(MatroskaDemuxContext *matroska) {

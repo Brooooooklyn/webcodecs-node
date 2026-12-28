@@ -326,7 +326,7 @@ test('throughput: H.264 320x240 FPS measurement', async (t) => {
   const height = 240
   const frameCount = 100
 
-  const { encoder } = createTestEncoder()
+  const { encoder, chunks, errors } = createTestEncoder()
   encoder.configure(createEncoderConfig('h264', width, height))
 
   const startTime = Date.now()
@@ -343,7 +343,8 @@ test('throughput: H.264 320x240 FPS measurement', async (t) => {
   const fps = (frameCount / elapsed) * 1000
 
   t.log(`H.264 ${width}x${height}: ${fps.toFixed(1)} fps (${frameCount} frames in ${elapsed}ms)`)
-  t.true(fps > 0, 'FPS should be positive')
+  t.deepEqual(errors, [])
+  t.is(chunks.length, frameCount)
 
   encoder.close()
 })
@@ -353,7 +354,7 @@ test('throughput: H.264 640x480 FPS measurement', async (t) => {
   const height = 480
   const frameCount = 50
 
-  const { encoder } = createTestEncoder()
+  const { encoder, chunks, errors } = createTestEncoder()
   encoder.configure(createEncoderConfig('h264', width, height))
 
   const startTime = Date.now()
@@ -370,7 +371,8 @@ test('throughput: H.264 640x480 FPS measurement', async (t) => {
   const fps = (frameCount / elapsed) * 1000
 
   t.log(`H.264 ${width}x${height}: ${fps.toFixed(1)} fps (${frameCount} frames in ${elapsed}ms)`)
-  t.true(fps > 0, 'FPS should be positive')
+  t.deepEqual(errors, [])
+  t.is(chunks.length, frameCount)
 
   encoder.close()
 })
@@ -400,8 +402,8 @@ test('stress: encoder queue size under load', async (t) => {
   await encoder.flush()
 
   t.log(`Max encode queue size: ${maxQueueSize}`)
-  t.true(chunks.length > 0, 'Should produce encoded chunks')
-  t.true(maxQueueSize >= 0, 'Queue size should be non-negative')
+  t.is(chunks.length, frameCount)
+  t.true(maxQueueSize > 0, 'encodes wait in the queue')
 
   encoder.close()
 })
@@ -441,9 +443,8 @@ test('stress: decoder queue size under load', async (t) => {
   await decoder.flush()
 
   t.log(`Max decode queue size: ${maxQueueSize}`)
-  t.true(maxQueueSize >= 0, 'Queue size should be non-negative')
-
-  t.true(frames.length > 0, 'Should produce decoded frames')
+  t.true(maxQueueSize > 0, 'decodes wait in the queue')
+  t.is(frames.length, frameCount)
 
   for (const frame of frames) {
     frame.close()
@@ -466,24 +467,15 @@ test('stress: multiple encode-reconfigure cycles', async (t) => {
 
     encoder.configure(createEncoderConfig('h264', width, height))
 
-    // Log any errors or unexpected state after configure
-    if (errors.length > 0) {
-      t.log(`Cycle ${i}: Error(s) after configure: ${errors.map((e) => e.message).join(', ')}`)
-    }
-    if (encoder.state !== 'configured') {
-      t.log(`Cycle ${i}: Unexpected state after configure: ${encoder.state}`)
-    }
-
     const frame = generateSolidColorI420Frame(width, height, TestColors.yellow, i * 33333)
     encoder.encode(frame, { keyFrame: true })
     await encoder.flush()
     frame.close()
-    t.true(chunks.length > 0, `Cycle ${i} should produce output`)
+    t.deepEqual(errors, [], `cycle ${i}`)
+    t.is(chunks.length, 1, `cycle ${i}`)
 
     encoder.close()
   }
-
-  t.pass(`Completed ${cycles} encode cycles with fresh encoders`)
 })
 
 test.serial('stress: rapid reconfigure cycles', async (t) => {
@@ -496,26 +488,17 @@ test.serial('stress: rapid reconfigure cycles', async (t) => {
   for (let i = 0; i < cycles; i++) {
     encoder.configure(createEncoderConfig('h264', width, height))
 
-    // Log any errors or unexpected state after configure
-    if (errors.length > 0) {
-      t.log(`Cycle ${i}: Error(s) after configure: ${errors.map((e) => e.message).join(', ')}`)
-      errors.length = 0 // Clear for next iteration
-    }
-    if (encoder.state !== 'configured') {
-      t.log(`Cycle ${i}: Unexpected state after configure: ${encoder.state}`)
-    }
-
     const frame = generateSolidColorI420Frame(width, height, TestColors.cyan, 0)
     encoder.encode(frame, { keyFrame: true })
     frame.close()
 
     await encoder.flush()
-    // Clear chunks for next iteration
-    chunks.length = 0
+    t.deepEqual(errors, [], `cycle ${i}`)
+    t.is(encoder.state, 'configured', `cycle ${i}`)
+    t.is(chunks.length, i + 1, `cycle ${i}`)
   }
 
   encoder.close()
-  t.pass(`Completed ${cycles} reconfigure cycles`)
 })
 
 // ============================================================================

@@ -434,6 +434,15 @@ test('EncodedAudioChunk: copyTo destination too small throws', (t) => {
   )
 })
 
+test('EncodedAudioChunk: copyTo a detached destination throws', (t) => {
+  const chunk = new EncodedAudioChunk({ type: 'delta', timestamp: 100, data: new Uint8Array([0, 1, 2]) })
+  const buffer = new ArrayBuffer(3)
+  const view = new Uint8Array(buffer)
+  structuredClone(buffer, { transfer: [buffer] })
+  t.throws(() => chunk.copyTo(buffer), { instanceOf: TypeError })
+  t.throws(() => chunk.copyTo(view), { instanceOf: TypeError })
+})
+
 test('EncodedAudioChunk: copyTo with ArrayBuffer', (t) => {
   const chunk = new EncodedAudioChunk({
     type: 'key',
@@ -694,3 +703,26 @@ test('EncodedAudioChunk: copyTo with larger destination', (t) => {
   // First 4 bytes should be filled, rest should be 0
   t.deepEqual(Array.from(dest), [1, 2, 3, 4, 0, 0, 0, 0, 0, 0])
 })
+
+// ============================================================================
+// Not in WPT
+// ============================================================================
+
+for (const Chunk of [EncodedVideoChunk, EncodedAudioChunk]) {
+  test(`${Chunk.name}: more data than a packet can hold is a TypeError`, (t) => {
+    // Never written, so that it takes no memory
+    let data: ArrayBuffer
+    try {
+      data = new ArrayBuffer(2 ** 31)
+    } catch {
+      t.pass('This machine does not reserve so much')
+      return
+    }
+    for (const type of ['key', 'delta'] as const) {
+      t.throws(() => new Chunk({ type, timestamp: 0, data }), {
+        instanceOf: TypeError,
+        message: /2147483648 bytes, a chunk can have 2147483582 at most/,
+      })
+    }
+  })
+}

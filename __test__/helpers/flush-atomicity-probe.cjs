@@ -101,9 +101,8 @@ async function runOnce(iteration, chunks, decoderConfig, expected) {
   let settlement = 'pending'
   let notifyError
   // Resolve from error() so we wait for the callback itself, not a sleep that
-  // close() can outrun. Flush does not wait for this configure-error tail:
-  // send_error is a later ThreadsafeFunction wakeup, and close() advances the
-  // epoch which drops an undelivered Work error (Chrome-compatible).
+  // close() can outrun. The error comes after flush() settles, and close()
+  // drops one that has not reached JS yet, as in Chrome.
   const errorSeen = new Promise((resolve) => {
     notifyError = resolve
   })
@@ -138,11 +137,7 @@ async function runOnce(iteration, chunks, decoderConfig, expected) {
 
   try {
     await waitWithTimeout(observed, FLUSH_TIMEOUT_MS, `flush timeout at iteration ${iteration}`)
-    await waitWithTimeout(
-      errorSeen,
-      ERROR_TIMEOUT_MS,
-      `error callback timeout at iteration ${iteration}`,
-    )
+    await waitWithTimeout(errorSeen, ERROR_TIMEOUT_MS, `error callback timeout at iteration ${iteration}`)
   } finally {
     try {
       decoder.close()
@@ -194,12 +189,7 @@ async function main() {
     if (result.finalOutputs !== expected) summary.incomplete++
     if (result.errors !== 1) summary.badErrorCounts++
     if (!result.ordered) summary.badOrdering++
-    if (
-      result.atSettle !== expected ||
-      result.finalOutputs !== expected ||
-      result.errors !== 1 ||
-      !result.ordered
-    ) {
+    if (result.atSettle !== expected || result.finalOutputs !== expected || result.errors !== 1 || !result.ordered) {
       if (summary.firstFailures.length < 5) summary.firstFailures.push(result)
     }
   }

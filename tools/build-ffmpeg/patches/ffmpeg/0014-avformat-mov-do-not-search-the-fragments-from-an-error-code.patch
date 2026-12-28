@@ -1,0 +1,25 @@
+Date: Wed, 23 Dec 2026 12:10:22 +0000
+Subject: avformat/mov: do not search the fragments from an error code
+
+mov_read_moof() stores the result of update_frag_index() as the index of the
+current fragment, and mov_read_trun() searches from there on. For a track with
+a negative ID, the result was AVERROR_INVALIDDATA, so that each trun box first
+counted from minus one billion to 0. Return -1, which stands for no fragment
+everywhere, as it already did if an allocation failed.
+---
+ libavformat/mov.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/libavformat/mov.c b/libavformat/mov.c
+index 7d54a36..2fb9920 100644
+--- a/libavformat/mov.c
++++ b/libavformat/mov.c
+@@ -1822,7 +1822,7 @@ static int update_frag_index(MOVContext *c, int64_t offset)
+         MOVStreamContext *sc = c->fc->streams[i]->priv_data;
+         if (sc->id < 0) {
+             av_free(frag_stream_info);
+-            return AVERROR_INVALIDDATA;
++            return -1;
+         }
+ 
+         frag_stream_info[i].id = sc->id;

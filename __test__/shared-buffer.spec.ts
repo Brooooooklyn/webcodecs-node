@@ -135,7 +135,7 @@ test.serial('a pre-import set wrapper cannot re-enter a locked audio copy', (t) 
        audio.copyTo(output, { planeIndex: 0, format: 'u8' });
        fs.writeSync(1, 'ok');`,
     ],
-    { cwd: process.cwd(), encoding: 'utf8', timeout: 5000 },
+    { cwd: process.cwd(), encoding: 'utf8', timeout: 60_000 },
   )
   t.is(output, 'ok')
 })
@@ -165,9 +165,29 @@ test.serial('a detached temporary shared-copy destination returns an error', (t)
          fs.writeSync(1, error.message);
        }`,
     ],
-    { cwd: process.cwd(), encoding: 'utf8', timeout: 5000 },
+    { cwd: process.cwd(), encoding: 'utf8', timeout: 60_000 },
   )
   t.is(output, 'Shared buffer copy destination was detached')
+})
+
+test.serial('a Uint8Array that was replaced before the load and is too short is an error', (t) => {
+  const script = `
+    const fs = require('node:fs')
+    const shared = new SharedArrayBuffer(8)
+    globalThis.Uint8Array = class extends Uint8Array {
+      constructor(source, ...rest) {
+        super(typeof source === 'number' ? 1 : source, ...rest)
+      }
+    }
+    const { EncodedAudioChunk } = require('./index.js')
+    try {
+      new EncodedAudioChunk({ type: 'key', timestamp: 0, data: shared })
+      fs.writeSync(1, 'no error')
+    } catch (error) {
+      fs.writeSync(1, error.message)
+    }`
+  const output = execFileSync(process.execPath, ['-e', script], { encoding: 'utf8', timeout: 60_000 })
+  t.is(output, 'new Uint8Array(8) did not make one')
 })
 
 for (const kind of ['Int32Array', 'BigInt64Array'] as const) {

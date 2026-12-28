@@ -1,0 +1,32 @@
+Date: Wed, 23 Dec 2026 17:42:52 +0000
+Subject: framefilter: extend both borders of a picture with one column
+ of CTUs
+
+The borders at the top and the bottom are copied together with the CTU above or
+below them, and the first and the last CTU of a row also copy one corner each.
+When there is only one CTU, it copied just the left corners. The right ones held
+the samples of an earlier picture, and blocks that refer to them came out
+different in every decoder. Pictures up to 32 pixels wide, or 64 with larger
+CTUs, fell to 11 dB within three seconds.
+---
+ source/encoder/framefilter.cpp | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/source/encoder/framefilter.cpp b/source/encoder/framefilter.cpp
+index c60cf92..9edb392 100644
+--- a/source/encoder/framefilter.cpp
++++ b/source/encoder/framefilter.cpp
+@@ -388,6 +388,13 @@ void FrameFilter::ParallelFilter::processPostCu(int col) const
+         copySizeC += chromaMarginX;
+     }
+ 
++    // The only column has both borders
++    if (m_frameFilter->m_numCols == 1)
++    {
++        copySizeY += lumaMarginX;
++        copySizeC += chromaMarginX;
++    }
++
+     // First column need extension left padding area and first CU
+     if (col == 0)
+     {

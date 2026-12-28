@@ -1,0 +1,20 @@
+Notices in the files of Little CMS 2.16 and 2.17 that are in the FFmpeg archives
+and that its license file does not repeat
+
+================================================================================
+src/cmssm.c
+Targets: all 9
+--------------------------------------------------------------------------------
+
+/*
+    Closest point in sector line1 to sector line2 (both are defined as 0 <=t <= 1)
+    http://softsurfer.com/Archive/algorithm_0106/algorithm_0106.htm
+
+    Copyright 2001, softSurfer (www.softsurfer.com)
+    This code may be freely used and modified for any purpose
+    providing that this copyright notice is included with it.
+    SoftSurfer makes no warranty for this code, and cannot be held
+    liable for any real or imagined damage resulting from its use.
+    Users of this code must verify correctness for their application.
+
+*/

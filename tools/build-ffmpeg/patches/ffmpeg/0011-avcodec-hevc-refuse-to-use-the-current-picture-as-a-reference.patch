@@ -1,0 +1,29 @@
+Date: Wed, 23 Dec 2026 12:10:22 +0000
+Subject: avcodec/hevc: refuse to use the current picture as a
+ reference
+
+The software decoder does not support this feature of the SCC profile. It only
+looked at the profile, not at the flag in the PPS. A stream of another profile
+could set the flag, and get the current picture into its reference lists. With
+frame threads, the decoder then waited for the progress of the picture that it
+was decoding, for ever. Every later call into the decoder and avcodec_close()
+hung as well.
+---
+ libavcodec/hevc/hevcdec.c | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/libavcodec/hevc/hevcdec.c b/libavcodec/hevc/hevcdec.c
+index a3be41a..35179f4 100644
+--- a/libavcodec/hevc/hevcdec.c
++++ b/libavcodec/hevc/hevcdec.c
+@@ -3034,7 +3034,9 @@ static int decode_slice_data(HEVCContext *s, const HEVCLayerContext *l,
+     if (s->avctx->hwaccel)
+         return FF_HW_CALL(s->avctx, decode_slice, nal->raw_data, nal->raw_size);
+ 
+-    if (s->avctx->profile == AV_PROFILE_HEVC_SCC) {
++    /* The flag needs the profile, but nothing else checks that. A block that
++     * refers to the picture it is in would wait for its own progress. */
++    if (s->avctx->profile == AV_PROFILE_HEVC_SCC || pps->pps_curr_pic_ref_enabled_flag) {
+         av_log(s->avctx, AV_LOG_ERROR,
+                "SCC profile is not yet implemented in hevc native decoder.\n");
+         return AVERROR_PATCHWELCOME;

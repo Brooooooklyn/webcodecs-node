@@ -16,8 +16,7 @@ import { execFileSync } from 'node:child_process'
 
 import test from 'ava'
 
-// The child's stdout carries the test result, so it must not inherit WEBCODECS_LOG
-// (CI sets it, and the log output goes to stdout).
+// CI sets WEBCODECS_LOG. The child runs without it: execFile() ends a child whose log is above 1 MiB.
 function childEnv(): NodeJS.ProcessEnv {
   const env = { ...process.env }
   delete env.WEBCODECS_LOG
@@ -309,9 +308,10 @@ test('listener storage: WeakMap methods replaced before the module loads can cal
   t.deepEqual(result, expected)
 })
 
-test('listener storage: an async_hooks init hook can call back into the codec while its first listener is added', (t) => {
-  // Adding the first listener creates the codec's thread-safe function, which runs
-  // async_hooks init hooks. That must also happen with no lock held.
+test('an async_hooks init hook can call back into the codec from any call that makes a promise', (t) => {
+  // configure(), encode(), decode() and flush() make promises, which run async_hooks init hooks.
+  // That must happen with no lock held, and what the hook does must count: after reset() or
+  // close() no flush may stay pending.
   const result = runChild<Record<string, string>>(`
     ${PRELUDE}
     const asyncHooks = require('node:async_hooks');
@@ -320,29 +320,54 @@ test('listener storage: an async_hooks init hook can call back into the codec wh
     asyncHooks.createHook({
       init() { if (hook) { const run = hook; hook = null; run(); } },
     }).enable();
-    const out = {};
-    for (const kind of CODECS) {
-      for (const outer of ['addEventListener', 'ondequeue']) {
-        const codec = new m[kind]({ output: () => {}, error: () => {} });
-        const log = [];
-        hook = () => {
-          log.push('hook');
-          codec.addEventListener('dequeue', () => log.push('inner'));
-        };
-        const listener = () => log.push('outer');
-        if (outer === 'addEventListener') codec.addEventListener('dequeue', listener);
-        else codec.ondequeue = listener;
-        hook = null;
-        codec.dispatchEvent('dequeue');
-        out[kind + ':' + outer] = log.join(',');
-        codec.close();
+    const VIDEO = { codec: 'vp8', width: 64, height: 64 };
+    const AUDIO = { codec: 'opus', sampleRate: 48000, numberOfChannels: 2 };
+    const run = async (kind, call, inner) => {
+      const log = [];
+      const codec = new m[kind]({ output: () => {}, error: (error) => log.push(error.name) });
+      const settled = (promise) => promise.then(() => 'resolved', (error) => error.name);
+      const config = kind.startsWith('Video') ? VIDEO : AUDIO;
+      let innerFlush;
+      let outerFlush;
+      if (call === 'flush') codec.configure(config);
+      hook = () => {
+        log.push('hook');
+        if (inner === 'flush') innerFlush = settled(codec.flush());
+        else if (inner === 'listen') codec.addEventListener('test', () => log.push('inner'));
+        else codec[inner]();
+      };
+      if (call === 'flush') outerFlush = settled(codec.flush());
+      else codec.configure(config);
+      if (hook) return 'no hook ran';
+      log.push(codec.state);
+      codec.dispatchEvent('test');
+      if (innerFlush) log.push(await innerFlush);
+      if (outerFlush) log.push(await outerFlush);
+      if (codec.state !== 'closed') codec.close();
+      return log.join(',');
+    };
+    (async () => {
+      const out = {};
+      for (const kind of CODECS) {
+        for (const call of ['configure', 'flush']) {
+          for (const inner of ['listen', 'flush', 'reset', 'close']) {
+            out[kind + ':' + call + '>' + inner] = await run(kind, call, inner);
+          }
+        }
       }
-    }
-    done(out);
+      done(out);
+    })().catch(fail);
   `)
   const expected: Record<string, string> = {}
   for (const kind of ['VideoEncoder', 'VideoDecoder', 'AudioEncoder', 'AudioDecoder']) {
-    for (const outer of ['addEventListener', 'ondequeue']) expected[`${kind}:${outer}`] = 'hook,inner,outer'
+    expected[`${kind}:configure>listen`] = 'hook,configured,inner'
+    expected[`${kind}:configure>flush`] = 'hook,configured,resolved'
+    expected[`${kind}:configure>reset`] = 'hook,unconfigured'
+    expected[`${kind}:configure>close`] = 'hook,closed'
+    expected[`${kind}:flush>listen`] = 'hook,configured,inner,resolved'
+    expected[`${kind}:flush>flush`] = 'hook,configured,resolved,resolved'
+    expected[`${kind}:flush>reset`] = 'hook,unconfigured,InvalidStateError'
+    expected[`${kind}:flush>close`] = 'hook,closed,InvalidStateError'
   }
   t.deepEqual(result, expected)
 })
@@ -570,25 +595,13 @@ test('dequeue: items dequeued before the dequeue event runs share one event, for
   t.deepEqual(result, { VideoEncoder: [0], VideoDecoder: [0], AudioEncoder: [0], AudioDecoder: [0] })
 })
 
-test('dequeue: an item dequeued while the first listener is being added still fires its event', (t) => {
-  // Adding the first listener makes the codec's thread-safe function with the
-  // event state unlocked (its async_hooks init hooks may call back in). The init
-  // hook below holds the JS thread there until the worker has dequeued the one
-  // queued item. Chrome 155 fires that event: the queue size dropped and its
-  // dequeue task has not run before the listener is added.
+test('dequeue: an item dequeued before the first listener is added still fires its event', (t) => {
+  // The JS thread is held until the worker has dequeued the one queued item. Chrome 155 fires that
+  // event: the queue size dropped and its dequeue task has not run before the listener is added.
   const result = runChild<Record<string, string>>(`
     ${PRELUDE}
-    const asyncHooks = require('node:async_hooks');
     const m = require('./index.js');
-    let armed = false;
-    asyncHooks.createHook({
-      init() {
-        if (!armed) return;
-        armed = false;
-        const start = Date.now();
-        while (Date.now() - start < 200) {}
-      },
-    }).enable();
+    const sleeper = new Int32Array(new SharedArrayBuffer(4));
     const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     const frame = () =>
       new m.VideoFrame(new Uint8Array(64 * 64 * 4).fill(80), { format: 'RGBA', codedWidth: 64, codedHeight: 64, timestamp: 0 });
@@ -626,11 +639,10 @@ test('dequeue: an item dequeued while the first listener is being added still fi
           SUBMIT[kind](codec);
           // The codec hands the item to its worker from a microtask.
           await Promise.resolve();
+          while ((codec.encodeQueueSize ?? codec.decodeQueueSize) > 0) Atomics.wait(sleeper, 0, 0, 1);
           const listener = () => { events++; };
-          armed = true;
           if (how === 'addEventListener') codec.addEventListener('dequeue', listener);
           else codec.ondequeue = listener;
-          armed = false;
           await codec.flush();
           await sleep(50);
           codec.close();
@@ -640,15 +652,7 @@ test('dequeue: an item dequeued while the first listener is being added still fi
       }
       for (const kind of CODECS) {
         for (const how of ['addEventListener', 'ondequeue']) {
-          // '0 collected' (rare): the worker dequeued the item before the
-          // listener was being added at all. That older gap fires no event on
-          // main either and is not the one under test, so run the case again.
-          // The gap under test gives '0 kept' and is never run again.
-          let result = await run(kind, how);
-          for (let attempt = 1; attempt < 5 && result === '0 collected'; attempt++) {
-            result = await run(kind, how);
-          }
-          out[kind + ':' + how] = result;
+          out[kind + ':' + how] = await run(kind, how);
         }
       }
       done(out);
@@ -714,9 +718,8 @@ test('dequeue: an error that drops every queued item fires one dequeue event', (
       });
       out.AudioEncoder = await teardown(m.AudioEncoder, (encoder) => {
         encoder.configure({ codec: 'opus', sampleRate: 48000, numberOfChannels: 2 });
-        encoder.configure({ codec: 'opus', sampleRate: 44100, numberOfChannels: 2 });
-        // Chrome fails on 48 kHz data for the 44.1 kHz configuration; this repo
-        // cannot open Opus at 44.1 kHz. Both close with an EncodingError.
+        // MP3 has no 96 kHz; the encoder finds out when the queued configure() runs.
+        encoder.configure({ codec: 'mp3', sampleRate: 96000, numberOfChannels: 2 });
         for (let i = 0; i < N; i++) {
           const data = new m.AudioData({ format: 'f32-planar', sampleRate: 48000, numberOfFrames: 960, numberOfChannels: 2, timestamp: i * 20000, data: new Float32Array(1920) });
           encoder.encode(data);
@@ -731,7 +734,7 @@ test('dequeue: an error that drops every queued item fires one dequeue event', (
     t.is(entry.state, 'closed', `${codec}: the error closed the codec`)
     t.deepEqual(
       entry.errors.map((error) => error.split(':')[0]),
-      ['EncodingError'],
+      [codec === 'AudioEncoder' ? 'NotSupportedError' : 'EncodingError'],
       `${codec}: one error`,
     )
     t.deepEqual(entry.dequeues, ['dequeue:0'], `${codec}: one dequeue event for all dropped items`)
@@ -832,7 +835,7 @@ test('dequeue: error callback microtasks precede one dequeue with the original p
       },
       AudioEncoder(codec) {
         codec.configure({ codec: 'opus', sampleRate: 48000, numberOfChannels: 2 });
-        codec.configure({ codec: 'opus', sampleRate: 44100, numberOfChannels: 2 });
+        codec.configure({ codec: 'mp3', sampleRate: 96000, numberOfChannels: 2 });
         for (let i = 0; i < N; i++) { const data = audioData(i); codec.encode(data); data.close(); }
       },
       VideoEncoder(codec) {
@@ -905,7 +908,7 @@ test('dequeue: the error callback runs before the dequeue event for the work it 
       },
       AudioEncoder(codec) {
         codec.configure({ codec: 'opus', sampleRate: 48000, numberOfChannels: 2 });
-        codec.configure({ codec: 'opus', sampleRate: 44100, numberOfChannels: 2 });
+        codec.configure({ codec: 'mp3', sampleRate: 96000, numberOfChannels: 2 });
         for (let i = 0; i < N; i++) { const data = audioData(i); codec.encode(data); data.close(); }
       },
       VideoEncoder(codec) {

@@ -3,7 +3,7 @@
 //! Provides muxing and demuxing functionality for container formats.
 
 use super::types::*;
-use std::os::raw::{c_char, c_int, c_uint, c_void};
+use std::os::raw::{c_char, c_int, c_void};
 
 // ============================================================================
 // Opaque Types (format-specific)
@@ -89,6 +89,19 @@ pub type WritePacketFn =
 /// # Returns
 /// New position, or negative AVERROR on error
 pub type SeekFn = unsafe extern "C" fn(opaque: *mut c_void, offset: i64, whence: c_int) -> i64;
+
+/// `AVFormatContext.io_open`: opens every further resource that a muxer or
+/// demuxer asks for
+pub type IoOpenFn = unsafe extern "C" fn(
+  ctx: *mut AVFormatContext,
+  pb: *mut *mut AVIOContext,
+  url: *const c_char,
+  flags: c_int,
+  options: *mut *mut AVDictionary,
+) -> c_int;
+
+/// `AVFormatContext.io_close2`: closes what `io_open` opened
+pub type IoCloseFn = unsafe extern "C" fn(ctx: *mut AVFormatContext, pb: *mut AVIOContext) -> c_int;
 
 unsafe extern "C" {
   // ========================================================================
@@ -222,45 +235,6 @@ unsafe extern "C" {
   /// Frees the context and all its contents and sets *s to NULL.
   pub fn avformat_close_input(s: *mut *mut AVFormatContext);
 
-  /// Read packets of a media file to get stream information
-  ///
-  /// This is useful for file formats with no headers such as MPEG.
-  ///
-  /// # Arguments
-  /// * `ic` - Format context
-  /// * `options` - Per-stream options (can be NULL)
-  ///
-  /// # Returns
-  /// * >= 0 on success
-  /// * AVERROR_xxx on failure
-  pub fn avformat_find_stream_info(
-    ic: *mut AVFormatContext,
-    options: *mut *mut AVDictionary,
-  ) -> c_int;
-
-  /// Find the "best" stream in the file
-  ///
-  /// # Arguments
-  /// * `ic` - Format context
-  /// * `type_` - Stream type (AVMEDIA_TYPE_VIDEO, AVMEDIA_TYPE_AUDIO, etc.)
-  /// * `wanted_stream_nb` - Desired stream number, or -1 for automatic
-  /// * `related_stream` - Related stream for disposition check
-  /// * `decoder_ret` - Pointer to receive the decoder (can be NULL)
-  /// * `flags` - Reserved (should be 0)
-  ///
-  /// # Returns
-  /// * >= 0 on success (stream index)
-  /// * AVERROR_STREAM_NOT_FOUND if not found
-  /// * AVERROR_DECODER_NOT_FOUND if decoder not found
-  pub fn av_find_best_stream(
-    ic: *mut AVFormatContext,
-    type_: c_int,
-    wanted_stream_nb: c_int,
-    related_stream: c_int,
-    decoder_ret: *mut *const AVCodec,
-    flags: c_int,
-  ) -> c_int;
-
   /// Return the next frame of a stream
   ///
   /// # Arguments
@@ -291,27 +265,13 @@ unsafe extern "C" {
     flags: c_int,
   ) -> c_int;
 
-  /// Seek to timestamp with min/max constraints
-  ///
-  /// # Arguments
-  /// * `s` - Format context
-  /// * `stream_index` - Stream index
-  /// * `min_ts` - Minimum acceptable timestamp
-  /// * `ts` - Target timestamp
-  /// * `max_ts` - Maximum acceptable timestamp
-  /// * `flags` - Seek flags
-  ///
-  /// # Returns
-  /// * >= 0 on success
-  /// * Negative AVERROR on error
-  pub fn avformat_seek_file(
-    s: *mut AVFormatContext,
-    stream_index: c_int,
-    min_ts: i64,
-    ts: i64,
-    max_ts: i64,
-    flags: c_int,
-  ) -> c_int;
+  /// The shape of a pixel: what the container says of it, else the bitstream, else 0/1.
+  /// `frame` may be null.
+  pub fn av_guess_sample_aspect_ratio(
+    format: *mut AVFormatContext,
+    stream: *mut AVStream,
+    frame: *mut AVFrame,
+  ) -> AVRational;
 
   // ========================================================================
   // Custom I/O
@@ -343,99 +303,15 @@ unsafe extern "C" {
     seek: Option<SeekFn>,
   ) -> *mut AVIOContext;
 
-  /// Free the AVIOContext
-  ///
-  /// # Safety
-  /// The internal buffer is NOT freed. Caller must free it separately.
-  pub fn avio_context_free(s: *mut *mut AVIOContext);
-
   /// Force flushing of buffered data to the output
   pub fn avio_flush(s: *mut AVIOContext);
-
-  /// Open a file for I/O
-  ///
-  /// # Arguments
-  /// * `s` - Pointer to receive the I/O context
-  /// * `url` - URL/filename to open
-  /// * `flags` - AVIO_FLAG_* flags
-  ///
-  /// # Returns
-  /// * >= 0 on success
-  /// * Negative AVERROR on error
-  pub fn avio_open(s: *mut *mut AVIOContext, url: *const c_char, flags: c_int) -> c_int;
-
-  /// Close an I/O context opened by avio_open
-  ///
-  /// # Returns
-  /// * 0 on success
-  /// * Negative AVERROR on error
-  pub fn avio_close(s: *mut AVIOContext) -> c_int;
-
-  /// Open a file for I/O with additional options
-  pub fn avio_open2(
-    s: *mut *mut AVIOContext,
-    url: *const c_char,
-    flags: c_int,
-    int_cb: *const c_void,
-    options: *mut *mut AVDictionary,
-  ) -> c_int;
 
   // ========================================================================
   // Format Detection
   // ========================================================================
 
-  /// Guess the output format by short name, filename, or MIME type
-  ///
-  /// # Arguments
-  /// * `short_name` - Format short name (e.g., "mp4", "webm")
-  /// * `filename` - Filename with extension
-  /// * `mime_type` - MIME type
-  ///
-  /// # Returns
-  /// Pointer to output format, or NULL if not found
-  pub fn av_guess_format(
-    short_name: *const c_char,
-    filename: *const c_char,
-    mime_type: *const c_char,
-  ) -> *const AVOutputFormat;
-
-  /// Probe the input buffer to determine the input format
-  pub fn av_probe_input_buffer2(
-    pb: *mut AVIOContext,
-    fmt: *mut *const AVInputFormat,
-    url: *const c_char,
-    logctx: *mut c_void,
-    offset: c_uint,
-    max_probe_size: c_uint,
-  ) -> c_int;
-
-  // ========================================================================
-  // Codec Parameters
-  // ========================================================================
-
-  /// Allocate a new AVCodecParameters and set its fields to default values
-  pub fn avcodec_parameters_alloc() -> *mut AVCodecParameters;
-
-  /// Free an AVCodecParameters instance
-  pub fn avcodec_parameters_free(par: *mut *mut AVCodecParameters);
-
-  /// Copy codec parameters from a codec context to AVCodecParameters
-  pub fn avcodec_parameters_from_context(
-    par: *mut AVCodecParameters,
-    codec: *const AVCodecContext,
-  ) -> c_int;
-
-  /// Fill codec context with codec parameters
-  pub fn avcodec_parameters_to_context(
-    codec: *mut AVCodecContext,
-    par: *const AVCodecParameters,
-  ) -> c_int;
-
-  /// Copy the contents of src to dst
-  pub fn avcodec_parameters_copy(
-    dst: *mut AVCodecParameters,
-    src: *const AVCodecParameters,
-  ) -> c_int;
+  /// Find an input format by short name (NULL if not compiled in)
+  pub fn av_find_input_format(short_name: *const c_char) -> *const AVInputFormat;
 }
 
 // ============================================================================
@@ -448,12 +324,6 @@ pub mod seek_flag {
 
   /// Seek backward
   pub const BACKWARD: c_int = 1;
-  /// Seeking based on position in bytes
-  pub const BYTE: c_int = 2;
-  /// Seek to any frame (not just keyframes)
-  pub const ANY: c_int = 4;
-  /// Seeking based on frame number
-  pub const FRAME: c_int = 8;
 }
 
 /// Seek whence values
@@ -479,41 +349,24 @@ pub mod avio_flag {
   /// Read-only
   pub const READ: c_int = 1;
   /// Write-only
+  #[cfg(test)]
   pub const WRITE: c_int = 2;
-  /// Read-write
-  pub const READ_WRITE: c_int = READ | WRITE;
 }
 
-/// Media types (for av_find_best_stream)
+/// Media types
 pub mod media_type {
   use std::os::raw::c_int;
 
-  pub const UNKNOWN: c_int = -1;
   pub const VIDEO: c_int = 0;
   pub const AUDIO: c_int = 1;
   pub const DATA: c_int = 2;
   pub const SUBTITLE: c_int = 3;
-  pub const ATTACHMENT: c_int = 4;
 }
 
-/// Format context flags
-pub mod avfmt_flag {
+/// Stream disposition flags
+pub mod disposition {
   use std::os::raw::c_int;
 
-  /// Caller must not alter stream info
-  pub const NOFILE: c_int = 0x0001;
-  /// Needs global header
-  pub const GLOBALHEADER: c_int = 0x0040;
-  /// Format wants AVPicture structure for raw picture data
-  pub const RAWPICTURE: c_int = 0x0020;
-}
-
-// ============================================================================
-// Helper Functions
-// ============================================================================
-
-/// Find output format by short name (safe wrapper)
-pub fn find_output_format(short_name: &str) -> *const AVOutputFormat {
-  let c_name = std::ffi::CString::new(short_name).unwrap();
-  unsafe { av_guess_format(c_name.as_ptr(), std::ptr::null(), std::ptr::null()) }
+  /// The stream is a picture (cover art), not a video track
+  pub const ATTACHED_PIC: c_int = 1 << 10;
 }

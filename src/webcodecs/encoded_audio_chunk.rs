@@ -3,13 +3,17 @@
 //! Represents a chunk of encoded audio data.
 //! See: https://developer.mozilla.org/en-US/docs/Web/API/EncodedAudioChunk
 
-use crate::codec::Packet;
-use crate::webcodecs::buffer_source::{self, BufferSourceMember};
-use crate::webcodecs::encoded_video_chunk::InternalSlice;
-use crate::webcodecs::error::{enforce_range_long_long, enforce_range_unsigned_long_long_optional};
+use crate::codec::EncodedData;
+use crate::codec::audio::EncodedAudio;
+use crate::webcodecs::buffer_source::{self, BufferSource, TransferList, new_array_buffer};
+use crate::webcodecs::external_memory::{ExternalMemory, KeepsMemory};
+use crate::webcodecs::webidl::{
+  Dictionary, FromDictionary, boolean, check_new, dictionary_arguments, enforced_long_long,
+  enforced_unsigned_long, enforced_unsigned_long_long, enumeration, set_member, string,
+};
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
 /// Type of encoded audio chunk
 #[napi(string_enum)]
@@ -46,337 +50,126 @@ pub struct EncodedAudioChunkInit {
   /// Duration in microseconds (optional)
   pub duration: Option<i64>,
   /// Encoded data (BufferSource per spec)
-  pub data: Either<Vec<u8>, Packet>,
+  pub data: Vec<u8>,
 }
 
-impl FromNapiValue for EncodedAudioChunkInit {
-  unsafe fn from_napi_value(
-    env: napi::sys::napi_env,
-    value: napi::sys::napi_value,
-  ) -> Result<Self> {
-    let env_wrapper = Env::from_raw(env);
-    let obj = unsafe { Object::from_napi_value(env, value)? };
+impl FromDictionary<'_> for EncodedAudioChunkInit {
+  const NAME: &'static str = "EncodedAudioChunkInit";
 
-    // Validate type - required field, must throw TypeError if missing
-    let chunk_type_value: Option<String> = obj.get("type")?;
-    let chunk_type = match chunk_type_value {
-      Some(ref s) if s == "key" => EncodedAudioChunkType::Key,
-      Some(ref s) if s == "delta" => EncodedAudioChunkType::Delta,
-      Some(s) => {
-        env_wrapper.throw_type_error(&format!("Invalid chunk type: {}", s), None)?;
-        return Err(Error::new(Status::InvalidArg, "Invalid chunk type"));
-      }
-      None => {
-        env_wrapper.throw_type_error("type is required", None)?;
-        return Err(Error::new(Status::InvalidArg, "type is required"));
-      }
-    };
-
-    // Validate timestamp - required field per WebIDL [EnforceRange] long long
-    // Accept f64 and manually convert per WebIDL spec to handle floating-point values
-    let timestamp_f64: Option<f64> = obj.get("timestamp")?;
-    let timestamp = match timestamp_f64 {
-      Some(ts) => enforce_range_long_long(&env_wrapper, ts, "timestamp")?,
-      None => {
-        env_wrapper.throw_type_error("timestamp is required", None)?;
-        return Err(Error::new(Status::InvalidArg, "timestamp is required"));
-      }
-    };
-
-    // Duration is optional per WebIDL [EnforceRange] unsigned long long
-    let duration_f64: Option<f64> = obj.get("duration")?;
-    let duration =
-      enforce_range_unsigned_long_long_optional(&env_wrapper, duration_f64, "duration")?
-        .map(|v| v.min(i64::MAX as u64) as i64);
-
-    // Validate data - required field, any BufferSource. Per W3C spec the chunk
-    // owns a copy of the bytes. The view is located with engine calls, not its
-    // (overridable) buffer/byteOffset/byteLength properties.
-    let data = buffer_source::copy_required_data(env, &obj)?;
-
-    Ok(EncodedAudioChunkInit {
+  fn read(init: &Dictionary) -> Result<Self> {
+    let data = init.require("data", BufferSource::convert)?;
+    let duration = init.get("duration", enforced_unsigned_long_long)?;
+    let timestamp = init.require("timestamp", enforced_long_long)?;
+    let transfer = init.get("transfer", TransferList::convert)?;
+    let chunk_type = init.require("type", enumeration)?;
+    let data = data.copy_chunk()?;
+    if let Some(transfer) = transfer {
+      transfer.detach(&init.env())?;
+    }
+    Ok(Self {
       chunk_type,
       timestamp,
       duration,
-      data: Either::A(data),
+      data,
     })
   }
 }
 
-/// Internal state for EncodedAudioChunk
+/// What an EncodedAudioChunk holds, and shares with the decoder
 pub(crate) struct EncodedAudioChunkInner {
-  pub(crate) data: Either<Vec<u8>, Packet>,
-  chunk_type: EncodedAudioChunkType,
-  timestamp_us: i64,
-  duration_us: Option<i64>,
+  pub data: EncodedData,
+  pub chunk_type: EncodedAudioChunkType,
+  pub timestamp_us: i64,
+  pub duration_us: Option<i64>,
+  /// Microseconds by which the sound comes later than the timestamp, because of the encoder's delay.
+  /// `None` when nobody said.
+  pub delay_us: Option<i64>,
 }
-
-// SAFETY: EncodedAudioChunkInner can be safely sent and shared between threads.
-//
-// The `data` field is Either<Vec<u8>, Packet>:
-// - Vec<u8>: Owned bytes, trivially Send + Sync
-// - Packet: Wraps AVPacket with exclusive ownership. The underlying data buffer
-//   uses FFmpeg's AVBufferRef with atomic reference counting (see Packet's Send impl).
-//
-// When Packet is accessed concurrently via shallow_clone():
-// - Each clone gets its own AVPacket struct pointing to shared buffer
-// - Buffer refcount is atomically managed by FFmpeg
-// - Only as_slice() reads are performed (no mutation of buffer contents)
-//
-// The other fields (chunk_type, timestamp_us, duration_us) are plain data types.
-unsafe impl Send for EncodedAudioChunkInner {}
-unsafe impl Sync for EncodedAudioChunkInner {}
 
 /// EncodedAudioChunk - represents encoded audio data
 ///
 /// This is a WebCodecs-compliant EncodedAudioChunk implementation.
 #[napi]
 pub struct EncodedAudioChunk {
-  pub(crate) inner: Arc<RwLock<Option<EncodedAudioChunkInner>>>,
+  pub(crate) inner: Arc<EncodedAudioChunkInner>,
+  memory: ExternalMemory,
 }
 
-// SAFETY: EncodedAudioChunk wraps EncodedAudioChunkInner in Arc<RwLock<>>.
-// Arc provides atomic reference counting, RwLock provides interior mutability
-// with proper synchronization. The inner type is Send + Sync (see above).
-unsafe impl Send for EncodedAudioChunk {}
-unsafe impl Sync for EncodedAudioChunk {}
+impl From<EncodedAudioChunkInner> for EncodedAudioChunk {
+  fn from(inner: EncodedAudioChunkInner) -> Self {
+    Self {
+      inner: Arc::new(inner),
+      memory: ExternalMemory::default(),
+    }
+  }
+}
+
+impl KeepsMemory for EncodedAudioChunk {
+  fn report_memory(&self) {
+    self.memory.report(self.inner.data.as_slice().len());
+  }
+}
+
+/// Wrap what an encoder made. Every audio packet decodes on its own.
+impl From<EncodedAudio> for EncodedAudioChunk {
+  fn from(encoded: EncodedAudio) -> Self {
+    Self::from(EncodedAudioChunkInner {
+      data: encoded.data,
+      chunk_type: EncodedAudioChunkType::Key,
+      timestamp_us: encoded.timestamp,
+      duration_us: Some(encoded.duration),
+      delay_us: Some(encoded.delay),
+    })
+  }
+}
 
 #[napi]
 impl EncodedAudioChunk {
   /// Create a new EncodedAudioChunk
-  #[napi(constructor)]
-  pub fn new(init: EncodedAudioChunkInit) -> Result<Self> {
-    let inner = EncodedAudioChunkInner {
-      data: init.data,
+  #[napi(catch_unwind, constructor)]
+  pub fn new(env: Env, this: This, init: EncodedAudioChunkInit) -> Result<Self> {
+    check_new::<Self>(&env, &this)?;
+    let chunk = Self::from(EncodedAudioChunkInner {
+      data: EncodedData::Bytes(init.data),
       chunk_type: init.chunk_type,
       timestamp_us: init.timestamp,
       duration_us: init.duration,
-    };
-
-    Ok(Self {
-      inner: Arc::new(RwLock::new(Some(inner))),
-    })
-  }
-
-  /// Create from internal Packet with optional ADTS header for AAC
-  /// adts_params: Option<(sample_rate_index, channel_config)> - if Some, prepends ADTS header
-  pub fn from_packet_with_adts(
-    packet: Packet,
-    duration_us: Option<i64>,
-    explicit_timestamp: Option<i64>,
-    adts_params: Option<(u8, u8)>,
-  ) -> Self {
-    // Audio packets are typically all key frames (for most codecs)
-    // Some codecs like AAC-LD might have dependencies, but most don't
-    let chunk_type = if packet.is_key() {
-      EncodedAudioChunkType::Key
-    } else {
-      EncodedAudioChunkType::Delta
-    };
-
-    let packet_pts = packet.pts();
-    let packet_duration = packet.duration();
-
-    let data = if let Some((sample_rate_index, channel_config)) = adts_params {
-      Either::A(prepend_adts_header(
-        packet.as_slice(),
-        sample_rate_index,
-        channel_config,
-      ))
-    } else {
-      Either::B(packet)
-    };
-
-    let inner = EncodedAudioChunkInner {
-      data,
-      chunk_type,
-      // Use explicit timestamp if provided, otherwise fall back to packet PTS
-      timestamp_us: explicit_timestamp.unwrap_or(packet_pts),
-      duration_us: duration_us.or({
-        if packet_duration > 0 {
-          Some(packet_duration)
-        } else {
-          None
-        }
-      }),
-    };
-
-    Self {
-      inner: Arc::new(RwLock::new(Some(inner))),
-    }
+      delay_us: None,
+    });
+    chunk.report_memory();
+    Ok(chunk)
   }
 
   /// Get the chunk type
-  #[napi(getter, js_name = "type")]
-  pub fn chunk_type(&self) -> Result<EncodedAudioChunkType> {
-    self.with_inner(|inner| Ok(inner.chunk_type))
+  #[napi(catch_unwind, getter, js_name = "type")]
+  pub fn chunk_type(&self) -> EncodedAudioChunkType {
+    self.inner.chunk_type
   }
 
   /// Get the timestamp in microseconds
-  #[napi(getter)]
-  pub fn timestamp(&self) -> Result<i64> {
-    self.with_inner(|inner| Ok(inner.timestamp_us))
+  #[napi(catch_unwind, getter)]
+  pub fn timestamp(&self) -> i64 {
+    self.inner.timestamp_us
   }
 
   /// Get the duration in microseconds
-  #[napi(getter)]
-  pub fn duration(&self) -> Result<Option<i64>> {
-    self.with_inner(|inner| Ok(inner.duration_us))
+  #[napi(catch_unwind, getter)]
+  pub fn duration(&self) -> Option<i64> {
+    self.inner.duration_us
   }
 
   /// Get the byte length of the encoded data
-  #[napi(getter)]
-  pub fn byte_length(&self) -> Result<u32> {
-    self.with_inner(|inner| Ok(inner.data.len() as u32))
+  #[napi(catch_unwind, getter)]
+  pub fn byte_length(&self) -> u32 {
+    self.inner.data.as_slice().len() as u32
   }
 
   /// Copy the encoded data to a BufferSource
   /// W3C spec: throws TypeError if destination is too small
-  #[napi(ts_args_type = "destination: BufferSource")]
+  #[napi(catch_unwind, ts_args_type = "destination: AllowSharedBufferSource")]
   pub fn copy_to(&self, env: Env, destination: Unknown) -> Result<()> {
-    let destination = buffer_source::copy_to_destination(env.raw(), &destination)?;
-    let shared_data = self.with_inner(|inner| {
-      if destination.len() < inner.data.len() {
-        env.throw_type_error(
-          &format!(
-            "destination is too small: need {} bytes, got {}",
-            inner.data.len(),
-            destination.len()
-          ),
-          None,
-        )?;
-        return Ok(None);
-      }
-      if destination.is_shared() {
-        return Ok(Some(inner.data.as_slice().to_vec()));
-      }
-      destination.write_from_slice(inner.data.as_slice())?;
-      Ok(None)
-    })?;
-    if let Some(data) = shared_data {
-      destination.write_from_slice(&data)?;
-    }
-    Ok(())
+    buffer_source::copy_chunk_to(env.raw(), &destination, self.inner.data.as_slice())
   }
-
-  // ========================================================================
-  // Internal helpers
-  // ========================================================================
-
-  /// Get timestamp for decoder
-  pub fn get_timestamp(&self) -> Result<i64> {
-    self.with_inner(|inner| Ok(inner.timestamp_us))
-  }
-
-  /// Check if this is a key frame
-  pub fn is_key(&self) -> bool {
-    self
-      .with_inner(|inner| Ok(inner.chunk_type == EncodedAudioChunkType::Key))
-      .unwrap_or(false)
-  }
-
-  /// Get a packet for muxing, using shallow_clone if already a Packet (zero-copy),
-  /// or creating a new packet with copy_data_from if Vec<u8>.
-  ///
-  /// This optimizes the common case where encoder output goes directly to muxer:
-  /// - Encoder creates EncodedAudioChunk with Either::B(Packet)
-  /// - Muxer calls this to get a packet reference (shallow clone, ~100 bytes copied)
-  /// - No data copy needed for the actual encoded audio
-  pub(crate) fn get_packet_for_muxing(&self) -> Result<Packet> {
-    self.with_inner(|inner| match &inner.data {
-      Either::A(vec) => {
-        // Vec<u8> case: must copy data into new packet
-        let mut packet = Packet::new().map_err(|e| {
-          Error::new(
-            Status::GenericFailure,
-            format!("Failed to create packet: {}", e),
-          )
-        })?;
-        packet.copy_data_from(vec).map_err(|e| {
-          Error::new(
-            Status::GenericFailure,
-            format!("Failed to copy data to packet: {}", e),
-          )
-        })?;
-        Ok(packet)
-      }
-      Either::B(packet) => {
-        // Already a Packet: shallow clone shares buffer via FFmpeg's refcount
-        packet.shallow_clone().map_err(|e| {
-          Error::new(
-            Status::GenericFailure,
-            format!("Failed to reference packet: {}", e),
-          )
-        })
-      }
-    })
-  }
-
-  fn with_inner<F, R>(&self, f: F) -> Result<R>
-  where
-    F: FnOnce(&EncodedAudioChunkInner) -> Result<R>,
-  {
-    let guard = self
-      .inner
-      .read()
-      .map_err(|_| Error::new(Status::GenericFailure, "Lock poisoned"))?;
-
-    match guard.as_ref() {
-      Some(inner) => f(inner),
-      None => Err(Error::new(
-        Status::GenericFailure,
-        "EncodedAudioChunk is closed",
-      )),
-    }
-  }
-}
-
-// ============================================================================
-// ADTS Header Generation for AAC
-// ============================================================================
-
-/// Create an ADTS header for an AAC frame
-/// ADTS header is 7 bytes for no CRC (protection_absent = 1)
-fn create_adts_header(frame_len: usize, sample_rate_index: u8, channel_config: u8) -> [u8; 7] {
-  let frame_length = frame_len + 7; // Include header in length
-
-  // profile = AAC-LC (2), but stored as profile-1 = 1 in ADTS
-  let profile = 1u8;
-
-  let mut header = [0u8; 7];
-
-  // Byte 0: syncword high byte (0xFF)
-  header[0] = 0xFF;
-
-  // Byte 1: syncword low 4 bits (0xF) + ID(0) + layer(00) + protection_absent(1) = 0xF1
-  header[1] = 0xF1;
-
-  // Byte 2: profile(2 bits) + sampling_frequency_index(4 bits) + private_bit(1) + channel_config high bit(1)
-  header[2] =
-    ((profile & 0x03) << 6) | ((sample_rate_index & 0x0F) << 2) | ((channel_config & 0x04) >> 2);
-
-  // Byte 3: channel_config low 2 bits + original_copy(0) + home(0) + copyright_id_bit(0) + copyright_id_start(0) + frame_length high 2 bits
-  header[3] = ((channel_config & 0x03) << 6) | ((frame_length >> 11) & 0x03) as u8;
-
-  // Byte 4: frame_length middle 8 bits
-  header[4] = ((frame_length >> 3) & 0xFF) as u8;
-
-  // Byte 5: frame_length low 3 bits + buffer_fullness high 5 bits (0x7FF for VBR)
-  header[5] = (((frame_length & 0x07) << 5) | 0x1F) as u8;
-
-  // Byte 6: buffer_fullness low 6 bits + number_of_raw_data_blocks(0)
-  header[6] = 0xFC;
-
-  header
-}
-
-/// Prepend ADTS header to raw AAC frame data
-fn prepend_adts_header(frame_data: &[u8], sample_rate_index: u8, channel_config: u8) -> Vec<u8> {
-  let header = create_adts_header(frame_data.len(), sample_rate_index, channel_config);
-  let mut result = Vec::with_capacity(7 + frame_data.len());
-  result.extend_from_slice(&header);
-  result.extend_from_slice(frame_data);
-  result
 }
 
 // ============================================================================
@@ -429,26 +222,26 @@ pub enum OpusApplication {
 }
 
 /// Opus encoder configuration (W3C WebCodecs Opus Registration)
-#[napi(object)]
+#[napi(object, object_from_js = false)]
 #[derive(Debug, Clone, Default)]
 pub struct OpusEncoderConfig {
-  /// Bitstream format (default: "opus")
-  pub format: Option<OpusBitstreamFormat>,
-  /// Signal type hint (default: "auto")
-  pub signal: Option<OpusSignal>,
   /// Application mode (default: "audio")
   pub application: Option<OpusApplication>,
+  /// Encoder complexity 0-10 (default: 5 mobile, 9 desktop)
+  pub complexity: Option<u32>,
+  /// Bitstream format (default: "opus")
+  pub format: Option<OpusBitstreamFormat>,
   /// Frame duration in microseconds (default: 20000)
   /// Note: W3C spec uses unsigned long long, but NAPI-RS uses f64 for JS compatibility
   pub frame_duration: Option<f64>,
-  /// Encoder complexity 0-10 (default: 5 mobile, 9 desktop)
-  pub complexity: Option<u32>,
   /// Expected packet loss percentage 0-100 (default: 0)
   pub packetlossperc: Option<u32>,
-  /// Enable in-band FEC (default: false)
-  pub useinbandfec: Option<bool>,
+  /// Signal type hint (default: "auto")
+  pub signal: Option<OpusSignal>,
   /// Enable DTX (default: false)
   pub usedtx: Option<bool>,
+  /// Enable in-band FEC (default: false)
+  pub useinbandfec: Option<bool>,
 }
 
 /// AAC bitstream format (W3C WebCodecs AAC Registration)
@@ -465,7 +258,7 @@ pub enum AacBitstreamFormat {
 }
 
 /// AAC encoder configuration (W3C WebCodecs AAC Registration)
-#[napi(object)]
+#[napi(object, object_from_js = false)]
 #[derive(Debug, Clone, Default)]
 pub struct AacEncoderConfig {
   /// Bitstream format (default: "aac")
@@ -473,7 +266,7 @@ pub struct AacEncoderConfig {
 }
 
 /// FLAC encoder configuration (W3C WebCodecs FLAC Registration)
-#[napi(object)]
+#[napi(object, object_from_js = false)]
 #[derive(Debug, Clone, Default)]
 pub struct FlacEncoderConfig {
   /// Block size (0 = auto, default: 0)
@@ -483,25 +276,18 @@ pub struct FlacEncoderConfig {
 }
 
 /// Audio encoder configuration (WebCodecs spec)
-///
-/// Note: codec, sample_rate, and number_of_channels are Option to support
-/// the W3C spec requirement that isConfigSupported() rejects with TypeError
-/// (returns rejected Promise) for missing fields, rather than throwing synchronously.
 #[derive(Debug, Clone)]
 pub struct AudioEncoderConfig {
   /// Codec string (e.g., "mp4a.40.2" for AAC-LC, "opus")
-  /// W3C spec: required, but stored as Option for proper error handling
-  pub codec: Option<String>,
-  /// Sample rate in Hz - W3C spec uses float
-  /// W3C spec: required, but stored as Option for proper error handling
-  pub sample_rate: Option<f64>,
+  pub codec: String,
+  /// Sample rate in Hz
+  pub sample_rate: u32,
   /// Number of channels
-  /// W3C spec: required, but stored as Option for proper error handling
-  pub number_of_channels: Option<u32>,
+  pub number_of_channels: u32,
   /// Target bitrate in bits per second
-  pub bitrate: Option<f64>,
+  pub bitrate: Option<i64>,
   /// Bitrate mode (W3C spec enum)
-  pub bitrate_mode: Option<BitrateMode>,
+  pub bitrate_mode: BitrateMode,
   /// Opus codec-specific configuration
   pub opus: Option<OpusEncoderConfig>,
   /// AAC codec-specific configuration
@@ -510,29 +296,72 @@ pub struct AudioEncoderConfig {
   pub flac: Option<FlacEncoderConfig>,
 }
 
-impl FromNapiValue for AudioEncoderConfig {
-  unsafe fn from_napi_value(
-    env: napi::sys::napi_env,
-    value: napi::sys::napi_value,
-  ) -> Result<Self> {
-    let obj = unsafe { Object::from_napi_value(env, value)? };
+impl FromDictionary<'_> for OpusEncoderConfig {
+  const NAME: &'static str = "OpusEncoderConfig";
 
-    // All fields stored as Option - validation happens in configure() or isConfigSupported()
-    let codec: Option<String> = obj.get("codec")?;
-    let sample_rate: Option<f64> = obj.get("sampleRate")?;
-    let number_of_channels: Option<u32> = obj.get("numberOfChannels")?;
-    let bitrate: Option<f64> = obj.get("bitrate")?;
-    let bitrate_mode: Option<BitrateMode> = obj.get("bitrateMode")?;
-    let opus: Option<OpusEncoderConfig> = obj.get("opus")?;
-    let aac: Option<AacEncoderConfig> = obj.get("aac")?;
-    let flac: Option<FlacEncoderConfig> = obj.get("flac")?;
+  fn read(config: &Dictionary) -> Result<Self> {
+    let application = config.get("application", enumeration)?;
+    let complexity = config.get("complexity", enforced_unsigned_long)?;
+    let format = config.get("format", enumeration)?;
+    let frame_duration = config.get("frameDuration", enforced_unsigned_long_long)?;
+    let packetlossperc = config.get("packetlossperc", enforced_unsigned_long)?;
+    let signal = config.get("signal", enumeration)?;
+    let usedtx = config.get("usedtx", boolean)?;
+    let useinbandfec = config.get("useinbandfec", boolean)?;
+    Ok(Self {
+      format,
+      signal,
+      application,
+      frame_duration: frame_duration.map(|duration| duration as f64),
+      complexity,
+      packetlossperc,
+      useinbandfec,
+      usedtx,
+    })
+  }
+}
 
-    Ok(AudioEncoderConfig {
+impl FromDictionary<'_> for AacEncoderConfig {
+  const NAME: &'static str = "AacEncoderConfig";
+
+  fn read(config: &Dictionary) -> Result<Self> {
+    Ok(Self {
+      format: config.get("format", enumeration)?,
+    })
+  }
+}
+
+impl FromDictionary<'_> for FlacEncoderConfig {
+  const NAME: &'static str = "FlacEncoderConfig";
+
+  fn read(config: &Dictionary) -> Result<Self> {
+    let block_size = config.get("blockSize", enforced_unsigned_long)?;
+    let compress_level = config.get("compressLevel", enforced_unsigned_long)?;
+    Ok(Self {
+      block_size,
+      compress_level,
+    })
+  }
+}
+
+impl FromDictionary<'_> for AudioEncoderConfig {
+  const NAME: &'static str = "AudioEncoderConfig";
+
+  fn read(config: &Dictionary) -> Result<Self> {
+    let aac = config.get("aac", AacEncoderConfig::convert)?;
+    let bitrate = config.get("bitrate", enforced_unsigned_long_long)?;
+    let bitrate_mode = config.get("bitrateMode", enumeration)?;
+    let codec = config.require("codec", string)?;
+    let flac = config.get("flac", FlacEncoderConfig::convert)?;
+    let number_of_channels = config.require("numberOfChannels", enforced_unsigned_long)?;
+    let opus = config.get("opus", OpusEncoderConfig::convert)?;
+    let sample_rate = config.require("sampleRate", enforced_unsigned_long)?;
+    Ok(Self {
       codec,
       sample_rate,
       number_of_channels,
       bitrate,
-      bitrate_mode,
+      bitrate_mode: bitrate_mode.unwrap_or_default(),
       opus,
       aac,
       flac,
@@ -541,94 +370,56 @@ impl FromNapiValue for AudioEncoderConfig {
 }
 
 /// Audio decoder configuration (WebCodecs spec)
-///
-/// Note: codec, sample_rate, and number_of_channels are Option to support
-/// the W3C spec requirement that isConfigSupported() rejects with TypeError
-/// (returns rejected Promise) for missing fields, rather than throwing synchronously.
 pub struct AudioDecoderConfig {
   /// Codec string (e.g., "mp4a.40.2" for AAC-LC, "opus")
-  /// W3C spec: required, but stored as Option for proper error handling
-  pub codec: Option<String>,
-  /// Sample rate in Hz - W3C spec uses float
-  /// W3C spec: required, but stored as Option for proper error handling
-  pub sample_rate: Option<f64>,
+  pub codec: String,
+  /// Sample rate in Hz
+  pub sample_rate: u32,
   /// Number of channels
-  /// W3C spec: required, but stored as Option for proper error handling
-  pub number_of_channels: Option<u32>,
+  pub number_of_channels: u32,
   /// Codec-specific description data (e.g., AudioSpecificConfig for AAC) - BufferSource per spec.
   /// A copy taken when the config was read.
   pub description: Option<Vec<u8>>,
-  /// The description's buffer was detached while the config was read
-  /// (W3C: such a config is invalid, so configure() and isConfigSupported()
-  /// throw a TypeError).
-  pub description_detached: bool,
 }
 
-impl FromNapiValue for AudioDecoderConfig {
-  unsafe fn from_napi_value(
-    env: napi::sys::napi_env,
-    value: napi::sys::napi_value,
-  ) -> Result<Self> {
-    let obj = unsafe { Object::from_napi_value(env, value)? };
+impl FromDictionary<'_> for AudioDecoderConfig {
+  const NAME: &'static str = "AudioDecoderConfig";
 
-    // All fields stored as Option - validation happens in configure() or isConfigSupported()
-    let codec: Option<String> = obj.get("codec")?;
-    let sample_rate: Option<f64> = obj.get("sampleRate")?;
-    let number_of_channels: Option<u32> = obj.get("numberOfChannels")?;
-    // Description: any BufferSource. It is read last, so the copy taken here
-    // already holds what earlier getters wrote (Chrome copies after reading
-    // every member).
-    let description: Unknown = obj.get_named_property("description")?;
-    let (description, description_detached) = match buffer_source::copy_member(env, &description)? {
-      BufferSourceMember::Copied(bytes) => (Some(bytes), false),
-      BufferSourceMember::Detached => (None, true),
-      BufferSourceMember::Absent => (None, false),
-      BufferSourceMember::NotBufferSource => {
-        let message = format!("description {}", buffer_source::NOT_A_BUFFER_SOURCE);
-        Env::from_raw(env).throw_type_error(&message, None)?;
-        return Err(Error::new(Status::InvalidArg, message));
-      }
-    };
-
-    Ok(AudioDecoderConfig {
+  fn read(config: &Dictionary) -> Result<Self> {
+    let codec = config.require("codec", string)?;
+    let description = config.get("description", BufferSource::convert)?;
+    let number_of_channels = config.require("numberOfChannels", enforced_unsigned_long)?;
+    let sample_rate = config.require("sampleRate", enforced_unsigned_long)?;
+    Ok(Self {
       codec,
       sample_rate,
       number_of_channels,
-      description,
-      description_detached,
+      description: description
+        .map(|bytes| bytes.copy_description())
+        .transpose()?,
     })
   }
 }
+
+dictionary_arguments!(
+  AudioDecoderConfig,
+  AudioEncoderConfig,
+  EncodedAudioChunkInit
+);
 
 impl ToNapiValue for AudioEncoderConfig {
   unsafe fn to_napi_value(env: napi::sys::napi_env, val: Self) -> Result<napi::sys::napi_value> {
     let env_wrapper = Env::from_raw(env);
     let mut obj = Object::new(&env_wrapper)?;
 
-    if let Some(codec) = val.codec {
-      obj.set("codec", codec)?;
-    }
-    if let Some(sample_rate) = val.sample_rate {
-      obj.set("sampleRate", sample_rate)?;
-    }
-    if let Some(number_of_channels) = val.number_of_channels {
-      obj.set("numberOfChannels", number_of_channels)?;
-    }
-    if let Some(bitrate) = val.bitrate {
-      obj.set("bitrate", bitrate)?;
-    }
-    if let Some(bitrate_mode) = val.bitrate_mode {
-      obj.set("bitrateMode", bitrate_mode)?;
-    }
-    if let Some(opus) = val.opus {
-      obj.set("opus", opus)?;
-    }
-    if let Some(aac) = val.aac {
-      obj.set("aac", aac)?;
-    }
-    if let Some(flac) = val.flac {
-      obj.set("flac", flac)?;
-    }
+    set_member(&mut obj, "aac", val.aac)?;
+    set_member(&mut obj, "bitrate", val.bitrate)?;
+    obj.set("bitrateMode", val.bitrate_mode)?;
+    obj.set("codec", val.codec)?;
+    set_member(&mut obj, "flac", val.flac)?;
+    obj.set("numberOfChannels", val.number_of_channels)?;
+    set_member(&mut obj, "opus", val.opus)?;
+    obj.set("sampleRate", val.sample_rate)?;
 
     unsafe { Object::to_napi_value(env, obj) }
   }
@@ -639,22 +430,16 @@ impl ToNapiValue for AudioDecoderConfig {
     let env_wrapper = Env::from_raw(env);
     let mut obj = Object::new(&env_wrapper)?;
 
-    if let Some(codec) = val.codec {
-      obj.set("codec", codec)?;
-    }
-    if let Some(sample_rate) = val.sample_rate {
-      obj.set("sampleRate", sample_rate)?;
-    }
-    if let Some(number_of_channels) = val.number_of_channels {
-      obj.set("numberOfChannels", number_of_channels)?;
-    }
+    obj.set("codec", val.codec)?;
     if let Some(description) = val.description {
       // A copy, as an ArrayBuffer (like Chrome), never the caller's buffer.
-      obj.set(
-        "description",
-        ArrayBuffer::from_data(&env_wrapper, description)?,
-      )?;
+      let description = new_array_buffer(env, &description)?;
+      obj.set("description", unsafe {
+        Unknown::from_raw_unchecked(env, description)
+      })?;
     }
+    obj.set("numberOfChannels", val.number_of_channels)?;
+    obj.set("sampleRate", val.sample_rate)?;
 
     unsafe { Object::to_napi_value(env, obj) }
   }
@@ -663,36 +448,17 @@ impl ToNapiValue for AudioDecoderConfig {
 /// Audio encoder support information
 #[napi(object)]
 pub struct AudioEncoderSupport {
-  /// Whether the configuration is supported
-  pub supported: bool,
   /// The configuration that was tested
   pub config: AudioEncoderConfig,
+  /// Whether the configuration is supported
+  pub supported: bool,
 }
 
 /// Audio decoder support information
 #[napi(object)]
 pub struct AudioDecoderSupport {
-  /// Whether the configuration is supported
-  pub supported: bool,
   /// The configuration that was tested
   pub config: AudioDecoderConfig,
-}
-
-impl std::fmt::Debug for EncodedAudioChunk {
-  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    if let Ok(guard) = self.inner.read()
-      && let Some(ref inner) = *guard
-    {
-      return f
-        .debug_struct("EncodedAudioChunk")
-        .field("type", &inner.chunk_type)
-        .field("timestamp", &inner.timestamp_us)
-        .field("duration", &inner.duration_us)
-        .field("byte_length", &inner.data.len())
-        .finish();
-    }
-    f.debug_struct("EncodedAudioChunk")
-      .field("closed", &true)
-      .finish()
-  }
+  /// Whether the configuration is supported
+  pub supported: bool,
 }

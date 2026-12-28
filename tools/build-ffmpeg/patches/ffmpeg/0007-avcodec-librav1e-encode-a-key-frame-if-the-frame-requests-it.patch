@@ -1,0 +1,22 @@
+Date: Wed, 23 Dec 2026 06:03:13 +0000
+Subject: avcodec/librav1e: encode a key frame if the frame requests it
+
+The wrapper has ignored AVFrame.pict_type, which all other wrappers for AV1
+encoders use to force a key frame.
+---
+ libavcodec/librav1e.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/libavcodec/librav1e.c b/libavcodec/librav1e.c
+index 0db8083..946bb58 100644
+--- a/libavcodec/librav1e.c
++++ b/libavcodec/librav1e.c
+@@ -486,6 +486,8 @@ static int librav1e_receive_packet(AVCodecContext *avctx, AVPacket *pkt)
+                                        (frame->height >> shift) * frame->linesize[i],
+                                        frame->linesize[i], bytes);
+             }
++            if (frame->pict_type == AV_PICTURE_TYPE_I)
++                rav1e_frame_set_type(rframe, RA_FRAME_TYPE_OVERRIDE_KEY);
+             av_frame_unref(frame);
+             rav1e_frame_set_opaque(rframe, fd, frame_data_free);
+         }

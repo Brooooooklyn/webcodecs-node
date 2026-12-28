@@ -18,8 +18,12 @@
  * Chrome gives other bytes for:
  * - an ICC profile that Chrome applies at decode time with skcms (BGRX): a CMYK profile on a
  *   CMYK or YCCK file, or an RGB or gray profile that Skia cannot hold exactly (a table TRC).
- *   ICC profiles are ignored here. Other RGB profiles change only Chrome's color tags, which
- *   are always sRGB here.
+ *   Other profiles change only Chrome's color tags. ICC profiles are ignored here: the tags are
+ *   sRGB, and the caller sets those of the profile (webcodecs/icc.rs).
+ * - a picture of more than 4096x4096 pixels with less than a byte for 128 blocks (lacks_data()).
+ *   Chrome decodes it, mostly gray; here it is an error like one that is cut.
+ * One more file is an error in both, but here before the end of a stream: 100 scans or more that do
+ * not have all the components.
  *
  * This file is a C rewrite of the decode parts of Blink's jpeg_image_decoder.cc at Chrome
  * 155.0.8059.79, changed in 2026 to decode from one buffer into an AVFrame. That file's notice
@@ -84,11 +88,17 @@ typedef struct {
   ErrorMgr err;
   struct jpeg_source_mgr src;
   struct jpeg_progress_mgr progress;
+  size_t size;   // of the data
   int scale_num; // JPEGImageDecoder::DesiredScaleNumerator, 1-8 (8: full size)
   int allow_yuv; // 0: BGRA even where YUV planes would do (see blink_jpeg_info)
   int yuv;       // decode to YUV planes (raw data out)
-  int rows;      // output_rows() ran: Blink's frame is partial, no longer empty
-  AVFrame *dst;  // NULL: read the header only
+  int lossless;  // SOF3/SOF7/SOF11/SOF15 lossless JPEG (data_unit == 1)
+  int decoding;  // 0: read the header only; 1: decode
+  int rows;      // Blink got to output rows: its frame is partial, no longer empty
+  int last_scan; // the scan of the last output pass, once decode() found it
+  AVFrame *dst;  // NULL when !decoding or when lacks_data() holds
+  uint8_t *exif; // with dst: where the Exif data goes
+  size_t *exif_size;
 } Decoder;
 
 static void error_exit(j_common_ptr cinfo) {
@@ -154,6 +164,13 @@ static int read_header(Decoder *d) {
   jpeg_save_markers(info, JPEG_APP0 + 2, 0xFFFF);
   jpeg_save_markers(info, JPEG_APP0 + 11, 0xFFFF);
   if (jpeg_read_header(info, TRUE) != JPEG_HEADER_OK) return AVERROR(EAGAIN);
+  // jdinput.c sets min_DCT_scaled_size to 1 for lossless and DCTSIZE (8) for lossy, before
+  // jpeg_calc_output_dimensions() overrides it for scaling.
+#if JPEG_LIB_VERSION >= 70
+  d->lossless = info->min_DCT_h_scaled_size == 1;
+#else
+  d->lossless = info->min_DCT_scaled_size == 1;
+#endif
 
   switch (info->jpeg_color_space) {
   case JCS_YCbCr:
@@ -249,6 +266,125 @@ static int all_components_seen(j_decompress_ptr info) {
   return 1;
 }
 
+// Whether nearly all of the picture is missing: each block (each sample of a lossless JPEG) of each
+// component takes a bit at least, and here is not even data for a 16th of them. The rest would be
+// gray, or the color of the last block, and a few hundred bytes would take gigabytes. Chrome decodes
+// that; here only pictures of up to 4096x4096 pixels.
+static int lacks_data(const Decoder *d) {
+  const struct jpeg_decompress_struct *info = &d->info;
+  uint64_t blocks = 0;
+  for (int c = 0; c < info->num_components; c++)
+    blocks += (uint64_t)info->comp_info[c].width_in_blocks * info->comp_info[c].height_in_blocks;
+  return (uint64_t)info->image_width * info->image_height > (1ULL << 24) &&
+         d->size < blocks / 8 / 16;
+}
+
+// Mirrors jpeg_make_d_derived_tbl()'s validation without allocating.
+static int valid_huff_table(const JHUFF_TBL *htbl, int is_dc, int lossless) {
+  if (!htbl) return 0;
+  int p = 0;
+  unsigned int code = 0;
+  for (int l = 1; l <= 16; l++) {
+    int count = (int)htbl->bits[l];
+    if (count < 0 || p + count > 256) return 0;
+    code += (unsigned int)count;
+    if (code >= (1u << l)) return 0;
+    code <<= 1;
+    p += count;
+  }
+  if (is_dc) {
+    int max_sym = lossless ? 16 : 15;
+    for (int i = 0; i < p; i++)
+      if ((int)htbl->huffval[i] > max_sym) return 0;
+  }
+  return 1;
+}
+
+static int has_huff_table(JHUFF_TBL *const *tables, int tblno, int is_dc, int lossless,
+                          int allow_default) {
+  if (tblno < 0 || tblno >= NUM_HUFF_TBLS) return 0;
+  if (!tables[tblno]) return allow_default && tblno < 2;
+  return valid_huff_table(tables[tblno], is_dc, lossless);
+}
+
+// Equivalent to all_components_seen(info) right after jpeg_start_decompress():
+// - non-progressive multi-scan has coef_bits == NULL and eoi_reached == FALSE -> 0
+// - progressive initializes coef_bits[c][Ss..=Se] = Al for the first scan's components, so every
+//   component has coef_bits[c][0] != -1 iff Ss == 0 and all components are in the first scan.
+static int first_scan_sees_all_components(const struct jpeg_decompress_struct *info) {
+  return info->progressive_mode && info->Ss == 0 && info->comps_in_scan == info->num_components;
+}
+
+// Handles a giant picture that lacks data before jpeg_start_decompress() (which would allocate
+// gigabytes of virtual coefficient arrays in buffered-image mode) and without requiring a dst
+// AVFrame. Runs the first-scan checks that master_selection() / start_input_pass() would perform.
+static int finish_lacks_data(Decoder *d) {
+  const struct jpeg_decompress_struct *info = &d->info;
+  if (info->arith_code) return AVERROR_INVALIDDATA;
+  if (info->comps_in_scan > 1) {
+    int blocks_in_mcu = 0;
+    for (int ci = 0; ci < info->comps_in_scan; ci++) {
+      const jpeg_component_info *comp = info->cur_comp_info[ci];
+      blocks_in_mcu += comp->h_samp_factor * comp->v_samp_factor;
+    }
+    if (blocks_in_mcu > D_MAX_BLOCKS_IN_MCU) return AVERROR_INVALIDDATA;
+  }
+  if (!d->lossless) {
+    for (int ci = 0; ci < info->comps_in_scan; ci++) {
+      int qtblno = info->cur_comp_info[ci]->quant_tbl_no;
+      if (qtblno < 0 || qtblno >= NUM_QUANT_TBLS || !info->quant_tbl_ptrs[qtblno])
+        return AVERROR_INVALIDDATA;
+    }
+    if (info->progressive_mode) {
+      int is_dc = info->Ss == 0;
+      if (is_dc) {
+        if (info->Se != 0) return AVERROR_INVALIDDATA;
+      } else if (info->Ss > info->Se || info->Se >= DCTSIZE2 || info->comps_in_scan != 1) {
+        return AVERROR_INVALIDDATA;
+      }
+      if ((info->Ah != 0 && info->Al != info->Ah - 1) || info->Al > 13)
+        return AVERROR_INVALIDDATA;
+      for (int ci = 0; ci < info->comps_in_scan; ci++) {
+        const jpeg_component_info *comp = info->cur_comp_info[ci];
+        if (is_dc) {
+          if (info->Ah == 0 && !has_huff_table(info->dc_huff_tbl_ptrs, comp->dc_tbl_no, 1, 0, 0))
+            return AVERROR_INVALIDDATA;
+        } else if (!has_huff_table(info->ac_huff_tbl_ptrs, comp->ac_tbl_no, 0, 0, 0)) {
+          return AVERROR_INVALIDDATA;
+        }
+      }
+    } else {
+      for (int ci = 0; ci < info->comps_in_scan; ci++) {
+        const jpeg_component_info *comp = info->cur_comp_info[ci];
+        if (!has_huff_table(info->dc_huff_tbl_ptrs, comp->dc_tbl_no, 1, 0, 1) ||
+            !has_huff_table(info->ac_huff_tbl_ptrs, comp->ac_tbl_no, 0, 0, 1))
+          return AVERROR_INVALIDDATA;
+      }
+    }
+  } else {
+    if (info->Ss < 1 || info->Ss > 7 || info->Se != 0 || info->Ah != 0 ||
+        info->Al < 0 || info->Al >= info->data_precision)
+      return AVERROR_INVALIDDATA;
+    for (int ci = 0; ci < info->comps_in_scan; ci++) {
+      const jpeg_component_info *comp = info->cur_comp_info[ci];
+      if (!has_huff_table(info->dc_huff_tbl_ptrs, comp->dc_tbl_no, 1, 1, 0))
+        return AVERROR_INVALIDDATA;
+    }
+  }
+  // Blink outputs rows once it has seen a scan of each component. That can only be the first scan
+  // here, because there is not even the data for that one.
+  d->rows = !info->buffered_image || first_scan_sees_all_components(info);
+  // The first row fails then (JERR_BAD_PRECISION)
+  if (d->rows && info->data_precision > 8) return AVERROR_INVALIDDATA;
+  return AVERROR(EAGAIN);
+}
+
+// decode() read the whole file and found the scan of the last output pass, d->last_scan. It has to
+// read it again to show it.
+#define DECODE_AGAIN 1
+// To read the file again takes about as long as some passes.
+#define MAX_PASSES 4
+
 // JPEGImageReader::Decode from kJpegStartDecompress on, into d->dst.
 static int decode(Decoder *d) {
   j_decompress_ptr info = &d->info;
@@ -295,16 +431,34 @@ static int decode(Decoder *d) {
       if ((status == JPEG_REACHED_SOS || status == JPEG_REACHED_EOI || status == JPEG_SUSPENDED) &&
           !first_scan && all_components_seen(info))
         first_scan = info->input_scan_number;
+      // Blink reads all the scans before its first output pass fails for this. Without a scan of
+      // each component it waits for more, in vain.
+      progress_monitor((j_common_ptr)info);
     } while (status != JPEG_SUSPENDED && status != JPEG_REACHED_EOI);
     if (!first_scan) return AVERROR(EAGAIN);
-    for (;;) {
+    // After a corrupt-data warning Blink outputs the whole image once for every scan that follows,
+    // each time over the last one. Only the last pass shows, and whether a pass is the last one is
+    // known after it. So after the first MAX_PASSES, this runs the passes without their rows, and
+    // then starts again. (Rows of the last scan that are output after all the data was read can
+    // differ: libjpeg smooths blocks by the last good row that it has read so far.) No pass changes
+    // how the data is read.
+    int shown;
+    for (int pass = 0;; pass++) {
       int scan = info->input_scan_number;
       // Nothing out yet: show the last complete scan rather than one still arriving.
       if (!info->output_scan_number && scan > first_scan && status != JPEG_REACHED_EOI) --scan;
       if (!jpeg_start_output(info, scan)) return AVERROR(EAGAIN);
-      if ((ret = output_rows(d, dummy)) < 0) return ret;
+      shown = d->last_scan ? scan == d->last_scan : pass < MAX_PASSES;
+      if (!shown)
+        progress_monitor((j_common_ptr)info);
+      else if ((ret = output_rows(d, dummy)) < 0)
+        return ret;
       if (!jpeg_finish_output(info)) return AVERROR(EAGAIN);
       if (jpeg_input_complete(info) && info->input_scan_number == info->output_scan_number) break;
+    }
+    if (!shown) {
+      d->last_scan = info->output_scan_number;
+      return DECODE_AGAIN;
     }
   }
   // kJpegDone. Without the EOI marker this suspends.
@@ -324,39 +478,76 @@ static int decode(Decoder *d) {
   return 0;
 }
 
+// Copies the first Exif segment of the header, without its signature: "Exif", a NUL, and a byte
+// that Blink does not look at. Other APP1 segments hold XMP.
+static void copy_exif(Decoder *d) {
+  for (jpeg_saved_marker_ptr m = d->info.marker_list; m; m = m->next) {
+    if (m->marker != JPEG_APP0 + 1 || m->data_length <= 6 || memcmp(m->data, "Exif", 5)) continue;
+    *d->exif_size = m->data_length - 6;
+    memcpy(d->exif, m->data + 6, *d->exif_size);
+    return;
+  }
+}
+
 // The setjmp for every libjpeg call: a libjpeg error returns here.
 static int run(Decoder *d) {
   if (setjmp(d->err.jump)) return AVERROR_INVALIDDATA;
   int ret = read_header(d);
-  return ret < 0 || !d->dst ? ret : decode(d);
+  if (ret < 0 || !d->decoding) return ret;
+  // Check before allocating any output AVFrame or calling jpeg_start_decompress()
+  if (lacks_data(d)) return finish_lacks_data(d);
+  if (!d->dst || !d->exif) return AVERROR(EINVAL);
+  copy_exif(d);
+  return decode(d);
 }
 
-static int run_decoder(const uint8_t *data, size_t size, int scale_num, int allow_yuv, AVFrame *dst,
-                       int *out, int *rows) {
+// Sets up everything but info itself, which jpeg_create_decompress() does.
+static void prepare(Decoder *d, const uint8_t *data) {
+  memset(&d->info, 0, sizeof(d->info));
+  memset(&d->err, 0, sizeof(d->err));
+  memset(&d->src, 0, sizeof(d->src));
+  memset(&d->progress, 0, sizeof(d->progress));
+  d->info.err = jpeg_std_error(&d->err.pub);
+  d->err.pub.error_exit = error_exit;
+  d->err.pub.output_message = output_message;
+  d->src.next_input_byte = data;
+  d->src.bytes_in_buffer = d->size;
+  d->src.init_source = init_source;
+  d->src.fill_input_buffer = fill_input_buffer;
+  d->src.skip_input_data = skip_input_data;
+  d->src.resync_to_restart = jpeg_resync_to_restart;
+  d->src.term_source = term_source;
+  d->progress.progress_monitor = progress_monitor;
+}
+
+static int run_decoder(const uint8_t *data, size_t size, int scale_num, int allow_yuv, int decoding,
+                       AVFrame *dst, int *out, int *rows, uint8_t *exif, size_t *exif_size) {
   Decoder d;
   if (!data || scale_num < 1 || scale_num > 8) return AVERROR(EINVAL);
   memset(&d, 0, sizeof(d));
-  d.info.err = jpeg_std_error(&d.err.pub);
-  d.err.pub.error_exit = error_exit;
-  d.err.pub.output_message = output_message;
-  d.src.next_input_byte = data;
-  d.src.bytes_in_buffer = size;
-  d.src.init_source = init_source;
-  d.src.fill_input_buffer = fill_input_buffer;
-  d.src.skip_input_data = skip_input_data;
-  d.src.resync_to_restart = jpeg_resync_to_restart;
-  d.src.term_source = term_source;
-  d.progress.progress_monitor = progress_monitor;
+  d.size = size;
   d.scale_num = scale_num;
   d.allow_yuv = allow_yuv;
+  d.decoding = decoding;
   d.dst = dst;
+  d.exif = exif;
+  d.exif_size = exif_size;
+  prepare(&d, data);
   int ret = run(&d);
+  if (ret == DECODE_AGAIN) {
+    jpeg_destroy_decompress(&d.info);
+    prepare(&d, data);
+    ret = run(&d);
+    // The same data has the same last scan
+    if (ret == DECODE_AGAIN) ret = AVERROR_BUG;
+  }
   if (ret >= 0 && out) {
     out[0] = (int)d.info.image_width;
     out[1] = (int)d.info.image_height;
     out[2] = (int)d.info.output_width;
     out[3] = (int)d.info.output_height;
     out[4] = output_format(&d);
+    out[5] = lacks_data(&d);
   }
   if (rows) *rows = d.rows;
   jpeg_destroy_decompress(&d.info);
@@ -364,23 +555,25 @@ static int run_decoder(const uint8_t *data, size_t size, int scale_num, int allo
 }
 
 // Read the header for a decode at scale_num/8 (1-8): out = {image width, image height, output
-// width, output height, AVPixelFormat (yuv420p, yuv422p, yuv444p or bgra)}. allow_yuv = 0 gives
-// bgra for every image: Chrome's WebCodecs ImageDecoder keeps RGB once it has decoded rows before
-// all the data came (image_decoder_core.cc have_completed_rgb_decode_; Blink's
+// width, output height, AVPixelFormat (yuv420p, yuv422p, yuv444p or bgra), lacks_data (0 or 1)}.
+// allow_yuv = 0 gives bgra for every image: Chrome's WebCodecs ImageDecoder keeps RGB once it has
+// decoded rows before all the data came (image_decoder_core.cc have_completed_rgb_decode_; Blink's
 // allow_decode_to_yuv_ needs all the data). AVERROR(EAGAIN): the data ends before the header does.
 int blink_jpeg_info(const uint8_t *data, size_t size, int scale_num, int allow_yuv, int *out) {
   if (!out) return AVERROR(EINVAL);
-  return run_decoder(data, size, scale_num, allow_yuv, NULL, out, NULL);
+  return run_decoder(data, size, scale_num, allow_yuv, 0, NULL, out, NULL, NULL, NULL);
 }
 
 // Decode at scale_num/8 into dst, allocated with the format and output size blink_jpeg_info
-// gives for the same scale_num and allow_yuv. AVERROR(EAGAIN): the data ends before the image
-// does; *rows is then 1 when Blink got to output rows (its frame is partial, not empty), which
-// is when Chrome's ImageDecoder stays with RGB (image_decoder_core.cc have_completed_rgb_decode_).
-// On failure dst holds partial rows.
+// gives for the same scale_num and allow_yuv (dst and exif may be NULL when lacks_data holds).
+// AVERROR(EAGAIN): the data ends before the image does; *rows is then 1 when Blink got to output
+// rows (its frame is partial, not empty), which is when Chrome's ImageDecoder stays with RGB
+// (image_decoder_core.cc have_completed_rgb_decode_). On failure dst holds partial rows. exif has
+// room for BLINK_JPEG_EXIF_MAX bytes and takes the data of the first Exif segment.
 int blink_jpeg_decode(const uint8_t *data, size_t size, int scale_num, int allow_yuv, AVFrame *dst,
-                      int *rows) {
-  if (!dst || !rows) return AVERROR(EINVAL);
+                      int *rows, uint8_t *exif, size_t *exif_size) {
+  if (!rows || !exif_size) return AVERROR(EINVAL);
   *rows = 0;
-  return run_decoder(data, size, scale_num, allow_yuv, dst, NULL, rows);
+  *exif_size = 0;
+  return run_decoder(data, size, scale_num, allow_yuv, 1, dst, NULL, rows, exif, exif_size);
 }

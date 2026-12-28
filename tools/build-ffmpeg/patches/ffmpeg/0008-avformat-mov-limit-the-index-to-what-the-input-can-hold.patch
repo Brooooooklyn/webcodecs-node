@@ -1,0 +1,103 @@
+Date: Wed, 23 Dec 2026 06:19:23 +0000
+Subject: avformat/mov: limit the index to what the input can hold
+
+A table of samples of one size, or of one duration, takes the same 20 bytes
+for any number of samples, and each entry of an edit list can play the whole
+track again. A file of 10 kB made the demuxer allocate 4.7 GB. A sample takes
+at least one byte of the input, as mov_read_trun() already assumes, and edit
+lists now may repeat a million samples per file.
+---
+ libavformat/isom.h |  1 +
+ libavformat/mov.c  | 32 ++++++++++++++++++++++++++++++++
+ 2 files changed, 33 insertions(+)
+
+diff --git a/libavformat/isom.h b/libavformat/isom.h
+index e02af09..a7cbb34 100644
+--- a/libavformat/isom.h
++++ b/libavformat/isom.h
+@@ -349,6 +349,7 @@ typedef struct MOVContext {
+     int ignore_editlist;
+     int advanced_editlist;
+     int advanced_editlist_autodisabled;
++    int nb_repeated_samples;          ///< samples that edit lists play again
+     int ignore_chapters;
+     int seek_individually;
+     int64_t next_root_atom; ///< offset of the next root atom
+diff --git a/libavformat/mov.c b/libavformat/mov.c
+index e7e29d7..58f669a 100644
+--- a/libavformat/mov.c
++++ b/libavformat/mov.c
+@@ -4365,6 +4365,11 @@ static void mov_current_sample_set(MOVStreamContext *sc, int current_sample)
+     }
+ }
+ 
++/* How many samples the edit lists of a file may repeat. Each of their entries
++ * can play the whole track again, so that a file of a few kilobytes could ask
++ * for gigabytes. */
++#define MAX_REPEATED_SAMPLES (1 << 20)
++
+ /**
+  * Fix ffstream(st)->index_entries, so that it contains only the entries (and the entries
+  * which are needed to decode them) that fall in the edit list time ranges.
+@@ -4602,6 +4607,13 @@ static void mov_fix_index(MOVContext *mov, AVStream *st)
+                 }
+             }
+ 
++            if (sti->nb_index_entries >= nb_old &&
++                ++mov->nb_repeated_samples > MAX_REPEATED_SAMPLES) {
++                av_log(mov->fc, AV_LOG_ERROR, "The edit lists repeat too many samples, ignoring the rest of them\n");
++                edit_list_index = msc->elst_count;
++                break;
++            }
++
+             if (add_index_entry(st, current->pos, edit_list_dts_counter, current->size,
+                                 current->min_distance, flags) == -1) {
+                 av_log(mov->fc, AV_LOG_ERROR, "Cannot add index entry\n");
+@@ -4822,6 +4834,17 @@ static int mov_merge_tts_data(MOVContext *mov, AVStream *st, int flags)
+     return 0;
+ }
+ 
++/* The number of samples that the input can hold. A table of samples that all
++ * have one size takes the same few bytes, however many samples it is for. */
++static int64_t mov_max_samples(const MOVContext *mov, const MOVStreamContext *sc)
++{
++    int64_t size = avio_size(mov->fc->pb);
++
++    if (size <= 0 || (sc->dref_id - 1 < sc->drefs_count && sc->drefs[sc->dref_id - 1].path))
++        return INT64_MAX;
++    return size / FFMAX(sc->stsz_sample_size, 1);
++}
++
+ static void mov_build_index(MOVContext *mov, AVStream *st)
+ {
+     MOVStreamContext *sc = st->priv_data;
+@@ -4834,6 +4857,7 @@ static void mov_build_index(MOVContext *mov, AVStream *st)
+     unsigned int stps_index = 0;
+     unsigned int i, j;
+     uint64_t stream_size = 0;
++    int64_t max_samples = mov_max_samples(mov, sc);
+ 
+     int ret = build_open_gop_key_points(st);
+     if (ret < 0)
+@@ -4906,6 +4930,13 @@ static void mov_build_index(MOVContext *mov, AVStream *st)
+         current_dts -= sc->dts_shift;
+         if (!sc->sample_count || sti->nb_index_entries || sc->tts_count)
+             return;
++        if (sc->sample_count > max_samples) {
++            av_log(mov->fc, AV_LOG_ERROR, "Sample count %u exceeds the %"PRId64" samples the input can hold\n",
++                   sc->sample_count, max_samples);
++            sc->sample_count = max_samples;
++            if (!sc->sample_count)
++                return;
++        }
+         if (sc->sample_count >= UINT_MAX / sizeof(*sti->index_entries) - sti->nb_index_entries)
+             return;
+         if (av_reallocp_array(&sti->index_entries,
+@@ -5048,6 +5079,7 @@ static void mov_build_index(MOVContext *mov, AVStream *st)
+         }
+ 
+         av_log(mov->fc, AV_LOG_TRACE, "chunk count %u\n", total);
++        total = FFMIN(total, max_samples);
+         if (total >= UINT_MAX / sizeof(*sti->index_entries) - sti->nb_index_entries)
+             return;
+         if (av_reallocp_array(&sti->index_entries,

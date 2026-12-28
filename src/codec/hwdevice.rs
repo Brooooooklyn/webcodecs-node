@@ -3,11 +3,10 @@
 //! Provides hardware acceleration device management for VideoToolbox, CUDA, VAAPI, etc.
 
 use crate::ffi::{
-  self, AVBufferRef, AVHWDeviceType,
-  avutil::av_buffer_unref,
-  hwaccel::{av_hwdevice_ctx_create, av_hwdevice_get_type_name, av_hwdevice_iterate_types},
+  self, AVBufferRef, AVHWDeviceType, avutil::av_buffer_unref, hwaccel::av_hwdevice_ctx_create,
+  log::QuietLog,
 };
-use std::ffi::CStr;
+use parking_lot::Mutex;
 use std::ptr::NonNull;
 
 use super::{CodecError, CodecResult};
@@ -15,7 +14,6 @@ use super::{CodecError, CodecResult};
 /// Safe wrapper around FFmpeg hardware device context
 pub struct HwDeviceContext {
   ptr: NonNull<AVBufferRef>,
-  device_type: AVHWDeviceType,
 }
 
 impl HwDeviceContext {
@@ -36,49 +34,10 @@ impl HwDeviceContext {
     ffi::check_error(ret)?;
 
     NonNull::new(device_ctx)
-      .map(|ptr| Self { ptr, device_type })
+      .map(|ptr| Self { ptr })
       .ok_or(CodecError::HardwareError(
         "Failed to create hardware device context".into(),
       ))
-  }
-
-  /// Try to create the best available hardware device for the current platform
-  pub fn new_best_available() -> Option<Self> {
-    // Platform-specific priority
-    #[cfg(target_os = "macos")]
-    {
-      if let Ok(ctx) = Self::new(AVHWDeviceType::Videotoolbox) {
-        return Some(ctx);
-      }
-    }
-
-    // NVIDIA CUDA
-    if let Ok(ctx) = Self::new(AVHWDeviceType::Cuda) {
-      return Some(ctx);
-    }
-
-    // Linux VAAPI
-    #[cfg(target_os = "linux")]
-    {
-      if let Ok(ctx) = Self::new(AVHWDeviceType::Vaapi) {
-        return Some(ctx);
-      }
-    }
-
-    // Windows D3D11VA
-    #[cfg(target_os = "windows")]
-    {
-      if let Ok(ctx) = Self::new(AVHWDeviceType::D3d11va) {
-        return Some(ctx);
-      }
-    }
-
-    // Intel Quick Sync
-    if let Ok(ctx) = Self::new(AVHWDeviceType::Qsv) {
-      return Some(ctx);
-    }
-
-    None
   }
 
   /// Get the raw pointer
@@ -87,62 +46,92 @@ impl HwDeviceContext {
     self.ptr.as_ptr()
   }
 
-  /// Get the device type
-  #[inline]
-  pub fn device_type(&self) -> AVHWDeviceType {
-    self.device_type
+  /// Whether a device of this type opens now. One that did not open before counts as missing until
+  /// `forget_missing_devices()`.
+  pub fn is_available(device_type: AVHWDeviceType) -> bool {
+    KNOWN_DEVICES.check(device_type, true, || Self::opens(device_type))
   }
 
-  /// Get device type name
-  pub fn device_name(&self) -> &'static str {
-    let name_ptr = unsafe { av_hwdevice_get_type_name(self.device_type.as_raw()) };
-    if name_ptr.is_null() {
-      "unknown"
-    } else {
-      unsafe { CStr::from_ptr(name_ptr) }
-        .to_str()
-        .unwrap_or("unknown")
+  /// The same, but a device that has opened once is not opened again to find out.
+  pub fn is_present(device_type: AVHWDeviceType) -> bool {
+    KNOWN_DEVICES.check(device_type, false, || Self::opens(device_type))
+  }
+
+  /// Opens a hardware device once, using the discovery cache to skip devices known to be missing
+  /// and recording availability on the first attempt.
+  pub fn open_if_present(device_type: AVHWDeviceType) -> CodecResult<Self> {
+    KNOWN_DEVICES.open(device_type, || {
+      let _quiet = QuietLog::start();
+      Self::new(device_type).inspect_err(|error| {
+        tracing::debug!(target: "webcodecs", ?device_type, %error, "No such hardware device");
+      })
+    })
+  }
+
+  fn opens(device_type: AVHWDeviceType) -> bool {
+    // A missing device is the normal case, not an error to report.
+    let _quiet = QuietLog::start();
+    Self::new(device_type)
+      .inspect_err(|error| {
+        tracing::debug!(target: "webcodecs", ?device_type, %error, "No such hardware device");
+      })
+      .is_ok()
+  }
+}
+
+/// Look for missing hardware devices again the next time they are asked for.
+pub fn forget_missing_devices() {
+  KNOWN_DEVICES.0.lock().retain(|(_, present)| *present);
+}
+
+/// Which devices this process has looked for, and whether they opened. Looking takes a driver
+/// library up to a few hundred milliseconds, also when there is no device behind it.
+struct KnownDevices(Mutex<Vec<(AVHWDeviceType, bool)>>);
+
+static KNOWN_DEVICES: KnownDevices = KnownDevices(Mutex::new(Vec::new()));
+
+impl KnownDevices {
+  /// `opens` runs when nothing is known, and with `again` also for a device that opened before.
+  fn check(&self, device_type: AVHWDeviceType, again: bool, opens: impl FnOnce() -> bool) -> bool {
+    // Held while looking, so that two threads do not start the same driver at once.
+    let mut known = self.0.lock();
+    match known.iter().find(|(known, _)| *known == device_type) {
+      Some((_, true)) if again => opens(),
+      Some((_, present)) => *present,
+      None => {
+        let present = opens();
+        known.push((device_type, present));
+        present
+      }
     }
   }
 
-  /// Check if a hardware device type is available
-  pub fn is_available(device_type: AVHWDeviceType) -> bool {
-    // Try to create and immediately drop
-    Self::new(device_type).is_ok()
-  }
-
-  /// Get all available hardware device types
-  pub fn available_types() -> Vec<AVHWDeviceType> {
-    let mut types = Vec::new();
-    let mut current = unsafe { av_hwdevice_iterate_types(0) };
-
-    while current != 0 {
-      let device_type = match current {
-        1 => Some(AVHWDeviceType::Vdpau),
-        2 => Some(AVHWDeviceType::Cuda),
-        3 => Some(AVHWDeviceType::Vaapi),
-        4 => Some(AVHWDeviceType::Dxva2),
-        5 => Some(AVHWDeviceType::Qsv),
-        6 => Some(AVHWDeviceType::Videotoolbox),
-        7 => Some(AVHWDeviceType::D3d11va),
-        8 => Some(AVHWDeviceType::Drm),
-        9 => Some(AVHWDeviceType::Opencl),
-        10 => Some(AVHWDeviceType::Mediacodec),
-        11 => Some(AVHWDeviceType::Vulkan),
-        _ => None,
-      };
-
-      if let Some(dt) = device_type {
-        // Only include if actually available (can create context)
-        if Self::is_available(dt) {
-          types.push(dt);
+  /// Opens a device if it is not known to be missing, recording availability on first attempt so
+  /// callers do not open+drop once to check presence and immediately open a second time.
+  fn open<T>(
+    &self,
+    device_type: AVHWDeviceType,
+    open: impl FnOnce() -> CodecResult<T>,
+  ) -> CodecResult<T> {
+    {
+      let mut known = self.0.lock();
+      match known.iter().find(|(known, _)| *known == device_type) {
+        Some((_, false)) => {
+          return Err(CodecError::HardwareError(format!(
+            "No {device_type:?} device"
+          )));
+        }
+        Some((_, true)) => {
+          // Already known present; release the discovery lock before creating a new context.
+        }
+        None => {
+          let result = open();
+          known.push((device_type, result.is_ok()));
+          return result;
         }
       }
-
-      current = unsafe { av_hwdevice_iterate_types(current) };
     }
-
-    types
+    open()
   }
 }
 
@@ -155,38 +144,76 @@ impl Drop for HwDeviceContext {
   }
 }
 
-// Hardware device contexts can be shared across threads
-unsafe impl Send for HwDeviceContext {}
-unsafe impl Sync for HwDeviceContext {}
-
-impl std::fmt::Debug for HwDeviceContext {
-  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    f.debug_struct("HwDeviceContext")
-      .field("type", &self.device_type)
-      .field("name", &self.device_name())
-      .finish()
-  }
-}
-
 #[cfg(test)]
 mod tests {
   use super::*;
 
   #[test]
-  fn test_available_types() {
-    let types = HwDeviceContext::available_types();
-    println!("Available hardware device types: {:?}", types);
-    // Don't assert on specific types as they're platform-dependent
+  fn a_missing_device_is_looked_for_once() {
+    let known = KnownDevices(Mutex::new(Vec::new()));
+    let mut looked = 0;
+    for again in [false, true, false] {
+      assert!(!known.check(AVHWDeviceType::Cuda, again, || {
+        looked += 1;
+        false
+      }));
+    }
+    assert_eq!(looked, 1);
+    // Every type has its own answer.
+    assert!(known.check(AVHWDeviceType::Vaapi, false, || true));
+    assert!(!known.check(AVHWDeviceType::Cuda, false, || true));
+  }
+
+  #[test]
+  fn a_present_device_is_only_opened_again_to_report_it() {
+    let known = KnownDevices(Mutex::new(Vec::new()));
+    assert!(known.check(AVHWDeviceType::Cuda, false, || true));
+    assert!(known.check(AVHWDeviceType::Cuda, false, || unreachable!()));
+    assert!(!known.check(AVHWDeviceType::Cuda, true, || false));
+    // It was there, so an encoder may still try it.
+    assert!(known.check(AVHWDeviceType::Cuda, false, || unreachable!()));
+  }
+
+  #[test]
+  fn open_if_present_opens_once_and_caches_availability() {
+    let known = KnownDevices(Mutex::new(Vec::new()));
+    let mut opens = 0;
+    let first = known
+      .open(AVHWDeviceType::Vaapi, || {
+        opens += 1;
+        Ok(42)
+      })
+      .unwrap();
+    assert_eq!((first, opens), (42, 1));
+    // Cached as present: check(false) does not re-probe.
+    assert!(known.check(AVHWDeviceType::Vaapi, false, || unreachable!()));
+    // Subsequent open creates a fresh context.
+    let second = known
+      .open(AVHWDeviceType::Vaapi, || {
+        opens += 1;
+        Ok(99)
+      })
+      .unwrap();
+    assert_eq!((second, opens), (99, 2));
+
+    // A missing device is tried once, then rejected from cache.
+    let mut missing_opens = 0;
+    for _ in 0..3 {
+      let err = known
+        .open::<()>(AVHWDeviceType::Cuda, || {
+          missing_opens += 1;
+          Err(CodecError::HardwareError("absent".into()))
+        })
+        .unwrap_err();
+      assert!(matches!(err, CodecError::HardwareError(_)));
+    }
+    assert_eq!(missing_opens, 1);
   }
 
   #[test]
   #[cfg(target_os = "macos")]
   fn test_videotoolbox() {
-    let result = HwDeviceContext::new(AVHWDeviceType::Videotoolbox);
-    // VideoToolbox should be available on macOS
-    assert!(result.is_ok(), "VideoToolbox should be available on macOS");
-    if let Ok(ctx) = result {
-      assert_eq!(ctx.device_name(), "videotoolbox");
-    }
+    // Every Mac has it.
+    HwDeviceContext::new(AVHWDeviceType::Videotoolbox).unwrap();
   }
 }

@@ -1,3 +1,13 @@
+// Wuffs' notice, for the order of the rows and other parts that follow its std/gif/decode_gif.wuffs,
+// rewritten in Rust and changed:
+// Copyright 2017 The Wuffs Authors.
+// Licensed under the Apache License, Version 2.0, which is in licenses/wuffs-LICENSE.txt.
+//
+// Skia's notice, for the rules of its src/codec/SkWuffsCodec.cpp:
+// Copyright 2018 Google LLC
+// Use of this source code is governed by a BSD-style license that can be found in
+// licenses/skia-LICENSE.txt.
+
 //! GIF decoder with Chrome 155's frames.
 //!
 //! Chrome decodes GIF with Wuffs v0.3 (skia src/codec/SkWuffsCodec.cpp) and draws
@@ -13,9 +23,10 @@
 //! - errors before the first frame fail the image; later header errors end the frame
 //!   list; bad or short pixel data fails that frame and the frames drawn on it
 //!
-//! Frames are unpremultiplied BGRA. `has_alpha` says whether Chrome labels the frame
-//! BGRA (true) or BGRX (false).
+//! Frames are unpremultiplied BGRA. `GifDecoder` reads the frame list without decoding a frame,
+//! and draws one frame at a time on the canvas that the caller gives (see `FrameLink`).
 
+use super::animation::{Dispose, FrameLink, Rect, SkiaFrames};
 use std::fmt;
 
 /// A malformed or unsupported GIF, or a frame Chrome does not decode
@@ -33,78 +44,26 @@ impl std::error::Error for GifError {}
 /// The data ends early. While more data can come, a stream is not failed by it.
 pub const TRUNCATED: GifError = GifError("truncated data");
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Disposal {
-  Keep,
-  RestoreBackground,
-  RestorePrevious,
-}
-
-/// Rect with exclusive right and bottom edges
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Rect {
-  x0: u32,
-  y0: u32,
-  x1: u32,
-  y1: u32,
-}
-
-impl Rect {
-  fn is_empty(self) -> bool {
-    self.x0 >= self.x1 || self.y0 >= self.y1
-  }
-
-  /// The part on the screen, or an empty rect (Skia's frame_rect_on_screen)
-  fn on(self, screen: Rect) -> Rect {
-    let rect = Rect {
-      x0: self.x0.max(screen.x0),
-      y0: self.y0.max(screen.y0),
-      x1: self.x1.min(screen.x1),
-      y1: self.y1.min(screen.y1),
-    };
-    if rect.is_empty() {
-      Rect::default()
-    } else {
-      rect
-    }
-  }
-
-  /// SkIRect::contains: false when either rect is empty
-  fn contains(self, r: Rect) -> bool {
-    !r.is_empty()
-      && !self.is_empty()
-      && self.x0 <= r.x0
-      && self.y0 <= r.y0
-      && self.x1 >= r.x1
-      && self.y1 >= r.y1
-  }
-}
-
 /// One frame, as far as the frame list needs it
 #[derive(Clone, Debug)]
 pub struct GifFrameInfo {
-  /// Chrome labels the frame BGRA when true, BGRX when false
-  pub has_alpha: bool,
   /// Graphic Control delay, in hundredths of a second
   pub delay: u16,
-  /// The frame this one is drawn on (Skia's fRequiredFrame), None for a clear canvas
-  pub required: Option<usize>,
   /// The frame rect as stored (right and bottom edges are exclusive)
   rect: Rect,
   transparent: Option<u8>,
-  disposal: Disposal,
   /// Index of the Image Descriptor's flags byte
   pos: usize,
 }
 
 /// A GIF's canvas and frame list, read the way Wuffs reads them
-pub struct GifDecoder<'a> {
-  data: &'a [u8],
+pub struct GifDecoder {
   width: u32,
   height: u32,
   /// Global Color Table as BGRA, padded with opaque black
   palette: [[u8; 4]; 256],
   frames: Vec<GifFrameInfo>,
+  links: Vec<FrameLink>,
   /// The loop count of the last NETSCAPE2.0 or ANIMEXTS1.0 extension read
   loops: Option<u16>,
 }
@@ -167,7 +126,7 @@ impl<'a> Reader<'a> {
 #[derive(Clone, Copy)]
 struct Control {
   transparent: Option<u8>,
-  disposal: Disposal,
+  dispose: Dispose,
   delay: u16,
 }
 
@@ -175,7 +134,7 @@ impl Default for Control {
   fn default() -> Self {
     Control {
       transparent: None,
-      disposal: Disposal::Keep,
+      dispose: Dispose::Keep,
       delay: 0,
     }
   }
@@ -232,10 +191,10 @@ fn next_frame_rect(
           }
           *control = Control {
             transparent: (flags & 1 != 0).then_some(index),
-            disposal: match (flags >> 2) & 7 {
-              2 => Disposal::RestoreBackground,
-              3 | 4 => Disposal::RestorePrevious,
-              _ => Disposal::Keep,
+            dispose: match (flags >> 2) & 7 {
+              2 => Dispose::Background,
+              3 | 4 => Dispose::Previous,
+              _ => Dispose::Keep,
             },
             delay,
           };
@@ -257,10 +216,10 @@ fn next_frame_rect(
   }
 }
 
-impl<'a> GifDecoder<'a> {
+impl GifDecoder {
   /// Reads the header and the frame list. An error here is an image Chrome fails to
   /// open (ImageDecoder's `tracks.ready` rejects).
-  pub fn new(data: &'a [u8]) -> Result<Self, GifError> {
+  pub fn new(data: &[u8]) -> Result<Self, GifError> {
     let mut r = Reader { data, pos: 0 };
     let magic = r.take(6)?;
     if &magic[..4] != b"GIF8" || !matches!(magic[4], b'7' | b'9') || magic[5] != b'a' {
@@ -275,6 +234,7 @@ impl<'a> GifDecoder<'a> {
     }
 
     let mut frames: Vec<GifFrameInfo> = Vec::new();
+    let mut disposals = Vec::new();
     let mut control = Control::default();
     let mut loops = None;
     loop {
@@ -291,14 +251,12 @@ impl<'a> GifDecoder<'a> {
         height = height.max(rect.y1);
       }
       frames.push(GifFrameInfo {
-        has_alpha: false,
         delay: control.delay,
-        required: None,
         rect,
         transparent: control.transparent,
-        disposal: control.disposal,
         pos: r.pos,
       });
+      disposals.push(control.dispose);
       control = Control::default();
       // Wuffs skip_frame: the next frame is only listed when this one's data is whole
       let skipped = r
@@ -318,29 +276,19 @@ impl<'a> GifDecoder<'a> {
     if u64::from(width) * u64::from(height) * 4 > i32::MAX as u64 {
       return Err(GifError("image too large"));
     }
-    let mut gif = GifDecoder {
-      data,
+    // Wuffs never asks to overwrite instead of blend: every frame blends over the ones before it
+    let mut links = SkiaFrames::new(width, height);
+    for (frame, dispose) in frames.iter().zip(disposals) {
+      links.push(frame.rect, dispose, frame.transparent.is_some(), true);
+    }
+    Ok(GifDecoder {
       width,
       height,
       palette,
       frames,
+      links: links.into_links(),
       loops,
-    };
-    for i in 0..gif.frames.len() {
-      let (has_alpha, required) = alpha_and_required_frame(&gif.frames, i, gif.screen());
-      gif.frames[i].has_alpha = has_alpha;
-      gif.frames[i].required = required;
-    }
-    Ok(gif)
-  }
-
-  fn screen(&self) -> Rect {
-    Rect {
-      x0: 0,
-      y0: 0,
-      x1: self.width,
-      y1: self.height,
-    }
+    })
   }
 
   pub fn width(&self) -> u32 {
@@ -355,6 +303,11 @@ impl<'a> GifDecoder<'a> {
     &self.frames
   }
 
+  /// What each frame is drawn on
+  pub(crate) fn links(&self) -> &[FrameLink] {
+    &self.links
+  }
+
   /// Chrome's repetitionCount. Wuffs num_animation_loops counts plays: the last loop count
   /// read plus one (0 is forever), else 1 for an animation and 0 for a still image. Skia
   /// subtracts one and makes 0 forever (SkWuffsCodec::onGetRepetitionCount).
@@ -367,39 +320,13 @@ impl<'a> GifDecoder<'a> {
     }
   }
 
-  /// Decodes the frames in order. Each item is the full canvas as unpremultiplied
-  /// BGRA, or the error of a frame Chrome fails to decode (ImageDecoder's `decode()`
-  /// rejects for that frame), also when there is no memory for its canvas.
-  pub fn decode(&self) -> GifFrames<'_, 'a> {
-    let mut last_dependent = vec![None; self.frames.len()];
-    for (i, frame) in self.frames.iter().enumerate() {
-      if let Some(required) = frame.required {
-        last_dependent[required] = Some(i);
-      }
-    }
-    GifFrames {
-      gif: self,
-      size: self.width as usize * self.height as usize * 4,
-      next: 0,
-      last_dependent,
-      kept: Vec::new(),
-      latest: None,
-    }
-  }
-
-  /// `decode` without pixels: each item is the error `decode` gives for that frame, or an empty
-  /// canvas. It allocates no canvas.
-  pub fn check(&self) -> GifFrames<'_, 'a> {
-    GifFrames {
-      size: 0,
-      ..self.decode()
-    }
-  }
-
-  /// Draws frame `i` on `canvas` (Wuffs decode_frame with the BGRA_NONPREMUL swizzler)
-  fn draw(&self, frame: &GifFrameInfo, canvas: &mut [u8]) -> Result<(), GifError> {
+  /// Draws frame `i` (Wuffs decode_frame with the BGRA_NONPREMUL swizzler). `data` starts with the
+  /// bytes that this was read from. `canvas` holds what the frame is drawn on, in rows of `row`
+  /// pixels. Without a canvas (0 bytes), it only finds the error.
+  pub fn draw(&self, data: &[u8], i: usize, canvas: &mut [u8], row: usize) -> Result<(), GifError> {
+    let frame = &self.frames[i];
     let mut r = Reader {
-      data: self.data,
+      data,
       pos: frame.pos,
     };
     let (flags, local) = r.flags_and_palette()?;
@@ -416,7 +343,6 @@ impl<'a> GifDecoder<'a> {
     }
     let mut lzw = Lzw::new(r.literal_width()?);
     let rect = frame.rect;
-    // a dry run (`check`) has no canvas: it reads the same data, and writes no pixel
     let (width, height) = if canvas.is_empty() {
       (0, 0)
     } else {
@@ -424,6 +350,7 @@ impl<'a> GifDecoder<'a> {
     };
     let mut out = Pixels {
       canvas,
+      row,
       width,
       height,
       rect,
@@ -459,8 +386,8 @@ impl<'a> GifDecoder<'a> {
   }
 }
 
-/// Whether `rect` is at least one pixel wide and inside a `width` x `height` canvas (none in a
-/// dry run). Then each index lands on the canvas until the frame is full, so `Pixels` writes
+/// Whether `rect` is at least one pixel wide and inside a `width` x `height` canvas (0x0 for
+/// none). Then each index lands on the canvas until the frame is full, so `Pixels` writes
 /// the frame straight from the LZW table (`Pixels::direct`).
 fn is_inside(rect: Rect, width: u32, height: u32) -> bool {
   rect.x0 < rect.x1 && rect.x1 <= width && rect.y1 <= height
@@ -471,152 +398,6 @@ fn fill_palette(palette: &mut [[u8; 4]; 256], table: &[u8]) {
   for (entry, &[r, g, b]) in palette.iter_mut().zip(table.as_chunks().0) {
     *entry = [b, g, r, 255];
   }
-}
-
-/// Skia's SkFrameHolder::setAlphaAndRequiredFrame (src/codec/SkCodec.cpp) for frame
-/// `i`: whether it has alpha, and the frame it is drawn on. Wuffs never asks to
-/// overwrite instead of blend, so every GIF frame blends over the frame before it.
-/// The branch names are Skia's.
-fn alpha_and_required_frame(
-  frames: &[GifFrameInfo],
-  i: usize,
-  screen: Rect,
-) -> (bool, Option<usize>) {
-  let frame = &frames[i];
-  let reports_alpha = frame.transparent.is_some();
-  let rect = frame.rect.on(screen);
-  // IND1: the first frame
-  if i == 0 {
-    return (reports_alpha || rect != screen, None);
-  }
-  // IND2: an opaque frame that fills the screen
-  if !reports_alpha && rect == screen {
-    return (false, None);
-  }
-  let mut prev = i - 1;
-  while frames[prev].disposal == Disposal::RestorePrevious {
-    // IND3
-    if prev == 0 {
-      return (true, None);
-    }
-    prev -= 1;
-  }
-  let clear_prev = frames[prev].disposal == Disposal::RestoreBackground;
-  let mut prev_rect = frames[prev].rect.on(screen);
-  // IND4
-  if clear_prev && (prev_rect == screen || frames[prev].required.is_none()) {
-    return (true, None);
-  }
-  // DEP5
-  if reports_alpha {
-    return (frames[prev].has_alpha || clear_prev, Some(prev));
-  }
-  while rect.contains(prev_rect) {
-    // IND6
-    let Some(required) = frames[prev].required else {
-      return (true, None);
-    };
-    prev = required;
-    prev_rect = frames[prev].rect.on(screen);
-  }
-  // DEP7
-  (
-    frames[prev].disposal == Disposal::RestoreBackground || frames[prev].has_alpha,
-    Some(prev),
-  )
-}
-
-/// Frames in order, each drawn on the frame Blink would start from
-pub struct GifFrames<'g, 'a> {
-  gif: &'g GifDecoder<'a>,
-  /// Bytes of a canvas, 0 in a dry run (`check`)
-  size: usize,
-  next: usize,
-  /// The last frame drawn on frame k, for each k
-  last_dependent: Vec<Option<usize>>,
-  /// Canvases that later frames may start from
-  kept: Vec<(usize, Vec<u8>)>,
-  /// The latest frame that decoded and is not restore-previous
-  latest: Option<usize>,
-}
-
-impl GifFrames<'_, '_> {
-  /// Blink SkiaImageDecoderBase::Decode: a frame with a required frame starts from
-  /// the latest decoded frame after it that is not restore-previous, or else from
-  /// the required frame with restore-background applied. A failed required frame
-  /// fails this frame.
-  fn start(&self, i: usize) -> Result<Vec<u8>, GifError> {
-    let gif = self.gif;
-    let size = self.size;
-    let Some(required) = gif.frames[i].required else {
-      let mut canvas = room_for(size)?;
-      canvas.resize(size, 0);
-      return Ok(canvas);
-    };
-    let base = self
-      .latest
-      .filter(|&latest| latest > required)
-      .unwrap_or(required);
-    let (_, kept) = self
-      .kept
-      .iter()
-      .find(|(k, _)| *k == base)
-      .ok_or(GifError("frame depends on a frame that failed"))?;
-    let mut canvas = room_for(size)?;
-    canvas.extend_from_slice(kept);
-    let frame = &gif.frames[required];
-    // (a dry run has no pixels to clear)
-    if size > 0 && base == required && frame.disposal == Disposal::RestoreBackground {
-      let b = frame.rect.on(gif.screen());
-      let stride = gif.width as usize * 4;
-      for y in b.y0..b.y1 {
-        let row = y as usize * stride;
-        canvas[row + b.x0 as usize * 4..row + b.x1 as usize * 4].fill(0);
-      }
-    }
-    Ok(canvas)
-  }
-}
-
-impl Iterator for GifFrames<'_, '_> {
-  type Item = Result<Vec<u8>, GifError>;
-
-  fn next(&mut self) -> Option<Self::Item> {
-    let i = self.next;
-    let frame = self.gif.frames.get(i)?;
-    self.next += 1;
-    let result = self.start(i).and_then(|mut canvas| {
-      self.gif.draw(frame, &mut canvas)?;
-      Ok(canvas)
-    });
-    if result.is_ok() && frame.disposal != Disposal::RestorePrevious {
-      self.latest = Some(i);
-    }
-    // keep the latest frame while frames follow, and the frames that later frames require
-    let (latest, last_dependent) = (self.latest, &self.last_dependent);
-    let more = self.next < self.gif.frames.len();
-    let keep = |k: usize| (more && Some(k) == latest) || last_dependent[k].is_some_and(|j| j > i);
-    self.kept.retain(|(k, _)| keep(*k));
-    // without memory for the copy, the frames drawn on this one fail
-    if let Ok(canvas) = &result
-      && keep(i)
-      && let Ok(mut copy) = room_for(canvas.len())
-    {
-      copy.extend_from_slice(canvas);
-      self.kept.push((i, copy));
-    }
-    Some(result)
-  }
-}
-
-/// An empty buffer with room for `size` bytes, or an error when the memory is not there (Blink
-/// then fails the frame)
-fn room_for(size: usize) -> Result<Vec<u8>, GifError> {
-  let mut buffer = Vec::new();
-  buffer
-    .try_reserve_exact(size)
-    .map_err(|_| GifError("out of memory"))?;
-  Ok(buffer)
 }
 
 /// Counts the steps of `Pixels` and `Lzw`, for the work bounds in the tests
@@ -643,11 +424,13 @@ fn indexes_read(_: usize) {}
 /// - `direct`: the frame is inside the canvas, so each index lands on it until the frame is
 ///   full. Each code's string is written straight from the table (`put_direct`). A frame
 ///   costs steps for its codes and its pixels, at most the canvas.
-/// - otherwise (part of the frame is off the canvas, or a dry run): output that lands off the
+/// - otherwise (part of the frame is off the canvas, or there is none): output that lands off the
 ///   canvas is skipped without being read (`put`), so a frame costs steps for its codes, the
 ///   pixels it writes and its rows on the canvas, whatever the size of its rect.
 struct Pixels<'c> {
   canvas: &'c mut [u8],
+  /// Pixels from one row of the canvas to the next
+  row: usize,
   width: u32,
   height: u32,
   rect: Rect,
@@ -675,10 +458,10 @@ impl Pixels<'_> {
     let rect = self.rect;
     let len = output.len();
     let palette = self.palette;
-    let width = self.width as usize;
+    let row = self.row;
     if len <= (rect.x1 - self.x) as usize {
       // the rest of this row holds it: written from its last index back along its prefixes
-      let at = self.y as usize * width + self.x as usize;
+      let at = self.y as usize * row + self.x as usize;
       let pixels = &mut self.canvas.as_chunks_mut::<4>().0[at..at + len];
       output.read_back(output.code, 0, len, |i, index| {
         let color = palette[usize::from(index)];
@@ -702,7 +485,7 @@ impl Pixels<'_> {
     while left > 0 && self.y < rect.y1 {
       work(1);
       let n = ((rect.x1 - self.x) as usize).min(left);
-      let at = self.y as usize * width + self.x as usize;
+      let at = self.y as usize * row + self.x as usize;
       let pixels = &mut self.canvas.as_chunks_mut::<4>().0[at..at + n];
       for (pixel, &index) in pixels
         .iter_mut()
@@ -744,7 +527,7 @@ impl Pixels<'_> {
       if self.x < self.width && self.y < self.height {
         // on the canvas, up to its right edge or the end of the row
         let n = ((rect.x1.min(self.width) - self.x) as usize).min(left);
-        let pixel = self.y as usize * self.width as usize + self.x as usize;
+        let pixel = self.y as usize * self.row + self.x as usize;
         self.runs.push((done, n, pixel));
         done += n;
         self.x += n as u32;
@@ -1143,9 +926,14 @@ mod tests {
     }
 
     /// Draws frame `i` on `canvas` (Wuffs decode_frame with the BGRA_NONPREMUL swizzler)
-    pub fn draw(gif: &GifDecoder, frame: &GifFrameInfo, canvas: &mut [u8]) -> Result<(), GifError> {
+    pub fn draw(
+      data: &[u8],
+      gif: &GifDecoder,
+      frame: &GifFrameInfo,
+      canvas: &mut [u8],
+    ) -> Result<(), GifError> {
       let mut r = Reader {
-        data: gif.data,
+        data,
         pos: frame.pos,
       };
       let (flags, local) = r.flags_and_palette()?;
@@ -1163,7 +951,6 @@ mod tests {
       let mut lzw = Lzw::new(r.literal_width()?);
       let mut stack = Vec::with_capacity(4096);
       let rect = frame.rect;
-      // a dry run (`check`) has no canvas: it reads the same data, and writes no pixel
       let (width, height) = if canvas.is_empty() {
         (0, 0)
       } else {
@@ -1171,6 +958,7 @@ mod tests {
       };
       let mut out = Pixels {
         canvas,
+        row: width as usize,
         width,
         height,
         rect,
@@ -1206,6 +994,44 @@ mod tests {
     }
   }
 
+  /// Every frame of a GIF, drawn in order on the canvases that its links give, or only checked
+  /// (`dry`: each canvas has 0 bytes)
+  fn frames_of(data: &[u8], gif: &GifDecoder, dry: bool) -> Vec<Result<Vec<u8>, GifError>> {
+    let row = gif.width() as usize;
+    let size = if dry {
+      0
+    } else {
+      row * gif.height() as usize * 4
+    };
+    let mut frames: Vec<Result<Vec<u8>, GifError>> = Vec::new();
+    for (i, link) in gif.links().iter().enumerate() {
+      let start = match link.required {
+        None => Ok(vec![0; size]),
+        Some(required) => {
+          let latest = link
+            .latest
+            .filter(|&latest| latest > required && frames[latest].is_ok());
+          let mut canvas = frames[latest.unwrap_or(required)].clone();
+          if latest.is_none()
+            && let Some(r) = gif.links()[required].cleared
+            && let Ok(canvas) = &mut canvas
+            && !dry
+          {
+            for y in r.y0 as usize..r.y1 as usize {
+              canvas[(y * row + r.x0 as usize) * 4..(y * row + r.x1 as usize) * 4].fill(0);
+            }
+          }
+          canvas.map_err(|_| GifError("frame depends on a frame that failed"))
+        }
+      };
+      frames.push(start.and_then(|mut canvas| {
+        gif.draw(data, i, &mut canvas, row)?;
+        Ok(canvas)
+      }));
+    }
+    frames
+  }
+
   #[test]
   fn frames_match_chrome() {
     for case in chrome_cases::cases("gif/") {
@@ -1217,7 +1043,11 @@ mod tests {
         (Ok(gif), _) => gif,
       };
       assert_eq!(Some(gif.frames().len()), case.frame_count, "{name}");
-      for (i, (frame, expected)) in gif.decode().zip(&case.frames).enumerate() {
+      for (i, (frame, expected)) in frames_of(&case.data, &gif, false)
+        .into_iter()
+        .zip(&case.frames)
+        .enumerate()
+      {
         match (frame, expected) {
           (Err(_), Expected::Error) => {}
           (
@@ -1229,7 +1059,7 @@ mod tests {
               hash,
             },
           ) => {
-            assert_eq!(gif.frames()[i].has_alpha, alpha, "{name} frame {i}");
+            assert_eq!(gif.links()[i].has_alpha, alpha, "{name} frame {i}");
             assert_eq!((gif.width(), gif.height()), (width, height), "{name}");
             assert_eq!(fnv1a(&pixels), hash, "{name} frame {i} pixels");
           }
@@ -1251,17 +1081,24 @@ mod tests {
           continue;
         }
         let size = gif.width() as usize * gif.height() as usize * 4;
-        assert!(gif.decode().flatten().all(|pixels| pixels.len() == size));
+        assert!(
+          frames_of(&data, &gif, false)
+            .into_iter()
+            .flatten()
+            .all(|pixels| pixels.len() == size)
+        );
       }
     }
   }
 
-  /// The errors of `check`, or of `decode` with each canvas as 0 bytes
-  fn check_and_decode(gif: &GifDecoder) -> [Vec<Result<usize, GifError>>; 2] {
-    [
-      gif.check().map(|r| r.map(|c| c.len())).collect(),
-      gif.decode().map(|r| r.map(|_| 0)).collect(),
-    ]
+  /// The errors of `draw` with no canvas, and with one
+  fn check_and_decode(data: &[u8], gif: &GifDecoder) -> [Vec<Result<(), GifError>>; 2] {
+    [true, false].map(|dry| {
+      frames_of(data, gif, dry)
+        .into_iter()
+        .map(|frame| frame.map(|_| ()))
+        .collect()
+    })
   }
 
   #[test]
@@ -1275,7 +1112,7 @@ mod tests {
         if gif.width() * gif.height() > 1 << 20 {
           continue;
         }
-        let [checked, decoded] = check_and_decode(&gif);
+        let [checked, decoded] = check_and_decode(&data, &gif);
         assert_eq!(checked, decoded, "{}", case.name);
       }
     }
@@ -1343,7 +1180,7 @@ mod tests {
                 for len in [file.len(), file.len() - 2, lzw_at + lzw.len() / 2] {
                   let gif = GifDecoder::new(&file[..len]).unwrap();
                   assert_eq!(gif.frames().len(), 1);
-                  let [checked, decoded] = check_and_decode(&gif);
+                  let [checked, decoded] = check_and_decode(&file[..len], &gif);
                   let frame = format!("{w}x{h} at {x},{y}, interlaced {interlaced}");
                   let data = format!("{pixels} pixels, then {tail:?}, cut at {len}");
                   assert_eq!(checked, decoded, "{frame}, {data}");
@@ -1494,7 +1331,7 @@ mod tests {
   }
 
   /// Draws each frame of `file` with `GifDecoder::draw` and with the reference, from the same
-  /// canvas and with no canvas (`check`), and checks that the results and the pixels are the
+  /// canvas and with no canvas, and checks that the results and the pixels are the
   /// same. Also checks the indexes `draw` read: on a frame inside the canvas, each code's whole
   /// string (the direct path, like the reference); on any other frame, only the indexes that
   /// land on the canvas. Returns the counts with the canvas, then with none.
@@ -1508,10 +1345,14 @@ mod tests {
       for (canvas, counts) in [&start[..], &[]].into_iter().zip(&mut counts) {
         let (mut new, mut old) = (canvas.to_vec(), canvas.to_vec());
         let before = (WORK.get(), INDEXES.get());
-        let result = gif.draw(frame, &mut new);
+        let result = gif.draw(file, i, &mut new, gif.width() as usize);
         let (steps, indexes) = (WORK.get() - before.0, INDEXES.get() - before.1);
         let before = (reference::READ.get(), reference::ON.get());
-        assert_eq!(result, reference::draw(&gif, frame, &mut old), "frame {i}");
+        assert_eq!(
+          result,
+          reference::draw(file, &gif, frame, &mut old),
+          "frame {i}"
+        );
         let (read, on) = (
           reference::READ.get() - before.0,
           reference::ON.get() - before.1,
@@ -1671,6 +1512,7 @@ mod tests {
       let mut canvas = vec![0; 6 * 8 * 4];
       let mut out = Pixels {
         canvas: &mut canvas,
+        row: 6,
         width: 6,
         height: 8,
         rect: Rect {
@@ -1804,6 +1646,7 @@ mod tests {
       let (mut new_canvas, mut old_canvas) = (start.clone(), start);
       let pixels = |canvas| Pixels {
         canvas,
+        row: width as usize,
         width,
         height,
         rect,
@@ -1861,6 +1704,7 @@ mod tests {
       // an empty frame: the codes only fill the table
       let mut out = Pixels {
         canvas: &mut [],
+        row: 0,
         width: 0,
         height: 0,
         rect: Rect::default(),
@@ -1918,38 +1762,28 @@ mod tests {
     assert!(gif(0, 7).is_err());
   }
 
-  fn frame(rect: [u32; 4], transparent: bool, disposal: Disposal) -> GifFrameInfo {
-    let [x, y, w, h] = rect;
-    GifFrameInfo {
-      has_alpha: false,
-      delay: 0,
-      required: None,
-      rect: Rect {
+  const FULL: [u32; 4] = [0, 0, 11, 5];
+  use Dispose::{Background, Keep, Previous};
+
+  /// Rect, whether it has a transparent index, disposal
+  fn frame(rect: [u32; 4], transparent: bool, dispose: Dispose) -> ([u32; 4], bool, Dispose) {
+    (rect, transparent, dispose)
+  }
+
+  /// Skia's alpha for each frame on an 11x5 screen
+  fn alpha(frames: Vec<([u32; 4], bool, Dispose)>) -> Vec<bool> {
+    let mut links = SkiaFrames::new(11, 5);
+    for ([x, y, w, h], transparent, dispose) in frames {
+      let rect = Rect {
         x0: x,
         y0: y,
         x1: x + w,
         y1: y + h,
-      },
-      transparent: transparent.then_some(0),
-      disposal,
-      pos: 0,
+      };
+      links.push(rect, dispose, transparent, true);
     }
-  }
-
-  const FULL: [u32; 4] = [0, 0, 11, 5];
-  use Disposal::{Keep, RestoreBackground as Background, RestorePrevious as Previous};
-
-  /// Skia's alpha for each frame on an 11x5 screen
-  fn alpha(mut frames: Vec<GifFrameInfo>) -> Vec<bool> {
-    let screen = Rect {
-      x1: 11,
-      y1: 5,
-      ..Rect::default()
-    };
-    for i in 0..frames.len() {
-      (frames[i].has_alpha, frames[i].required) = alpha_and_required_frame(&frames, i, screen);
-    }
-    frames.iter().map(|frame| frame.has_alpha).collect()
+    let links = links.into_links();
+    links.iter().map(|link| link.has_alpha).collect()
   }
 
   #[test]
@@ -2092,7 +1926,13 @@ mod tests {
   #[test]
   fn reads_frame_alpha_like_wuffs() {
     let alpha = |data: &[u8]| {
-      GifDecoder::new(data).map(|gif| gif.frames().iter().map(|f| f.has_alpha).collect::<Vec<_>>())
+      GifDecoder::new(data).map(|gif| {
+        gif
+          .links()
+          .iter()
+          .map(|link| link.has_alpha)
+          .collect::<Vec<_>>()
+      })
     };
     // a transparent index, and the screen growing to the first frame
     assert_eq!(

@@ -1,0 +1,41 @@
+Date: Wed, 23 Dec 2026 12:11:41 +0000
+Subject: avformat/movenc: pad the copies of the extradata
+
+They are parsed with a bitstream reader, which loads 4 bytes at once. The end of
+an AV1 sequence header without an av1C around it made it read up to 6 bytes
+behind the allocation. They do not change the result, but need not be readable.
+The copies in other places of the muxer have the padding.
+---
+ libavformat/movenc.c | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/libavformat/movenc.c b/libavformat/movenc.c
+index 6f93eb3..88e12e1 100644
+--- a/libavformat/movenc.c
++++ b/libavformat/movenc.c
+@@ -7015,11 +7015,12 @@ int ff_mov_write_packet(AVFormatContext *s, AVPacket *pkt)
+     if (trk->extradata_size[0] == 0 && par->extradata_size > 0 &&
+         !TAG_IS_AVCI(trk->tag) &&
+         (par->codec_id != AV_CODEC_ID_DNXHD)) {
+-        trk->extradata[0] = av_memdup(par->extradata, par->extradata_size);
++        trk->extradata[0] = av_mallocz(par->extradata_size + AV_INPUT_BUFFER_PADDING_SIZE);
+         if (!trk->extradata[0]) {
+             ret = AVERROR(ENOMEM);
+             goto err;
+         }
++        memcpy(trk->extradata[0], par->extradata, par->extradata_size);
+         trk->extradata_size[0] = par->extradata_size;
+     }
+ 
+@@ -7065,9 +7066,10 @@ int ff_mov_write_packet(AVFormatContext *s, AVPacket *pkt)
+                 return AVERROR(ENOMEM);
+             trk->extradata_size = extradata_size;
+ 
+-            trk->extradata[trk->stsd_count] = av_memdup(sd->data, sd->size);
++            trk->extradata[trk->stsd_count] = av_mallocz(sd->size + AV_INPUT_BUFFER_PADDING_SIZE);
+             if (!trk->extradata[trk->stsd_count])
+                 return AVERROR(ENOMEM);
++            memcpy(trk->extradata[trk->stsd_count], sd->data, sd->size);
+ 
+             trk->extradata_size[trk->stsd_count] = sd->size;
+             trk->last_stsd_index = trk->stsd_count;

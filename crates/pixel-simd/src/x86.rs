@@ -24,6 +24,24 @@ pub(crate) fn store(dst: &mut [u8], v: __m128i) {
   unsafe { _mm_storeu_si128(dst.as_mut_ptr().cast(), v) }
 }
 
+/// The first 32 bytes of `src`.
+#[inline]
+#[target_feature(enable = "avx2")]
+pub(crate) fn load32(src: &[u8]) -> __m256i {
+  let src = &src[..32];
+  // SAFETY: 32 bytes; loadu takes any alignment.
+  unsafe { _mm256_loadu_si256(src.as_ptr().cast()) }
+}
+
+/// `v` to the first 32 bytes of `dst`.
+#[inline]
+#[target_feature(enable = "avx2")]
+pub(crate) fn store32(dst: &mut [u8], v: __m256i) {
+  let dst = &mut dst[..32];
+  // SAFETY: 32 bytes; storeu takes any alignment.
+  unsafe { _mm256_storeu_si256(dst.as_mut_ptr().cast(), v) }
+}
+
 #[inline]
 #[target_feature(enable = "sse2")]
 fn opaque() -> __m128i {

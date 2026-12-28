@@ -1,0 +1,32 @@
+Date: Fri, 25 Dec 2026 14:20:00 +0000
+Subject: avformat/matroskadec: do not read an element that the file
+ cannot hold
+
+A block or another binary element or string that claims to be longer than the
+rest of the file was allocated, up to 256 MB, and read up to the end of the
+file. Then the demuxer goes back, and tries it again behind the start of that
+element. 3 MB of such blocks, each 13 bytes, took more than a minute.
+
+Compare the length with the size of the input before, as it is done for elements
+that are skipped. It is the same error as at the end of the input, so a file
+that is cut off gives the same packets. Without a known size, nothing changes.
+---
+ libavformat/matroskadec.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/libavformat/matroskadec.c b/libavformat/matroskadec.c
+index 4f3a939..92e45da 100644
+--- a/libavformat/matroskadec.c
++++ b/libavformat/matroskadec.c
+@@ -1481,6 +1481,11 @@ static int ebml_parse(MatroskaDemuxContext *matroska,
+ 
+         if (!data && length != EBML_UNKNOWN_LENGTH)
+             goto skip;
++
++        /* As for what is skipped, and before all of it is allocated. */
++        if ((syntax->type == EBML_BIN || syntax->type == EBML_STR ||
++             syntax->type == EBML_UTF8) && ffio_limit(pb, length) != length)
++            return AVERROR(EIO);
+     }
+ 
+     switch (syntax->type) {

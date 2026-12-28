@@ -1,0 +1,1406 @@
+{
+  "VideoDecoder.isConfigSupported().codec": {
+    "'0'": ["0"],
+    "'4'": ["4", "'4'", "4n", "[4]"],
+    "TypeError": ["undefined", "''", "Symbol()", "[]"],
+    "'null'": ["null"],
+    "'true'": ["true"],
+    "'false'": ["false"],
+    "'-0.9'": ["-0.9"],
+    "'-1'": ["-1"],
+    "'1.5'": ["1.5"],
+    "'65536'": ["2^16"],
+    "'2147483648'": ["2^31"],
+    "'4294967295'": ["2^32 - 1"],
+    "'4294967296'": ["2^32"],
+    "'4294967300'": ["2^32 + 4"],
+    "'9007199254740991'": ["2^53 - 1"],
+    "'9007199254740992'": ["2^53"],
+    "'-9007199254740992'": ["-2^53"],
+    "'1e+300'": ["1e300"],
+    "'NaN'": ["NaN"],
+    "'Infinity'": ["Infinity"],
+    "' 0x4 '": ["' 0x4 '"],
+    "'no such value'": ["'no such value'"],
+    "'\u0000'": ["'\\0'"],
+    "'[object Object]'": ["{}", "valueOf 4"],
+    "'() => 4'": ["() => 4"],
+    "its exception": ["valueOf throws", "getter throws"]
+  },
+  "VideoDecoder.isConfigSupported().codedHeight": {
+    "1": ["true", "1.5"],
+    "4": ["4", "'4'", "' 0x4 '", "[4]", "valueOf 4"],
+    "65536": ["2^16"],
+    "2147483648": ["2^31"],
+    "TypeError": ["0", "undefined", "null", "false", "-0.9", "-1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "() => 4"],
+    "4294967295": ["2^32 - 1"],
+    "its exception": ["valueOf throws", "getter throws"]
+  },
+  "VideoDecoder.isConfigSupported().codedWidth": {
+    "1": ["true", "1.5"],
+    "4": ["4", "'4'", "' 0x4 '", "[4]", "valueOf 4"],
+    "65536": ["2^16"],
+    "2147483648": ["2^31"],
+    "TypeError": ["0", "undefined", "null", "false", "-0.9", "-1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "() => 4"],
+    "4294967295": ["2^32 - 1"],
+    "its exception": ["valueOf throws", "getter throws"]
+  },
+  "VideoDecoder.isConfigSupported().colorSpace": {
+    "TypeError": ["0", "4", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{primaries: 'x'}"],
+    "'not there'": ["undefined"],
+    "{fullRange: null, matrix: null, primaries: null, transfer: null}": ["null", "{}", "[]", "[4]", "() => 4", "valueOf 4", "valueOf throws"],
+    "{fullRange: null, matrix: null, primaries: 'bt709', transfer: null}": ["{primaries: 'bt709'}"],
+    "its exception": ["getter throws"]
+  },
+  "VideoDecoder.isConfigSupported().description": {
+    "TypeError": ["0", "4", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4", "valueOf throws", "detached ArrayBuffer", "view of a detached ArrayBuffer", "resizable ArrayBuffer", "view of a resizable ArrayBuffer"],
+    "'not there'": ["undefined"],
+    "8 bytes": ["Uint8Array", "ArrayBuffer", "DataView", "Float64Array", "SharedArrayBuffer", "view of a SharedArrayBuffer"],
+    "its exception": ["getter throws"]
+  },
+  "VideoDecoder.isConfigSupported().displayAspectHeight": {
+    "1": ["true", "1.5"],
+    "4": ["4", "'4'", "' 0x4 '", "[4]", "valueOf 4"],
+    "65536": ["2^16"],
+    "2147483648": ["2^31"],
+    "TypeError": ["0", "undefined", "null", "false", "-0.9", "-1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "() => 4"],
+    "4294967295": ["2^32 - 1"],
+    "its exception": ["valueOf throws", "getter throws"]
+  },
+  "VideoDecoder.isConfigSupported().displayAspectWidth": {
+    "1": ["true", "1.5"],
+    "4": ["4", "'4'", "' 0x4 '", "[4]", "valueOf 4"],
+    "65536": ["2^16"],
+    "2147483648": ["2^31"],
+    "TypeError": ["0", "undefined", "null", "false", "-0.9", "-1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "() => 4"],
+    "4294967295": ["2^32 - 1"],
+    "its exception": ["valueOf throws", "getter throws"]
+  },
+  "VideoDecoder.isConfigSupported().flip": {
+    "false": ["0", "undefined", "null", "false", "NaN", "''"],
+    "true": ["4", "true", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "Infinity", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4", "valueOf throws"],
+    "its exception": ["getter throws"]
+  },
+  "VideoDecoder.isConfigSupported().optimizeForLatency": {
+    "false": ["0", "null", "false", "NaN", "''"],
+    "true": ["4", "true", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "Infinity", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4", "valueOf throws"],
+    "'not there'": ["undefined"],
+    "its exception": ["getter throws"]
+  },
+  "VideoDecoder.isConfigSupported().rotation": {
+    "0": ["0", "undefined", "null", "false", "-0.9", "2^32", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'no such value'", "'\\0'", "{}", "[]", "() => 4"],
+    "1": ["true", "1.5"],
+    "4": ["4", "2^32 + 4", "'4'", "' 0x4 '", "[4]", "valueOf 4"],
+    "65536": ["2^16"],
+    "2147483648": ["2^31"],
+    "4294967295": ["-1", "2^32 - 1", "2^53 - 1"],
+    "TypeError": ["4n", "Symbol()"],
+    "its exception": ["valueOf throws", "getter throws"]
+  },
+  "VideoDecoder.isConfigSupported().hardwareAcceleration": {
+    "TypeError": ["0", "4", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4"],
+    "'no-preference'": ["undefined", "no-preference"],
+    "its exception": ["valueOf throws", "getter throws"],
+    "'prefer-software'": ["prefer-software"]
+  },
+  "VideoDecoder.configure().codec": {
+    "'configured'": ["0", "4", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "{}", "[4]", "() => 4", "valueOf 4"],
+    "TypeError": ["undefined", "''", "Symbol()", "[]"],
+    "its exception": ["valueOf throws", "getter throws"]
+  },
+  "VideoDecoder.configure().codedHeight": {
+    "TypeError": ["0", "undefined", "null", "false", "-0.9", "-1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "() => 4"],
+    "'configured'": ["4", "true", "1.5", "2^16", "2^31", "2^32 - 1", "'4'", "' 0x4 '", "[4]", "valueOf 4"],
+    "its exception": ["valueOf throws", "getter throws"]
+  },
+  "VideoDecoder.configure().codedWidth": {
+    "TypeError": ["0", "undefined", "null", "false", "-0.9", "-1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "() => 4"],
+    "'configured'": ["4", "true", "1.5", "2^16", "2^31", "2^32 - 1", "'4'", "' 0x4 '", "[4]", "valueOf 4"],
+    "its exception": ["valueOf throws", "getter throws"]
+  },
+  "VideoDecoder.configure().colorSpace": {
+    "TypeError": ["0", "4", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{primaries: 'x'}"],
+    "'configured'": ["undefined", "null", "{}", "[]", "[4]", "() => 4", "valueOf 4", "valueOf throws", "{primaries: 'bt709'}"],
+    "its exception": ["getter throws"]
+  },
+  "VideoDecoder.configure().description": {
+    "TypeError": ["0", "4", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4", "valueOf throws", "detached ArrayBuffer", "view of a detached ArrayBuffer", "resizable ArrayBuffer", "view of a resizable ArrayBuffer"],
+    "'configured'": ["undefined", "Uint8Array", "ArrayBuffer", "DataView", "Float64Array", "SharedArrayBuffer", "view of a SharedArrayBuffer"],
+    "its exception": ["getter throws"]
+  },
+  "VideoDecoder.configure().displayAspectHeight": {
+    "TypeError": ["0", "undefined", "null", "false", "-0.9", "-1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "() => 4"],
+    "'configured'": ["4", "true", "1.5", "2^16", "2^31", "2^32 - 1", "'4'", "' 0x4 '", "[4]", "valueOf 4"],
+    "its exception": ["valueOf throws", "getter throws"]
+  },
+  "VideoDecoder.configure().displayAspectWidth": {
+    "TypeError": ["0", "undefined", "null", "false", "-0.9", "-1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "() => 4"],
+    "'configured'": ["4", "true", "1.5", "2^16", "2^31", "2^32 - 1", "'4'", "' 0x4 '", "[4]", "valueOf 4"],
+    "its exception": ["valueOf throws", "getter throws"]
+  },
+  "VideoDecoder.configure().flip": {
+    "'configured'": ["0", "4", "undefined", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4", "valueOf throws"],
+    "its exception": ["getter throws"]
+  },
+  "VideoDecoder.configure().optimizeForLatency": {
+    "'configured'": ["0", "4", "undefined", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4", "valueOf throws"],
+    "its exception": ["getter throws"]
+  },
+  "VideoDecoder.configure().rotation": {
+    "'configured'": ["0", "4", "undefined", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "{}", "[]", "[4]", "() => 4", "valueOf 4"],
+    "TypeError": ["4n", "Symbol()"],
+    "its exception": ["valueOf throws", "getter throws"]
+  },
+  "VideoDecoder.configure().hardwareAcceleration": {
+    "TypeError": ["0", "4", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4"],
+    "'configured'": ["undefined", "no-preference", "prefer-software"],
+    "its exception": ["valueOf throws", "getter throws"]
+  },
+  "VideoDecoder.isConfigSupported(): the order": {
+    "codec, codedHeight, codedWidth, colorSpace, description, displayAspectHeight, displayAspectWidth, flip, hardwareAcceleration, optimizeForLatency, rotation": ["undefined"]
+  },
+  "new VideoDecoder(): the order": {
+    "error, output": ["'unconfigured'"]
+  },
+  "VideoDecoder.isConfigSupported()": {
+    "TypeError": ["0", "4", "undefined", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4", "valueOf throws"]
+  },
+  "VideoDecoder.configure()": {
+    "TypeError": ["0", "4", "undefined", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4", "valueOf throws"]
+  },
+  "new VideoDecoder().error": {
+    "TypeError": ["0", "4", "undefined", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "valueOf 4", "valueOf throws"],
+    "'unconfigured'": ["() => 4"],
+    "its exception": ["getter throws"]
+  },
+  "new VideoDecoder().output": {
+    "TypeError": ["0", "4", "undefined", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "valueOf 4", "valueOf throws"],
+    "'unconfigured'": ["() => 4"],
+    "its exception": ["getter throws"]
+  },
+  "new VideoDecoder()": {
+    "TypeError": ["0", "4", "undefined", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4", "valueOf throws"]
+  },
+  "VideoEncoder.isConfigSupported().bitrate": {
+    "1": ["true", "1.5"],
+    "4": ["4", "'4'", "' 0x4 '", "[4]", "valueOf 4"],
+    "65536": ["2^16"],
+    "2147483648": ["2^31"],
+    "TypeError": ["0", "null", "false", "-0.9", "-1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "() => 4"],
+    "'not there'": ["undefined"],
+    "4294967295": ["2^32 - 1"],
+    "4294967296": ["2^32"],
+    "4294967300": ["2^32 + 4"],
+    "9007199254740991": ["2^53 - 1"],
+    "its exception": ["valueOf throws", "getter throws"]
+  },
+  "VideoEncoder.isConfigSupported().codec": {
+    "'0'": ["0"],
+    "'4'": ["4", "'4'", "4n", "[4]"],
+    "TypeError": ["undefined", "''", "Symbol()", "[]"],
+    "'null'": ["null"],
+    "'true'": ["true"],
+    "'false'": ["false"],
+    "'-0.9'": ["-0.9"],
+    "'-1'": ["-1"],
+    "'1.5'": ["1.5"],
+    "'65536'": ["2^16"],
+    "'2147483648'": ["2^31"],
+    "'4294967295'": ["2^32 - 1"],
+    "'4294967296'": ["2^32"],
+    "'4294967300'": ["2^32 + 4"],
+    "'9007199254740991'": ["2^53 - 1"],
+    "'9007199254740992'": ["2^53"],
+    "'-9007199254740992'": ["-2^53"],
+    "'1e+300'": ["1e300"],
+    "'NaN'": ["NaN"],
+    "'Infinity'": ["Infinity"],
+    "' 0x4 '": ["' 0x4 '"],
+    "'no such value'": ["'no such value'"],
+    "'\u0000'": ["'\\0'"],
+    "'[object Object]'": ["{}", "valueOf 4"],
+    "'() => 4'": ["() => 4"],
+    "its exception": ["valueOf throws", "getter throws"]
+  },
+  "VideoEncoder.isConfigSupported().contentHint": {
+    "'0'": ["0"],
+    "'4'": ["4", "'4'", "4n", "[4]"],
+    "''": ["undefined", "''", "[]"],
+    "'null'": ["null"],
+    "'true'": ["true"],
+    "'false'": ["false"],
+    "'-0.9'": ["-0.9"],
+    "'-1'": ["-1"],
+    "'1.5'": ["1.5"],
+    "'65536'": ["2^16"],
+    "'2147483648'": ["2^31"],
+    "'4294967295'": ["2^32 - 1"],
+    "'4294967296'": ["2^32"],
+    "'4294967300'": ["2^32 + 4"],
+    "'9007199254740991'": ["2^53 - 1"],
+    "'9007199254740992'": ["2^53"],
+    "'-9007199254740992'": ["-2^53"],
+    "'1e+300'": ["1e300"],
+    "'NaN'": ["NaN"],
+    "'Infinity'": ["Infinity"],
+    "' 0x4 '": ["' 0x4 '"],
+    "'no such value'": ["'no such value'"],
+    "'\u0000'": ["'\\0'"],
+    "TypeError": ["Symbol()"],
+    "'[object Object]'": ["{}", "valueOf 4"],
+    "'() => 4'": ["() => 4"],
+    "its exception": ["valueOf throws", "getter throws"]
+  },
+  "VideoEncoder.isConfigSupported().displayHeight": {
+    "1": ["true", "1.5"],
+    "4": ["4", "'4'", "' 0x4 '", "[4]", "valueOf 4"],
+    "65536": ["2^16"],
+    "2147483648": ["2^31"],
+    "TypeError": ["0", "undefined", "null", "false", "-0.9", "-1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "() => 4"],
+    "4294967295": ["2^32 - 1"],
+    "its exception": ["valueOf throws", "getter throws"]
+  },
+  "VideoEncoder.isConfigSupported().displayWidth": {
+    "1": ["true", "1.5"],
+    "4": ["4", "'4'", "' 0x4 '", "[4]", "valueOf 4"],
+    "65536": ["2^16"],
+    "2147483648": ["2^31"],
+    "TypeError": ["0", "undefined", "null", "false", "-0.9", "-1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "() => 4"],
+    "4294967295": ["2^32 - 1"],
+    "its exception": ["valueOf throws", "getter throws"]
+  },
+  "VideoEncoder.isConfigSupported().framerate": {
+    "0": ["0", "null", "false", "''", "[]"],
+    "1": ["true"],
+    "4": ["4", "'4'", "' 0x4 '", "[4]", "valueOf 4"],
+    "65536": ["2^16"],
+    "2147483648": ["2^31"],
+    "'not there'": ["undefined"],
+    "-0.9": ["-0.9"],
+    "-1": ["-1"],
+    "1.5": ["1.5"],
+    "4294967295": ["2^32 - 1"],
+    "4294967296": ["2^32"],
+    "4294967300": ["2^32 + 4"],
+    "9007199254740991": ["2^53 - 1"],
+    "9007199254740992": ["2^53"],
+    "-9007199254740992": ["-2^53"],
+    "1e+300": ["1e300"],
+    "TypeError": ["NaN", "Infinity", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "() => 4"],
+    "its exception": ["valueOf throws", "getter throws"]
+  },
+  "VideoEncoder.isConfigSupported().height": {
+    "1": ["true", "1.5"],
+    "4": ["4", "'4'", "' 0x4 '", "[4]", "valueOf 4"],
+    "65536": ["2^16"],
+    "2147483648": ["2^31"],
+    "TypeError": ["0", "undefined", "null", "false", "-0.9", "-1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "() => 4"],
+    "4294967295": ["2^32 - 1"],
+    "its exception": ["valueOf throws", "getter throws"]
+  },
+  "VideoEncoder.isConfigSupported().scalabilityMode": {
+    "'0'": ["0"],
+    "'4'": ["4", "'4'", "4n", "[4]"],
+    "'not there'": ["undefined"],
+    "'null'": ["null"],
+    "'true'": ["true"],
+    "'false'": ["false"],
+    "'-0.9'": ["-0.9"],
+    "'-1'": ["-1"],
+    "'1.5'": ["1.5"],
+    "'65536'": ["2^16"],
+    "'2147483648'": ["2^31"],
+    "'4294967295'": ["2^32 - 1"],
+    "'4294967296'": ["2^32"],
+    "'4294967300'": ["2^32 + 4"],
+    "'9007199254740991'": ["2^53 - 1"],
+    "'9007199254740992'": ["2^53"],
+    "'-9007199254740992'": ["-2^53"],
+    "'1e+300'": ["1e300"],
+    "'NaN'": ["NaN"],
+    "'Infinity'": ["Infinity"],
+    "''": ["''", "[]"],
+    "' 0x4 '": ["' 0x4 '"],
+    "'no such value'": ["'no such value'"],
+    "'\u0000'": ["'\\0'"],
+    "TypeError": ["Symbol()"],
+    "'[object Object]'": ["{}", "valueOf 4"],
+    "'() => 4'": ["() => 4"],
+    "its exception": ["valueOf throws", "getter throws"]
+  },
+  "VideoEncoder.isConfigSupported().width": {
+    "1": ["true", "1.5"],
+    "4": ["4", "'4'", "' 0x4 '", "[4]", "valueOf 4"],
+    "65536": ["2^16"],
+    "2147483648": ["2^31"],
+    "TypeError": ["0", "undefined", "null", "false", "-0.9", "-1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "() => 4"],
+    "4294967295": ["2^32 - 1"],
+    "its exception": ["valueOf throws", "getter throws"]
+  },
+  "VideoEncoder.isConfigSupported().alpha": {
+    "TypeError": ["0", "4", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4"],
+    "'discard'": ["undefined", "discard"],
+    "its exception": ["valueOf throws", "getter throws"]
+  },
+  "VideoEncoder.isConfigSupported().bitrateMode": {
+    "TypeError": ["0", "4", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4"],
+    "'variable'": ["undefined", "variable"],
+    "its exception": ["valueOf throws", "getter throws"],
+    "'constant'": ["constant"]
+  },
+  "VideoEncoder.isConfigSupported().hardwareAcceleration": {
+    "TypeError": ["0", "4", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4"],
+    "'no-preference'": ["undefined", "no-preference"],
+    "its exception": ["valueOf throws", "getter throws"],
+    "'prefer-software'": ["prefer-software"]
+  },
+  "VideoEncoder.isConfigSupported().latencyMode": {
+    "TypeError": ["0", "4", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4"],
+    "'quality'": ["undefined", "quality"],
+    "its exception": ["valueOf throws", "getter throws"],
+    "'realtime'": ["realtime"]
+  },
+  "VideoEncoder.isConfigSupported().avc": {
+    "TypeError": ["0", "4", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{format: 'x'}", "{format: null}"],
+    "'not there'": ["undefined"],
+    "{format: 'avc'}": ["null", "{}", "[]", "[4]", "() => 4", "valueOf 4", "valueOf throws", "{format: undefined}"],
+    "{format: 'annexb'}": ["{format: 'annexb'}"],
+    "its exception": ["getter throws"]
+  },
+  "VideoEncoder.configure().bitrate": {
+    "TypeError": ["0", "null", "false", "-0.9", "-1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "() => 4"],
+    "'configured'": ["4", "undefined", "true", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "'4'", "' 0x4 '", "[4]", "valueOf 4"],
+    "its exception": ["valueOf throws", "getter throws"]
+  },
+  "VideoEncoder.configure().codec": {
+    "'configured'": ["0", "4", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "{}", "[4]", "() => 4", "valueOf 4"],
+    "TypeError": ["undefined", "''", "Symbol()", "[]"],
+    "its exception": ["valueOf throws", "getter throws"]
+  },
+  "VideoEncoder.configure().contentHint": {
+    "'configured'": ["0", "4", "undefined", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "{}", "[]", "[4]", "() => 4", "valueOf 4"],
+    "TypeError": ["Symbol()"],
+    "its exception": ["valueOf throws", "getter throws"]
+  },
+  "VideoEncoder.configure().displayHeight": {
+    "TypeError": ["0", "undefined", "null", "false", "-0.9", "-1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "() => 4"],
+    "'configured'": ["4", "true", "1.5", "2^16", "2^31", "2^32 - 1", "'4'", "' 0x4 '", "[4]", "valueOf 4"],
+    "its exception": ["valueOf throws", "getter throws"]
+  },
+  "VideoEncoder.configure().displayWidth": {
+    "TypeError": ["0", "undefined", "null", "false", "-0.9", "-1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "() => 4"],
+    "'configured'": ["4", "true", "1.5", "2^16", "2^31", "2^32 - 1", "'4'", "' 0x4 '", "[4]", "valueOf 4"],
+    "its exception": ["valueOf throws", "getter throws"]
+  },
+  "VideoEncoder.configure().framerate": {
+    "'configured'": ["0", "4", "undefined", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "''", "'4'", "' 0x4 '", "[]", "[4]", "valueOf 4"],
+    "TypeError": ["NaN", "Infinity", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "() => 4"],
+    "its exception": ["valueOf throws", "getter throws"]
+  },
+  "VideoEncoder.configure().height": {
+    "TypeError": ["0", "undefined", "null", "false", "-0.9", "-1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "() => 4"],
+    "'configured'": ["4", "true", "1.5", "2^16", "2^31", "2^32 - 1", "'4'", "' 0x4 '", "[4]", "valueOf 4"],
+    "its exception": ["valueOf throws", "getter throws"]
+  },
+  "VideoEncoder.configure().scalabilityMode": {
+    "'configured'": ["0", "4", "undefined", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "{}", "[]", "[4]", "() => 4", "valueOf 4"],
+    "TypeError": ["Symbol()"],
+    "its exception": ["valueOf throws", "getter throws"]
+  },
+  "VideoEncoder.configure().width": {
+    "TypeError": ["0", "undefined", "null", "false", "-0.9", "-1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "() => 4"],
+    "'configured'": ["4", "true", "1.5", "2^16", "2^31", "2^32 - 1", "'4'", "' 0x4 '", "[4]", "valueOf 4"],
+    "its exception": ["valueOf throws", "getter throws"]
+  },
+  "VideoEncoder.configure().alpha": {
+    "TypeError": ["0", "4", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4"],
+    "'configured'": ["undefined", "discard"],
+    "its exception": ["valueOf throws", "getter throws"]
+  },
+  "VideoEncoder.configure().bitrateMode": {
+    "TypeError": ["0", "4", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4"],
+    "'configured'": ["undefined", "constant", "variable"],
+    "its exception": ["valueOf throws", "getter throws"]
+  },
+  "VideoEncoder.configure().hardwareAcceleration": {
+    "TypeError": ["0", "4", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4"],
+    "'configured'": ["undefined", "no-preference", "prefer-software"],
+    "its exception": ["valueOf throws", "getter throws"]
+  },
+  "VideoEncoder.configure().latencyMode": {
+    "TypeError": ["0", "4", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4"],
+    "'configured'": ["undefined", "quality", "realtime"],
+    "its exception": ["valueOf throws", "getter throws"]
+  },
+  "VideoEncoder.configure().avc": {
+    "TypeError": ["0", "4", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{format: 'x'}", "{format: null}"],
+    "'configured'": ["undefined", "null", "{}", "[]", "[4]", "() => 4", "valueOf 4", "valueOf throws", "{format: 'annexb'}", "{format: undefined}"],
+    "its exception": ["getter throws"]
+  },
+  "VideoEncoder.isConfigSupported(): the order": {
+    "alpha, avc, bitrate, bitrateMode, codec, contentHint, displayHeight, displayWidth, framerate, hardwareAcceleration, height, hevc, latencyMode, scalabilityMode, width": ["undefined"]
+  },
+  "new VideoEncoder(): the order": {
+    "error, output": ["'unconfigured'"]
+  },
+  "VideoEncoder.isConfigSupported()": {
+    "TypeError": ["0", "4", "undefined", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4", "valueOf throws"]
+  },
+  "VideoEncoder.configure()": {
+    "TypeError": ["0", "4", "undefined", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4", "valueOf throws"]
+  },
+  "new VideoEncoder().error": {
+    "TypeError": ["0", "4", "undefined", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "valueOf 4", "valueOf throws"],
+    "'unconfigured'": ["() => 4"],
+    "its exception": ["getter throws"]
+  },
+  "new VideoEncoder().output": {
+    "TypeError": ["0", "4", "undefined", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "valueOf 4", "valueOf throws"],
+    "'unconfigured'": ["() => 4"],
+    "its exception": ["getter throws"]
+  },
+  "new VideoEncoder()": {
+    "TypeError": ["0", "4", "undefined", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4", "valueOf throws"]
+  },
+  "AudioDecoder.isConfigSupported().codec": {
+    "'0'": ["0"],
+    "'4'": ["4", "'4'", "4n", "[4]"],
+    "TypeError": ["undefined", "''", "Symbol()", "[]"],
+    "'null'": ["null"],
+    "'true'": ["true"],
+    "'false'": ["false"],
+    "'-0.9'": ["-0.9"],
+    "'-1'": ["-1"],
+    "'1.5'": ["1.5"],
+    "'65536'": ["2^16"],
+    "'2147483648'": ["2^31"],
+    "'4294967295'": ["2^32 - 1"],
+    "'4294967296'": ["2^32"],
+    "'4294967300'": ["2^32 + 4"],
+    "'9007199254740991'": ["2^53 - 1"],
+    "'9007199254740992'": ["2^53"],
+    "'-9007199254740992'": ["-2^53"],
+    "'1e+300'": ["1e300"],
+    "'NaN'": ["NaN"],
+    "'Infinity'": ["Infinity"],
+    "' 0x4 '": ["' 0x4 '"],
+    "'no such value'": ["'no such value'"],
+    "'\u0000'": ["'\\0'"],
+    "'[object Object]'": ["{}", "valueOf 4"],
+    "'() => 4'": ["() => 4"],
+    "its exception": ["valueOf throws", "getter throws"]
+  },
+  "AudioDecoder.isConfigSupported().numberOfChannels": {
+    "1": ["true", "1.5"],
+    "4": ["4", "'4'", "' 0x4 '", "[4]", "valueOf 4"],
+    "65536": ["2^16"],
+    "2147483648": ["2^31"],
+    "TypeError": ["0", "undefined", "null", "false", "-0.9", "-1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "() => 4"],
+    "4294967295": ["2^32 - 1"],
+    "its exception": ["valueOf throws", "getter throws"]
+  },
+  "AudioDecoder.isConfigSupported().sampleRate": {
+    "1": ["true", "1.5"],
+    "4": ["4", "'4'", "' 0x4 '", "[4]", "valueOf 4"],
+    "65536": ["2^16"],
+    "2147483648": ["2^31"],
+    "TypeError": ["0", "undefined", "null", "false", "-0.9", "-1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "() => 4"],
+    "4294967295": ["2^32 - 1"],
+    "its exception": ["valueOf throws", "getter throws"]
+  },
+  "AudioDecoder.isConfigSupported().description": {
+    "TypeError": ["0", "4", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4", "valueOf throws", "detached ArrayBuffer", "view of a detached ArrayBuffer", "resizable ArrayBuffer", "view of a resizable ArrayBuffer"],
+    "'not there'": ["undefined"],
+    "8 bytes": ["Uint8Array", "ArrayBuffer", "DataView", "Float64Array", "SharedArrayBuffer", "view of a SharedArrayBuffer"],
+    "its exception": ["getter throws"]
+  },
+  "AudioDecoder.configure().codec": {
+    "'configured'": ["0", "4", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "{}", "[4]", "() => 4", "valueOf 4"],
+    "TypeError": ["undefined", "''", "Symbol()", "[]"],
+    "its exception": ["valueOf throws", "getter throws"]
+  },
+  "AudioDecoder.configure().numberOfChannels": {
+    "TypeError": ["0", "undefined", "null", "false", "-0.9", "-1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "() => 4"],
+    "'configured'": ["4", "true", "1.5", "2^16", "2^31", "2^32 - 1", "'4'", "' 0x4 '", "[4]", "valueOf 4"],
+    "its exception": ["valueOf throws", "getter throws"]
+  },
+  "AudioDecoder.configure().sampleRate": {
+    "TypeError": ["0", "undefined", "null", "false", "-0.9", "-1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "() => 4"],
+    "'configured'": ["4", "true", "1.5", "2^16", "2^31", "2^32 - 1", "'4'", "' 0x4 '", "[4]", "valueOf 4"],
+    "its exception": ["valueOf throws", "getter throws"]
+  },
+  "AudioDecoder.configure().description": {
+    "TypeError": ["0", "4", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4", "valueOf throws", "detached ArrayBuffer", "view of a detached ArrayBuffer", "resizable ArrayBuffer", "view of a resizable ArrayBuffer"],
+    "'configured'": ["undefined", "Uint8Array", "ArrayBuffer", "DataView", "Float64Array", "SharedArrayBuffer", "view of a SharedArrayBuffer"],
+    "its exception": ["getter throws"]
+  },
+  "AudioDecoder.isConfigSupported(): the order": {
+    "codec, description, numberOfChannels, sampleRate": ["undefined"]
+  },
+  "new AudioDecoder(): the order": {
+    "error, output": ["'unconfigured'"]
+  },
+  "AudioDecoder.isConfigSupported()": {
+    "TypeError": ["0", "4", "undefined", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4", "valueOf throws"]
+  },
+  "AudioDecoder.configure()": {
+    "TypeError": ["0", "4", "undefined", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4", "valueOf throws"]
+  },
+  "new AudioDecoder().error": {
+    "TypeError": ["0", "4", "undefined", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "valueOf 4", "valueOf throws"],
+    "'unconfigured'": ["() => 4"],
+    "its exception": ["getter throws"]
+  },
+  "new AudioDecoder().output": {
+    "TypeError": ["0", "4", "undefined", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "valueOf 4", "valueOf throws"],
+    "'unconfigured'": ["() => 4"],
+    "its exception": ["getter throws"]
+  },
+  "new AudioDecoder()": {
+    "TypeError": ["0", "4", "undefined", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4", "valueOf throws"]
+  },
+  "AudioEncoder.isConfigSupported().bitrate": {
+    "65536": ["2^16"],
+    "TypeError": ["0", "4", "null", "true", "false", "-0.9", "-1", "1.5", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4"],
+    "'not there'": ["undefined"],
+    "its exception": ["valueOf throws", "getter throws"]
+  },
+  "AudioEncoder.isConfigSupported().codec": {
+    "'0'": ["0"],
+    "'4'": ["4", "'4'", "4n", "[4]"],
+    "TypeError": ["undefined", "''", "Symbol()", "[]"],
+    "'null'": ["null"],
+    "'true'": ["true"],
+    "'false'": ["false"],
+    "'-0.9'": ["-0.9"],
+    "'-1'": ["-1"],
+    "'1.5'": ["1.5"],
+    "'65536'": ["2^16"],
+    "'2147483648'": ["2^31"],
+    "'4294967295'": ["2^32 - 1"],
+    "'4294967296'": ["2^32"],
+    "'4294967300'": ["2^32 + 4"],
+    "'9007199254740991'": ["2^53 - 1"],
+    "'9007199254740992'": ["2^53"],
+    "'-9007199254740992'": ["-2^53"],
+    "'1e+300'": ["1e300"],
+    "'NaN'": ["NaN"],
+    "'Infinity'": ["Infinity"],
+    "' 0x4 '": ["' 0x4 '"],
+    "'no such value'": ["'no such value'"],
+    "'\u0000'": ["'\\0'"],
+    "'[object Object]'": ["{}", "valueOf 4"],
+    "'() => 4'": ["() => 4"],
+    "its exception": ["valueOf throws", "getter throws"]
+  },
+  "AudioEncoder.isConfigSupported().numberOfChannels": {
+    "1": ["true", "1.5"],
+    "4": ["4", "'4'", "' 0x4 '", "[4]", "valueOf 4"],
+    "TypeError": ["0", "undefined", "null", "false", "-0.9", "-1", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "() => 4"],
+    "its exception": ["valueOf throws", "getter throws"]
+  },
+  "AudioEncoder.isConfigSupported().sampleRate": {
+    "1": ["true", "1.5"],
+    "4": ["4", "'4'", "' 0x4 '", "[4]", "valueOf 4"],
+    "65536": ["2^16"],
+    "2147483648": ["2^31"],
+    "TypeError": ["0", "undefined", "null", "false", "-0.9", "-1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "() => 4"],
+    "4294967295": ["2^32 - 1"],
+    "its exception": ["valueOf throws", "getter throws"]
+  },
+  "AudioEncoder.isConfigSupported().bitrateMode": {
+    "TypeError": ["0", "4", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4"],
+    "'variable'": ["undefined", "variable"],
+    "its exception": ["valueOf throws", "getter throws"],
+    "'constant'": ["constant"]
+  },
+  "AudioEncoder.isConfigSupported().opus": {
+    "TypeError": ["0", "4", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{application: 'x'}", "{application: null}", "{complexity: 11}", "{complexity: -1}", "{complexity: NaN}", "{format: 'x'}", "{format: null}", "{frameDuration: -1}", "{frameDuration: NaN}", "{frameDuration: null}", "{frameDuration: 9007199254740992}", "{packetlossperc: 101}", "{packetlossperc: -1}", "{packetlossperc: NaN}", "{signal: 'x'}", "{signal: null}"],
+    "'not there'": ["undefined"],
+    "{application: 'audio', complexity: 9, format: 'opus', frameDuration: 20000, packetlossperc: 0, signal: 'auto', usedtx: false, useinbandfec: false}": ["null", "{}", "[]", "[4]", "() => 4", "valueOf 4", "valueOf throws", "{packetlossperc: null}", "{usedtx: ''}", "{usedtx: null}", "{useinbandfec: ''}", "{useinbandfec: null}"],
+    "{application: 'voip', complexity: 9, format: 'opus', frameDuration: 20000, packetlossperc: 0, signal: 'auto', usedtx: false, useinbandfec: false}": ["{application: 'voip'}"],
+    "{application: 'audio', complexity: 4, format: 'opus', frameDuration: 20000, packetlossperc: 0, signal: 'auto', usedtx: false, useinbandfec: false}": ["{complexity: 4}", "{complexity: '4'}"],
+    "{application: 'audio', complexity: 0, format: 'opus', frameDuration: 20000, packetlossperc: 0, signal: 'auto', usedtx: false, useinbandfec: false}": ["{complexity: null}"],
+    "NotSupportedError": ["{format: 'ogg'}"],
+    "{application: 'audio', complexity: 9, format: 'opus', frameDuration: 10000, packetlossperc: 0, signal: 'auto', usedtx: false, useinbandfec: false}": ["{frameDuration: 10000}", "{frameDuration: 10000.5}", "{frameDuration: '10000'}"],
+    "{application: 'audio', complexity: 9, format: 'opus', frameDuration: 20000, packetlossperc: 4, signal: 'auto', usedtx: false, useinbandfec: false}": ["{packetlossperc: 4}", "{packetlossperc: '4'}"],
+    "{application: 'audio', complexity: 9, format: 'opus', frameDuration: 20000, packetlossperc: 0, signal: 'music', usedtx: false, useinbandfec: false}": ["{signal: 'music'}"],
+    "{application: 'audio', complexity: 9, format: 'opus', frameDuration: 20000, packetlossperc: 0, signal: 'auto', usedtx: true, useinbandfec: false}": ["{usedtx: 1}"],
+    "{application: 'audio', complexity: 9, format: 'opus', frameDuration: 20000, packetlossperc: 0, signal: 'auto', usedtx: false, useinbandfec: true}": ["{useinbandfec: 1}"],
+    "its exception": ["getter throws"]
+  },
+  "AudioEncoder.isConfigSupported().aac": {
+    "TypeError": ["0", "4", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{format: 'x'}", "{format: null}"],
+    "'not there'": ["undefined"],
+    "{format: 'aac'}": ["null", "{}", "[]", "[4]", "() => 4", "valueOf 4", "valueOf throws"],
+    "{format: 'adts'}": ["{format: 'adts'}"],
+    "its exception": ["getter throws"]
+  },
+  "AudioEncoder.isConfigSupported().flac": {
+    "'not there'": ["0", "4", "undefined", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4", "valueOf throws", "{blockSize: 0}", "{blockSize: 1024}", "{blockSize: 1024.5}", "{blockSize: -1}", "{blockSize: NaN}", "{blockSize: '1024'}", "{blockSize: null}", "{blockSize: 4294967296}", "{compressLevel: 4}", "{compressLevel: 4.5}", "{compressLevel: 9}", "{compressLevel: -1}", "{compressLevel: NaN}", "{compressLevel: '4'}", "{compressLevel: null}", "{compressLevel: 4294967296}", "getter throws"]
+  },
+  "AudioEncoder.configure().bitrate": {
+    "TypeError": ["0", "4", "null", "true", "false", "-0.9", "-1", "1.5", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4"],
+    "'configured'": ["undefined", "2^16"],
+    "its exception": ["valueOf throws", "getter throws"]
+  },
+  "AudioEncoder.configure().codec": {
+    "'configured'": ["0", "4", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "{}", "[4]", "() => 4", "valueOf 4"],
+    "TypeError": ["undefined", "''", "Symbol()", "[]"],
+    "its exception": ["valueOf throws", "getter throws"]
+  },
+  "AudioEncoder.configure().numberOfChannels": {
+    "TypeError": ["0", "undefined", "null", "false", "-0.9", "-1", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "() => 4"],
+    "'configured'": ["4", "true", "1.5", "'4'", "' 0x4 '", "[4]", "valueOf 4"],
+    "its exception": ["valueOf throws", "getter throws"]
+  },
+  "AudioEncoder.configure().sampleRate": {
+    "TypeError": ["0", "undefined", "null", "false", "-0.9", "-1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "() => 4"],
+    "'configured'": ["4", "true", "1.5", "2^16", "2^31", "2^32 - 1", "'4'", "' 0x4 '", "[4]", "valueOf 4"],
+    "its exception": ["valueOf throws", "getter throws"]
+  },
+  "AudioEncoder.configure().bitrateMode": {
+    "TypeError": ["0", "4", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4"],
+    "'configured'": ["undefined", "constant", "variable"],
+    "its exception": ["valueOf throws", "getter throws"]
+  },
+  "AudioEncoder.configure().opus": {
+    "TypeError": ["0", "4", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{application: 'x'}", "{application: null}", "{complexity: 11}", "{complexity: -1}", "{complexity: NaN}", "{format: 'x'}", "{format: null}", "{frameDuration: -1}", "{frameDuration: NaN}", "{frameDuration: null}", "{frameDuration: 9007199254740992}", "{packetlossperc: 101}", "{packetlossperc: -1}", "{packetlossperc: NaN}", "{signal: 'x'}", "{signal: null}"],
+    "'configured'": ["undefined", "null", "{}", "[]", "[4]", "() => 4", "valueOf 4", "valueOf throws", "{application: 'voip'}", "{complexity: 4}", "{complexity: '4'}", "{complexity: null}", "{frameDuration: 10000}", "{frameDuration: 10000.5}", "{frameDuration: '10000'}", "{packetlossperc: 4}", "{packetlossperc: '4'}", "{packetlossperc: null}", "{signal: 'music'}", "{usedtx: 1}", "{usedtx: ''}", "{usedtx: null}", "{useinbandfec: 1}", "{useinbandfec: ''}", "{useinbandfec: null}"],
+    "NotSupportedError": ["{format: 'ogg'}"],
+    "its exception": ["getter throws"]
+  },
+  "AudioEncoder.configure().aac": {
+    "TypeError": ["0", "4", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{format: 'x'}", "{format: null}"],
+    "'configured'": ["undefined", "null", "{}", "[]", "[4]", "() => 4", "valueOf 4", "valueOf throws", "{format: 'adts'}"],
+    "its exception": ["getter throws"]
+  },
+  "AudioEncoder.configure().flac": {
+    "'configured'": ["0", "4", "undefined", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4", "valueOf throws", "{blockSize: 0}", "{blockSize: 1024}", "{blockSize: 1024.5}", "{blockSize: -1}", "{blockSize: NaN}", "{blockSize: '1024'}", "{blockSize: null}", "{blockSize: 4294967296}", "{compressLevel: 4}", "{compressLevel: 4.5}", "{compressLevel: 9}", "{compressLevel: -1}", "{compressLevel: NaN}", "{compressLevel: '4'}", "{compressLevel: null}", "{compressLevel: 4294967296}", "getter throws"]
+  },
+  "AudioEncoder.isConfigSupported(): the order": {
+    "aac, bitrate, bitrateMode, codec, numberOfChannels, opus, sampleRate": ["undefined"]
+  },
+  "new AudioEncoder(): the order": {
+    "error, output": ["'unconfigured'"]
+  },
+  "AudioEncoder.isConfigSupported()": {
+    "TypeError": ["0", "4", "undefined", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4", "valueOf throws"]
+  },
+  "AudioEncoder.configure()": {
+    "TypeError": ["0", "4", "undefined", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4", "valueOf throws"]
+  },
+  "new AudioEncoder().error": {
+    "TypeError": ["0", "4", "undefined", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "valueOf 4", "valueOf throws"],
+    "'unconfigured'": ["() => 4"],
+    "its exception": ["getter throws"]
+  },
+  "new AudioEncoder().output": {
+    "TypeError": ["0", "4", "undefined", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "valueOf 4", "valueOf throws"],
+    "'unconfigured'": ["() => 4"],
+    "its exception": ["getter throws"]
+  },
+  "new AudioEncoder()": {
+    "TypeError": ["0", "4", "undefined", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4", "valueOf throws"]
+  },
+  "EncodedVideoChunk.duration": {
+    "0": ["0", "null", "false", "-0.9", "''", "[]"],
+    "1": ["true", "1.5"],
+    "4": ["4", "'4'", "' 0x4 '", "[4]", "valueOf 4"],
+    "65536": ["2^16"],
+    "2147483648": ["2^31"],
+    "null": ["undefined"],
+    "TypeError": ["-1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "() => 4"],
+    "4294967295": ["2^32 - 1"],
+    "4294967296": ["2^32"],
+    "4294967300": ["2^32 + 4"],
+    "9007199254740991": ["2^53 - 1"],
+    "its exception": ["valueOf throws", "getter throws"]
+  },
+  "EncodedVideoChunk.timestamp": {
+    "0": ["0", "null", "false", "-0.9", "''", "[]"],
+    "1": ["true", "1.5"],
+    "4": ["4", "'4'", "' 0x4 '", "[4]", "valueOf 4"],
+    "65536": ["2^16"],
+    "2147483648": ["2^31"],
+    "TypeError": ["undefined", "2^53", "-2^53", "1e300", "NaN", "Infinity", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "() => 4"],
+    "-1": ["-1"],
+    "4294967295": ["2^32 - 1"],
+    "4294967296": ["2^32"],
+    "4294967300": ["2^32 + 4"],
+    "9007199254740991": ["2^53 - 1"],
+    "its exception": ["valueOf throws", "getter throws"]
+  },
+  "EncodedVideoChunk.type": {
+    "TypeError": ["0", "4", "undefined", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4"],
+    "its exception": ["valueOf throws", "getter throws"],
+    "'key'": ["key"],
+    "'delta'": ["delta"]
+  },
+  "EncodedVideoChunk.data": {
+    "0": ["detached ArrayBuffer", "view of a detached ArrayBuffer"],
+    "8": ["Uint8Array", "ArrayBuffer", "DataView", "Float64Array", "SharedArrayBuffer", "view of a SharedArrayBuffer"],
+    "TypeError": ["0", "4", "undefined", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4", "valueOf throws", "resizable ArrayBuffer", "view of a resizable ArrayBuffer"],
+    "its exception": ["getter throws"]
+  },
+  "EncodedVideoChunk.transfer": {
+    "TypeError": ["0", "4", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[4]", "() => 4", "valueOf 4", "valueOf throws", "a view", "a SharedArrayBuffer", "a detached one"],
+    "undefined": ["undefined", "[]", "an ArrayBuffer", "a Set"],
+    "DataCloneError": ["one twice", "in a list a detached one"],
+    "its exception": ["getter throws"]
+  },
+  "EncodedVideoChunk: the order": {
+    "data, duration, timestamp, transfer, type": ["'key'"]
+  },
+  "EncodedVideoChunk": {
+    "TypeError": ["0", "4", "undefined", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4", "valueOf throws"]
+  },
+  "EncodedAudioChunk.duration": {
+    "0": ["0", "null", "false", "-0.9", "''", "[]"],
+    "1": ["true", "1.5"],
+    "4": ["4", "'4'", "' 0x4 '", "[4]", "valueOf 4"],
+    "65536": ["2^16"],
+    "2147483648": ["2^31"],
+    "null": ["undefined"],
+    "TypeError": ["-1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "() => 4"],
+    "4294967295": ["2^32 - 1"],
+    "4294967296": ["2^32"],
+    "4294967300": ["2^32 + 4"],
+    "9007199254740991": ["2^53 - 1"],
+    "its exception": ["valueOf throws", "getter throws"]
+  },
+  "EncodedAudioChunk.timestamp": {
+    "0": ["0", "null", "false", "-0.9", "''", "[]"],
+    "1": ["true", "1.5"],
+    "4": ["4", "'4'", "' 0x4 '", "[4]", "valueOf 4"],
+    "65536": ["2^16"],
+    "2147483648": ["2^31"],
+    "TypeError": ["undefined", "2^53", "-2^53", "1e300", "NaN", "Infinity", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "() => 4"],
+    "-1": ["-1"],
+    "4294967295": ["2^32 - 1"],
+    "4294967296": ["2^32"],
+    "4294967300": ["2^32 + 4"],
+    "9007199254740991": ["2^53 - 1"],
+    "its exception": ["valueOf throws", "getter throws"]
+  },
+  "EncodedAudioChunk.type": {
+    "TypeError": ["0", "4", "undefined", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4"],
+    "its exception": ["valueOf throws", "getter throws"],
+    "'key'": ["key"],
+    "'delta'": ["delta"]
+  },
+  "EncodedAudioChunk.data": {
+    "0": ["detached ArrayBuffer", "view of a detached ArrayBuffer"],
+    "8": ["Uint8Array", "ArrayBuffer", "DataView", "Float64Array", "SharedArrayBuffer", "view of a SharedArrayBuffer"],
+    "TypeError": ["0", "4", "undefined", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4", "valueOf throws", "resizable ArrayBuffer", "view of a resizable ArrayBuffer"],
+    "its exception": ["getter throws"]
+  },
+  "EncodedAudioChunk.transfer": {
+    "TypeError": ["0", "4", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[4]", "() => 4", "valueOf 4", "valueOf throws", "a view", "a SharedArrayBuffer", "a detached one"],
+    "undefined": ["undefined", "[]", "an ArrayBuffer", "a Set"],
+    "DataCloneError": ["one twice", "in a list a detached one"],
+    "its exception": ["getter throws"]
+  },
+  "EncodedAudioChunk: the order": {
+    "data, duration, timestamp, transfer, type": ["'key'"]
+  },
+  "EncodedAudioChunk": {
+    "TypeError": ["0", "4", "undefined", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4", "valueOf throws"]
+  },
+  "VideoFrame(data).displayHeight": {
+    "TypeError": ["0", "undefined", "null", "false", "-0.9", "-1", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "() => 4"],
+    "'4'": ["4", "'4'", "' 0x4 '", "[4]", "valueOf 4"],
+    "'1'": ["true", "1.5"],
+    "its exception": ["valueOf throws", "getter throws"]
+  },
+  "VideoFrame(data).displayWidth": {
+    "TypeError": ["0", "undefined", "null", "false", "-0.9", "-1", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "() => 4"],
+    "'4'": ["4", "'4'", "' 0x4 '", "[4]", "valueOf 4"],
+    "'1'": ["true", "1.5"],
+    "its exception": ["valueOf throws", "getter throws"]
+  },
+  "VideoFrame(data).duration": {
+    "'0'": ["0", "null", "false", "-0.9", "''", "[]"],
+    "'4'": ["4", "'4'", "' 0x4 '", "[4]", "valueOf 4"],
+    "'null'": ["undefined"],
+    "'1'": ["true", "1.5"],
+    "TypeError": ["-1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "() => 4"],
+    "'65536'": ["2^16"],
+    "'2147483648'": ["2^31"],
+    "'4294967295'": ["2^32 - 1"],
+    "'4294967296'": ["2^32"],
+    "'4294967300'": ["2^32 + 4"],
+    "'9007199254740991'": ["2^53 - 1"],
+    "its exception": ["valueOf throws", "getter throws"]
+  },
+  "VideoFrame(data).flip": {
+    "'false'": ["0", "undefined", "null", "false", "NaN", "''"],
+    "'true'": ["4", "true", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "Infinity", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4", "valueOf throws"],
+    "its exception": ["getter throws"]
+  },
+  "VideoFrame(data).rotation": {
+    "'0'": ["0", "4", "undefined", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^53 - 1", "2^53", "-2^53", "1e300", "''", "'4'", "' 0x4 '", "[]", "[4]", "valueOf 4"],
+    "'90'": ["2^31"],
+    "'270'": ["2^32 - 1", "2^32", "2^32 + 4"],
+    "TypeError": ["NaN", "Infinity", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "() => 4"],
+    "its exception": ["valueOf throws", "getter throws"]
+  },
+  "VideoFrame(data).timestamp": {
+    "'0'": ["0", "null", "false", "-0.9", "''", "[]"],
+    "'4'": ["4", "'4'", "' 0x4 '", "[4]", "valueOf 4"],
+    "TypeError": ["undefined", "2^53", "-2^53", "1e300", "NaN", "Infinity", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "() => 4"],
+    "'1'": ["true", "1.5"],
+    "'-1'": ["-1"],
+    "'65536'": ["2^16"],
+    "'2147483648'": ["2^31"],
+    "'4294967295'": ["2^32 - 1"],
+    "'4294967296'": ["2^32"],
+    "'4294967300'": ["2^32 + 4"],
+    "'9007199254740991'": ["2^53 - 1"],
+    "its exception": ["valueOf throws", "getter throws"]
+  },
+  "VideoFrame(data).visibleRect": {
+    "TypeError": ["0", "4", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4", "valueOf throws", "{x: 1.5}", "{x: -2}", "{x: NaN}", "{x: Infinity}", "{width: undefined}", "{width: 0.5}", "{width: 2^32}", "{x: 2^32}"],
+    "'{bottom: 8, height: 8, left: 0, right: 8, top: 0, width: 8, x: 0, y: 0}'": ["undefined"],
+    "'{bottom: 2, height: 2, left: 0, right: 2, top: 0, width: 2, x: 0, y: 0}'": ["{x: 2, width: 2.9, height: 2.9}", "{x: -0.5}", "{x: '2'}", "{x: null}", "{x: undefined}"],
+    "its exception": ["{x: throws}", "getter throws"]
+  },
+  "VideoFrame(data).codedHeight": {
+    "TypeError": ["0", "undefined", "null", "false", "-0.9", "-1", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "() => 4"],
+    "'4'": ["4", "'4'", "' 0x4 '", "[4]", "valueOf 4"],
+    "'2'": ["true", "1.5"],
+    "its exception": ["valueOf throws", "getter throws"]
+  },
+  "VideoFrame(data).codedWidth": {
+    "TypeError": ["0", "undefined", "null", "false", "-0.9", "-1", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "() => 4"],
+    "'4'": ["4", "'4'", "' 0x4 '", "[4]", "valueOf 4"],
+    "'2'": ["true", "1.5"],
+    "its exception": ["valueOf throws", "getter throws"]
+  },
+  "VideoFrame(data).transfer": {
+    "TypeError": ["0", "4", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[4]", "() => 4", "valueOf 4", "valueOf throws", "a view", "a SharedArrayBuffer", "a detached one"],
+    "'8'": ["undefined", "[]", "an ArrayBuffer", "a Set"],
+    "DataCloneError": ["one twice", "in a list a detached one"],
+    "its exception": ["getter throws"]
+  },
+  "VideoFrame(data).format": {
+    "TypeError": ["0", "4", "undefined", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4"],
+    "its exception": ["valueOf throws", "getter throws"],
+    "''I420A''": ["I420A"],
+    "''RGBA''": ["RGBA"],
+    "''RGBX''": ["RGBX"]
+  },
+  "VideoFrame(data).colorSpace": {
+    "TypeError": ["0", "4", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{primaries: 'film'}", "{primaries: 'x'}", "{primaries: 4}", "{transfer: 'log'}", "{transfer: 'x'}", "{transfer: 4}", "{matrix: 'bt2020-cl'}", "{matrix: 'x'}", "{matrix: 4}"],
+    "'{fullRange: false, matrix: 'bt709', primaries: 'bt709', transfer: 'bt709'}'": ["undefined"],
+    "'{fullRange: null, matrix: null, primaries: null, transfer: null}'": ["null", "{}", "[]", "[4]", "() => 4", "valueOf 4", "valueOf throws", "{primaries: null}", "{primaries: undefined}", "{transfer: null}", "{transfer: undefined}", "{matrix: null}", "{matrix: undefined}", "{fullRange: null}", "{fullRange: undefined}"],
+    "'{fullRange: null, matrix: null, primaries: 'bt709', transfer: null}'": ["{primaries: 'bt709'}"],
+    "'{fullRange: null, matrix: null, primaries: 'smpte432', transfer: null}'": ["{primaries: 'smpte432'}"],
+    "'{fullRange: null, matrix: null, primaries: null, transfer: 'bt709'}'": ["{transfer: 'bt709'}"],
+    "'{fullRange: null, matrix: null, primaries: null, transfer: 'pq'}'": ["{transfer: 'pq'}"],
+    "'{fullRange: null, matrix: 'bt709', primaries: null, transfer: null}'": ["{matrix: 'bt709'}"],
+    "'{fullRange: null, matrix: 'rgb', primaries: null, transfer: null}'": ["{matrix: 'rgb'}"],
+    "'{fullRange: true, matrix: null, primaries: null, transfer: null}'": ["{fullRange: true}", "{fullRange: 1}", "{fullRange: 'x'}"],
+    "'{fullRange: false, matrix: null, primaries: null, transfer: null}'": ["{fullRange: ''}"],
+    "its exception": ["getter throws"]
+  },
+  "VideoFrame(data).layout": {
+    "TypeError": ["0", "4", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4", "valueOf throws", "one plane too many", "offset missing", "offset -1", "offset NaN", "offset 2^32", "a null plane", "a number for a plane"],
+    "'8'": ["undefined", "valid", "a Set", "offset null", "offset 0.5", "stride '8'"],
+    "its exception": ["getter throws"]
+  },
+  "VideoFrame(data): the order": {
+    "codedHeight, codedWidth, colorSpace, displayHeight, displayWidth, duration, flip, format, layout, rotation, timestamp, transfer, visibleRect": ["'I420'"]
+  },
+  "VideoFrame(data)": {
+    "TypeError": ["0", "4", "undefined", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4", "valueOf throws"]
+  },
+  "VideoFrame(frame).displayHeight": {
+    "TypeError": ["0", "undefined", "null", "false", "-0.9", "-1", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "() => 4"],
+    "'4'": ["4", "'4'", "' 0x4 '", "[4]", "valueOf 4"],
+    "'1'": ["true", "1.5"],
+    "its exception": ["valueOf throws", "getter throws"]
+  },
+  "VideoFrame(frame).displayWidth": {
+    "TypeError": ["0", "undefined", "null", "false", "-0.9", "-1", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "() => 4"],
+    "'4'": ["4", "'4'", "' 0x4 '", "[4]", "valueOf 4"],
+    "'1'": ["true", "1.5"],
+    "its exception": ["valueOf throws", "getter throws"]
+  },
+  "VideoFrame(frame).duration": {
+    "'0'": ["0", "null", "false", "-0.9", "''", "[]"],
+    "'4'": ["4", "'4'", "' 0x4 '", "[4]", "valueOf 4"],
+    "'7'": ["undefined"],
+    "'1'": ["true", "1.5"],
+    "TypeError": ["-1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "() => 4"],
+    "'65536'": ["2^16"],
+    "'2147483648'": ["2^31"],
+    "'4294967295'": ["2^32 - 1"],
+    "'4294967296'": ["2^32"],
+    "'4294967300'": ["2^32 + 4"],
+    "'9007199254740991'": ["2^53 - 1"],
+    "its exception": ["valueOf throws", "getter throws"]
+  },
+  "VideoFrame(frame).flip": {
+    "'false'": ["0", "undefined", "null", "false", "NaN", "''"],
+    "'true'": ["4", "true", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "Infinity", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4", "valueOf throws"],
+    "its exception": ["getter throws"]
+  },
+  "VideoFrame(frame).rotation": {
+    "'0'": ["0", "4", "undefined", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^53 - 1", "2^53", "-2^53", "1e300", "''", "'4'", "' 0x4 '", "[]", "[4]", "valueOf 4"],
+    "'90'": ["2^31"],
+    "'270'": ["2^32 - 1", "2^32", "2^32 + 4"],
+    "TypeError": ["NaN", "Infinity", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "() => 4"],
+    "its exception": ["valueOf throws", "getter throws"]
+  },
+  "VideoFrame(frame).timestamp": {
+    "'0'": ["0", "null", "false", "-0.9", "''", "[]"],
+    "'4'": ["4", "'4'", "' 0x4 '", "[4]", "valueOf 4"],
+    "'1'": ["undefined", "true", "1.5"],
+    "'-1'": ["-1"],
+    "'65536'": ["2^16"],
+    "'2147483648'": ["2^31"],
+    "'4294967295'": ["2^32 - 1"],
+    "'4294967296'": ["2^32"],
+    "'4294967300'": ["2^32 + 4"],
+    "'9007199254740991'": ["2^53 - 1"],
+    "TypeError": ["2^53", "-2^53", "1e300", "NaN", "Infinity", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "() => 4"],
+    "its exception": ["valueOf throws", "getter throws"]
+  },
+  "VideoFrame(frame).visibleRect": {
+    "TypeError": ["0", "4", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4", "valueOf throws", "{x: 1.5}", "{x: -2}", "{x: NaN}", "{x: Infinity}", "{width: undefined}", "{width: 0.5}", "{width: 2^32}", "{x: 2^32}"],
+    "'{bottom: 4, height: 4, left: 0, right: 8, top: 0, width: 8, x: 0, y: 0}'": ["undefined"],
+    "'{bottom: 2, height: 2, left: 2, right: 4, top: 0, width: 2, x: 2, y: 0}'": ["{x: 2, width: 2.9, height: 2.9}", "{x: '2'}"],
+    "'{bottom: 2, height: 2, left: 0, right: 2, top: 0, width: 2, x: 0, y: 0}'": ["{x: -0.5}", "{x: null}", "{x: undefined}"],
+    "its exception": ["{x: throws}", "getter throws"]
+  },
+  "VideoFrame(frame).alpha": {
+    "TypeError": ["0", "4", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4"],
+    "''I420A''": ["undefined", "keep"],
+    "its exception": ["valueOf throws", "getter throws"],
+    "''I420''": ["discard"]
+  },
+  "VideoFrame(frame): the order": {
+    "alpha, displayHeight, displayWidth, duration, flip, rotation, timestamp, visibleRect": ["'I420'"]
+  },
+  "VideoFrame(frame)": {
+    "TypeError": ["0", "4", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()"],
+    "'1'": ["undefined", "null", "{}", "[]", "[4]", "() => 4", "valueOf 4", "valueOf throws"]
+  },
+  "VideoFrame source": {
+    "TypeError": ["0", "4", "undefined", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4", "valueOf throws", "detached ArrayBuffer", "view of a detached ArrayBuffer", "resizable ArrayBuffer", "view of a resizable ArrayBuffer"],
+    "'I420'": ["Uint8Array", "ArrayBuffer", "DataView", "Float64Array", "SharedArrayBuffer", "view of a SharedArrayBuffer"]
+  },
+  "VideoFrame.copyTo().rect": {
+    "TypeError": ["0", "4", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4", "valueOf throws", "{x: 1.5}", "{x: -2}", "{x: NaN}", "{x: Infinity}", "{width: undefined}", "{width: 0.5}", "{width: 2^32}", "{x: 2^32}"],
+    "[{offset: 0, stride: 8}, {offset: 64, stride: 4}, {offset: 80, stride: 4}]": ["undefined"],
+    "[{offset: 0, stride: 2}, {offset: 4, stride: 1}, {offset: 5, stride: 1}]": ["{x: 2, width: 2.9, height: 2.9}", "{x: -0.5}", "{x: '2'}", "{x: null}", "{x: undefined}"],
+    "its exception": ["{x: throws}", "getter throws"]
+  },
+  "VideoFrame.copyTo().layout": {
+    "TypeError": ["0", "4", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4", "valueOf throws", "one plane too many", "offset missing", "offset -1", "offset NaN", "offset 2^32", "a null plane", "a number for a plane"],
+    "[{offset: 0, stride: 8}, {offset: 64, stride: 4}, {offset: 80, stride: 4}]": ["undefined", "valid", "a Set", "offset null", "offset 0.5", "stride '8'"],
+    "its exception": ["getter throws"]
+  },
+  "VideoFrame.copyTo().format": {
+    "TypeError": ["0", "4", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4"],
+    "[{offset: 0, stride: 8}, {offset: 64, stride: 4}, {offset: 80, stride: 4}]": ["undefined"],
+    "its exception": ["valueOf throws", "getter throws"],
+    "NotSupportedError": ["I420", "NV12"],
+    "[{offset: 0, stride: 32}]": ["RGBA"]
+  },
+  "VideoFrame.copyTo().colorSpace": {
+    "TypeError": ["0", "4", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4"],
+    "[{offset: 0, stride: 8}, {offset: 64, stride: 4}, {offset: 80, stride: 4}]": ["undefined", "srgb", "display-p3"],
+    "its exception": ["valueOf throws", "getter throws"],
+    "NotSupportedError": ["rec2020"]
+  },
+  "VideoFrame.allocationSize().rect": {
+    "6": ["{x: 2, width: 2.9, height: 2.9}", "{x: -0.5}", "{x: '2'}", "{x: null}", "{x: undefined}"],
+    "96": ["undefined"],
+    "TypeError": ["0", "4", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4", "valueOf throws", "{x: 1.5}", "{x: -2}", "{x: NaN}", "{x: Infinity}", "{width: undefined}", "{width: 0.5}", "{width: 2^32}", "{x: 2^32}"],
+    "its exception": ["{x: throws}", "getter throws"]
+  },
+  "VideoFrame.allocationSize().layout": {
+    "96": ["undefined", "valid", "a Set", "offset null", "offset 0.5", "stride '8'"],
+    "TypeError": ["0", "4", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4", "valueOf throws", "one plane too many", "offset missing", "offset -1", "offset NaN", "offset 2^32", "a null plane", "a number for a plane"],
+    "its exception": ["getter throws"]
+  },
+  "VideoFrame.allocationSize().format": {
+    "96": ["undefined"],
+    "256": ["RGBA"],
+    "TypeError": ["0", "4", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4"],
+    "its exception": ["valueOf throws", "getter throws"],
+    "NotSupportedError": ["I420", "NV12"]
+  },
+  "VideoFrame.allocationSize().colorSpace": {
+    "96": ["undefined", "srgb", "display-p3"],
+    "TypeError": ["0", "4", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4"],
+    "its exception": ["valueOf throws", "getter throws"],
+    "NotSupportedError": ["rec2020"]
+  },
+  "VideoFrame.copyTo(): the order": {
+    "colorSpace, format, layout, rect": ["[{offset: 0, stride: 8}, {offset: 64, stride: 4}, {offset: 80, stride: 4}]"]
+  },
+  "VideoFrame.copyTo().rect: the order": {
+    "height, width, x, y": ["6"]
+  },
+  "VideoFrame.copyTo().layout: the order": {
+    "offset, stride": ["96"]
+  },
+  "VideoFrame.copyTo()": {
+    "TypeError": ["0", "4", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()"],
+    "[{offset: 0, stride: 8}, {offset: 64, stride: 4}, {offset: 80, stride: 4}]": ["undefined", "null", "{}", "[]", "[4]", "() => 4", "valueOf 4", "valueOf throws"]
+  },
+  "VideoFrame.allocationSize()": {
+    "96": ["undefined", "null", "{}", "[]", "[4]", "() => 4", "valueOf 4", "valueOf throws"],
+    "TypeError": ["0", "4", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()"]
+  },
+  "VideoColorSpace.primaries": {
+    "TypeError": ["0", "4", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4"],
+    "null": ["undefined", "null"],
+    "its exception": ["valueOf throws", "getter throws"],
+    "'bt709'": ["bt709"],
+    "'smpte432'": ["smpte432"]
+  },
+  "VideoColorSpace.transfer": {
+    "TypeError": ["0", "4", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4"],
+    "null": ["undefined", "null"],
+    "its exception": ["valueOf throws", "getter throws"],
+    "'bt709'": ["bt709"],
+    "'pq'": ["pq"]
+  },
+  "VideoColorSpace.matrix": {
+    "TypeError": ["0", "4", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4"],
+    "null": ["undefined", "null"],
+    "its exception": ["valueOf throws", "getter throws"],
+    "'bt709'": ["bt709"],
+    "'rgb'": ["rgb"]
+  },
+  "VideoColorSpace.fullRange": {
+    "false": ["0", "false", "NaN", "''"],
+    "true": ["4", "true", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "Infinity", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4", "valueOf throws"],
+    "null": ["undefined", "null"],
+    "its exception": ["getter throws"]
+  },
+  "VideoColorSpace: the order": {
+    "fullRange, matrix, primaries, transfer": ["{fullRange: null, matrix: null, primaries: null, transfer: null}"]
+  },
+  "VideoColorSpace": {
+    "TypeError": ["0", "4", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()"],
+    "{fullRange: null, matrix: null, primaries: null, transfer: null}": ["undefined", "null", "{}", "[]", "[4]", "() => 4", "valueOf 4", "valueOf throws"]
+  },
+  "AudioData.numberOfChannels": {
+    "TypeError": ["0", "4", "undefined", "null", "false", "-0.9", "-1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4"],
+    "'1'": ["true", "1.5"],
+    "NotSupportedError": ["2^16", "2^31", "2^32 - 1"],
+    "its exception": ["valueOf throws", "getter throws"]
+  },
+  "AudioData.numberOfFrames": {
+    "TypeError": ["0", "undefined", "null", "false", "-0.9", "-1", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "() => 4"],
+    "'4'": ["4", "'4'", "' 0x4 '", "[4]", "valueOf 4"],
+    "'1'": ["true", "1.5"],
+    "its exception": ["valueOf throws", "getter throws"]
+  },
+  "AudioData.timestamp": {
+    "'0'": ["0", "null", "false", "-0.9", "''", "[]"],
+    "'4'": ["4", "'4'", "' 0x4 '", "[4]", "valueOf 4"],
+    "TypeError": ["undefined", "2^53", "-2^53", "1e300", "NaN", "Infinity", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "() => 4"],
+    "'1'": ["true", "1.5"],
+    "'-1'": ["-1"],
+    "'65536'": ["2^16"],
+    "'2147483648'": ["2^31"],
+    "'4294967295'": ["2^32 - 1"],
+    "'4294967296'": ["2^32"],
+    "'4294967300'": ["2^32 + 4"],
+    "'9007199254740991'": ["2^53 - 1"],
+    "its exception": ["valueOf throws", "getter throws"]
+  },
+  "AudioData.data": {
+    "TypeError": ["0", "4", "undefined", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4", "valueOf throws", "detached ArrayBuffer", "view of a detached ArrayBuffer", "resizable ArrayBuffer", "view of a resizable ArrayBuffer"],
+    "'32'": ["Uint8Array", "ArrayBuffer", "DataView", "Float64Array", "SharedArrayBuffer", "view of a SharedArrayBuffer"],
+    "its exception": ["getter throws"]
+  },
+  "AudioData.transfer": {
+    "TypeError": ["0", "4", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[4]", "() => 4", "valueOf 4", "valueOf throws", "a view", "a SharedArrayBuffer", "a detached one"],
+    "'32'": ["undefined", "[]", "an ArrayBuffer", "a Set"],
+    "DataCloneError": ["one twice", "in a list a detached one"],
+    "its exception": ["getter throws"]
+  },
+  "AudioData.format": {
+    "TypeError": ["0", "4", "undefined", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4"],
+    "its exception": ["valueOf throws", "getter throws"],
+    "''u8''": ["u8"],
+    "''s16''": ["s16"],
+    "''f32''": ["f32"]
+  },
+  "AudioData.sampleRate": {
+    "TypeError": ["0", "undefined", "null", "false", "-0.9", "-1", "-2^53", "1e300", "NaN", "Infinity", "''", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "() => 4"],
+    "NotSupportedError": ["4", "true", "1.5", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "'4'", "' 0x4 '", "[4]", "valueOf 4"],
+    "'65536'": ["2^16"],
+    "its exception": ["valueOf throws", "getter throws"],
+    "'44100'": ["44100.5"],
+    "'48000'": ["'48000'"]
+  },
+  "AudioData: the order": {
+    "data, format, numberOfChannels, numberOfFrames, sampleRate, timestamp, transfer": ["'f32-planar'"]
+  },
+  "AudioData": {
+    "TypeError": ["0", "4", "undefined", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4", "valueOf throws"]
+  },
+  "AudioData.allocationSize().frameCount": {
+    "0": ["0", "null", "false", "-0.9", "''", "[]"],
+    "4": ["true", "1.5"],
+    "16": ["4", "'4'", "' 0x4 '", "[4]", "valueOf 4"],
+    "32": ["undefined"],
+    "TypeError": ["-1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "() => 4"],
+    "RangeError": ["2^16", "2^31", "2^32 - 1"],
+    "its exception": ["valueOf throws", "getter throws"]
+  },
+  "AudioData.allocationSize().frameOffset": {
+    "16": ["4", "'4'", "' 0x4 '", "[4]", "valueOf 4"],
+    "28": ["true", "1.5"],
+    "32": ["0", "undefined", "null", "false", "-0.9", "''", "[]"],
+    "TypeError": ["-1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "() => 4"],
+    "RangeError": ["2^16", "2^31", "2^32 - 1"],
+    "its exception": ["valueOf throws", "getter throws"]
+  },
+  "AudioData.allocationSize().planeIndex": {
+    "32": ["0", "null", "true", "false", "-0.9", "1.5", "''", "[]"],
+    "RangeError": ["4", "2^16", "2^31", "2^32 - 1", "'4'", "' 0x4 '", "[4]", "valueOf 4"],
+    "TypeError": ["undefined", "-1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "() => 4"],
+    "its exception": ["valueOf throws", "getter throws"]
+  },
+  "AudioData.allocationSize().format": {
+    "16": ["u8"],
+    "32": ["undefined", "s16", "f32-planar"],
+    "64": ["f32"],
+    "TypeError": ["0", "4", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4"],
+    "its exception": ["valueOf throws", "getter throws"]
+  },
+  "AudioData.copyTo().frameCount": {
+    "undefined": ["0", "4", "undefined", "null", "true", "false", "-0.9", "1.5", "''", "'4'", "' 0x4 '", "[]", "[4]", "valueOf 4"],
+    "TypeError": ["-1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "() => 4"],
+    "RangeError": ["2^16", "2^31", "2^32 - 1"],
+    "its exception": ["valueOf throws", "getter throws"]
+  },
+  "AudioData.copyTo().frameOffset": {
+    "undefined": ["0", "4", "undefined", "null", "true", "false", "-0.9", "1.5", "''", "'4'", "' 0x4 '", "[]", "[4]", "valueOf 4"],
+    "TypeError": ["-1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "() => 4"],
+    "RangeError": ["2^16", "2^31", "2^32 - 1"],
+    "its exception": ["valueOf throws", "getter throws"]
+  },
+  "AudioData.copyTo().planeIndex": {
+    "undefined": ["0", "null", "true", "false", "-0.9", "1.5", "''", "[]"],
+    "RangeError": ["4", "2^16", "2^31", "2^32 - 1", "'4'", "' 0x4 '", "[4]", "valueOf 4"],
+    "TypeError": ["undefined", "-1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "() => 4"],
+    "its exception": ["valueOf throws", "getter throws"]
+  },
+  "AudioData.copyTo().format": {
+    "TypeError": ["0", "4", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4"],
+    "undefined": ["undefined", "u8", "s16", "f32", "f32-planar"],
+    "its exception": ["valueOf throws", "getter throws"]
+  },
+  "AudioData.allocationSize()": {
+    "TypeError": ["0", "4", "undefined", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4", "valueOf throws"]
+  },
+  "AudioData.copyTo(): the order": {
+    "format, frameCount, frameOffset, planeIndex": ["undefined"]
+  },
+  "AudioData.copyTo()": {
+    "TypeError": ["0", "4", "undefined", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4", "valueOf throws"]
+  },
+  "VideoEncoder.encode().keyFrame": {
+    "undefined": ["0", "4", "undefined", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4", "valueOf throws"],
+    "its exception": ["getter throws"]
+  },
+  "VideoEncoder.encode().avc": {
+    "TypeError": ["0", "4", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()"],
+    "undefined": ["undefined", "null", "{}", "[]", "[4]", "() => 4", "valueOf 4", "valueOf throws", "{quantizer: 0}", "{quantizer: 1.5}", "{quantizer: -1}", "{quantizer: 256}", "{quantizer: 65536}", "{quantizer: NaN}", "{quantizer: '4'}", "{quantizer: null}", "{quantizer: undefined}"],
+    "its exception": ["getter throws"]
+  },
+  "VideoEncoder.encode().vp9": {
+    "TypeError": ["0", "4", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()"],
+    "undefined": ["undefined", "null", "{}", "[]", "[4]", "() => 4", "valueOf 4", "valueOf throws", "{quantizer: 0}", "{quantizer: 1.5}", "{quantizer: -1}", "{quantizer: 256}", "{quantizer: 65536}", "{quantizer: NaN}", "{quantizer: '4'}", "{quantizer: null}", "{quantizer: undefined}"],
+    "its exception": ["getter throws"]
+  },
+  "VideoEncoder.encode().av1": {
+    "TypeError": ["0", "4", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()"],
+    "undefined": ["undefined", "null", "{}", "[]", "[4]", "() => 4", "valueOf 4", "valueOf throws", "{quantizer: 0}", "{quantizer: 1.5}", "{quantizer: -1}", "{quantizer: 256}", "{quantizer: 65536}", "{quantizer: NaN}", "{quantizer: '4'}", "{quantizer: null}", "{quantizer: undefined}"],
+    "its exception": ["getter throws"]
+  },
+  "VideoEncoder.encode().hevc": {
+    "TypeError": ["0", "4", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()"],
+    "undefined": ["undefined", "null", "{}", "[]", "[4]", "() => 4", "valueOf 4", "valueOf throws", "{quantizer: 0}", "{quantizer: 1.5}", "{quantizer: -1}", "{quantizer: 256}", "{quantizer: 65536}", "{quantizer: NaN}", "{quantizer: '4'}", "{quantizer: null}", "{quantizer: undefined}"],
+    "its exception": ["getter throws"]
+  },
+  "VideoEncoder.encode(): the order": {
+    "av1, avc, hevc, keyFrame, referenceBuffers, updateBuffer, vp9": ["undefined"]
+  },
+  "VideoEncoder.encode()": {
+    "TypeError": ["0", "4", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()"],
+    "undefined": ["undefined", "null", "{}", "[]", "[4]", "() => 4", "valueOf 4", "valueOf throws"]
+  },
+  "ImageDecoder.desiredHeight": {
+    "'image/gif'": ["0", "4", "undefined", "null", "true", "false", "-0.9", "1.5", "2^16", "2^31", "2^32 - 1", "''", "'4'", "' 0x4 '", "[]", "[4]", "valueOf 4"],
+    "TypeError": ["-1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "() => 4"],
+    "its exception": ["valueOf throws", "getter throws"]
+  },
+  "ImageDecoder.desiredWidth": {
+    "'image/gif'": ["0", "4", "undefined", "null", "true", "false", "-0.9", "1.5", "2^16", "2^31", "2^32 - 1", "''", "'4'", "' 0x4 '", "[]", "[4]", "valueOf 4"],
+    "TypeError": ["-1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "() => 4"],
+    "its exception": ["valueOf throws", "getter throws"]
+  },
+  "ImageDecoder.preferAnimation": {
+    "'image/gif'": ["0", "4", "undefined", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4", "valueOf throws"],
+    "its exception": ["getter throws"]
+  },
+  "ImageDecoder.data": {
+    "TypeError": ["0", "4", "undefined", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4", "valueOf throws", "detached ArrayBuffer", "view of a detached ArrayBuffer", "resizable ArrayBuffer", "view of a resizable ArrayBuffer"],
+    "'image/gif'": ["Uint8Array", "ArrayBuffer", "DataView", "Float64Array", "SharedArrayBuffer", "view of a SharedArrayBuffer"],
+    "its exception": ["getter throws"]
+  },
+  "ImageDecoder.transfer": {
+    "TypeError": ["0", "4", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[4]", "() => 4", "valueOf 4", "valueOf throws", "a view", "a SharedArrayBuffer", "a detached one"],
+    "'image/gif'": ["undefined", "[]", "an ArrayBuffer", "a Set"],
+    "DataCloneError": ["one twice", "in a list a detached one"],
+    "its exception": ["getter throws"]
+  },
+  "ImageDecoder.type": {
+    "'0'": ["0"],
+    "'4'": ["4", "'4'", "4n", "[4]"],
+    "TypeError": ["undefined", "Symbol()"],
+    "'null'": ["null"],
+    "'true'": ["true"],
+    "'false'": ["false"],
+    "'-0.9'": ["-0.9"],
+    "'-1'": ["-1"],
+    "'1.5'": ["1.5"],
+    "'65536'": ["2^16"],
+    "'2147483648'": ["2^31"],
+    "'4294967295'": ["2^32 - 1"],
+    "'4294967296'": ["2^32"],
+    "'4294967300'": ["2^32 + 4"],
+    "'9007199254740991'": ["2^53 - 1"],
+    "'9007199254740992'": ["2^53"],
+    "'-9007199254740992'": ["-2^53"],
+    "'1e+300'": ["1e300"],
+    "'nan'": ["NaN"],
+    "'infinity'": ["Infinity"],
+    "''": ["''", "[]"],
+    "' 0x4 '": ["' 0x4 '"],
+    "'no such value'": ["'no such value'"],
+    "'\u0000'": ["'\\0'"],
+    "'[object object]'": ["{}", "valueOf 4"],
+    "'() => 4'": ["() => 4"],
+    "its exception": ["valueOf throws", "getter throws"],
+    "'image/gif'": ["image/gif", "IMAGE/GIF"]
+  },
+  "ImageDecoder.colorSpaceConversion": {
+    "TypeError": ["0", "4", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4"],
+    "'image/gif'": ["undefined", "none", "default"],
+    "its exception": ["valueOf throws", "getter throws"]
+  },
+  "ImageDecoder: the order": {
+    "colorSpaceConversion, data, desiredHeight, desiredWidth, preferAnimation, transfer, type": ["'image/gif'"]
+  },
+  "ImageDecoder": {
+    "TypeError": ["0", "4", "undefined", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4", "valueOf throws"]
+  },
+  "ImageDecoder.decode().completeFramesOnly": {
+    "true": ["0", "4", "undefined", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4", "valueOf throws"],
+    "its exception": ["getter throws"]
+  },
+  "ImageDecoder.decode().frameIndex": {
+    "true": ["0", "undefined", "null", "false", "-0.9", "''", "[]"],
+    "RangeError": ["4", "true", "1.5", "2^16", "2^31", "2^32 - 1", "'4'", "' 0x4 '", "[4]", "valueOf 4"],
+    "TypeError": ["-1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "() => 4"],
+    "its exception": ["valueOf throws", "getter throws"]
+  },
+  "ImageDecoder.decode(): the order": {
+    "completeFramesOnly, frameIndex": ["true"]
+  },
+  "ImageDecoder.decode()": {
+    "TypeError": ["0", "4", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()"],
+    "true": ["undefined", "null", "{}", "[]", "[4]", "() => 4", "valueOf 4", "valueOf throws"]
+  },
+  "ImageDecoder.isTypeSupported()": {
+    "false": ["0", "4", "undefined", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "{}", "[]", "[4]", "() => 4", "valueOf 4"],
+    "TypeError": ["Symbol()"],
+    "its exception": ["valueOf throws"]
+  },
+  "VideoDecoder.decode(argument)": {
+    "TypeError": ["0", "4", "no argument", "undefined", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4", "valueOf throws"],
+    "DataError": ["an EncodedVideoChunk"]
+  },
+  "VideoDecoder.configure(argument)": {
+    "TypeError": ["0", "4", "no argument", "undefined", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4", "valueOf throws"]
+  },
+  "VideoEncoder.encode(argument)": {
+    "TypeError": ["0", "4", "no argument", "undefined", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4", "valueOf throws", "an EncodedVideoChunk"]
+  },
+  "VideoEncoder.configure(argument)": {
+    "TypeError": ["0", "4", "no argument", "undefined", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4", "valueOf throws"]
+  },
+  "AudioDecoder.decode(argument)": {
+    "TypeError": ["0", "4", "no argument", "undefined", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4", "valueOf throws", "an EncodedVideoChunk"]
+  },
+  "AudioDecoder.configure(argument)": {
+    "TypeError": ["0", "4", "no argument", "undefined", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4", "valueOf throws"]
+  },
+  "AudioEncoder.encode(argument)": {
+    "TypeError": ["0", "4", "no argument", "undefined", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4", "valueOf throws", "an EncodedVideoChunk"]
+  },
+  "AudioEncoder.configure(argument)": {
+    "TypeError": ["0", "4", "no argument", "undefined", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4", "valueOf throws"]
+  },
+  "EncodedVideoChunk.copyTo(argument)": {
+    "TypeError": ["0", "4", "no argument", "undefined", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4", "valueOf throws", "too small"]
+  },
+  "EncodedAudioChunk.copyTo(argument)": {
+    "TypeError": ["0", "4", "no argument", "undefined", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4", "valueOf throws", "too small"]
+  },
+  "VideoFrame.copyTo(argument)": {
+    "TypeError": ["0", "4", "no argument", "undefined", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4", "valueOf throws", "too small"]
+  },
+  "AudioData.copyTo(argument)": {
+    "TypeError": ["0", "4", "no argument", "undefined", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4", "valueOf throws", "too small"]
+  },
+  "AudioData.allocationSize(argument)": {
+    "TypeError": ["0", "4", "no argument", "undefined", "null", "true", "false", "-0.9", "-1", "1.5", "2^16", "2^31", "2^32 - 1", "2^32", "2^32 + 4", "2^53 - 1", "2^53", "-2^53", "1e300", "NaN", "Infinity", "''", "'4'", "' 0x4 '", "'no such value'", "'\\0'", "4n", "Symbol()", "{}", "[]", "[4]", "() => 4", "valueOf 4", "valueOf throws"]
+  },
+  "new EncodedVideoChunk() without a dictionary": {
+    "TypeError": ["no argument", "as a function"]
+  },
+  "new EncodedAudioChunk() without a dictionary": {
+    "TypeError": ["no argument", "as a function"]
+  },
+  "new VideoFrame() without a dictionary": {
+    "TypeError": ["no argument", "as a function"]
+  },
+  "new AudioData() without a dictionary": {
+    "TypeError": ["no argument", "as a function"]
+  },
+  "new ImageDecoder() without a dictionary": {
+    "TypeError": ["no argument", "as a function"]
+  },
+  "new VideoColorSpace() without a dictionary": {
+    "'object'": ["no argument"],
+    "TypeError": ["as a function"]
+  },
+  "new VideoDecoder() without a dictionary": {
+    "TypeError": ["no argument", "as a function"]
+  },
+  "new VideoEncoder() without a dictionary": {
+    "TypeError": ["no argument", "as a function"]
+  },
+  "new AudioDecoder() without a dictionary": {
+    "TypeError": ["no argument", "as a function"]
+  },
+  "new AudioEncoder() without a dictionary": {
+    "TypeError": ["no argument", "as a function"]
+  },
+  "static methods without an argument": {
+    "TypeError, 'object'": ["VideoDecoder.isConfigSupported()", "VideoEncoder.isConfigSupported()", "AudioDecoder.isConfigSupported()", "AudioEncoder.isConfigSupported()", "ImageDecoder.isTypeSupported()"]
+  }
+}

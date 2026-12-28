@@ -1,0 +1,66 @@
+Date: Wed, 23 Dec 2026 12:10:22 +0000
+Subject: avcodec/libjxldec: do not loop for ever on truncated data
+
+libjxl does not consume the last bytes of its input if they are the start of
+something that it needs as a whole, such as a box header or a frame header. The
+decoder gave it the same bytes again and again, without a way to stop it. A
+file of one byte was enough.
+
+Bytes after the image are not always the start of another image, but also the
+content of a box that has no end. Only decode them if they have the signature.
+
+Also report the end of a truncated file only once. Every later call returned
+the same error in place of AVERROR_EOF, so that a caller that skips errors did
+not get to the end either.
+---
+ libavcodec/libjxldec.c | 22 +++++++++++++++++++++-
+ 1 file changed, 21 insertions(+), 1 deletion(-)
+
+diff --git a/libavcodec/libjxldec.c b/libavcodec/libjxldec.c
+index a2f1259..a9344c9 100644
+--- a/libavcodec/libjxldec.c
++++ b/libavcodec/libjxldec.c
+@@ -446,8 +446,11 @@ static int libjxl_receive_frame(AVCodecContext *avctx, AVFrame *frame)
+             ctx->frame_duration = 0;
+             if (!pkt->size) {
+                 /* jret set by the last iteration of the loop */
+-                if (ctx->jret == JXL_DEC_NEED_MORE_INPUT && !ctx->frame_complete) {
++                if (ctx->jret != JXL_DEC_SUCCESS && ctx->jret != JXL_DEC_ERROR &&
++                    !ctx->frame_complete) {
+                     av_log(avctx, AV_LOG_ERROR, "Unexpected end of JXL codestream\n");
++                    /* say it once, and then that there is nothing more */
++                    ctx->jret = JXL_DEC_SUCCESS;
+                     return AVERROR_INVALIDDATA;
+                 } else if (ctx->frame_complete) {
+                     ctx->jret = JXL_DEC_SUCCESS;
+@@ -488,6 +491,19 @@ static int libjxl_receive_frame(AVCodecContext *avctx, AVFrame *frame)
+             return AVERROR_INVALIDDATA;
+         case JXL_DEC_NEED_MORE_INPUT:
+             av_log(avctx, AV_LOG_DEBUG, "NEED_MORE_INPUT event emitted\n");
++            /*
++             * the packet ends within something that libjxl only reads as a
++             * whole, and it would ask for more for as long as it gets this end
++             */
++            if (!consumed) {
++                av_packet_unref(pkt);
++                /* it does not matter after the last frame */
++                if (!ctx->frame_complete) {
++                    av_log(avctx, AV_LOG_ERROR, "Truncated JXL packet\n");
++                    ctx->jret = JXL_DEC_SUCCESS;
++                    return AVERROR_INVALIDDATA;
++                }
++            }
+             continue;
+         case JXL_DEC_BASIC_INFO:
+             av_log(avctx, AV_LOG_DEBUG, "BASIC_INFO event emitted\n");
+@@ -591,6 +607,10 @@ static int libjxl_receive_frame(AVCodecContext *avctx, AVFrame *frame)
+              * an image2pipe sequence is loaded up
+              */
+ success:
++            /* what follows an image, such as a box without an end, is not
++             * always another image */
++            if (pkt->size && JxlSignatureCheck(pkt->data, pkt->size) < JXL_SIG_CODESTREAM)
++                av_packet_unref(pkt);
+             libjxl_finalize_frame(avctx, frame, ctx->frame);
+             JxlDecoderReset(ctx->decoder);
+             libjxl_init_jxl_decoder(avctx);

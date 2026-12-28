@@ -1,0 +1,179 @@
+Date: Wed, 23 Dec 2026 05:50:23 +0000
+Subject: avcodec/encode: add helpers for encoder control per frame
+
+The following patches add the same options to several encoder wrappers:
+
+frame_qp         encode a frame at exactly the quantizer that it requests
+live_config      apply changes of the rates without a new encoder
+encoder_flush    accept frames again after a drain
+temporal_layers  encode with one to three temporal layers
+
+WebCodecs has all of these as part of its API, and the libraries support
+them, but the wrappers do not expose them.
+
+The request for a quantizer is AVFrame.quality, as for the encoders of
+FFmpeg itself, with an offset of one so that 0 means "no request". The
+temporal layer of a packet is reported as the entry "temporal_id" of
+AV_PKT_DATA_STRINGS_METADATA. That is the name of the metadata entry that
+libvpxenc reads.
+
+avcodec_flush_buffers() keeps ignoring encoders whose option encoder_flush
+is not set, so that an application that has relied on that sees no change.
+---
+ libavcodec/avcodec.c |  3 ++-
+ libavcodec/encode.c  | 47 +++++++++++++++++++++++++++++++++++++++++++
+ libavcodec/encode.h  | 48 ++++++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 97 insertions(+), 1 deletion(-)
+
+diff --git a/libavcodec/avcodec.c b/libavcodec/avcodec.c
+index 5320dfc..ee7faf4 100644
+--- a/libavcodec/avcodec.c
++++ b/libavcodec/avcodec.c
+@@ -42,6 +42,7 @@
+ #include "codec_desc.h"
+ #include "codec_internal.h"
+ #include "decode.h"
++#include "encode.h"
+ #include "frame_thread_encoder.h"
+ #include "hwconfig.h"
+ #include "internal.h"
+@@ -393,7 +394,7 @@ void avcodec_flush_buffers(AVCodecContext *avctx)
+     if (av_codec_is_encoder(avctx->codec)) {
+         int caps = avctx->codec->capabilities;
+ 
+-        if (!(caps & AV_CODEC_CAP_ENCODER_FLUSH)) {
++        if (!(caps & AV_CODEC_CAP_ENCODER_FLUSH) || !ff_encode_flush_enabled(avctx)) {
+             // Only encoders that explicitly declare support for it can be
+             // flushed. Otherwise, this is a no-op.
+             av_log(avctx, AV_LOG_WARNING, "Ignoring attempt to flush encoder "
+diff --git a/libavcodec/encode.c b/libavcodec/encode.c
+index 56b2f43..f5eb98e 100644
+--- a/libavcodec/encode.c
++++ b/libavcodec/encode.c
+@@ -18,6 +18,8 @@
+  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+  */
+ 
++#include <stdio.h>
++
+ #include "libavutil/avassert.h"
+ #include "libavutil/channel_layout.h"
+ #include "libavutil/emms.h"
+@@ -25,6 +27,7 @@
+ #include "libavutil/internal.h"
+ #include "libavutil/intreadwrite.h"
+ #include "libavutil/mem.h"
++#include "libavutil/opt.h"
+ #include "libavutil/pixdesc.h"
+ #include "libavutil/samplefmt.h"
+ 
+@@ -994,6 +997,50 @@ int ff_encode_add_stats_side_data(AVPacket *pkt, int quality, const int64_t erro
+     return 0;
+ }
+ 
++int ff_encode_flush_enabled(AVCodecContext *avctx)
++{
++    int64_t enabled;
++
++    return !avctx->codec->priv_class ||
++           av_opt_get_int(avctx->priv_data, "encoder_flush", 0, &enabled) < 0 ||
++           enabled;
++}
++
++int ff_encode_get_frame_quantizer(AVCodecContext *avctx, const AVFrame *frame,
++                                  int max, int *q)
++{
++    *q = -1;
++    if (frame->quality <= 0)
++        return 0;
++
++    *q = frame->quality / FF_QP2LAMBDA - 1;
++    if (*q < 0 || *q > max) {
++        av_log(avctx, AV_LOG_ERROR,
++               "Frame quality %d requests the quantizer %d, which is not in 0-%d\n",
++               frame->quality, *q, max);
++        return AVERROR(EINVAL);
++    }
++
++    return 0;
++}
++
++int ff_encode_add_temporal_id(AVPacket *pkt, int temporal_id)
++{
++    /* Key and value with their terminators, see av_packet_pack_dictionary() */
++    static const char key[] = "temporal_id";
++    char value[12];
++    int value_size = snprintf(value, sizeof(value), "%d", temporal_id) + 1;
++    uint8_t *data  = av_packet_new_side_data(pkt, AV_PKT_DATA_STRINGS_METADATA,
++                                             sizeof(key) + value_size);
++    if (!data)
++        return AVERROR(ENOMEM);
++
++    memcpy(data, key, sizeof(key));
++    memcpy(data + sizeof(key), value, value_size);
++
++    return 0;
++}
++
+ int ff_check_codec_matrices(AVCodecContext *avctx, unsigned types, uint16_t min, uint16_t max)
+ {
+     uint16_t  *matrices[] = {avctx->intra_matrix, avctx->inter_matrix, avctx->chroma_intra_matrix};
+diff --git a/libavcodec/encode.h b/libavcodec/encode.h
+index b66b387..d3c8077 100644
+--- a/libavcodec/encode.h
++++ b/libavcodec/encode.h
+@@ -87,6 +87,54 @@ AVCPBProperties *ff_encode_add_cpb_side_data(AVCodecContext *avctx);
+ int ff_encode_add_stats_side_data(AVPacket *pkt, int quality, const int64_t error[],
+                                   int error_count, enum AVPictureType pict_type);
+ 
++/**
++ * Whether avcodec_flush_buffers() may flush the encoder: encoders with the
++ * private option "encoder_flush" are only flushed if it is set.
++ */
++int ff_encode_flush_enabled(AVCodecContext *avctx);
++
++/**
++ * Get the quantizer requested for one frame through AVFrame.quality.
++ *
++ * A request for the quantizer q is stored as (q + 1) * FF_QP2LAMBDA, so that
++ * the default AVFrame.quality of 0 means that there is no request.
++ *
++ * @param max    the largest quantizer the codec knows
++ * @param[out] q the requested quantizer, or -1 if there is no request
++ * @return 0 on success, AVERROR(EINVAL) if the request is out of range
++ */
++int ff_encode_get_frame_quantizer(AVCodecContext *avctx, const AVFrame *frame,
++                                  int max, int *q);
++
++/**
++ * Get the temporal layer of a frame in the dyadic hierarchy with 1, 2 or 3
++ * layers. Frames only depend on earlier frames, so that no layer adds delay.
++ *
++ * @param index number of frames since the last key frame
++ */
++static av_always_inline int ff_encode_temporal_id(int nb_layers, unsigned index)
++{
++    static const uint8_t pattern[3][4] = {
++        { 0, 0, 0, 0 }, { 0, 1, 0, 1 }, { 0, 2, 1, 2 },
++    };
++    return pattern[nb_layers - 1][index & 3];
++}
++
++/**
++ * Get the share of the bitrate for the layers up to temporal_id, in percent.
++ */
++static av_always_inline int ff_encode_temporal_bitrate(int nb_layers, int temporal_id)
++{
++    static const uint8_t percent[3][3] = { { 100 }, { 60, 100 }, { 50, 70, 100 } };
++    return percent[nb_layers - 1][temporal_id];
++}
++
++/**
++ * Attach the temporal layer to a packet, as the entry "temporal_id" of
++ * AV_PKT_DATA_STRINGS_METADATA.
++ */
++int ff_encode_add_temporal_id(AVPacket *pkt, int temporal_id);
++
+ /**
+  * Rescale from sample rate to AVCodecContext.time_base.
+  */

@@ -1,23 +1,33 @@
+/**
+ * Draws an animation on a canvas and writes it to canvas-hevc.mp4: HEVC (H.265) in MP4.
+ *
+ * node example/canvas-to-hevc.js [output directory]
+ */
+
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { createCanvas } from '@napi-rs/canvas'
 
-import { drawRoundedSquare, easeInOutCubic } from './canvas-utils.js'
-import { VideoEncoder, VideoFrame, Mp4Muxer } from '../index.js'
+import { drawAnimation } from './canvas-utils.js'
+import { Mp4Muxer, VideoEncoder, VideoFrame } from '../index.js'
 
-const __dirname = fileURLToPath(new URL('.', import.meta.url))
-
+const outputDirectory = process.argv[2] ?? fileURLToPath(new URL('.', import.meta.url))
 const startTime = performance.now()
 
-// Animation parameters
+// HEVC codec strings are hev1.P.C.TLL.CC or hvc1.P.C.TLL.CC
+// - hvc1: the parameter sets are only in the description, which Safari needs. hev1: also in the chunks
+// - P: profile (1=Main, 2=Main10)
+// - C: compatible profiles, as hexadecimal flags
+// - TLL: tier and level (L93=Main tier, level 3.1; L120=4.0; L150=5.0)
+// - CC: constraint flags
+const codec = 'hvc1.1.6.L93.B0'
 const width = 400
 const height = 400
 const fps = 30
-const durationSeconds = 3 // 3 second animation
+const durationSeconds = 3
 const totalFrames = fps * durationSeconds
-const frameDurationUs = Math.round(1_000_000 / fps)
 
 console.log('Canvas Animation Configuration (HEVC/H.265):')
 console.log(`  Size: ${width}x${height}`)
@@ -25,168 +35,59 @@ console.log(`  FPS: ${fps}`)
 console.log(`  Duration: ${durationSeconds}s`)
 console.log(`  Total Frames: ${totalFrames}`)
 
-// Create the canvas for rendering
 const canvas = createCanvas(width, height)
 const ctx = canvas.getContext('2d')
 
-// Collect all encoded chunks and metadata
-const videoChunks = []
-const videoMetadatas = []
+const muxer = new Mp4Muxer({ fastStart: true })
+muxer.addVideoTrack({ codec, width, height, framerate: fps })
 
-// Create video encoder
+let encodedFrames = 0
 const encoder = new VideoEncoder({
-  output: (chunk, meta) => {
-    videoChunks.push(chunk)
-    videoMetadatas.push(meta)
-
-    const count = videoChunks.length
-    if (count % 30 === 0 || count === totalFrames) {
-      console.log(`  Encoded ${count}/${totalFrames} frames`)
-    }
+  // The metadata of the first chunk has the description, which the muxer takes from there
+  output: (chunk, metadata) => {
+    muxer.addVideoChunk(chunk, metadata)
+    if (++encodedFrames % 30 === 0) console.log(`  Encoded ${encodedFrames}/${totalFrames} frames`)
   },
-  error: (e) => {
-    console.error('Encoder error:', e)
-  },
+  error: (error) => console.error('Encoder error:', error),
 })
-
-// Configure encoder for HEVC (H.265)
-// HEVC codec string format: hev1.P.T.LL.CC or hvc1.P.T.LL.CC
-// - hev1/hvc1: HEVC codec identifier
-// - P: Profile (1=Main, 2=Main10)
-// - T: Tier and constraints (6=Main tier)
-// - LL: Level (L93=Level 3.1, L120=Level 4.0, L150=Level 5.0)
-// - CC: Constraint flags (B0=no constraints)
 encoder.configure({
-  // codec: 'hev1.1.6.L93.B0', // Safari not support
-  codec: 'hvc1.1.6.L93.B0', // Safari compatible hvc1
+  codec,
   width,
   height,
   bitrate: 600_000, // 600 Kbps
   framerate: fps,
   hardwareAcceleration: 'prefer-hardware', // 'no-preference' | 'prefer-hardware' | 'prefer-software'
-  latencyMode: 'quality', // 'quality' | 'realtime', when set realtime, has_b_frames = 0
+  latencyMode: 'quality', // 'quality' | 'realtime', which has no B-frames
 })
 
 console.log('\nRendering and encoding frames...')
-
-// Animation: Square → Circle with scaling
-// Phase 1 (0-50%): Scale up while morphing to circle
-// Phase 2 (50-100%): Scale down while morphing back to square
-
-const baseSize = 150
-const maxSize = 250
-const centerX = width / 2
-const centerY = height / 2
-
 for (let frameIndex = 0; frameIndex < totalFrames; frameIndex++) {
-  // Calculate animation progress (0 to 1)
-  const progress = frameIndex / (totalFrames - 1)
-
-  // Create a looping animation: 0→1→0
-  const loopProgress =
-    progress < 0.5
-      ? progress * 2 // 0 to 1 in first half
-      : 2 - progress * 2 // 1 to 0 in second half
-
-  const easedProgress = easeInOutCubic(loopProgress)
-
-  // Calculate current size (scale from base to max and back)
-  const currentSize = baseSize + (maxSize - baseSize) * easedProgress
-
-  // Calculate corner radius (0 = square, currentSize/2 = circle)
-  const cornerRadius = (currentSize / 2) * easedProgress
-
-  // Color gradient from blue to purple based on progress
-  const hue = 220 + 60 * easedProgress // Blue (220) to Purple (280)
-  const saturation = 70 + 20 * easedProgress
-  const lightness = 50 + 10 * easedProgress
-  const color = `hsl(${hue}, ${saturation}%, ${lightness}%)`
-
-  // Clear canvas with solid background (HEVC doesn't support alpha in most cases)
   ctx.fillStyle = '#1a1a2e'
   ctx.fillRect(0, 0, width, height)
+  drawAnimation(ctx, frameIndex / (totalFrames - 1))
 
-  // Add subtle rotation for extra visual interest
-  const rotation = (easedProgress * Math.PI) / 6 // Rotate up to 30 degrees
-
-  ctx.save()
-  ctx.translate(centerX, centerY)
-  ctx.rotate(rotation)
-  ctx.translate(-centerX, -centerY)
-
-  // Draw the morphing shape
-  drawRoundedSquare(ctx, centerX, centerY, currentSize, cornerRadius, color)
-
-  // Add a shadow/glow effect
-  ctx.shadowColor = color
-  ctx.shadowBlur = 20 * easedProgress
-  drawRoundedSquare(ctx, centerX, centerY, currentSize * 0.95, cornerRadius * 0.95, color)
-  ctx.shadowBlur = 0
-
-  ctx.restore()
-
-  // Create a VideoFrame from the canvas
-  const timestamp = frameIndex * frameDurationUs
   const frame = new VideoFrame(canvas, {
-    timestamp,
-    duration: frameDurationUs,
+    // Microseconds, like all times of WebCodecs and of the muxers
+    timestamp: Math.round((frameIndex * 1_000_000) / fps),
+    duration: Math.round(1_000_000 / fps),
   })
-
-  // Encode the frame (request keyframe every 1 second)
-  const isKeyFrame = frameIndex % fps === 0
-  encoder.encode(frame, { keyFrame: isKeyFrame })
-
-  // Close the frame to release resources
+  // One key frame per second
+  encoder.encode(frame, { keyFrame: frameIndex % fps === 0 })
   frame.close()
 }
 
-// Flush the encoder to ensure all frames are processed
-console.log('\nFlushing encoder...')
 await encoder.flush()
 encoder.close()
 
-console.log(`\nCollected ${videoChunks.length} chunks`)
-
-// Now create the MP4 muxer (MP4 container supports HEVC)
-const muxer = new Mp4Muxer({ fastStart: true })
-
-// Get codec description from the first keyframe's metadata
-const description = videoMetadatas[0]?.decoderConfig?.description
-
-// Add video track with HEVC codec
-muxer.addVideoTrack({
-  // codec: 'hev1.1.6.L93.B0', // Safari not support
-  codec: 'hvc1.1.6.L93.B0', // Safari compatible hvc1
-  width,
-  height,
-  description,
-})
-
-console.log('Muxing chunks...')
-
-// Add all chunks to the muxer
-for (let i = 0; i < videoChunks.length; i++) {
-  const chunk = videoChunks[i]
-  muxer.addVideoChunk(chunk, videoMetadatas[i])
-}
-
-// Flush and finalize the muxer
-console.log('Finalizing MP4...')
-muxer.flush()
-const mp4Data = muxer.finalize()
+const video = muxer.finalize()
 muxer.close()
 
-// Write to file
-const outputPath = join(__dirname, 'canvas-hevc.mp4')
-writeFileSync(outputPath, mp4Data)
-
-const endTime = performance.now()
-const duration = ((endTime - startTime) / 1000).toFixed(2)
+const outputPath = join(outputDirectory, 'canvas-hevc.mp4')
+writeFileSync(outputPath, video)
 
 console.log(`\nVideo saved to: ${outputPath}`)
-console.log(`File size: ${(mp4Data.byteLength / 1024 / 1024).toFixed(2)} MB`)
-console.log(`Total time: ${duration}s`)
+console.log(`File size: ${(video.byteLength / 1024 / 1024).toFixed(2)} MB`)
+console.log(`Total time: ${((performance.now() - startTime) / 1000).toFixed(2)}s`)
 
-// Verify HEVC codec
 console.log('\nTo verify HEVC codec, run:')
 console.log(`  ffprobe -v quiet -show_streams ${outputPath} | grep codec_name`)

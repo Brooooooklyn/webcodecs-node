@@ -7,8 +7,9 @@
 
 import type { ExecutionContext } from 'ava'
 
-import { VideoDecoder, VideoEncoder, VideoFrame } from '../../index.js'
-import type { VideoDecoderConfig, VideoEncoderConfig, VideoFrameBufferInit } from '../../standard.js'
+import { VideoEncoder, VideoFrame, type VideoPixelFormat } from '../../index.js'
+import type { VideoEncoderConfig, VideoFrameBufferInit } from '../../standard.js'
+import { encodesInSoftware } from './ffmpeg-archive.js'
 
 const DOT_SIZE = 20
 const DOT_STEP = DOT_SIZE * 2
@@ -117,7 +118,7 @@ export function createDottedFrame(width: number, height: number, dots: number, t
     // Set explicit colorSpace like browser canvas would provide
     colorSpace: {
       primaries: 'bt709',
-      transfer: 'srgb',
+      transfer: 'iec61966-2-1',
       matrix: 'rgb',
       fullRange: true,
     },
@@ -146,7 +147,7 @@ export function createFrame(width: number, height: number, timestamp: number = 0
     // Set explicit colorSpace like browser canvas would provide
     colorSpace: {
       primaries: 'bt709',
-      transfer: 'srgb',
+      transfer: 'iec61966-2-1',
       matrix: 'rgb',
       fullRange: true,
     },
@@ -155,9 +156,19 @@ export function createFrame(width: number, height: number, timestamp: number = 0
   return new VideoFrame(buffer, init)
 }
 
+/** Chroma subsampling as shifts, and bit depth, of the planar formats the decoders return. */
+const PLANAR_FORMATS: Record<string, [shiftX: number, shiftY: number, bitDepth: number]> = {
+  I420: [1, 1, 8],
+  I422: [1, 0, 8],
+  I444: [0, 0, 8],
+  I420P10: [1, 1, 10],
+  I422P10: [1, 0, 10],
+  I444P10: [0, 0, 10],
+}
+
 /**
  * Validates that a frame has the expected number of black dots.
- * Works by copying frame data and checking pixel values at dot locations.
+ * Works by copying frame data and checking the samples at the dot locations.
  *
  * @param frame - The VideoFrame to validate
  * @param expectedDots - Expected number of black dots
@@ -166,174 +177,87 @@ export function createFrame(width: number, height: number, timestamp: number = 0
 export async function validateBlackDots(frame: VideoFrame, expectedDots: number): Promise<boolean> {
   const width = frame.displayWidth
   const height = frame.displayHeight
+  const layout = PLANAR_FORMATS[frame.format!]
+  if (!layout) throw new Error(`no black dots in ${frame.format}`)
+  const [shiftX, shiftY, bitDepth] = layout
 
-  // Copy frame data to RGBA buffer
-  // Note: Frame may be in different format after decode, but we check based on luma
-  const allocSize = frame.allocationSize()
-  const buffer = new Uint8Array(allocSize)
-  await frame.copyTo(buffer)
-
-  // Get frame format to interpret the buffer correctly
-  const format = frame.format
-
-  // For validation, we need to check if specific positions are dark
-  const tolerance = 60
-
-  for (let i = 1; i <= expectedDots; i++) {
-    const pos = getDotPosition(i, width)
-
-    // Check if position is within bounds
-    if (pos.x >= width || pos.y >= height) {
-      continue
-    }
-
-    // Get pixel value based on format
-    let isDark: boolean
-
-    if (format === 'RGBA' || format === 'RGBX' || format === 'BGRA' || format === 'BGRX') {
-      // RGBA/BGRA: 4 bytes per pixel
-      const offset = (pos.y * width + pos.x) * 4
-      const r = format === 'BGRA' || format === 'BGRX' ? buffer[offset + 2] : buffer[offset]
-      const g = buffer[offset + 1]
-      const b = format === 'BGRA' || format === 'BGRX' ? buffer[offset] : buffer[offset + 2]
-      isDark = r <= tolerance && g <= tolerance && b <= tolerance
-    } else if (format === 'I420' || format === 'I420A' || format === 'NV12') {
-      // YUV formats: Check Y (luma) plane
-      // Y value for black should be close to 16 (video range) or 0 (full range)
-      const yOffset = pos.y * width + pos.x
-      const y = buffer[yOffset]
-      // Black in video range Y is around 16, full range is 0
-      isDark = y <= tolerance
-    } else {
-      // For other formats, check first bytes as approximation
-      const offset = pos.y * width + pos.x
-      isDark = buffer[offset] <= tolerance
-    }
-
-    if (!isDark) {
-      // The pixel at dot position is too bright - validation fails
-      return false
-    }
+  const data = new Uint8Array(frame.allocationSize())
+  const planes = await frame.copyTo(data)
+  const view = new DataView(data.buffer)
+  /** The sample of a plane at a luma position, scaled to 8 bits. */
+  const sample = (plane: number, x: number, y: number) => {
+    const [column, row] = plane === 0 ? [x, y] : [x >> shiftX, y >> shiftY]
+    const { offset, stride } = planes[plane]!
+    return bitDepth === 8
+      ? data[offset + row * stride + column]
+      : view.getUint16(offset + row * stride + column * 2, true) >> (bitDepth - 8)
   }
 
+  for (let i = 1; i <= expectedDots; i++) {
+    const { x, y } = getDotPosition(i, width)
+    if (x >= width || y >= height) continue
+    // Blue is almost as dark as black, so the chroma has to be neutral too.
+    const isBlack =
+      sample(0, x, y) <= 60 && Math.abs(sample(1, x, y) - 128) <= 40 && Math.abs(sample(2, x, y) - 128) <= 40
+    if (!isBlack) return false
+  }
   return true
 }
 
 /**
- * Check if encoder supports the given config, skip test if not.
- * This is the Node.js equivalent of WPT's checkEncoderSupport.
- *
- * @param t - AVA execution context
- * @param config - Video encoder configuration to check
+ * Whether the encoder supports the config, which has to be as expected: a codec or a feature that
+ * goes missing must not turn its tests into silent passes.
  */
-export async function checkEncoderSupport(t: ExecutionContext, config: VideoEncoderConfig): Promise<void> {
-  try {
-    const support = await VideoEncoder.isConfigSupported(config)
-    if (!support.supported) {
-      t.log(`Skipping: Unsupported config: ${JSON.stringify(config)}`)
-      t.pass()
-      return
-    }
-  } catch {
-    t.log(`Skipping: Config check failed: ${JSON.stringify(config)}`)
-    t.pass()
-    return
-  }
+export async function checkEncoderSupport(
+  t: ExecutionContext,
+  config: VideoEncoderConfig,
+  expected = encodesInSoftware(config.codec),
+): Promise<boolean> {
+  const { supported } = await VideoEncoder.isConfigSupported(config)
+  t.is(supported, expected, `support for ${JSON.stringify(config)}`)
+  return supported === true
 }
 
-/**
- * Check if decoder supports the given config, skip test if not.
- * This is the Node.js equivalent of WPT's checkDecoderSupport.
- *
- * @param t - AVA execution context
- * @param config - Video decoder configuration to check
- */
-export async function checkDecoderSupport(t: ExecutionContext, config: VideoDecoderConfig): Promise<void> {
-  try {
-    const support = await VideoDecoder.isConfigSupported(config)
-    if (!support.supported) {
-      t.log(`Skipping: Unsupported decoder config: ${JSON.stringify(config)}`)
-      t.pass()
-      return
-    }
-  } catch {
-    t.log(`Skipping: Decoder config check failed: ${JSON.stringify(config)}`)
-    t.pass()
-    return
-  }
+interface EncoderVariant {
+  codec: string
+  avc?: { format: 'avc' | 'annexb' }
+  hevc?: { format: 'hevc' | 'annexb' }
+  /** The bitstream describes its colours, so a decoder does not need them in its config. */
+  hasEmbeddedColorSpace: boolean
+  outputPixelFormat?: VideoPixelFormat
 }
 
-/**
- * Encoder configurations for different codec variants
- *
- * Note: hasEmbeddedColorSpace is set to false for all codecs because FFmpeg's
- * decoders don't reliably extract colorSpace metadata from the bitstream.
- * When colorSpace is stripped from decoder config, decoded frames will have
- * null/unspecified colorSpace values instead of the embedded values.
- */
+/** The variants of WPT's full-cycle-test.https.any.js. */
 export const ENCODER_CONFIGS = {
-  av1: {
-    codec: 'av01.0.04M.08',
-    hasEmbeddedColorSpace: false, // FFmpeg doesn't extract colorSpace from AV1 bitstream
-    hardwareAcceleration: 'prefer-software' as const,
-  },
-  av1_444_high: {
-    codec: 'av01.1.04M.08.0.000',
-    hasEmbeddedColorSpace: false,
-    hardwareAcceleration: 'prefer-software' as const,
-  },
-  vp8: {
-    codec: 'vp8',
-    hasEmbeddedColorSpace: false,
-    hardwareAcceleration: 'prefer-software' as const,
-  },
-  vp9_p0: {
-    codec: 'vp09.00.10.08',
-    hasEmbeddedColorSpace: false, // FFmpeg doesn't extract colorSpace from VP9 bitstream
-    hardwareAcceleration: 'prefer-software' as const,
-  },
-  vp9_p2: {
-    codec: 'vp09.02.10.10',
-    hasEmbeddedColorSpace: false,
-    hardwareAcceleration: 'prefer-software' as const,
-  },
-  h264_avc: {
-    codec: 'avc1.42001E',
-    avc: { format: 'avc' as const },
-    hasEmbeddedColorSpace: false, // FFmpeg doesn't extract colorSpace from H.264 bitstream
-    hardwareAcceleration: 'prefer-software' as const,
-  },
-  h264_annexb: {
-    codec: 'avc1.42001E',
-    avc: { format: 'annexb' as const },
-    hasEmbeddedColorSpace: false,
-    hardwareAcceleration: 'prefer-software' as const,
-  },
-  h265_hevc: {
-    codec: 'hvc1.1.6.L123.00',
-    hevc: { format: 'hevc' as const },
-    hasEmbeddedColorSpace: false, // FFmpeg doesn't extract colorSpace from H.265 bitstream
-    hardwareAcceleration: 'prefer-software' as const,
-  },
-  h265_annexb: {
-    codec: 'hvc1.1.6.L123.00',
-    hevc: { format: 'annexb' as const },
-    hasEmbeddedColorSpace: false,
-    hardwareAcceleration: 'prefer-software' as const,
-  },
-} as const
+  av1: { codec: 'av01.0.04M.08', hasEmbeddedColorSpace: true },
+  av1_444_high: { codec: 'av01.1.04M.08.0.000', hasEmbeddedColorSpace: true, outputPixelFormat: 'I444' },
+  vp8: { codec: 'vp8', hasEmbeddedColorSpace: false },
+  vp9_p0: { codec: 'vp09.00.10.08', hasEmbeddedColorSpace: true },
+  vp9_p2: { codec: 'vp09.02.10.10', hasEmbeddedColorSpace: true, outputPixelFormat: 'I420P10' },
+  vp9_444_p1: { codec: 'vp09.01.10.08.03', hasEmbeddedColorSpace: true, outputPixelFormat: 'I444' },
+  vp9_444_p3: { codec: 'vp09.03.10.10.03', hasEmbeddedColorSpace: true, outputPixelFormat: 'I444P10' },
+  h264_avc: { codec: 'avc1.42001E', avc: { format: 'avc' }, hasEmbeddedColorSpace: true },
+  h264_annexb: { codec: 'avc1.42001E', avc: { format: 'annexb' }, hasEmbeddedColorSpace: true },
+  h265_hevc: { codec: 'hvc1.1.6.L123.00', hevc: { format: 'hevc' }, hasEmbeddedColorSpace: true },
+  h265_annexb: { codec: 'hvc1.1.6.L123.00', hevc: { format: 'annexb' }, hasEmbeddedColorSpace: true },
+} satisfies Record<string, EncoderVariant>
+
+export type EncoderVariantName = keyof typeof ENCODER_CONFIGS
 
 /**
  * Create full encoder config with common defaults
  */
 export function createEncoderConfig(
-  variant: keyof typeof ENCODER_CONFIGS,
+  variant: EncoderVariantName,
   width: number = 320,
   height: number = 200,
 ): VideoEncoderConfig {
-  const base = ENCODER_CONFIGS[variant]
+  const { codec, avc, hevc }: EncoderVariant = ENCODER_CONFIGS[variant]
   return {
-    ...base,
+    codec,
+    ...(avc && { avc }),
+    ...(hevc && { hevc }),
+    hardwareAcceleration: 'prefer-software',
     width,
     height,
     bitrate: 1_000_000,
@@ -341,12 +265,3 @@ export function createEncoderConfig(
     framerate: 30,
   } as VideoEncoderConfig
 }
-
-/**
- * Common test resolutions for WPT tests
- */
-export const WPT_RESOLUTIONS = {
-  small: { width: 320, height: 200 },
-  medium: { width: 640, height: 480 },
-  large: { width: 800, height: 600 },
-} as const

@@ -1,0 +1,336 @@
+Date: Fri, 25 Dec 2026 05:03:52 +0000
+Subject: encoder: fail to open when a thread cannot be started
+
+Encoder::create() ignored that a thread did not start, which happens under a
+limit of processes or threads. It then waited for ever for a frame encoder
+without a thread, or later for workers that did not exist.
+
+Stop at the first thread that is missing, and stop and free what there is: until
+now, x265_encoder_open() leaked all threads and buffers after every error of
+create(). For that, stopWorkers() only waits for the workers that were started,
+and stopJobs() and destroy() accept an encoder that is only made in part. On
+Windows, Thread::start() looked at an ID that is not written after a failure.
+
+destroy() also ends an encode, and puts its stats and analysis files in the place
+of the old ones. An encoder that did not open keeps those of the earlier encode,
+and removes its temporary files.
+---
+ source/common/threading.cpp     |  3 +-
+ source/common/threadpool.cpp    |  6 ++--
+ source/common/threadpool.h      |  1 +
+ source/common/wavefront.h       |  2 ++
+ source/encoder/api.cpp          | 12 +++++++-
+ source/encoder/encoder.cpp      | 51 +++++++++++++++++++++++++++++----
+ source/encoder/encoder.h        |  2 ++
+ source/encoder/frameencoder.cpp | 12 ++++++--
+ source/encoder/ratecontrol.cpp  |  6 ++--
+ source/encoder/slicetype.cpp    |  2 ++
+ 10 files changed, 79 insertions(+), 18 deletions(-)
+
+diff --git a/source/common/threading.cpp b/source/common/threading.cpp
+index 034b7f2..6db2614 100644
+--- a/source/common/threading.cpp
++++ b/source/common/threading.cpp
+@@ -106,7 +106,8 @@ bool Thread::start()
+ 
+     thread = CreateThread(NULL, 0, (LPTHREAD_START_ROUTINE)ThreadShim, this, 0, &threadId);
+ 
+-    return threadId > 0;
++    // threadId is only written if there is a thread
++    return thread != NULL;
+ }
+ 
+ void Thread::stop()
+diff --git a/source/common/threadpool.cpp b/source/common/threadpool.cpp
+index b3505e5..9ec8491 100644
+--- a/source/common/threadpool.cpp
++++ b/source/common/threadpool.cpp
+@@ -518,9 +518,9 @@ bool ThreadPool::create(int numThreads, int maxProviders, uint64_t nodeMask)
+ bool ThreadPool::start()
+ {
+     m_isActive = true;
+-    for (int i = 0; i < m_numWorkers; i++)
++    for (m_numStarted = 0; m_numStarted < m_numWorkers; m_numStarted++)
+     {
+-        if (!m_workers[i].start())
++        if (!m_workers[m_numStarted].start())
+         {
+             m_isActive = false;
+             return false;
+@@ -534,7 +534,7 @@ void ThreadPool::stopWorkers()
+     if (m_workers)
+     {
+         m_isActive = false;
+-        for (int i = 0; i < m_numWorkers; i++)
++        for (int i = 0; i < m_numStarted; i++)
+         {
+             while (!(m_sleepBitmap & ((sleepbitmap_t)1 << i)))
+                 GIVE_UP_TIME();
+diff --git a/source/common/threadpool.h b/source/common/threadpool.h
+index 867539f..0bd49fc 100644
+--- a/source/common/threadpool.h
++++ b/source/common/threadpool.h
+@@ -83,6 +83,7 @@ public:
+     sleepbitmap_t m_sleepBitmap;
+     int           m_numProviders;
+     int           m_numWorkers;
++    int           m_numStarted; // less than m_numWorkers if the system refused a thread
+     void*         m_numaMask; // node mask in linux, cpu mask in windows
+ #if defined(_WIN32_WINNT) && _WIN32_WINNT >= _WIN32_WINNT_WIN7 
+     GROUP_AFFINITY m_groupAffinity;
+diff --git a/source/common/wavefront.h b/source/common/wavefront.h
+index 5f75d4b..cd3ba5d 100644
+--- a/source/common/wavefront.h
++++ b/source/common/wavefront.h
+@@ -63,6 +63,8 @@ public:
+     WaveFront()
+         : m_internalDependencyBitmap(NULL)
+         , m_externalDependencyBitmap(NULL)
++        , m_row_to_idx(NULL)
++        , m_idx_to_row(NULL)
+     {}
+ 
+     virtual ~WaveFront();
+diff --git a/source/encoder/api.cpp b/source/encoder/api.cpp
+index e89f0cf..245dbbc 100644
+--- a/source/encoder/api.cpp
++++ b/source/encoder/api.cpp
+@@ -193,6 +193,8 @@ x265_encoder *x265_encoder_open(x265_param *p)
+     }
+ 
+     encoder->create();
++    if (encoder->m_aborted)
++        goto close;
+     p->frameNumThreads = encoder->m_param->frameNumThreads;
+ 
+     if (!param->bResetZoneConfig)
+@@ -227,11 +229,19 @@ x265_encoder *x265_encoder_open(x265_param *p)
+     encoder->m_zoneParam = zoneParam;
+     x265_copy_params(latestParam, param);
+     if (encoder->m_aborted)
+-        goto fail;
++        goto close;
+ 
++    encoder->m_opened = true;
+     x265_print_params(param);
+     return encoder;
+ 
++close:
++    // From create() on there are threads to stop. destroy() frees the parameters as well
++    encoder->stopJobs();
++    encoder->destroy();
++    delete encoder;
++    return NULL;
++
+ fail:
+     delete encoder;
+     PARAM_NS::x265_param_free(param);
+diff --git a/source/encoder/encoder.cpp b/source/encoder/encoder.cpp
+index 660af69..5cbbb7a 100644
+--- a/source/encoder/encoder.cpp
++++ b/source/encoder/encoder.cpp
+@@ -122,6 +122,7 @@ using namespace X265_NS;
+ Encoder::Encoder()
+ {
+     m_aborted = false;
++    m_opened = false;
+     m_reconfigure = false;
+     m_reconfigureRc = false;
+     m_encodedFrameNum = 0;
+@@ -146,6 +147,11 @@ Encoder::Encoder()
+     m_aomFilmGrainIn = NULL;
+     m_naluFile = NULL;
+     m_offsetEmergency = NULL;
++    m_variance = NULL;
++    m_rdCost = NULL;
++    m_trainingCount = NULL;
++    zoneReadCount = NULL;
++    zoneWriteCount = NULL;
+     m_iFrameNum = 0;
+     m_iPPSQpMinus26 = 0;
+     m_rpsInSpsCount = 0;
+@@ -321,7 +327,14 @@ void Encoder::create()
+             m_threadPool[pool].m_jpTable[m_frameEncoder[i]->m_jpId] = m_frameEncoder[i];
+         }
+         for (int i = 0; i < m_numPools; i++)
+-            m_threadPool[i].start();
++        {
++            if (!m_threadPool[i].start())
++            {
++                x265_log(m_param, X265_LOG_ERROR, "Unable to start the threads of a pool\n");
++                m_aborted = true;
++                return;
++            }
++        }
+     }
+     else
+     {
+@@ -356,10 +369,19 @@ void Encoder::create()
+         m_lookahead->m_jpId = lookAheadThreadPool[0].m_numProviders++;
+         lookAheadThreadPool[0].m_jpTable[m_lookahead->m_jpId] = m_lookahead;
+     }
++    m_lookahead->m_numPools = pools;
+     if (m_param->lookaheadThreads > 0)
++    {
+         for (int i = 0; i < pools; i++)
+-            lookAheadThreadPool[i].start();
+-    m_lookahead->m_numPools = pools;
++        {
++            if (!lookAheadThreadPool[i].start())
++            {
++                x265_log(m_param, X265_LOG_ERROR, "Unable to start the lookahead threads\n");
++                m_aborted = true;
++                return;
++            }
++        }
++    }
+     m_dpb = new DPB(m_param);
+ 
+     m_rateControl = new RateControl(*m_param, this);
+@@ -462,7 +484,12 @@ void Encoder::create()
+ 
+     for (int i = 0; i < m_param->frameNumThreads; i++)
+     {
+-        m_frameEncoder[i]->start();
++        if (!m_frameEncoder[i]->start())
++        {
++            x265_log(m_param, X265_LOG_ERROR, "Unable to start the thread of a frame encoder\n");
++            m_aborted = true;
++            return;
++        }
+         m_frameEncoder[i]->m_done.wait(); /* wait for thread to initialize */
+     }
+ 
+@@ -956,8 +983,7 @@ void Encoder::destroy()
+         char* temp = strcatFilename(name, ".temp");
+         if (temp)
+         {
+-            x265_unlink(name);
+-            bError = x265_rename(temp, name);
++            bError = replaceFile(temp, name);
+         }
+         if (bError)
+         {
+@@ -988,6 +1014,19 @@ void Encoder::destroy()
+     PARAM_NS::x265_param_free(m_paramBase[2]);
+ }
+ 
++/* Puts a finished temporary file in the place of the one that an earlier encode wrote */
++int Encoder::replaceFile(const char* temp, const char* name)
++{
++    // An encoder that did not open has nothing better than what is there
++    if (!m_opened)
++    {
++        x265_unlink(temp);
++        return 0;
++    }
++    x265_unlink(name);
++    return x265_rename(temp, name);
++}
++
+ void Encoder::updateVbvPlan(RateControl* rc)
+ {
+     for (int i = 0; i < m_param->frameNumThreads; i++)
+diff --git a/source/encoder/encoder.h b/source/encoder/encoder.h
+index 40af6a5..db0435f 100644
+--- a/source/encoder/encoder.h
++++ b/source/encoder/encoder.h
+@@ -232,6 +232,7 @@ public:
+ 
+     bool               m_bZeroLatency;     // x265_encoder_encode() returns NALs for the input picture, zero lag
+     bool               m_aborted;          // fatal error detected
++    bool               m_opened;           // x265_encoder_open() succeeded
+     bool               m_reconfigure;      // Encoder reconfigure in progress
+     bool               m_reconfigureRc;
+     bool               m_reconfigureZone;
+@@ -302,6 +303,7 @@ public:
+     void create();
+     void stopJobs();
+     void destroy();
++    int  replaceFile(const char* temp, const char* name);
+ 
+     int encode(const x265_picture* pic, x265_picture *pic_out);
+ 
+diff --git a/source/encoder/frameencoder.cpp b/source/encoder/frameencoder.cpp
+index 5749f99..5e95dba 100644
+--- a/source/encoder/frameencoder.cpp
++++ b/source/encoder/frameencoder.cpp
+@@ -49,6 +49,11 @@ FrameEncoder::FrameEncoder()
+     m_outStreams = NULL;
+     m_backupStreams = NULL;
+     m_substreamSizes = NULL;
++    m_sliceBaseRow = NULL;
++    m_bAllRowsStop = NULL;
++    m_vbvResetTriggerRow = NULL;
++    m_sliceMaxBlockRow = NULL;
++    m_retFrameBuffer = NULL;
+     m_nr = NULL;
+     m_tld = NULL;
+     m_rows = NULL;
+@@ -68,9 +73,10 @@ FrameEncoder::FrameEncoder()
+ 
+ void FrameEncoder::destroy()
+ {
++    // Encoder::create() can stop before init(), and before there is a thread, which allocates m_tld
+     if (m_pool)
+     {
+-        if (!m_jpId)
++        if (!m_jpId && m_tld)
+         {
+             int numTLD = m_pool->m_numWorkers;
+             if (!m_param->bEnableWavefront)
+@@ -80,7 +86,7 @@ void FrameEncoder::destroy()
+             delete [] m_tld;
+         }
+     }
+-    else
++    else if (m_tld)
+     {
+         m_tld->destroy();
+         delete m_tld;
+@@ -101,7 +107,7 @@ void FrameEncoder::destroy()
+ 
+     m_frameFilter.destroy();
+ 
+-    if (m_param->bEmitHRDSEI || !!m_param->interlaceMode)
++    if (m_param && (m_param->bEmitHRDSEI || !!m_param->interlaceMode))
+     {
+         delete m_rce.picTimingSEI;
+         delete m_rce.hrdTiming;
+diff --git a/source/encoder/ratecontrol.cpp b/source/encoder/ratecontrol.cpp
+index d1f335e..8a87b84 100644
+--- a/source/encoder/ratecontrol.cpp
++++ b/source/encoder/ratecontrol.cpp
+@@ -3424,8 +3424,7 @@ void RateControl::destroy()
+         int bError = 1;
+         if (tmpFileName)
+         {
+-            x265_unlink(fileName);
+-            bError = x265_rename(tmpFileName, fileName);
++            bError = m_top->replaceFile(tmpFileName, fileName);
+         }
+         if (bError)
+         {
+@@ -3442,8 +3441,7 @@ void RateControl::destroy()
+         int bError = 1;
+         if (tmpFileName && newFileName)
+         {
+-            x265_unlink(newFileName);
+-            bError = x265_rename(tmpFileName, newFileName);
++            bError = m_top->replaceFile(tmpFileName, newFileName);
+         }
+         if (bError)
+         {
+diff --git a/source/encoder/slicetype.cpp b/source/encoder/slicetype.cpp
+index e94a7eb..95e7425 100644
+--- a/source/encoder/slicetype.cpp
++++ b/source/encoder/slicetype.cpp
+@@ -992,6 +992,8 @@ Lookahead::Lookahead(x265_param *param, ThreadPool* pool)
+     m_fadeCount = 0;
+     m_fadeStart = -1;
+     m_origPicBuf = 0;
++    m_metld = NULL;
++    m_numPools = 0;
+ 
+     /* Allow the strength to be adjusted via qcompress, since the two concepts
+      * are very similar. */

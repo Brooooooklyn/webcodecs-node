@@ -6,7 +6,7 @@
  * Skipped on aarch64-windows where @napi-rs/canvas is not available.
  */
 
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 
 import test from 'ava'
 
@@ -55,6 +55,58 @@ runTest('VideoFrame: constructor from Canvas with valid timestamp', (t) => {
   frame.close()
 })
 
+runTest("VideoFrame: alpha 'discard' makes the pixels of a Canvas opaque, and only in the frame", async (t) => {
+  // 77 pixels: more than whole vectors
+  const canvas = createCanvas(11, 7)
+  const ctx = canvas.getContext('2d')
+  ctx.fillStyle = 'rgb(10 200 30)'
+  ctx.fillRect(0, 0, 11, 3)
+  ctx.fillStyle = 'rgb(255 0 255 / 0.4)'
+  ctx.fillRect(0, 3, 11, 2)
+  const before = canvas.data()
+
+  const frame = new VideoFrame(canvas, { timestamp: 0, alpha: 'discard' })
+  t.is(frame.format, 'RGBX')
+  const pixels = Buffer.alloc(frame.allocationSize())
+  await frame.copyTo(pixels)
+  frame.close()
+
+  t.deepEqual(
+    pixels,
+    before.map((byte, i) => (i % 4 === 3 ? 255 : byte)),
+  )
+  t.deepEqual(canvas.data(), before)
+})
+
+test("VideoFrame: Canvas alpha 'discard' does not mutate input buffer and supports SharedArrayBuffer", async (t) => {
+  const initial = [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 0, 130, 140, 150, 128]
+  const expectedOpaque = initial.map((byte, i) => (i % 4 === 3 ? 255 : byte))
+
+  for (const backing of [new ArrayBuffer(initial.length), new SharedArrayBuffer(initial.length)]) {
+    const input = new Uint8Array(backing)
+    input.set(initial)
+    const mockCanvas = { width: 2, height: 2, data: () => input }
+
+    // Validation failure leaves caller's input buffer untouched
+    t.throws(() => new VideoFrame(mockCanvas as never, { timestamp: 0, alpha: 'discard', displayWidth: 0 }), {
+      instanceOf: TypeError,
+    })
+    t.deepEqual([...input], initial)
+
+    // Success leaves caller's input buffer untouched while the frame pixels become opaque
+    const frame = new VideoFrame(mockCanvas as never, { timestamp: 0, alpha: 'discard' })
+    try {
+      t.is(frame.format, 'RGBX')
+      t.deepEqual([...input], initial)
+      const copied = new Uint8Array(frame.allocationSize())
+      await frame.copyTo(copied)
+      t.deepEqual([...copied], expectedOpaque)
+    } finally {
+      frame.close()
+    }
+  }
+})
+
 runTest('VideoFrame: Canvas requires timestamp in init', (t) => {
   const canvas = createCanvas(100, 100)
 
@@ -90,7 +142,7 @@ runTest('VideoFrame: Canvas with zero width throws', (t) => {
     () => {
       new VideoFrame(mockCanvas as never, { timestamp: 0 })
     },
-    { message: /Canvas width must be greater than 0/ },
+    { name: 'InvalidStateError' },
   )
 })
 
@@ -106,7 +158,7 @@ runTest('VideoFrame: Canvas with zero height throws', (t) => {
     () => {
       new VideoFrame(mockCanvas as never, { timestamp: 0 })
     },
-    { message: /Canvas height must be greater than 0/ },
+    { name: 'InvalidStateError' },
   )
 })
 
@@ -118,12 +170,11 @@ runTest('VideoFrame: Canvas with zero width and height throws', (t) => {
     data: () => Buffer.alloc(0),
   }
 
-  // Should throw for width first (checked before height)
   t.throws(
     () => {
       new VideoFrame(mockCanvas as never, { timestamp: 0 })
     },
-    { message: /Canvas width must be greater than 0/ },
+    { name: 'InvalidStateError' },
   )
 })
 
@@ -373,6 +424,23 @@ test('VideoFrame: native float resource owns half bits across clone and close', 
   t.deepEqual(closed, ['source', 'clone'])
 })
 
+test('copyVideoFrameRGBA16Float: returns a V8-owned buffer that supports ArrayBuffer.prototype.transfer()', (t) => {
+  const expected = new Uint16Array([0x3000, 0x3802, 0x3b00, 0x3800, 0x3d00, 0x3400, 0xb000, 0x3c00])
+  const frame = createVideoFrameFromRGBA16Float(expected, {
+    codedWidth: 2,
+    codedHeight: 1,
+    timestamp: 0,
+  })
+  try {
+    const copy = copyVideoFrameRGBA16Float(frame)
+    const transferred = (copy.buffer as ArrayBuffer & { transfer(): ArrayBuffer }).transfer()
+    t.is(copy.buffer.byteLength, 0)
+    t.deepEqual(new Uint16Array(transferred), expected)
+  } finally {
+    frame.close()
+  }
+})
+
 test('VideoFrame: opaque float resource rejects public copy formats without losing metadata', async (t) => {
   const frame = createVideoFrameFromRGBA16Float(new Uint16Array([0x3000, 0x3802, 0x3b00, 0x3800]), {
     codedWidth: 1,
@@ -508,8 +576,7 @@ test('VideoFrame: opaque float encode rejects asynchronously and closes without 
 // RGBA16Float module exports: native lifetimes and argument checks
 // ============================================================================
 
-// The child's stdout carries the test result, so it must not inherit WEBCODECS_LOG
-// (CI sets it, and the log output goes to stdout).
+// CI sets WEBCODECS_LOG. The child runs without it: execFile() ends a child whose log is above 1 MiB.
 function childEnv(): NodeJS.ProcessEnv {
   const env = { ...process.env }
   delete env.WEBCODECS_LOG
@@ -584,39 +651,88 @@ test('VideoEncoder: opaque float error releases the hardware encoder slot while 
   // The slot counter is only visible in the debug log. The marker is written to
   // the same fd as the native log lines, so lines before it were logged before
   // the error callback ran, while the script still references the encoder.
+  // A valid frame runs first so the lazily opened encoder takes a hardware slot
+  // before the opaque float frame triggers the OperationError.
   const script = `
     const fs = require('node:fs');
-    const { VideoEncoder, createVideoFrameFromRGBA16Float } = require('./index.js');
+    const { VideoEncoder, VideoFrame, createVideoFrameFromRGBA16Float } = require('./index.js');
     // Keeps the process alive until the error callback runs; only fires on failure.
     setTimeout(() => process.exit(0), 10000);
     const encoder = new VideoEncoder({
       output: () => {},
       error: (error) => {
-        fs.writeSync(1, 'MARKER:' + error.name + '\\n');
+        fs.writeSync(2, 'MARKER:' + error.name + '\\n');
         process.exit(0);
       },
     });
-    const frame = createVideoFrameFromRGBA16Float(new Uint16Array(640 * 480 * 4), {
-      codedWidth: 640, codedHeight: 480, timestamp: 0,
+    const seed = new VideoFrame(new Uint8Array(640 * 480 * 3 / 2), {
+      format: 'I420', codedWidth: 640, codedHeight: 480, timestamp: 0,
     });
+    const frame = createVideoFrameFromRGBA16Float(new Uint16Array(640 * 480 * 4), {
+      codedWidth: 640, codedHeight: 480, timestamp: 33333,
+    });
+    let sentOpaque = false;
+    encoder.ondequeue = () => {
+      if (sentOpaque || encoder.encodeQueueSize !== 0) return;
+      sentOpaque = true;
+      fs.writeSync(2, 'AFTER_SEED\\n');
+      try {
+        encoder.encode(frame);
+      } catch (error) {
+        fs.writeSync(2, 'THREW:' + error.name + '\\n');
+        process.exit(0);
+      } finally {
+        frame.close();
+      }
+    };
     try {
       encoder.configure({ codec: 'avc1.42001f', width: 640, height: 480, hardwareAcceleration: 'prefer-hardware' });
-      encoder.encode(frame);
+      encoder.encode(seed, { keyFrame: true });
     } catch (error) {
-      fs.writeSync(1, 'THREW:' + error.name + '\\n');
+      fs.writeSync(2, 'THREW:' + error.name + '\\n');
+      frame.close();
       process.exit(0);
+    } finally {
+      seed.close();
     }
-    frame.close();
   `
-  const output = runChild(script, { ...process.env, WEBCODECS_LOG: 'webcodecs=debug' })
-  const [beforeError, marker = ''] = output.split('MARKER:')
-  const slots = [...beforeError.matchAll(/hardware encoder slot \((\d+)\/\d+\)/g)].map((match) => Number(match[1]))
-  if (!marker.startsWith('OperationError') || !beforeError.includes('Acquired hardware encoder slot')) {
+  const parseSlots = (text: string): number[] => {
+    const slots: number[] = []
+    const needle = 'hardware encoder slot ('
+    let pos = 0
+    while (true) {
+      const idx = text.indexOf(needle, pos)
+      if (idx === -1) break
+      const start = idx + needle.length
+      const slash = text.indexOf('/', start)
+      if (slash !== -1) {
+        const value = Number(text.slice(start, slash))
+        if (Number.isInteger(value)) slots.push(value)
+      }
+      pos = start
+    }
+    return slots
+  }
+  const { stderr } = spawnSync(process.execPath, ['-e', script], {
+    env: { ...process.env, WEBCODECS_LOG: 'webcodecs=debug' },
+    timeout: 30_000,
+    encoding: 'utf8',
+  })
+  t.true(stderr.includes('MARKER:') || stderr.includes('THREW:'), stderr)
+  const [beforeError, marker = ''] = stderr.split('MARKER:')
+  const [beforeSeed, afterSeed = ''] = beforeError.split('AFTER_SEED')
+  const slotsBeforeSeed = parseSlots(beforeSeed)
+  const slotsAfterSeed = parseSlots(afterSeed)
+  if (
+    !beforeError.includes('AFTER_SEED') ||
+    !marker.startsWith('OperationError') ||
+    (slotsBeforeSeed.at(-1) ?? 0) === 0
+  ) {
     t.log('No hardware encoder slot was taken on this machine; nothing to check')
     t.pass()
     return
   }
-  t.is(slots.at(-1), 0, 'the slot must be released before the error callback runs')
+  t.is(slotsAfterSeed.at(-1), 0, 'the slot must be released before the error callback runs')
 })
 
 test('createVideoFrameFromRGBA16Float: data detached by an init getter throws TypeError', (t) => {
@@ -631,6 +747,28 @@ test('createVideoFrameFromRGBA16Float: data detached by an init getter throws Ty
   }
   t.throws(() => createVideoFrameFromRGBA16Float(data, init), { instanceOf: TypeError })
   t.is(data.length, 0)
+})
+
+test('createVideoFrameFromRGBA16Float: takes shared and unaligned parts of a buffer, and no other array', async (t) => {
+  const samples = [0x3c00, 0, 0x3800, 0x3c00, 0, 0x3c00, 0, 0x3c00]
+  const init = { codedWidth: 2, codedHeight: 1, timestamp: 0 }
+  for (const buffer of [new ArrayBuffer(32), new SharedArrayBuffer(32)]) {
+    const data = new Uint16Array(buffer, 2, 8)
+    data.set(samples)
+    const frame = createVideoFrameFromRGBA16Float(data, init)
+    data.fill(0)
+    t.deepEqual([...copyVideoFrameRGBA16Float(frame)], samples)
+    frame.close()
+  }
+  for (const data of [
+    new Uint8Array(16),
+    new Int16Array(8),
+    new DataView(new ArrayBuffer(16)),
+    new ArrayBuffer(16),
+    {},
+  ]) {
+    t.throws(() => createVideoFrameFromRGBA16Float(data as Uint16Array, init), { instanceOf: TypeError })
+  }
 })
 
 test('createVideoFrameFromRGBA16Float: validation errors are TypeErrors and rotation/flip are accepted', (t) => {

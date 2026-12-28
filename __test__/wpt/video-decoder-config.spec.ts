@@ -10,8 +10,8 @@
 
 import test from 'ava'
 
-import { resetHardwareFallbackState, VideoDecoder } from '../../index.js'
-import { endAfterEventLoopTurn, getDefaultCodecInit } from '../helpers/wpt-utils.js'
+import { EncodedVideoChunk, resetHardwareFallbackState, VideoDecoder } from '../../index.js'
+import { endAfterEventLoopTurn, getDefaultCodecInit, waitFor } from '../helpers/wpt-utils.js'
 
 // Reset hardware fallback state before each test
 test.beforeEach(() => {
@@ -22,6 +22,9 @@ test.beforeEach(() => {
 // Invalid Configurations - Should throw TypeError
 // ============================================================================
 
+const detachedArrayBuffer = new ArrayBuffer(4)
+structuredClone(detachedArrayBuffer, { transfer: [detachedArrayBuffer] })
+
 const invalidConfigs = [
   {
     comment: 'Missing codec',
@@ -30,6 +33,10 @@ const invalidConfigs = [
   {
     comment: 'Empty codec',
     config: { codec: '' },
+  },
+  {
+    comment: 'Valid codec, detached description',
+    config: { codec: 'vp8', description: detachedArrayBuffer },
   },
 ]
 
@@ -130,31 +137,26 @@ for (const entry of validButUnsupportedConfigs) {
 // Test configure() triggers error callback
 for (const entry of validButUnsupportedConfigs) {
   test(`VideoDecoder.configure() triggers error for: ${entry.comment}`, async (t) => {
-    let isErrorCallbackCalled = false
-    let errorReceived: Error | null = null
-
+    const errors: Array<{ error: Error; state: string }> = []
     const decoder = new VideoDecoder({
       output: () => t.fail('unexpected output'),
-      error: (e) => {
-        isErrorCallbackCalled = true
-        errorReceived = e
-      },
+      error: (error) => errors.push({ error, state: decoder.state }),
     })
 
     decoder.configure(entry.config)
 
-    // Flush should reject
-    try {
-      await decoder.flush()
-      t.fail('flush should reject')
-    } catch (error) {
-      t.truthy(error, 'flush should reject with error')
-    }
+    let errorsBeforeFlush: number | undefined
+    const flushed = decoder.flush().catch((e) => {
+      errorsBeforeFlush = errors.length
+      throw e
+    })
+    await t.throwsAsync(flushed, { instanceOf: DOMException, name: 'NotSupportedError' })
 
-    t.true(isErrorCallbackCalled, 'error callback should be called')
-    t.truthy(errorReceived, 'error should be received')
-    t.is((errorReceived as unknown as DOMException).name, 'NotSupportedError', 'error should be NotSupportedError')
-    t.is(decoder.state, 'closed', 'decoder should be closed after error')
+    t.is(errorsBeforeFlush, 1, 'error() runs before flush() rejects')
+    t.true(errors[0].error instanceof DOMException)
+    t.is(errors[0].error.name, 'NotSupportedError')
+    t.is(errors[0].state, 'closed', 'the decoder is closed when error() runs')
+    t.is(decoder.state, 'closed')
   })
 }
 
@@ -175,29 +177,13 @@ const validConfigs = [
 
 for (const entry of validConfigs) {
   test(`VideoDecoder.isConfigSupported() accepts: ${entry.comment}`, async (t) => {
-    try {
-      const support = await VideoDecoder.isConfigSupported(entry.config)
+    t.true((await VideoDecoder.isConfigSupported(entry.config)).supported)
 
-      if (!support.supported) {
-        t.pass(`Codec ${entry.config.codec} not supported on this platform`)
-        return
-      }
-
-      // Configure should succeed
-      const decoder = new VideoDecoder(getDefaultCodecInit(t))
-      const config = {
-        ...entry.config,
-        codedWidth: 1280,
-        codedHeight: 720,
-      }
-      decoder.configure(config)
-
-      await decoder.flush()
-      t.is(decoder.state, 'configured', 'decoder should be configured')
-      decoder.close()
-    } catch (e) {
-      t.fail(`${entry.comment} should not throw: ${e instanceof Error ? e.message : String(e)}`)
-    }
+    const decoder = new VideoDecoder(getDefaultCodecInit(t))
+    decoder.configure({ ...entry.config, codedWidth: 1280, codedHeight: 720 })
+    await decoder.flush()
+    t.is(decoder.state, 'configured')
+    decoder.close()
   })
 }
 
@@ -238,23 +224,16 @@ test('VideoDecoder.isConfigSupported() returns a parsed configuration', async (t
     futureConfigFeature: 'foo',
   }
 
-  const support = await VideoDecoder.isConfigSupported(config as Parameters<typeof VideoDecoder.isConfigSupported>[0])
-
-  if (!support.supported) {
-    t.pass('VP8 not supported on this platform')
-    return
-  }
-
+  const support = await VideoDecoder.isConfigSupported(config)
+  t.true(support.supported)
   t.is(support.config.codec, config.codec, 'codec')
   t.is(support.config.codedWidth, config.codedWidth, 'codedWidth')
   t.is(support.config.codedHeight, config.codedHeight, 'codedHeight')
   t.is(support.config.displayAspectWidth, config.displayAspectWidth, 'displayAspectWidth')
   t.is(support.config.displayAspectHeight, config.displayAspectHeight, 'displayAspectHeight')
 
-  // Color space properties
-  if (support.config.colorSpace) {
-    t.is(support.config.colorSpace.primaries, config.colorSpace.primaries, 'color primaries')
-  }
+  // Like every member of a WebIDL dictionary with a default, those not given are null.
+  t.deepEqual(support.config.colorSpace, { primaries: 'bt709', transfer: null, matrix: null, fullRange: null })
 
   // Future config features should be stripped
   t.false('futureConfigFeature' in support.config, 'futureConfigFeature should be stripped')
@@ -328,17 +307,17 @@ test('VideoDecoder.configure() throws on zero displayAspectWidth', (t) => {
 // State Transition Tests
 // ============================================================================
 
-test('VideoDecoder: configure then reset then configure', async (t) => {
-  const support = await VideoDecoder.isConfigSupported({ codec: 'vp8' })
-  if (!support.supported) {
-    t.pass('VP8 not supported')
-    return
-  }
+const vp8 = { codec: 'vp8', codedWidth: 64, codedHeight: 64 }
 
-  const decoder = new VideoDecoder({
-    output: () => {},
-    error: () => {},
-  })
+/** A VP8 key frame header without the frame: decoding it fails. */
+const corruptVp8Keyframe = new EncodedVideoChunk({
+  type: 'key',
+  timestamp: 0,
+  data: new Uint8Array([0x10, 0x00, 0x00, 0x9d, 0x01, 0x2a, 0x40, 0x00, 0x40, 0x00]),
+})
+
+test('VideoDecoder: configure then reset then configure', (t) => {
+  const decoder = new VideoDecoder(getDefaultCodecInit(t))
 
   decoder.configure({ codec: 'vp8' })
   t.is(decoder.state, 'configured')
@@ -351,3 +330,71 @@ test('VideoDecoder: configure then reset then configure', async (t) => {
 
   decoder.close()
 })
+
+test('VideoDecoder: reset() cancels queued unsupported configure() error and allows reconfiguration', async (t) => {
+  const decoder = new VideoDecoder(getDefaultCodecInit(t))
+  decoder.configure({ codec: 'bogus' })
+  decoder.reset()
+  t.is(decoder.state, 'unconfigured')
+
+  decoder.configure(vp8)
+  await decoder.flush()
+  t.is(decoder.state, 'configured')
+  decoder.close()
+})
+
+test('VideoDecoder: reset() suppresses errors from aborted decode() and flush() and allows reconfiguration', async (t) => {
+  const decoder = new VideoDecoder({
+    output: (frame) => frame.close(),
+    error: () => t.fail('unexpected error after reset()'),
+  })
+  const config = { ...vp8, hardwareAcceleration: 'prefer-software' as const }
+  decoder.configure(config)
+  await decoder.flush()
+
+  decoder.decode(corruptVp8Keyframe)
+  const flushed = decoder.flush()
+  decoder.reset()
+  t.is(decoder.state, 'unconfigured')
+  await t.throwsAsync(flushed, { instanceOf: DOMException, name: 'AbortError' })
+
+  decoder.configure(config)
+  await decoder.flush()
+  t.is(decoder.state, 'configured')
+  decoder.close()
+})
+
+test('VideoDecoder: reset() and close() do not fire dequeue when decodeQueueSize is 0', async (t) => {
+  const unconfigured = new VideoDecoder(getDefaultCodecInit(t))
+  unconfigured.addEventListener('dequeue', () => t.fail('unexpected dequeue on close()'))
+  t.is(unconfigured.decodeQueueSize, 0)
+  unconfigured.close()
+
+  const configured = new VideoDecoder(getDefaultCodecInit(t))
+  configured.addEventListener('dequeue', () => t.fail('unexpected dequeue on reset()'))
+  configured.configure(vp8)
+  t.is(configured.decodeQueueSize, 0)
+  configured.reset()
+
+  await endAfterEventLoopTurn()
+  configured.close()
+  t.pass()
+})
+
+for (const action of ['reset', 'close'] as const) {
+  test(`VideoDecoder: ${action}() fires dequeue when decodeQueueSize drops to 0`, async (t) => {
+    const decoder = new VideoDecoder(getDefaultCodecInit(t))
+    const sizes: number[] = []
+    decoder.addEventListener('dequeue', () => sizes.push(decoder.decodeQueueSize))
+
+    decoder.configure(vp8)
+    decoder.decode(corruptVp8Keyframe)
+    t.is(decoder.decodeQueueSize, 1)
+
+    decoder[action]()
+    t.is(decoder.decodeQueueSize, 0)
+    await waitFor(() => sizes.length > 0, 'the dequeue event')
+    await endAfterEventLoopTurn()
+    t.deepEqual(sizes, [0])
+  })
+}

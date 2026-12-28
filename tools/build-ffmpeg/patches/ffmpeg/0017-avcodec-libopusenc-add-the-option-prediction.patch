@@ -1,0 +1,71 @@
+Date: Wed, 23 Dec 2026 12:12:24 +0000
+Subject: avcodec/libopusenc: add the option prediction
+
+A decoder can start or be reset in the middle of a stream, for example at a
+point where the application flushed the encoder. The first packet that it gets
+then predicts from a state that it does not have, and can decode to sound that
+is many times too loud. A packet without prediction decodes well both there and
+after the packets before it.
+
+The option can change between two frames, and its default stays the prediction
+in all packets.
+---
+ libavcodec/libopusenc.c | 17 ++++++++++++++++-
+ 1 file changed, 16 insertions(+), 1 deletion(-)
+
+diff --git a/libavcodec/libopusenc.c b/libavcodec/libopusenc.c
+index 6fe54cb..7403b5a 100644
+--- a/libavcodec/libopusenc.c
++++ b/libavcodec/libopusenc.c
+@@ -45,6 +45,7 @@ typedef struct LibopusEncOpts {
+     int mapping_family;
+     int dtx;
+     int signal;
++    int prediction;
+ #ifdef OPUS_SET_PHASE_INVERSION_DISABLED_REQUEST
+     int apply_phase_inv;
+ #endif
+@@ -58,6 +59,7 @@ typedef struct LibopusEncContext {
+     LibopusEncOpts opts;
+     AudioFrameQueue afq;
+     const uint8_t *encoder_channel_map;
++    int prediction;             ///< what the encoder is set to
+ } LibopusEncContext;
+ 
+ static const uint8_t opus_coupled_streams[8] = {
+@@ -448,7 +450,8 @@ static av_cold int libopus_encode_init(AVCodecContext *avctx)
+ 
+     ff_af_queue_init(avctx, &opus->afq);
+ 
+-    opus->enc = enc;
++    opus->enc        = enc;
++    opus->prediction = 1;
+ 
+     return 0;
+ 
+@@ -503,6 +506,17 @@ static int libopus_encode(AVCodecContext *avctx, AVPacket *avpkt,
+         memset(opus->samples, 0, opus->opts.packet_size * sample_size);
+     }
+ 
++    if (opus->prediction != opus->opts.prediction) {
++        ret = opus_multistream_encoder_ctl(opus->enc,
++                                           OPUS_SET_PREDICTION_DISABLED(!opus->opts.prediction));
++        if (ret != OPUS_OK) {
++            av_log(avctx, AV_LOG_ERROR,
++                   "Failed to set the prediction: %s\n", opus_strerror(ret));
++            return ff_opus_error_to_averror(ret);
++        }
++        opus->prediction = opus->opts.prediction;
++    }
++
+     /* Maximum packet size taken from opusenc in opus-tools. 120ms packets
+      * consist of 6 frames in one packet. The maximum frame size is 1275
+      * bytes along with the largest possible packet header of 7 bytes. */
+@@ -580,6 +594,7 @@ static const AVOption libopus_options[] = {
+         { "auto",           "Detect it",                               0, AV_OPT_TYPE_CONST, { .i64 = OPUS_AUTO },                            0, 0, FLAGS, .unit = "signal" },
+         { "voice",          "Bias towards the modes for speech",       0, AV_OPT_TYPE_CONST, { .i64 = OPUS_SIGNAL_VOICE },                    0, 0, FLAGS, .unit = "signal" },
+         { "music",          "Bias towards the modes for music",        0, AV_OPT_TYPE_CONST, { .i64 = OPUS_SIGNAL_MUSIC },                    0, 0, FLAGS, .unit = "signal" },
++    { "prediction", "Let packets depend on the ones before; can change for each packet", OFFSET(prediction), AV_OPT_TYPE_BOOL, { .i64 = 1 }, 0, 1, FLAGS | AV_OPT_FLAG_RUNTIME_PARAM },
+ #ifdef OPUS_SET_PHASE_INVERSION_DISABLED_REQUEST
+     { "apply_phase_inv", "Apply intensity stereo phase inversion", OFFSET(apply_phase_inv), AV_OPT_TYPE_BOOL, { .i64 = 1 }, 0, 1, FLAGS },
+ #endif

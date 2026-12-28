@@ -1,0 +1,39 @@
+Date: Wed, 23 Dec 2026 12:34:31 +0000
+Subject: avcodec/libjxldec: limit the size of the Exif data
+
+libjxl decompresses the box, and the buffer grew with it without a limit. A
+file of a few hundred bytes took gigabytes of memory. Ignore the box if it is
+larger than 16 MB, the picture does not need it.
+---
+ libavcodec/libjxldec.c | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/libavcodec/libjxldec.c b/libavcodec/libjxldec.c
+index a9344c9..f6b6684 100644
+--- a/libavcodec/libjxldec.c
++++ b/libavcodec/libjxldec.c
+@@ -45,6 +45,9 @@
+ #include <jxl/thread_parallel_runner.h>
+ #include "libjxl.h"
+ 
++/* The box can be compressed, 14 bytes are enough for 16 MB */
++#define MAX_EXIF_SIZE (1 << 24)
++
+ typedef struct LibJxlDecodeContext {
+     void *runner;
+     JxlDecoder *decoder;
+@@ -648,6 +651,14 @@ success:
+             av_log(avctx, AV_LOG_DEBUG, "BOX_NEED_MORE_OUTPUT event emitted\n");
+             size_t remainder = JxlDecoderReleaseBoxBuffer(ctx->decoder);
+             ctx->exif_pos = ctx->exif->size - remainder;
++            if (ctx->exif->size >= MAX_EXIF_SIZE) {
++                av_log(avctx, AV_LOG_WARNING, "Ignoring an Exif box of more than %d bytes\n",
++                       MAX_EXIF_SIZE);
++                /* libjxl skips the rest of the box without a buffer for it */
++                av_buffer_unref(&ctx->exif);
++                ctx->exif_box = 0;
++                continue;
++            }
+             size_t new_size = ctx->exif->size << 1;
+             ret = av_buffer_realloc(&ctx->exif, new_size);
+             if (ret < 0)

@@ -1,0 +1,27 @@
+Date: Wed, 23 Dec 2026 17:43:02 +0000
+Subject: avcodec/hevc: ignore the SCC extension of a PPS in other
+ profiles
+
+The conformance stream PS_A_VIDYO_3 has the Main profile, and sets all extension
+flags of the PPS. Decoders of that profile have to ignore what follows. The
+parser took it for the SCC extension, so the PPS could be refused, or say that
+the current picture is a reference, which the decoder does not support.
+---
+ libavcodec/hevc/ps.c | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/libavcodec/hevc/ps.c b/libavcodec/hevc/ps.c
+index c303ae4..5b95a71 100644
+--- a/libavcodec/hevc/ps.c
++++ b/libavcodec/hevc/ps.c
+@@ -2445,7 +2445,9 @@ int ff_hevc_decode_nal_pps(GetBitContext *gb, AVCodecContext *avctx,
+                 goto err;
+         }
+ 
+-        if (pps->pps_scc_extension_flag) {
++        /* The profiles before SCC reserve these bits, and decoders ignore them. */
++        if ((sps->scc_extension || sps->ptl.general_ptl.profile_idc >= AV_PROFILE_HEVC_SCC) &&
++            pps->pps_scc_extension_flag) {
+             if ((ret = pps_scc_extension(gb, avctx, pps, sps)) < 0)
+                 goto err;
+         }

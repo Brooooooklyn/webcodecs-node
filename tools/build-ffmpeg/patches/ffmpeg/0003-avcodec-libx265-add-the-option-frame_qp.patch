@@ -1,0 +1,80 @@
+Date: Wed, 23 Dec 2026 05:50:24 +0000
+Subject: avcodec/libx265: add the option frame_qp
+
+It maps the request of a frame to x265_picture.forceqp. Adaptive
+quantization and CU-tree are switched off, because they add an offset per
+block. VBV can change the QP from row to row, so it is refused.
+
+There is no option live_config: x265_encoder_reconfig() of x265 4.1 accepts
+a new bitrate, but the rate control does not follow it.
+---
+ libavcodec/libx265.c | 35 +++++++++++++++++++++++++++++++++++
+ 1 file changed, 35 insertions(+)
+
+diff --git a/libavcodec/libx265.c b/libavcodec/libx265.c
+index c5e6b8c..453a436 100644
+--- a/libavcodec/libx265.c
++++ b/libavcodec/libx265.c
+@@ -88,6 +88,8 @@ typedef struct libx265Context {
+      */
+     int roi_warned;
+ 
++    int frame_qp;
++
+     DOVIContext dovi;
+ } libx265Context;
+ 
+@@ -601,6 +603,23 @@ static av_cold int libx265_encode_init(AVCodecContext *avctx)
+     }
+ #endif
+ 
++    if (ctx->frame_qp) {
++        x265_param *params = ctx->params;
++
++        if (params->bLossless ||
++            params->rc.vbvMaxBitrate > 0 && params->rc.vbvBufferSize > 0) {
++            av_log(avctx, AV_LOG_ERROR,
++                   "frame_qp cannot be combined with lossless coding, or with VBV, "
++                   "which changes the QP within a frame\n");
++            return AVERROR(EINVAL);
++        }
++        /* These vary the QP between the blocks of a frame. */
++        params->rc.aqMode     = X265_AQ_NONE;
++        params->rc.aqStrength = 0;
++        params->rc.cuTree     = 0;
++        params->bAQMotion     = 0;
++    }
++
+     ctx->encoder = ctx->api->encoder_open(ctx->params);
+     if (!ctx->encoder) {
+         av_log(avctx, AV_LOG_ERROR, "Cannot open libx265 encoder.\n");
+@@ -760,6 +779,20 @@ static int libx265_encode_frame(AVCodecContext *avctx, AVPacket *pkt,
+                             pic->pict_type == AV_PICTURE_TYPE_B ? X265_TYPE_B :
+                             X265_TYPE_AUTO;
+ 
++        if (ctx->frame_qp) {
++            int qp;
++
++            ret = ff_encode_get_frame_quantizer(avctx, pic, 51, &qp);
++            if (ret < 0)
++                return ret;
++            if (qp >= 0 && (qp < ctx->params->rc.qpMin || qp > ctx->params->rc.qpMax)) {
++                av_log(avctx, AV_LOG_ERROR,
++                       "The quantizer of the frame is not in the range of qmin and qmax\n");
++                return AVERROR(EINVAL);
++            }
++            x265pic.forceqp = qp + 1;
++        }
++
+         ret = libx265_encode_set_roi(ctx, pic, &x265pic);
+         if (ret < 0)
+             return ret;
+@@ -1050,6 +1083,8 @@ static const AVOption options[] = {
+     { "x265-stats",  "Filename for 2 pass stats",                                                   OFFSET(stats),     AV_OPT_TYPE_STRING, { 0 }, 0, 0, VE },
+     { "udu_sei",     "Use user data unregistered SEI if available",                                 OFFSET(udu_sei),   AV_OPT_TYPE_BOOL,   { .i64 = 0 }, 0, 1, VE },
+     { "a53cc",       "Use A53 Closed Captions (if available)",                                      OFFSET(a53_cc),    AV_OPT_TYPE_BOOL,   { .i64 = 0 }, 0, 1, VE },
++    { "frame_qp",    "encode each frame with the QP requested by AVFrame.quality; "
++                     "disables adaptive quantization and CU-tree",                                  OFFSET(frame_qp),  AV_OPT_TYPE_BOOL,   { .i64 = 0 }, 0, 1, VE },
+     { "x265-params", "set the x265 configuration using a :-separated list of key=value parameters", OFFSET(x265_opts), AV_OPT_TYPE_DICT,   { 0 }, 0, 0, VE },
+ #if X265_BUILD >= 167
+     { "dolbyvision", "Enable Dolby Vision RPU coding", OFFSET(dovi.enable), AV_OPT_TYPE_BOOL, {.i64 = FF_DOVI_AUTOMATIC }, -1, 1, VE, .unit = "dovi" },

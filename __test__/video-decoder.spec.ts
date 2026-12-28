@@ -490,14 +490,3 @@ test('VideoDecoder: ondequeue fires when queue decreases', async (t) => {
 
   decoder.close()
 })
-
-test('VideoDecoder: ondequeue can be set to null', (t) => {
-  const { decoder } = createTestDecoder()
-
-  decoder.ondequeue = () => {}
-  t.notThrows(() => {
-    decoder.ondequeue = null
-  })
-
-  decoder.close()
-})

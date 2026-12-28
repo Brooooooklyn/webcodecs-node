@@ -1,0 +1,36 @@
+Date: Fri, 25 Dec 2026 05:04:18 +0000
+Subject: avformat/matroskadec: keep the frame next to an invalid
+ BlockAddition
+
+An addition with dynamic HDR metadata or other ITU-T T.35 data that could not be
+parsed was an error of its block. That cost the frame, and all blocks behind it
+in the cluster, because the demuxer goes on at the next cluster after an error,
+which av_read_frame() does not return.
+
+Log it, and go on without the addition. As before, it is an error with
+AV_EF_EXPLODE or strict compliance, and so is a lack of memory.
+---
+ libavformat/matroskadec.c | 10 ++++++++--
+ 1 file changed, 8 insertions(+), 2 deletions(-)
+
+diff --git a/libavformat/matroskadec.c b/libavformat/matroskadec.c
+index 18849af..a03a5ca 100644
+--- a/libavformat/matroskadec.c
++++ b/libavformat/matroskadec.c
+@@ -4225,8 +4225,14 @@ static int matroska_parse_frame(MatroskaDemuxContext *matroska,
+         res = matroska_parse_block_additional(matroska, track, pkt, more->additional.data,
+                                               more->additional.size, more->additional_id);
+         if (res < 0) {
+-            av_packet_unref(pkt);
+-            return res;
++            if (res == AVERROR(ENOMEM) ||
++                matroska->ctx->error_recognition & AV_EF_EXPLODE ||
++                matroska->ctx->strict_std_compliance >= FF_COMPLIANCE_STRICT) {
++                av_packet_unref(pkt);
++                return res;
++            }
++            /* The frame can be decoded without it, and an error costs the rest of the cluster */
++            av_log(matroska->ctx, AV_LOG_WARNING, "Ignoring an invalid BlockAddition\n");
+         }
+     }
+ 

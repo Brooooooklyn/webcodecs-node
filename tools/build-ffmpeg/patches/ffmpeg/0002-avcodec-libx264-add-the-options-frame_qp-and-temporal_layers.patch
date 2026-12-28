@@ -1,0 +1,318 @@
+Date: Wed, 23 Dec 2026 05:50:24 +0000
+Subject: avcodec/libx264: add the options frame_qp and temporal_layers
+
+frame_qp maps the request of a frame to x264_picture_t.i_qpplus1. Adaptive
+quantization and MB-tree are switched off, because they add an offset per
+macroblock. VBV can change the QP from row to row, so it is refused. In CQP
+mode x264 does not go above the constant QP, so the wrapper runs CRF and
+requests the constant QP for all frames that have no request.
+
+temporal_layers has no counterpart in x264. The wrapper builds the layers
+with x264_encoder_invalidate_reference(): after each frame it hides the
+frames that the next one must not refer to. The frames of the upper layers
+stay reference frames in the bitstream, so the SPS has to allow gaps in
+frame_num for a stream without them. x264 has no parameter for that flag, so
+the wrapper sets it.
+
+Bitrate changes between frames need no option, X264_frame() has always
+applied them if VBV was configured.
+---
+ libavcodec/libx264.c | 210 ++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 207 insertions(+), 3 deletions(-)
+
+diff --git a/libavcodec/libx264.c b/libavcodec/libx264.c
+index b688d4f..3cb297d 100644
+--- a/libavcodec/libx264.c
++++ b/libavcodec/libx264.c
+@@ -126,6 +126,12 @@ typedef struct X264Context {
+     int roi_warned;
+ 
+     int mb_info;
++
++    int frame_qp;
++    int default_qp;             ///< x264 QP of the frames without a request, or -1
++    int temporal_layers;
++    unsigned layer_index;       ///< frames since the last key frame
++    int64_t layer_pts;          ///< pts of the next frame as seen by x264
+ } X264Context;
+ 
+ static void X264_log(void *p, int level, const char *fmt, va_list args)
+@@ -149,6 +155,55 @@ static void opaque_uninit(X264Opaque *o)
+     memset(o, 0, sizeof(*o));
+ }
+ 
++/**
++ * Declare that frame_num may have gaps, as it does once the frames of the upper
++ * temporal layers are dropped. x264 has no parameter for that.
++ */
++static int allow_frame_num_gaps(AVCodecContext *avctx, const x264_nal_t *nals, int nnal)
++{
++    X264Context *x4 = avctx->priv_data;
++
++    for (int i = 0; i < nnal; i++) {
++        /* start code or size, and NAL unit header */
++        int skip = (x4->params.b_annexb && !nals[i].b_long_startcode ? 3 : 4) + 1;
++        uint8_t *sps = nals[i].p_payload + skip;
++        GetBitContext gb;
++        int profile_idc, pos, ret;
++
++        if (nals[i].i_type != NAL_SPS)
++            continue;
++
++        /* Up to the flag there is never a run of two zero bytes, so there are
++         * no emulation prevention bytes to skip. */
++        ret = init_get_bits8(&gb, sps, nals[i].i_payload - skip);
++        if (ret < 0)
++            return ret;
++        profile_idc = get_bits(&gb, 8);
++        skip_bits(&gb, 16);     // constraint flags and level_idc
++        get_ue_golomb_31(&gb);  // seq_parameter_set_id
++        if (profile_idc >= 100 || profile_idc == 44) {
++            if (get_ue_golomb_31(&gb) == 3) // chroma_format_idc
++                skip_bits1(&gb);
++            get_ue_golomb_31(&gb);          // bit_depth_luma_minus8
++            get_ue_golomb_31(&gb);          // bit_depth_chroma_minus8
++            skip_bits1(&gb);    // qpprime_y_zero_transform_bypass_flag
++            if (get_bits1(&gb)) {
++                avpriv_request_sample(avctx, "Temporal layers with scaling matrices");
++                return AVERROR_PATCHWELCOME;
++            }
++        }
++        get_ue_golomb_31(&gb);              // log2_max_frame_num_minus4
++        if (get_ue_golomb_31(&gb) == 0)     // pic_order_cnt_type
++            get_ue_golomb_31(&gb);          // log2_max_pic_order_cnt_lsb_minus4
++        get_ue_golomb_31(&gb);              // max_num_ref_frames
++
++        pos = get_bits_count(&gb);
++        sps[pos >> 3] |= 0x80 >> (pos & 7);
++    }
++
++    return 0;
++}
++
+ static int encode_nals(AVCodecContext *ctx, AVPacket *pkt,
+                        const x264_nal_t *nals, int nnal)
+ {
+@@ -171,6 +226,10 @@ static int encode_nals(AVCodecContext *ctx, AVPacket *pkt,
+ #endif
+     }
+ 
++    if (x4->temporal_layers > 1 &&
++        (ret = allow_frame_num_gaps(ctx, nals, nnal)) < 0)
++        return ret;
++
+     if ((ret = ff_get_encode_buffer(ctx, pkt, size, 0)) < 0)
+         return ret;
+ 
+@@ -492,6 +551,28 @@ static int setup_frame(AVCodecContext *ctx, const AVFrame *frame,
+     }
+ 
+     pic->i_pts  = frame->pts;
++    if (x4->temporal_layers > 1) {
++        /* The layers identify frames by their pts, so it has to increase. */
++        pic->i_pts = x4->layer_pts;
++    }
++
++    if (x4->frame_qp) {
++        int qp;
++
++        ret = ff_encode_get_frame_quantizer(ctx, frame, 51, &qp);
++        if (ret < 0)
++            return ret;
++        if (qp >= 0)
++            qp += 6 * (x4->params.i_bitdepth - 8);
++        else
++            qp = x4->default_qp;
++        if (qp >= 0 && (qp < x4->params.rc.i_qp_min || qp > x4->params.rc.i_qp_max)) {
++            av_log(ctx, AV_LOG_ERROR,
++                   "The quantizer of the frame is not in the range of qmin and qmax\n");
++            return AVERROR(EINVAL);
++        }
++        pic->i_qpplus1 = qp + 1;
++    }
+ 
+     opaque_uninit(opaque);
+ 
+@@ -606,12 +687,39 @@ fail:
+     return ret;
+ }
+ 
++/**
++ * Label the packet with its temporal layer and hide the frame from the frames
++ * which must not depend on it. x264 can only hide a frame together with all
++ * frames that follow it.
++ */
++static int finish_temporal_layer(AVCodecContext *ctx, AVPacket *pkt,
++                                 const x264_picture_t *pic_out)
++{
++    X264Context *x4 = ctx->priv_data;
++    unsigned index;
++    int hide;
++
++    if (pic_out->b_keyframe)
++        x4->layer_index = 0;
++    index = x4->layer_index++;
++
++    if (x4->temporal_layers == 2)
++        hide = index & 1;                   // 0 [1] 0 [1]
++    else
++        hide = (const uint8_t[]){ 0, 1, 0, 2 }[index & 3]; // 0 [2] [1 2]
++
++    if (hide && x264_encoder_invalidate_reference(x4->enc, pic_out->i_pts - hide + 1) < 0)
++        return AVERROR_EXTERNAL;
++
++    return ff_encode_add_temporal_id(pkt, ff_encode_temporal_id(x4->temporal_layers, index));
++}
++
+ static int X264_frame(AVCodecContext *ctx, AVPacket *pkt, const AVFrame *frame,
+                       int *got_packet)
+ {
+     X264Context *x4 = ctx->priv_data;
+     x264_nal_t *nal;
+-    int nnal, ret;
++    int nnal, ret, err;
+     x264_picture_t pic_out = {0}, *pic_in;
+     enum AVPictureType pict_type;
+     int64_t wallclock = 0;
+@@ -660,8 +768,17 @@ static int X264_frame(AVCodecContext *ctx, AVPacket *pkt, const AVFrame *frame,
+     if (!ret)
+         return 0;
+ 
+-    pkt->pts = pic_out.i_pts;
+-    pkt->dts = pic_out.i_dts;
++    if (x4->temporal_layers > 1) {
++        /* There is no delay, so the packet belongs to this frame. */
++        pkt->pts = pkt->dts = frame->pts;
++        x4->layer_pts++;
++        err = finish_temporal_layer(ctx, pkt, &pic_out);
++        if (err < 0)
++            return err;
++    } else {
++        pkt->pts = pic_out.i_pts;
++        pkt->dts = pic_out.i_dts;
++    }
+ 
+     out_opaque = pic_out.opaque;
+     if (out_opaque >= x4->reordered_opaque &&
+@@ -954,6 +1071,12 @@ static int set_extradata(AVCodecContext *avctx)
+     if (s < 0)
+         return AVERROR_EXTERNAL;
+ 
++    if (x4->temporal_layers > 1) {
++        int ret = allow_frame_num_gaps(avctx, nal, nnal);
++        if (ret < 0)
++            return ret;
++    }
++
+ #if CONFIG_LIBX264_ENCODER
+     if (!x4->params.b_annexb)
+         return set_avcc_extradata(avctx, nal, nnal);
+@@ -1060,6 +1183,67 @@ static void handle_side_data(AVCodecContext *avctx, x264_param_t *params)
+ #endif // CONFIG_LIBX264_HDR10
+ }
+ 
++static av_cold int init_frame_qp(AVCodecContext *avctx)
++{
++    X264Context *x4 = avctx->priv_data;
++    x264_param_t *params = &x4->params;
++
++    if (params->rc.i_vbv_max_bitrate > 0 && params->rc.i_vbv_buffer_size > 0) {
++        av_log(avctx, AV_LOG_ERROR,
++               "frame_qp cannot be combined with VBV, which changes the QP within a frame\n");
++        return AVERROR(EINVAL);
++    }
++
++    /* These vary the QP between the macroblocks of a frame. */
++    params->rc.i_aq_mode = X264_AQ_NONE;
++    params->rc.b_mb_tree = 0;
++
++    /* In CQP mode x264 clips every QP to the constant one, and with a constant
++     * QP of 0 it turns to lossless coding. Use CRF instead, and request the
++     * constant QP for the frames that come without a request. */
++    x4->default_qp = -1;
++    if (params->rc.i_rc_method == X264_RC_CRF &&
++        params->rc.f_rf_constant <= -6 * (params->i_bitdepth - 8))
++        x4->default_qp = 0;
++    else if (params->rc.i_rc_method == X264_RC_CQP)
++        x4->default_qp = params->rc.i_qp_constant;
++    if (x4->default_qp >= 0) {
++        params->rc.i_rc_method   = X264_RC_CRF;
++        params->rc.f_rf_constant = 23;
++        /* reconfig_encoder() must not go back to it */
++        x4->crf = -1;
++    }
++
++    return 0;
++}
++
++static av_cold int init_temporal_layers(AVCodecContext *avctx)
++{
++    X264Context *x4 = avctx->priv_data;
++    x264_param_t *params = &x4->params;
++
++    if (avctx->codec_id != AV_CODEC_ID_H264 || x4->avcintra_class >= 0 ||
++        params->b_interlaced || params->b_fake_interlaced || params->b_intra_refresh) {
++        av_log(avctx, AV_LOG_ERROR, "Temporal layers are not supported for MPEG-2, "
++               "AVC-Intra, interlaced coding and periodic intra refresh\n");
++        return AVERROR(EINVAL);
++    }
++
++    /* x264 decides which frames are hidden from the next one after it has
++     * returned a frame, so it must not look ahead or work on several frames. */
++    params->i_bframe          = 0;
++    params->rc.i_lookahead    = 0;
++    params->i_sync_lookahead  = 0;
++    params->rc.b_mb_tree      = 0;
++    params->b_vfr_input       = 0;
++    params->b_sliced_threads  = 1;
++    params->b_open_gop        = 0;
++    /* The last frame of the base layer has to outlive the frames after it. */
++    params->i_dpb_size        = FFMAX(params->i_dpb_size, 1 << (x4->temporal_layers - 1));
++
++    return 0;
++}
++
+ static av_cold int X264_init(AVCodecContext *avctx)
+ {
+     X264Context *x4 = avctx->priv_data;
+@@ -1395,6 +1579,17 @@ static av_cold int X264_init(AVCodecContext *avctx)
+ 
+     x4->params.analyse.b_mb_info = x4->mb_info;
+ 
++    if (x4->frame_qp) {
++        ret = init_frame_qp(avctx);
++        if (ret < 0)
++            return ret;
++    }
++    if (x4->temporal_layers > 1) {
++        ret = init_temporal_layers(avctx);
++        if (ret < 0)
++            return ret;
++    }
++
+     // update AVCodecContext with x264 parameters
+     avctx->has_b_frames = x4->params.i_bframe ?
+         x4->params.i_bframe_pyramid ? 2 : 1 : 0;
+@@ -1407,6 +1602,11 @@ static av_cold int X264_init(AVCodecContext *avctx)
+     if (!x4->enc)
+         return AVERROR_EXTERNAL;
+ 
++    if (x4->temporal_layers > 1 && x264_encoder_maximum_delayed_frames(x4->enc)) {
++        av_log(avctx, AV_LOG_ERROR, "Temporal layers need an encoder without delay\n");
++        return AVERROR_EXTERNAL;
++    }
++
+     if (avctx->flags & AV_CODEC_FLAG_GLOBAL_HEADER) {
+         ret = set_extradata(avctx);
+         if (ret < 0)
+@@ -1570,6 +1770,10 @@ static const AVOption options[] = {
+     { "udu_sei",      "Use user data unregistered SEI if available",      OFFSET(udu_sei),  AV_OPT_TYPE_BOOL,   { .i64 = 0 }, 0, 1, VE },
+     { "x264-params",  "Override the x264 configuration using a :-separated list of key=value parameters", OFFSET(x264_params), AV_OPT_TYPE_DICT, { 0 }, 0, 0, VE },
+     { "mb_info",      "Set mb_info data through AVSideData, only useful when used from the API", OFFSET(mb_info), AV_OPT_TYPE_BOOL, { .i64 = 0 }, 0, 1, VE },
++    { "frame_qp",     "Encode each frame with the QP requested by AVFrame.quality; "
++                      "disables adaptive quantization and MB-tree", OFFSET(frame_qp), AV_OPT_TYPE_BOOL, { .i64 = 0 }, 0, 1, VE },
++    { "temporal_layers", "Number of temporal layers; "
++                      "more than one disables B-frames and lookahead", OFFSET(temporal_layers), AV_OPT_TYPE_INT, { .i64 = 1 }, 1, 3, VE },
+     { NULL },
+ };
+ 

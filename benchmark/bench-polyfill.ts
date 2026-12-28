@@ -101,7 +101,7 @@ const encoder = new Polyfill.VideoEncoderPolyfill({
   error: (e: any) => console.error('Encode error:', e),
 })
 encoder.configure({
-  codec: 'avc1.42001E',
+  codec: 'avc1.420028', // Level 4.0, for 1080p
   width: videoConfig.codedWidth,
   height: videoConfig.codedHeight,
   bitrate: 2_000_000,

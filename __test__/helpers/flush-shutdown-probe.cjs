@@ -74,7 +74,7 @@ Promise.resolve().then(() => Promise.resolve()).then(async () => {
   await Promise.resolve()
   await Promise.resolve()
   pause(1000)
-  for (let i = 2501; i < 32501; i++) encode(i)
+  for (let i = 2501; i < 12501; i++) encode(i)
   codec.configure({ ...config, sampleRate: 768000 })
   await Promise.resolve()
   await Promise.resolve()

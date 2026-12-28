@@ -1,40 +1,40 @@
-# Licenses and binary distribution
+# Licenses
 
-The original source code of `@napi-rs/webcodecs` is licensed under the MIT
-license in [LICENSE](LICENSE). That license and its copyright notice remain
-unchanged. It does not replace the licenses of bundled third-party code.
+| What                                                            | License                                               |
+| --------------------------------------------------------------- | ----------------------------------------------------- |
+| The source of this project, except for the files named below    | [MIT](LICENSE)                                        |
+| The native packages `@napi-rs/webcodecs-*`, each as a whole     | [GPL 3.0](licenses/ffmpeg-COPYING.GPLv3.txt) or later |
+| The FFmpeg archives in the releases of this project, as a whole | [GPL 3.0](licenses/ffmpeg-COPYING.GPLv3.txt) or later |
 
-## Native packages
+The native packages contain the native addon, into which FFmpeg, x264, x265 and other libraries are linked. x264 and x265
+are under the GPL 2.0 or later, and some of the other parts need version 3. FFmpeg is configured with `--enable-gpl` and
+`--enable-version3`; [its own explanation](licenses/ffmpeg-LICENSE.md.txt) describes what follows from that. The package
+`@napi-rs/webcodecs` has no binary, but installs the native package for the platform.
 
-The `@napi-rs/webcodecs-*` platform packages contain native addons that statically
-link FFmpeg and codec libraries. The checked-in build recipes enable
-`--enable-gpl`, `--enable-version3`, `--enable-libx264`, and `--enable-libx265`.
-FFmpeg describes this configuration as GPL version 3 or later; see its
-[licensing explanation](licenses/ffmpeg-LICENSE.md.txt) and
-[GPLv3 text](licenses/ffmpeg-COPYING.GPLv3.txt).
+So the MIT license does not cover an addon with these libraries. It still applies to the source of this project, and the
+libraries keep their own licenses.
 
-These addons cannot be described as MIT-only distributions. Distribution of
-the combined GPL-covered work must satisfy GPLv3, including the applicable
-Corresponding Source requirements. The original MIT grant for this project's
-own source remains available; it does not provide an exception to those
-requirements for the combined binaries. The root JavaScript package selects
-these addons through optional dependencies, so installing it normally also
-installs a native package with these obligations.
+The field `license` in the npm packages points to this file. It does not offer a choice between MIT and GPL for the
+binaries.
 
-The npm `license` field points here to distinguish the original source license
-from the conditions on the binary distribution. It is not a dual-license offer
-allowing a recipient to select MIT for the bundled native addon.
+## Files in the repository with another license
 
-## Third-party material and source status
+- `vendor/libjpeg-turbo`: see the files with license texts there.
+- `src/ffi/jpeg_blink.c`: LGPL 2.1 or later, MPL 1.1 or GPL 2.0, as its header says.
+- `tools/build-ffmpeg/patches`: the licenses of the files that they change in FFmpeg and x265.
+- `src` and `crates/pixel-simd` have some code from other projects. The headers of the files and
+  [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) name them.
+- `tools/vcpkg-overlays`: changed ports of vcpkg, under the MIT license of Microsoft in its `LICENSE.txt`.
+- The Web Platform Tests in `__test__/wpt/upstream`, their media files in `__test__/fixtures/wpt`, and the tests and helpers
+  that name them as their origin in `__test__/wpt`, `__test__/helpers` and `__test__/integration`: the
+  3-clause BSD license in `__test__/wpt/upstream/LICENSE`, copyright web-platform-tests contributors.
+- `__test__/fixtures/small_buck_bunny.mp4`: 20 seconds of Big Buck Bunny, encoded again. (c) copyright 2008, Blender Foundation /
+  www.bigbuckbunny.org, under the [Creative Commons Attribution 3.0](https://creativecommons.org/licenses/by/3.0/) license.
 
-[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) lists the configured dependencies
-and reference license texts. Preserve their copyright, license, patent, and
-other required notices when redistributing them. See
-[SOURCE_DISTRIBUTION.md](SOURCE_DISTRIBUTION.md) for the source-material gaps
-identified in the 1.4.2 distribution and the work required before the next
-binary release. The repository URL and these notice files alone are not a
-complete Corresponding Source distribution or a written source offer.
+## Notices and source
 
-This notice correction does not certify compliance of existing releases,
-change codec features, or relicense the project's original source. Custom
-builds require an inventory of the libraries actually linked into them.
+- [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) lists what is in the binaries. The texts are in the directory `licenses`.
+- [SOURCE_DISTRIBUTION.md](SOURCE_DISTRIBUTION.md) says where the complete source of the binaries is, and which versions
+  were published without it.
+
+These files describe what the project does. They are not legal advice.

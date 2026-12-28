@@ -1,317 +1,141 @@
-//! Audio sample buffer for accumulating samples before encoding
-//!
-//! Different audio codecs require different frame sizes:
-//! - AAC: 1024 samples
-//! - MP3: 1152 samples
-//! - Opus: 120, 240, 480, 960, 1920, or 2880 samples
-//! - FLAC/Vorbis: variable
-//!
-//! This buffer accumulates input samples and produces frames of the required size.
+//! Audio samples waiting to fill an encoder frame
+
+use std::ops::Range;
 
 use crate::ffi::AVSampleFormat;
 
 use super::{CodecError, CodecResult, Frame};
 
-/// Buffer for accumulating audio samples
+/// Consumed bytes a plane may keep at its front before they are cut off
+const COMPACT_THRESHOLD: usize = 64 * 1024;
+
+/// Collects samples from frames of any length and hands them out in frames of
+/// the length an encoder asks for
 pub struct AudioSampleBuffer {
-  /// Sample buffer (interleaved format)
-  buffer: Vec<u8>,
-  /// Number of samples currently in buffer
-  samples_in_buffer: usize,
-  /// Target frame size (samples per channel)
-  frame_size: usize,
-  /// Number of channels
+  /// One plane per channel for planar formats, one for all channels otherwise
+  planes: Vec<Vec<u8>>,
+  /// Bytes at the front of every plane that were handed out already
+  consumed: usize,
+  /// Bytes one sample of all the plane's channels takes
+  stride: usize,
   channels: u32,
-  /// Sample rate
   sample_rate: u32,
-  /// Sample format
   format: AVSampleFormat,
-  /// Bytes per sample
-  bytes_per_sample: usize,
+  /// FFmpeg channel mask for the frames handed out; None for the default order
+  channel_layout: Option<u64>,
 }
 
 impl AudioSampleBuffer {
-  /// Create a new audio sample buffer
-  ///
-  /// # Arguments
-  /// * `frame_size` - Number of samples per channel required per frame
-  /// * `channels` - Number of audio channels
-  /// * `sample_rate` - Sample rate in Hz
-  /// * `format` - Sample format (should be interleaved for simplicity)
-  pub fn new(frame_size: usize, channels: u32, sample_rate: u32, format: AVSampleFormat) -> Self {
-    let bytes_per_sample = format.bytes_per_sample();
-    // Allocate buffer for 2x frame size to handle overflow
-    let buffer_size = frame_size * channels as usize * bytes_per_sample * 2;
-
+  pub fn new(
+    channels: u32,
+    sample_rate: u32,
+    format: AVSampleFormat,
+    channel_layout: Option<u64>,
+  ) -> Self {
+    let (planes, channels_per_plane) = if format.is_planar() {
+      (channels as usize, 1)
+    } else {
+      (1, channels as usize)
+    };
     Self {
-      buffer: vec![0u8; buffer_size],
-      samples_in_buffer: 0,
-      frame_size,
+      planes: vec![Vec::new(); planes],
+      consumed: 0,
+      stride: format.bytes_per_sample() * channels_per_plane,
       channels,
       sample_rate,
       format,
-      bytes_per_sample,
+      channel_layout,
     }
   }
 
-  /// Get the required frame size for common codecs
-  pub fn frame_size_for_codec(codec: &str) -> usize {
-    let codec_lower = codec.to_lowercase();
-    if codec_lower.contains("aac") || codec_lower.starts_with("mp4a.40") {
-      1024
-    } else if codec_lower == "mp3" || codec_lower == "mp4a.6b" {
-      1152
-    } else if codec_lower == "opus" {
-      960 // 20ms at 48kHz
-    } else if codec_lower == "flac" || codec_lower == "vorbis" {
-      4096 // Variable, but use a reasonable default
-    } else {
-      1024 // Default
-    }
+  /// Samples per channel waiting
+  pub fn len(&self) -> usize {
+    (self.planes[0].len() - self.consumed) / self.stride
   }
 
-  /// Add samples to the buffer
-  ///
-  /// # Arguments
-  /// * `samples` - Interleaved sample data
-  /// * `num_samples` - Number of samples per channel
-  pub fn add_samples(&mut self, samples: &[u8], num_samples: usize) -> CodecResult<()> {
-    let sample_bytes = num_samples * self.channels as usize * self.bytes_per_sample;
+  pub fn is_empty(&self) -> bool {
+    self.len() == 0
+  }
 
-    if samples.len() < sample_bytes {
-      return Err(CodecError::InvalidConfig(
-        "Sample data too short for specified sample count".into(),
-      ));
+  /// Append the samples `range` of a frame that has this buffer's format and channels
+  pub fn push(&mut self, frame: &Frame, range: Range<usize>) -> CodecResult<()> {
+    if frame.sample_format() != self.format || frame.channels() != self.channels {
+      return Err(CodecError::InvalidConfig(format!(
+        "expected {} channels of {:?}, got {} of {:?}",
+        self.channels,
+        self.format,
+        frame.channels(),
+        frame.sample_format()
+      )));
     }
-
-    let current_bytes = self.samples_in_buffer * self.channels as usize * self.bytes_per_sample;
-    let new_total = current_bytes + sample_bytes;
-
-    // Grow buffer if needed
-    if new_total > self.buffer.len() {
-      self.buffer.resize(new_total * 2, 0);
+    if range.is_empty() {
+      return Ok(());
     }
-
-    // Copy samples to buffer
-    self.buffer[current_bytes..current_bytes + sample_bytes]
-      .copy_from_slice(&samples[..sample_bytes]);
-    self.samples_in_buffer += num_samples;
-
+    self.compact();
+    let bytes = range.start * self.stride..range.end * self.stride;
+    for (channel, plane) in self.planes.iter_mut().enumerate() {
+      let samples = frame
+        .audio_channel_data(channel)
+        .and_then(|samples| samples.get(bytes.clone()))
+        .ok_or_else(|| CodecError::InvalidState("audio frame without data".into()))?;
+      plane.extend_from_slice(samples);
+    }
     Ok(())
   }
 
-  /// Add samples from a Frame
-  pub fn add_frame(&mut self, frame: &Frame) -> CodecResult<()> {
-    if !frame.is_audio() {
-      return Err(CodecError::InvalidConfig("Frame is not audio".into()));
+  /// Append silence
+  pub fn push_silence(&mut self, samples: usize) {
+    self.compact();
+    let zero = match self.format {
+      AVSampleFormat::U8 | AVSampleFormat::U8p => 0x80,
+      _ => 0,
+    };
+    for plane in &mut self.planes {
+      plane.resize(plane.len() + samples * self.stride, zero);
     }
+  }
 
-    let frame_format = frame.sample_format();
-    let frame_channels = frame.channels();
-
-    if frame_channels != self.channels {
-      return Err(CodecError::InvalidConfig(format!(
-        "Channel count mismatch: expected {}, got {}",
-        self.channels, frame_channels
+  /// Hand out the next `samples` samples; the buffer must hold that many
+  pub fn take(&mut self, samples: usize) -> CodecResult<Frame> {
+    if samples > self.len() {
+      return Err(CodecError::InvalidState(format!(
+        "{} samples wanted, {} buffered",
+        samples,
+        self.len()
       )));
     }
-
-    let nb_samples = frame.nb_samples() as usize;
-    let sample_bytes = nb_samples * self.channels as usize * self.bytes_per_sample;
-
-    // Handle format conversion if needed
-    if frame_format.is_planar() && !self.format.is_planar() {
-      // Need to interleave the data
-      let mut interleaved = vec![0u8; sample_bytes];
-      for sample in 0..nb_samples {
-        for ch in 0..self.channels as usize {
-          let src_offset = sample * self.bytes_per_sample;
-          let dst_offset = (sample * self.channels as usize + ch) * self.bytes_per_sample;
-
-          if let Some(ch_data) = frame.audio_channel_data(ch) {
-            interleaved[dst_offset..dst_offset + self.bytes_per_sample]
-              .copy_from_slice(&ch_data[src_offset..src_offset + self.bytes_per_sample]);
-          }
-        }
-      }
-      self.add_samples(&interleaved, nb_samples)
-    } else if !frame_format.is_planar() {
-      // Already interleaved
-      if let Some(data) = frame.audio_channel_data(0) {
-        self.add_samples(data, nb_samples)
-      } else {
-        Err(CodecError::InvalidState("No audio data in frame".into()))
-      }
-    } else {
-      // Source is planar, target is planar - still need to interleave for buffer storage
-      // (buffer always stores interleaved, deinterleaves when creating output frame)
-      let mut interleaved = vec![0u8; sample_bytes];
-      for sample in 0..nb_samples {
-        for ch in 0..self.channels as usize {
-          let src_offset = sample * self.bytes_per_sample;
-          let dst_offset = (sample * self.channels as usize + ch) * self.bytes_per_sample;
-
-          if let Some(ch_data) = frame.audio_channel_data(ch)
-            && src_offset + self.bytes_per_sample <= ch_data.len()
-          {
-            interleaved[dst_offset..dst_offset + self.bytes_per_sample]
-              .copy_from_slice(&ch_data[src_offset..src_offset + self.bytes_per_sample]);
-          }
-        }
-      }
-      self.add_samples(&interleaved, nb_samples)
+    let mut frame = Frame::new_audio(samples as u32, self.channels, self.sample_rate, self.format)?;
+    frame.set_channel_layout(self.channel_layout)?;
+    let range = self.consumed..self.consumed + samples * self.stride;
+    for (channel, plane) in self.planes.iter().enumerate() {
+      frame
+        .audio_channel_data_mut(channel)
+        .ok_or(CodecError::AllocationFailed("audio samples"))?
+        .copy_from_slice(&plane[range.clone()]);
     }
+    self.consumed = range.end;
+    Ok(frame)
   }
 
-  /// Check if there are enough samples for a full frame
-  pub fn has_full_frame(&self) -> bool {
-    self.samples_in_buffer >= self.frame_size
+  /// Samples there is room for without another allocation
+  #[cfg(test)]
+  pub fn allocated_samples(&self) -> usize {
+    self.planes[0].capacity() / self.stride
   }
 
-  /// Get number of samples currently in buffer
-  pub fn samples_available(&self) -> usize {
-    self.samples_in_buffer
-  }
-
-  /// Get number of complete frames available
-  pub fn frames_available(&self) -> usize {
-    self.samples_in_buffer / self.frame_size
-  }
-
-  /// Take a full frame of samples from the buffer
-  ///
-  /// Returns None if there aren't enough samples for a full frame
-  pub fn take_frame(&mut self) -> CodecResult<Option<Frame>> {
-    if !self.has_full_frame() {
-      return Ok(None);
-    }
-
-    // Create output frame
-    let mut frame = Frame::new_audio(
-      self.frame_size as u32,
-      self.channels,
-      self.sample_rate,
-      self.format,
-    )?;
-
-    let frame_bytes = self.frame_size * self.channels as usize * self.bytes_per_sample;
-
-    // Copy data to frame
-    if self.format.is_planar() {
-      // Need to deinterleave
-      for ch in 0..self.channels as usize {
-        if let Some(ch_data) = frame.audio_channel_data_mut(ch) {
-          for sample in 0..self.frame_size {
-            let src_offset = (sample * self.channels as usize + ch) * self.bytes_per_sample;
-            let dst_offset = sample * self.bytes_per_sample;
-            ch_data[dst_offset..dst_offset + self.bytes_per_sample]
-              .copy_from_slice(&self.buffer[src_offset..src_offset + self.bytes_per_sample]);
-          }
-        }
+  /// Cut consumed samples off, seldom enough to keep small frames cheap
+  fn compact(&mut self) {
+    if self.consumed == self.planes[0].len() {
+      for plane in &mut self.planes {
+        plane.clear();
       }
-    } else {
-      // Direct copy for interleaved
-      if let Some(data) = frame.audio_channel_data_mut(0) {
-        data[..frame_bytes].copy_from_slice(&self.buffer[..frame_bytes]);
+      self.consumed = 0;
+    } else if self.consumed >= COMPACT_THRESHOLD {
+      for plane in &mut self.planes {
+        plane.drain(..self.consumed);
       }
+      self.consumed = 0;
     }
-
-    // Shift remaining samples to front of buffer
-    let remaining_bytes =
-      (self.samples_in_buffer - self.frame_size) * self.channels as usize * self.bytes_per_sample;
-
-    if remaining_bytes > 0 {
-      self
-        .buffer
-        .copy_within(frame_bytes..frame_bytes + remaining_bytes, 0);
-    }
-    self.samples_in_buffer -= self.frame_size;
-
-    Ok(Some(frame))
-  }
-
-  /// Flush remaining samples as a partial frame
-  ///
-  /// Returns None if buffer is empty
-  pub fn flush(&mut self) -> CodecResult<Option<Frame>> {
-    if self.samples_in_buffer == 0 {
-      return Ok(None);
-    }
-
-    // Create frame with remaining samples
-    let mut frame = Frame::new_audio(
-      self.samples_in_buffer as u32,
-      self.channels,
-      self.sample_rate,
-      self.format,
-    )?;
-
-    let remaining_bytes = self.samples_in_buffer * self.channels as usize * self.bytes_per_sample;
-
-    // Copy data to frame
-    if self.format.is_planar() {
-      for ch in 0..self.channels as usize {
-        if let Some(ch_data) = frame.audio_channel_data_mut(ch) {
-          for sample in 0..self.samples_in_buffer {
-            let src_offset = (sample * self.channels as usize + ch) * self.bytes_per_sample;
-            let dst_offset = sample * self.bytes_per_sample;
-            if dst_offset + self.bytes_per_sample <= ch_data.len()
-              && src_offset + self.bytes_per_sample <= self.buffer.len()
-            {
-              ch_data[dst_offset..dst_offset + self.bytes_per_sample]
-                .copy_from_slice(&self.buffer[src_offset..src_offset + self.bytes_per_sample]);
-            }
-          }
-        }
-      }
-    } else if let Some(data) = frame.audio_channel_data_mut(0) {
-      data[..remaining_bytes].copy_from_slice(&self.buffer[..remaining_bytes]);
-    }
-
-    self.samples_in_buffer = 0;
-    Ok(Some(frame))
-  }
-
-  /// Clear the buffer
-  pub fn clear(&mut self) {
-    self.samples_in_buffer = 0;
-  }
-
-  // ========================================================================
-  // Accessors
-  // ========================================================================
-
-  /// Get frame size
-  pub fn frame_size(&self) -> usize {
-    self.frame_size
-  }
-
-  /// Get number of channels
-  pub fn channels(&self) -> u32 {
-    self.channels
-  }
-
-  /// Get sample rate
-  pub fn sample_rate(&self) -> u32 {
-    self.sample_rate
-  }
-
-  /// Get sample format
-  pub fn format(&self) -> AVSampleFormat {
-    self.format
-  }
-}
-
-impl std::fmt::Debug for AudioSampleBuffer {
-  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    f.debug_struct("AudioSampleBuffer")
-      .field("frame_size", &self.frame_size)
-      .field("channels", &self.channels)
-      .field("sample_rate", &self.sample_rate)
-      .field("format", &self.format)
-      .field("samples_in_buffer", &self.samples_in_buffer)
-      .field("frames_available", &self.frames_available())
-      .finish()
   }
 }
 
@@ -319,20 +143,85 @@ impl std::fmt::Debug for AudioSampleBuffer {
 mod tests {
   use super::*;
 
-  #[test]
-  fn test_buffer_creation() {
-    let buffer = AudioSampleBuffer::new(1024, 2, 48000, AVSampleFormat::S16);
-    assert_eq!(buffer.frame_size(), 1024);
-    assert_eq!(buffer.channels(), 2);
-    assert_eq!(buffer.sample_rate(), 48000);
-    assert!(!buffer.has_full_frame());
+  /// Frame whose samples count up from `first`, channel c offset by 1000 * c
+  fn ramp(format: AVSampleFormat, first: i16, samples: u32) -> Frame {
+    let mut frame = Frame::new_audio(samples, 2, 48_000, format).unwrap();
+    for channel in 0..2usize {
+      for i in 0..samples as usize {
+        let value = (first + i as i16 + 1000 * channel as i16).to_ne_bytes();
+        let (plane, at) = if format.is_planar() {
+          (channel, i * 2)
+        } else {
+          (0, (i * 2 + channel) * 2)
+        };
+        frame.audio_channel_data_mut(plane).unwrap()[at..at + 2].copy_from_slice(&value);
+      }
+    }
+    frame
+  }
+
+  fn same_samples(a: &Frame, b: &Frame) -> bool {
+    a.nb_samples() == b.nb_samples()
+      && (0..2).all(|channel| a.audio_channel_data(channel) == b.audio_channel_data(channel))
+  }
+
+  fn push(buffer: &mut AudioSampleBuffer, frame: &Frame) -> CodecResult<()> {
+    buffer.push(frame, 0..frame.nb_samples() as usize)
   }
 
   #[test]
-  fn test_frame_size_detection() {
-    assert_eq!(AudioSampleBuffer::frame_size_for_codec("aac"), 1024);
-    assert_eq!(AudioSampleBuffer::frame_size_for_codec("mp4a.40.2"), 1024);
-    assert_eq!(AudioSampleBuffer::frame_size_for_codec("mp3"), 1152);
-    assert_eq!(AudioSampleBuffer::frame_size_for_codec("opus"), 960);
+  fn refills_frames_across_inputs() {
+    for format in [AVSampleFormat::S16, AVSampleFormat::S16p] {
+      let mut buffer = AudioSampleBuffer::new(2, 48_000, format, None);
+      assert!(buffer.is_empty());
+      push(&mut buffer, &ramp(format, 0, 100)).unwrap();
+      push(&mut buffer, &ramp(format, 100, 50)).unwrap();
+      assert_eq!(buffer.len(), 150);
+      assert!(same_samples(
+        &buffer.take(120).unwrap(),
+        &ramp(format, 0, 120)
+      ));
+      assert!(buffer.take(31).is_err());
+      push(&mut buffer, &ramp(format, 150, 10)).unwrap();
+      assert!(same_samples(
+        &buffer.take(40).unwrap(),
+        &ramp(format, 120, 40)
+      ));
+      assert!(buffer.is_empty());
+      buffer.push(&ramp(format, 0, 100), 10..30).unwrap();
+      assert!(same_samples(
+        &buffer.take(20).unwrap(),
+        &ramp(format, 10, 20)
+      ));
+      assert!(buffer.push(&ramp(format, 0, 100), 90..101).is_err());
+    }
+  }
+
+  #[test]
+  fn long_runs_do_not_keep_consumed_samples() {
+    let mut buffer = AudioSampleBuffer::new(2, 48_000, AVSampleFormat::S16, None);
+    push(&mut buffer, &ramp(AVSampleFormat::S16, 0, 1)).unwrap();
+    for _ in 0..200 {
+      push(&mut buffer, &ramp(AVSampleFormat::S16, 1, 1000)).unwrap();
+      buffer.take(1000).unwrap();
+    }
+    assert_eq!(buffer.len(), 1);
+    assert!(buffer.planes[0].len() <= COMPACT_THRESHOLD + 2 * 4000);
+  }
+
+  #[test]
+  fn silence_of_unsigned_samples_is_the_midpoint() {
+    let mut buffer = AudioSampleBuffer::new(1, 8_000, AVSampleFormat::U8, None);
+    buffer.push_silence(3);
+    let frame = buffer.take(3).unwrap();
+    assert_eq!(frame.audio_channel_data(0).unwrap(), [0x80; 3]);
+  }
+
+  #[test]
+  fn other_formats_and_channel_counts_are_refused() {
+    let mut buffer = AudioSampleBuffer::new(1, 48_000, AVSampleFormat::S16, None);
+    assert!(push(&mut buffer, &ramp(AVSampleFormat::S16, 0, 4)).is_err());
+    let mut buffer = AudioSampleBuffer::new(2, 48_000, AVSampleFormat::S16p, None);
+    assert!(push(&mut buffer, &ramp(AVSampleFormat::S16, 0, 4)).is_err());
   }
 }

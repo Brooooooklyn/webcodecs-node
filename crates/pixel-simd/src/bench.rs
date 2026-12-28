@@ -6,6 +6,7 @@ use std::time::Instant;
 use crate::avif::{Constants, Matrix, RgbImpl, Transform};
 use crate::isa::Isa;
 use crate::webp::{Plane, Yuva420, yuva420_to_bgra_with};
+use crate::yuv420::{ChromaRow, RgbToYuv};
 use crate::*;
 
 const WIDTH: usize = 4000;
@@ -148,6 +149,29 @@ pub fn run() {
     }
     time("webp yuva420", &mut |dst| {
       yuva420_to_bgra_with(isa, &webp, dst, WIDTH * 4)
+    });
+    let matrix = RgbToYuv::new(0.2126, 0.0722, false, false);
+    time("rgba to y", &mut |dst| {
+      for (s, y) in src
+        .chunks(4 * WIDTH)
+        .zip(dst.chunks_mut(WIDTH))
+        .take(HEIGHT)
+      {
+        matrix.luma_with(isa, s, y);
+      }
+    });
+    time("rgba to u and v", &mut |dst| {
+      for (s, uv) in src.chunks(8 * WIDTH).zip(dst.chunks_mut(WIDTH)).take(ch) {
+        let (top, bottom) = s.split_at(4 * WIDTH);
+        let (u, v) = uv.split_at_mut(cw);
+        matrix.chroma_with(isa, [top, bottom], WIDTH, ChromaRow::Planar(u, v));
+      }
+    });
+    time("rgba to nv12", &mut |dst| {
+      for (s, uv) in src.chunks(8 * WIDTH).zip(dst.chunks_mut(WIDTH)).take(ch) {
+        let (top, bottom) = s.split_at(4 * WIDTH);
+        matrix.chroma_with(isa, [top, bottom], WIDTH, ChromaRow::Interleaved(uv));
+      }
     });
     time("avif up8", &mut |dst| {
       for (r, d) in dst.chunks_mut(WIDTH).take(HEIGHT).enumerate() {

@@ -1,3 +1,11 @@
+// Notices of libyuv and CrabbyAvif, for the code this file ports from them, changed in 2026:
+// Copyright 2011 The LibYuv Project Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be found in
+// licenses/libyuv-LICENSE.txt. An additional intellectual property rights grant can be found
+// in licenses/libyuv-PATENTS.txt.
+// Copyright 2024 Google LLC
+// Licensed under the Apache License, Version 2.0, in licenses/crabbyavif-LICENSE.txt.
+
 //! Decoded AVIF YUV(A) to 8-bit BGRA, byte for byte as Chrome 155 converts it: CrabbyAvif
 //! 3da6b895 rgb::Image::convert_from_yuv (BGRA, automatic chroma upsampling, unpremultiplied
 //! output) on the C rows of libyuv 2dd42573, or CrabbyAvif's f32 rgb_impl for the matrices
@@ -340,8 +348,7 @@ unsafe fn load8<'a>(
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::ffi::accessors::{ffframe_set_format, ffframe_set_height, ffframe_set_width};
-  use crate::ffi::avutil::{av_frame_get_buffer, av_get_pix_fmt};
+  use crate::ffi::avutil::pix_fmt_named;
   use std::os::raw::c_int;
 
   const ENOSYS: c_int = AVERROR_ENOSYS;
@@ -458,14 +465,7 @@ mod tests {
   ];
 
   fn frame(format: &str, width: usize, height: usize, planes: &[&str]) -> Frame {
-    let name = std::ffi::CString::new(format).unwrap();
-    let mut frame = Frame::new().unwrap();
-    unsafe {
-      ffframe_set_width(frame.as_mut_ptr(), width as c_int);
-      ffframe_set_height(frame.as_mut_ptr(), height as c_int);
-      ffframe_set_format(frame.as_mut_ptr(), av_get_pix_fmt(name.as_ptr()));
-      assert_eq!(av_frame_get_buffer(frame.as_mut_ptr(), 0), 0);
-    }
+    let mut frame = Frame::new_video_named(width as u32, height as u32, format);
     for (p, hex) in planes.iter().enumerate() {
       let rows = if p > 0 && format.starts_with("yuv420") {
         height.div_ceil(2)
@@ -561,34 +561,7 @@ mod tests {
       "gray12le",
       "gray10le",
     ];
-    let formats = names.map(|name| {
-      let name = std::ffi::CString::new(name).unwrap();
-      unsafe { av_get_pix_fmt(name.as_ptr()) }
-    });
-    assert_eq!(formats, FORMATS);
-  }
-
-  /// The rows take libyuv's constants from `pixel_simd::avif`, copyTo from accessors.c kRcYuv:
-  /// the same numbers, in the same order.
-  #[test]
-  fn libyuv_constants_match_copy_to() {
-    let c = include_str!("../ffi/accessors.c");
-    let (_, table) = c.split_once("kRcYuv[6][6] = {").unwrap();
-    let (table, _) = table.split_once("};").unwrap();
-    let rows: Vec<String> = table
-      .lines()
-      .filter_map(|line| {
-        Some(format!(
-          "Constants([{}])",
-          line.split_once('{')?.1.split_once('}')?.0
-        ))
-      })
-      .collect();
-    let ours: Vec<String> = [Matrix::Bt601, Matrix::Bt709, Matrix::Bt2020]
-      .into_iter()
-      .flat_map(|m| [false, true].map(|full| format!("{:?}", Constants::new(m, full))))
-      .collect();
-    assert_eq!(rows, ours);
+    assert_eq!(names.map(pix_fmt_named), FORMATS);
   }
 
   #[test]

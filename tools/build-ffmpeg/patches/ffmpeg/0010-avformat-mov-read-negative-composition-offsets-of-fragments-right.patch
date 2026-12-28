@@ -1,0 +1,71 @@
+Date: Wed, 23 Dec 2026 07:28:15 +0000
+Subject: avformat/mov: read negative composition offsets of fragments
+ right
+
+A negative composition offset raises dts_shift, which mov_finalize_packet()
+adds to the pts of every packet. mov_build_index() subtracts it from the
+timestamps in the index in return, but mov_read_trun() did not. So fragmented
+files with signed offsets, as in CMAF, were late by the largest offset, and
+packets before the first of them were not.
+---
+ libavformat/mov.c | 16 +++++++++++++---
+ 1 file changed, 13 insertions(+), 3 deletions(-)
+
+diff --git a/libavformat/mov.c b/libavformat/mov.c
+index 58f669a..7d54a36 100644
+--- a/libavformat/mov.c
++++ b/libavformat/mov.c
+@@ -5995,6 +5995,7 @@ static int mov_read_trun(MOVContext *c, AVIOContext *pb, MOVAtom atom)
+     int flags, distance, i;
+     int64_t prev_dts = AV_NOPTS_VALUE;
+     int next_frag_index = -1, index_entry_pos;
++    int dts_shift;
+     size_t requested_size;
+     size_t old_allocated_size;
+     AVIndexEntry *new_entries;
+@@ -6018,6 +6019,7 @@ static int mov_read_trun(MOVContext *c, AVIOContext *pb, MOVAtom atom)
+         return 0;
+     }
+     sc = st->priv_data;
++    dts_shift = sc->dts_shift;
+     if (sc->pseudo_stream_id+1 != frag->stsd_id && sc->pseudo_stream_id != -1)
+         return 0;
+ 
+@@ -6200,7 +6202,7 @@ static int mov_read_trun(MOVContext *c, AVIOContext *pb, MOVAtom atom)
+ 
+         mov_update_dts_shift(sc, ctts_duration, c->fc);
+         if (pts != AV_NOPTS_VALUE) {
+-            dts = pts - sc->dts_shift;
++            dts = pts;
+             if (flags & MOV_TRUN_SAMPLE_CTS) {
+                 dts -= ctts_duration;
+             } else {
+@@ -6226,11 +6228,11 @@ static int mov_read_trun(MOVContext *c, AVIOContext *pb, MOVAtom atom)
+         }
+         // Fragments can overlap in time.  Discard overlapping frames after
+         // decoding.
+-        if (prev_dts >= dts)
++        if (prev_dts >= av_sat_sub64(dts, dts_shift))
+             index_entry_flags |= AVINDEX_DISCARD_FRAME;
+ 
+         sti->index_entries[index_entry_pos].pos   = offset;
+-        sti->index_entries[index_entry_pos].timestamp = dts;
++        sti->index_entries[index_entry_pos].timestamp = av_sat_sub64(dts, dts_shift);
+         sti->index_entries[index_entry_pos].size  = sample_size;
+         sti->index_entries[index_entry_pos].min_distance = distance;
+         sti->index_entries[index_entry_pos].flags = index_entry_flags;
+@@ -6282,6 +6284,14 @@ static int mov_read_trun(MOVContext *c, AVIOContext *pb, MOVAtom atom)
+         entries = i;
+     }
+ 
++    // The timestamps in the index are early by dts_shift, which is added again
++    // for the pts. Keep it that way if a sample of this run raised it.
++    if (sc->dts_shift > dts_shift) {
++        for (int i = 0; i < sti->nb_index_entries; i++)
++            sti->index_entries[i].timestamp = av_sat_sub64(sti->index_entries[i].timestamp,
++                                                           sc->dts_shift - dts_shift);
++    }
++
+     // The end of this new fragment may overlap in time with the start
+     // of the next fragment in index_entries. Mark the samples in the next
+     // fragment that overlap with AVINDEX_DISCARD_FRAME

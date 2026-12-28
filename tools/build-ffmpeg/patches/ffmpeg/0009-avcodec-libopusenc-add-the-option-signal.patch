@@ -1,0 +1,49 @@
+Date: Wed, 23 Dec 2026 07:27:32 +0000
+Subject: avcodec/libopusenc: add the option signal
+
+WebCodecs lets an application say whether it encodes speech or music. libopus
+takes this hint, and otherwise detects it. The default stays the detection.
+
+The new option is private and does nothing unless it is set.
+---
+ libavcodec/libopusenc.c | 13 +++++++++++++
+ 1 file changed, 13 insertions(+)
+
+diff --git a/libavcodec/libopusenc.c b/libavcodec/libopusenc.c
+index 394911f..6fe54cb 100644
+--- a/libavcodec/libopusenc.c
++++ b/libavcodec/libopusenc.c
+@@ -44,6 +44,7 @@ typedef struct LibopusEncOpts {
+     int max_bandwidth;
+     int mapping_family;
+     int dtx;
++    int signal;
+ #ifdef OPUS_SET_PHASE_INVERSION_DISABLED_REQUEST
+     int apply_phase_inv;
+ #endif
+@@ -168,6 +169,14 @@ static int libopus_configure_encoder(AVCodecContext *avctx, OpusMSEncoder *enc,
+                "Unable to set DTX: %s\n",
+                opus_strerror(ret));
+ 
++    ret = opus_multistream_encoder_ctl(enc,
++                                       OPUS_SET_SIGNAL(opts->signal));
++    if (ret != OPUS_OK) {
++        av_log(avctx, AV_LOG_ERROR,
++               "Failed to set the signal type: %s\n", opus_strerror(ret));
++        return ret;
++    }
++
+     if (avctx->cutoff) {
+         ret = opus_multistream_encoder_ctl(enc,
+                                            OPUS_SET_MAX_BANDWIDTH(opts->max_bandwidth));
+@@ -567,6 +576,10 @@ static const AVOption libopus_options[] = {
+         { "constrained",    "Use constrained VBR",   0, AV_OPT_TYPE_CONST, { .i64 = 2 }, 0, 0, FLAGS, .unit = "vbr" },
+     { "mapping_family", "Channel Mapping Family",              OFFSET(mapping_family), AV_OPT_TYPE_INT,   { .i64 = -1 },   -1,  255,  FLAGS, .unit = "mapping_family" },
+     { "dtx", "Enable DTX (Discontinuous transmission)", OFFSET(dtx), AV_OPT_TYPE_BOOL, { .i64 = 0 }, 0, 1, FLAGS },
++    { "signal", "Type of the signal being encoded", OFFSET(signal), AV_OPT_TYPE_INT, { .i64 = OPUS_AUTO }, OPUS_AUTO, OPUS_SIGNAL_MUSIC, FLAGS, .unit = "signal" },
++        { "auto",           "Detect it",                               0, AV_OPT_TYPE_CONST, { .i64 = OPUS_AUTO },                            0, 0, FLAGS, .unit = "signal" },
++        { "voice",          "Bias towards the modes for speech",       0, AV_OPT_TYPE_CONST, { .i64 = OPUS_SIGNAL_VOICE },                    0, 0, FLAGS, .unit = "signal" },
++        { "music",          "Bias towards the modes for music",        0, AV_OPT_TYPE_CONST, { .i64 = OPUS_SIGNAL_MUSIC },                    0, 0, FLAGS, .unit = "signal" },
+ #ifdef OPUS_SET_PHASE_INVERSION_DISABLED_REQUEST
+     { "apply_phase_inv", "Apply intensity stereo phase inversion", OFFSET(apply_phase_inv), AV_OPT_TYPE_BOOL, { .i64 = 1 }, 0, 1, FLAGS },
+ #endif

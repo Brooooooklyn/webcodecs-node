@@ -1,3 +1,11 @@
+// Notices of libyuv and CrabbyAvif, for the code this file ports from them, changed in 2026:
+// Copyright 2011 The LibYuv Project Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be found in
+// licenses/libyuv-LICENSE.txt. An additional intellectual property rights grant can be found
+// in licenses/libyuv-PATENTS.txt.
+// Copyright 2024 Google LLC
+// Licensed under the Apache License, Version 2.0, in licenses/crabbyavif-LICENSE.txt.
+
 //! aarch64 NEON rows of `avif`. Each does whole vectors from the start and returns how many
 //! pixels (sample pairs for the upsampling) it did; the scalar code does the rest.
 
@@ -115,6 +123,26 @@ pub(super) fn yuv8(
     let y16 = [vzip1q_u8(yv, yv), vzip2q_u8(yv, yv)].map(|y| vreinterpretq_u16_u8(y));
     let bgr = bgr16(y16, load(&u[i..]), load(&v[i..]), &k);
     store_bgra(d, bgr, a.map_or(vdupq_n_u8(255), |a| load(&a[i..])));
+  }
+  16 * blocks.len()
+}
+
+#[target_feature(enable = "neon")]
+pub(super) fn expanded(
+  y16: &[u16],
+  u: &[u8],
+  v: &[u8],
+  a: &[u8],
+  k: &Constants,
+  dst: &mut [u8],
+) -> usize {
+  let k = K::new(k);
+  let (blocks, _) = dst.as_chunks_mut::<64>();
+  for (n, d) in blocks.iter_mut().enumerate() {
+    let i = 16 * n;
+    let y16 = [load16(&y16[i..]), load16(&y16[i + 8..])];
+    let bgr = bgr16(y16, load(&u[i..]), load(&v[i..]), &k);
+    store_bgra(d, bgr, load(&a[i..]));
   }
   16 * blocks.len()
 }

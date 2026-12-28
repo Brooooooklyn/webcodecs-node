@@ -1,0 +1,442 @@
+Date: Wed, 23 Dec 2026 05:50:24 +0000
+Subject: avcodec/libaomenc: add options for encoder control per frame
+
+frame_qp encodes a frame with the minimum and the maximum quantizer set to
+the requested one. The library only has 64 quantizers, so the q index is
+rounded up to the next one of these.
+
+live_config applies a new bit_rate, rc_max_rate, rc_min_rate or
+rc_buffer_size with aom_codec_enc_config_set(), which does not cause a key
+frame.
+
+encoder_flush allows avcodec_flush_buffers(). The library accepts frames
+after a drain, so there is nothing to reset but the queues of the wrapper.
+
+temporal_layers sets the layers with AV1E_SET_SVC_PARAMS, and the references
+of each frame with AV1E_SET_SVC_REF_FRAME_CONFIG. The wrapper inserts the
+periodic key frames, because the library would do so after the layer of the
+frame has been chosen.
+
+Also allow the speeds 9 to 11, which libaom has for real-time coding.
+---
+ libavcodec/libaomenc.c | 305 ++++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 283 insertions(+), 22 deletions(-)
+
+diff --git a/libavcodec/libaomenc.c b/libavcodec/libaomenc.c
+index 7cabea3..f210dec 100644
+--- a/libavcodec/libaomenc.c
++++ b/libavcodec/libaomenc.c
+@@ -139,6 +139,17 @@ typedef struct AOMEncoderContext {
+     int enable_dist_wtd_comp;
+     int enable_dual_filter;
+     AVDictionary *aom_params;
++
++    int frame_qp;
++    int live_config;
++    int encoder_flush;
++    int temporal_layers;
++    unsigned layer_index;               ///< position in the pattern of temporal layers
++    int min_quantizer, max_quantizer;   ///< limits for frames without a request
++    int gop_size;                       ///< key frame interval if the wrapper controls it, or 0
++    int gop_index;                      ///< frames since the last key frame
++    int64_t bit_rate, rc_max_rate, rc_min_rate; ///< rates in use
++    int rc_buffer_size;
+ } AOMContext;
+ 
+ #define OFFSET(x) offsetof(AOMContext, x)
+@@ -795,6 +806,193 @@ static const struct {
+     { AV1E_SET_ENABLE_SMOOTH_INTERINTRA,  OFFSET(enable_smooth_interintra) },
+ };
+ 
++/**
++ * Set everything that follows from the rates in the codec context.
++ */
++static void set_rates(AVCodecContext *avctx, struct aom_codec_enc_cfg *enccfg)
++{
++    AOMContext *ctx = avctx->priv_data;
++
++    if (avctx->bit_rate) {
++        enccfg->rc_target_bitrate = av_rescale_rnd(avctx->bit_rate, 1, 1000,
++                                                   AV_ROUND_NEAR_INF);
++        if (ctx->minsection_pct < 0)
++            enccfg->rc_2pass_vbr_minsection_pct =
++                avctx->rc_min_rate * 100LL / avctx->bit_rate;
++    }
++    if (ctx->maxsection_pct < 0 && avctx->rc_max_rate)
++        enccfg->rc_2pass_vbr_maxsection_pct =
++            avctx->rc_max_rate * 100LL / avctx->bit_rate;
++
++    if (avctx->rc_buffer_size)
++        enccfg->rc_buf_sz =
++            avctx->rc_buffer_size * 1000LL / avctx->bit_rate;
++    if (avctx->rc_initial_buffer_occupancy)
++        enccfg->rc_buf_initial_sz =
++            avctx->rc_initial_buffer_occupancy * 1000LL / avctx->bit_rate;
++    enccfg->rc_buf_optimal_sz = enccfg->rc_buf_sz * 5 / 6;
++
++    ctx->bit_rate       = avctx->bit_rate;
++    ctx->rc_max_rate    = avctx->rc_max_rate;
++    ctx->rc_min_rate    = avctx->rc_min_rate;
++    ctx->rc_buffer_size = avctx->rc_buffer_size;
++}
++
++/**
++ * Check the options for changes per frame, and set up the encoder for them.
++ */
++static av_cold int init_frame_options(AVCodecContext *avctx, struct aom_codec_enc_cfg *enccfg)
++{
++    AOMContext *ctx = avctx->priv_data;
++
++    if (!ctx->frame_qp && !ctx->live_config && !ctx->encoder_flush && ctx->temporal_layers == 1)
++        return 0;
++
++    if (enccfg->g_pass != AOM_RC_ONE_PASS || ctx->still_picture > 0) {
++        av_log(avctx, AV_LOG_ERROR, "frame_qp, live_config, encoder_flush and "
++               "temporal_layers are not supported in two-pass and still picture mode\n");
++        return AVERROR(EINVAL);
++    }
++
++    if (ctx->temporal_layers > 1 && ctx->usage != AOM_USAGE_REALTIME) {
++        av_log(avctx, AV_LOG_ERROR, "temporal_layers need the usage \"realtime\"\n");
++        return AVERROR(EINVAL);
++    }
++
++    if (ctx->frame_qp) {
++        /* A quantizer is requested by means of the quantizer limits, which the
++         * modes with a CQ level do not allow. */
++        if (ctx->crf >= 0)
++            enccfg->rc_min_quantizer = enccfg->rc_max_quantizer = ctx->crf;
++        if (enccfg->rc_end_usage != AOM_CBR)
++            enccfg->rc_end_usage = AOM_VBR;
++        ctx->min_quantizer = enccfg->rc_min_quantizer;
++        ctx->max_quantizer = enccfg->rc_max_quantizer;
++        ctx->aq_mode       = 0;
++    }
++
++    if (ctx->frame_qp || ctx->temporal_layers > 1) {
++        enccfg->g_lag_in_frames = 0;
++        /* The library may repeat an earlier quantizer for the key frames that
++         * it inserts, and has already assigned a layer to the frame then. */
++        ctx->gop_size       = FFMAX(enccfg->kf_max_dist, 1);
++        enccfg->kf_mode     = AOM_KF_DISABLED;
++        enccfg->kf_max_dist = INT_MAX;
++    }
++
++    return 0;
++}
++
++static int set_temporal_layers(AVCodecContext *avctx, const struct aom_codec_enc_cfg *enccfg)
++{
++    AOMContext *ctx = avctx->priv_data;
++    aom_svc_params_t params = {
++        .number_spatial_layers  = 1,
++        .number_temporal_layers = ctx->temporal_layers,
++        .scaling_factor_num[0]  = 1,
++        .scaling_factor_den[0]  = 1,
++    };
++
++    for (int i = 0; i < ctx->temporal_layers; i++) {
++        params.min_quantizers[i]       = enccfg->rc_min_quantizer;
++        params.max_quantizers[i]       = enccfg->rc_max_quantizer;
++        params.framerate_factor[i]     = 1 << (ctx->temporal_layers - 1 - i);
++        params.layer_target_bitrate[i] = enccfg->rc_target_bitrate *
++            (uint64_t)ff_encode_temporal_bitrate(ctx->temporal_layers, i) / 100;
++    }
++
++    if (aom_codec_control(&ctx->encoder, AV1E_SET_SVC_PARAMS, &params) != AOM_CODEC_OK) {
++        log_encoder_error(avctx, "Failed to set the temporal layers");
++        return AVERROR(EINVAL);
++    }
++    return 0;
++}
++
++/**
++ * Assign the next frame to its temporal layer. Buffer 0 holds the last frame of
++ * layer 0, and buffer 1 the last frame of layer 1. No frame of layer 0 refers
++ * to another buffer, not even without predicting from it.
++ */
++static int start_temporal_layer(AVCodecContext *avctx, int key)
++{
++    AOMContext *ctx = avctx->priv_data;
++    aom_svc_layer_id_t layer       = { 0 };
++    aom_svc_ref_frame_config_t ref = { 0 };
++    enum { LAST = 0, GOLDEN = 3 };
++
++    if (key)
++        ctx->layer_index = 0;
++    layer.temporal_layer_id = ff_encode_temporal_id(ctx->temporal_layers, ctx->layer_index);
++
++    ref.reference[LAST] = 1;
++    if (layer.temporal_layer_id == 0) {
++        ref.refresh[0] = 1;
++    } else if (ctx->temporal_layers == 3 && layer.temporal_layer_id == 1) {
++        ref.ref_idx[GOLDEN] = 1;
++        ref.refresh[1]      = 1;
++    } else if (ctx->layer_index % 4 == 3 && ctx->temporal_layers == 3) {
++        ref.ref_idx[LAST]     = 1;
++        ref.reference[GOLDEN] = 1;
++    }
++
++    if (aom_codec_control(&ctx->encoder, AV1E_SET_SVC_LAYER_ID, &layer) != AOM_CODEC_OK ||
++        aom_codec_control(&ctx->encoder, AV1E_SET_SVC_REF_FRAME_CONFIG, &ref) != AOM_CODEC_OK) {
++        log_encoder_error(avctx, "Failed to set the temporal layer of the frame");
++        return AVERROR_EXTERNAL;
++    }
++    return 0;
++}
++
++/**
++ * Reconfigure the encoder for the quantizer that is requested for the frame,
++ * and for rates that have changed since the previous frame.
++ */
++static int update_config(AVCodecContext *avctx, const AVFrame *frame)
++{
++    AOMContext *ctx = avctx->priv_data;
++    struct aom_codec_enc_cfg enccfg = *ctx->encoder.config.enc;
++    int changed = 0;
++
++    if (ctx->live_config &&
++        (ctx->bit_rate       != avctx->bit_rate    ||
++         ctx->rc_max_rate    != avctx->rc_max_rate ||
++         ctx->rc_min_rate    != avctx->rc_min_rate ||
++         ctx->rc_buffer_size != avctx->rc_buffer_size)) {
++        if (avctx->bit_rate <= 0) {
++            av_log(avctx, AV_LOG_ERROR, "Cannot change to a rate control without a bitrate\n");
++            return AVERROR(EINVAL);
++        }
++        set_rates(avctx, &enccfg);
++        changed = 1;
++    }
++
++    if (ctx->frame_qp) {
++        int min = ctx->min_quantizer, max = ctx->max_quantizer, q_index, ret;
++
++        ret = ff_encode_get_frame_quantizer(avctx, frame, 255, &q_index);
++        if (ret < 0)
++            return ret;
++        /* The library has 64 quantizers for all q indexes: 0, 4, 8, ..., 244,
++         * 249, 255. Take the smallest one that is not below the request. */
++        if (q_index >= 0)
++            min = max = q_index <= 244 ? (q_index + 3) / 4 : q_index <= 249 ? 62 : 63;
++        if (enccfg.rc_min_quantizer != min || enccfg.rc_max_quantizer != max) {
++            enccfg.rc_min_quantizer = min;
++            enccfg.rc_max_quantizer = max;
++            changed = 1;
++        }
++    }
++
++    if (!changed)
++        return 0;
++
++    if (aom_codec_enc_config_set(&ctx->encoder, &enccfg) != AOM_CODEC_OK) {
++        log_encoder_error(avctx, "Error reconfiguring encoder");
++        return AVERROR(EINVAL);
++    }
++    return ctx->temporal_layers > 1 ? set_temporal_layers(avctx, &enccfg) : 0;
++}
++
+ static av_cold int aom_init(AVCodecContext *avctx,
+                             const struct aom_codec_iface *iface)
+ {
+@@ -853,10 +1051,7 @@ static av_cold int aom_init(AVCodecContext *avctx,
+             enccfg.rc_end_usage = AOM_Q;
+     }
+ 
+-    if (avctx->bit_rate) {
+-        enccfg.rc_target_bitrate = av_rescale_rnd(avctx->bit_rate, 1, 1000,
+-                                                  AV_ROUND_NEAR_INF);
+-    } else if (enccfg.rc_end_usage != AOM_Q) {
++    if (!avctx->bit_rate && enccfg.rc_end_usage != AOM_Q) {
+         enccfg.rc_end_usage = AOM_Q;
+         ctx->crf = 32;
+         av_log(avctx, AV_LOG_WARNING,
+@@ -887,22 +1082,9 @@ static av_cold int aom_init(AVCodecContext *avctx,
+     enccfg.rc_2pass_vbr_bias_pct       = round(avctx->qcompress * 100);
+     if (ctx->minsection_pct >= 0)
+         enccfg.rc_2pass_vbr_minsection_pct = ctx->minsection_pct;
+-    else if (avctx->bit_rate)
+-        enccfg.rc_2pass_vbr_minsection_pct =
+-            avctx->rc_min_rate * 100LL / avctx->bit_rate;
+     if (ctx->maxsection_pct >= 0)
+         enccfg.rc_2pass_vbr_maxsection_pct = ctx->maxsection_pct;
+-    else if (avctx->rc_max_rate)
+-        enccfg.rc_2pass_vbr_maxsection_pct =
+-            avctx->rc_max_rate * 100LL / avctx->bit_rate;
+-
+-    if (avctx->rc_buffer_size)
+-        enccfg.rc_buf_sz =
+-            avctx->rc_buffer_size * 1000LL / avctx->bit_rate;
+-    if (avctx->rc_initial_buffer_occupancy)
+-        enccfg.rc_buf_initial_sz =
+-            avctx->rc_initial_buffer_occupancy * 1000LL / avctx->bit_rate;
+-    enccfg.rc_buf_optimal_sz = enccfg.rc_buf_sz * 5 / 6;
++    set_rates(avctx, &enccfg);
+ 
+     if (ctx->rc_undershoot_pct >= 0)
+         enccfg.rc_undershoot_pct = ctx->rc_undershoot_pct;
+@@ -969,6 +1151,10 @@ static av_cold int aom_init(AVCodecContext *avctx,
+         enccfg.kf_mode = AOM_KF_DISABLED;
+     }
+ 
++    res = init_frame_options(avctx, &enccfg);
++    if (res < 0)
++        return res;
++
+     /* Construct Encoder Context */
+     res = aom_codec_enc_init(&ctx->encoder, iface, &enccfg, flags);
+     if (res != AOM_CODEC_OK) {
+@@ -980,7 +1166,10 @@ static av_cold int aom_init(AVCodecContext *avctx,
+ 
+     // codec control failures are currently treated only as warnings
+     av_log(avctx, AV_LOG_DEBUG, "aom_codec_control\n");
+-    codecctl_int(avctx, AOME_SET_CPUUSED, ctx->cpu_used);
++    // the highest speeds only exist for some usages
++    res = codecctl_int(avctx, AOME_SET_CPUUSED, ctx->cpu_used);
++    if (res < 0)
++        return res;
+ 
+     for (size_t i = 0; i < FF_ARRAY_ELEMS(option_map); ++i) {
+         int val = *(int*)((char*)ctx + option_map[i].offset);
+@@ -1042,6 +1231,17 @@ static av_cold int aom_init(AVCodecContext *avctx,
+     }
+ #endif
+ 
++    if (ctx->frame_qp &&
++        aom_codec_control(&ctx->encoder, AV1E_SET_DELTAQ_MODE, 0) != AOM_CODEC_OK) {
++        log_encoder_error(avctx, "Failed to disable delta quantizers");
++        return AVERROR_EXTERNAL;
++    }
++    if (ctx->temporal_layers > 1) {
++        res = set_temporal_layers(avctx, &enccfg);
++        if (res < 0)
++            return res;
++    }
++
+     // provide dummy value to initialize wrapper, values will be updated each _encode()
+     aom_img_wrap(&ctx->rawimg, img_fmt, avctx->width, avctx->height, 1,
+                  (unsigned char*)1);
+@@ -1151,6 +1351,18 @@ static int storeframe(AVCodecContext *avctx, struct FrameListData *cx_frame,
+         cx_frame->have_sse = 0;
+     }
+ 
++    if (ctx->temporal_layers > 1) {
++        /* A key frame that the library decided on restarts the pattern. */
++        if (pkt->flags & AV_PKT_FLAG_KEY)
++            ctx->layer_index = 0;
++        ret = ff_encode_add_temporal_id(pkt, ff_encode_temporal_id(ctx->temporal_layers,
++                                                                   ctx->layer_index++));
++        if (ret < 0) {
++            av_packet_unref(pkt);
++            return ret;
++        }
++    }
++
+     if (avctx->flags & AV_CODEC_FLAG_GLOBAL_HEADER) {
+         ret = av_bsf_send_packet(ctx->bsf, pkt);
+         if (ret < 0) {
+@@ -1363,9 +1575,20 @@ static int aom_encode(AVCodecContext *avctx, AVPacket *pkt,
+             return AVERROR_INVALIDDATA;
+         }
+ 
+-        if (frame->pict_type == AV_PICTURE_TYPE_I)
++        res = update_config(avctx, frame);
++        if (res < 0)
++            return res;
++
++        if (frame->pict_type == AV_PICTURE_TYPE_I ||
++            ctx->gop_size && ctx->gop_index >= ctx->gop_size)
+             flags |= AOM_EFLAG_FORCE_KF;
+ 
++        if (ctx->temporal_layers > 1) {
++            res = start_temporal_layer(avctx, flags & AOM_EFLAG_FORCE_KF);
++            if (res < 0)
++                return res;
++        }
++
+         res = add_hdr_plus(avctx, rawimg, frame);
+         if (res < 0)
+             return res;
+@@ -1383,6 +1606,8 @@ static int aom_encode(AVCodecContext *avctx, AVPacket *pkt,
+     coded_size = queue_frames(avctx, pkt);
+     if (coded_size < 0)
+         return coded_size;
++    if (coded_size)
++        ctx->gop_index = pkt->flags & AV_PKT_FLAG_KEY ? 1 : ctx->gop_index + 1;
+ 
+     if (!frame && avctx->flags & AV_CODEC_FLAG_PASS1) {
+         size_t b64_size = AV_BASE64_SIZE(ctx->twopass_stats.sz);
+@@ -1438,6 +1663,35 @@ static int aom_encode(AVCodecContext *avctx, AVPacket *pkt,
+     return 0;
+ }
+ 
++/**
++ * Discard the frames that the encoder has not returned yet. The encoder goes
++ * on afterwards, and still predicts from the frames that it has returned.
++ */
++static av_cold void aom_flush(AVCodecContext *avctx)
++{
++    AOMContext *ctx = avctx->priv_data;
++    int pending;
++
++    do {
++        const struct aom_codec_cx_pkt *pkt;
++        const void *iter = NULL;
++
++        pending = 0;
++        if (aom_codec_encode(&ctx->encoder, NULL, 0, 1, 0) != AOM_CODEC_OK) {
++            log_encoder_error(avctx, "Error flushing encoder");
++            break;
++        }
++        while ((pkt = aom_codec_get_cx_data(&ctx->encoder, &iter)))
++            pending |= pkt->kind == AOM_CODEC_CX_FRAME_PKT;
++    } while (pending);
++
++    free_frame_list(ctx->coded_frame_list);
++    ctx->coded_frame_list = NULL;
++    ctx->have_sse = 0;
++    if (ctx->bsf)
++        av_bsf_flush(ctx->bsf);
++}
++
+ static const enum AVPixelFormat av1_pix_fmts[] = {
+     AV_PIX_FMT_YUV420P,
+     AV_PIX_FMT_YUV422P,
+@@ -1529,7 +1783,7 @@ static av_cold int av1_init(AVCodecContext *avctx)
+ 
+ #define VE AV_OPT_FLAG_VIDEO_PARAM | AV_OPT_FLAG_ENCODING_PARAM
+ static const AVOption options[] = {
+-    { "cpu-used",        "Quality/Speed ratio modifier",           OFFSET(cpu_used),        AV_OPT_TYPE_INT, {.i64 = 1}, 0, 8, VE},
++    { "cpu-used",        "Quality/Speed ratio modifier",           OFFSET(cpu_used),        AV_OPT_TYPE_INT, {.i64 = 1}, 0, 11, VE},
+     { "auto-alt-ref",    "Enable use of alternate reference "
+                          "frames (2-pass only)",                   OFFSET(auto_alt_ref),    AV_OPT_TYPE_INT, {.i64 = -1},      -1,      2,       VE},
+     { "lag-in-frames",   "Number of frames to look ahead at for "
+@@ -1600,6 +1854,11 @@ static const AVOption options[] = {
+     { "enable-masked-comp",           "Enable masked compound",                            OFFSET(enable_masked_comp),           AV_OPT_TYPE_BOOL, {.i64 = -1}, -1, 1, VE},
+     { "enable-interintra-comp",       "Enable interintra compound",                        OFFSET(enable_interintra_comp),       AV_OPT_TYPE_BOOL, {.i64 = -1}, -1, 1, VE},
+     { "enable-smooth-interintra",     "Enable smooth interintra mode",                     OFFSET(enable_smooth_interintra),     AV_OPT_TYPE_BOOL, {.i64 = -1}, -1, 1, VE},
++    { "frame_qp",        "Encode each frame with the q index requested by AVFrame.quality; "
++                         "disables lookahead and adaptive quantization", OFFSET(frame_qp), AV_OPT_TYPE_BOOL, {.i64 = 0}, 0, 1, VE},
++    { "live_config",     "Apply changes of the rates between frames",  OFFSET(live_config),     AV_OPT_TYPE_BOOL, {.i64 = 0}, 0, 1, VE},
++    { "encoder_flush",   "Accept frames again after avcodec_flush_buffers()", OFFSET(encoder_flush), AV_OPT_TYPE_BOOL, {.i64 = 0}, 0, 1, VE},
++    { "temporal_layers", "Number of temporal layers; more than one disables lookahead", OFFSET(temporal_layers), AV_OPT_TYPE_INT, {.i64 = 1}, 1, 3, VE},
+ #if AOM_ENCODER_ABI_VERSION >= 23
+     { "aom-params",                   "Set libaom options using a :-separated list of key=value pairs", OFFSET(aom_params), AV_OPT_TYPE_DICT, { 0 }, 0, 0, VE },
+ #endif
+@@ -1629,7 +1888,8 @@ const FFCodec ff_libaom_av1_encoder = {
+     .p.id           = AV_CODEC_ID_AV1,
+     .p.capabilities = AV_CODEC_CAP_DR1 | AV_CODEC_CAP_DELAY |
+                       AV_CODEC_CAP_ENCODER_RECON_FRAME |
+-                      AV_CODEC_CAP_OTHER_THREADS,
++                      AV_CODEC_CAP_OTHER_THREADS |
++                      AV_CODEC_CAP_ENCODER_FLUSH,
+     .color_ranges   = AVCOL_RANGE_MPEG | AVCOL_RANGE_JPEG,
+     .p.profiles     = NULL_IF_CONFIG_SMALL(ff_av1_profiles),
+     .p.priv_class   = &class_aom,
+@@ -1637,6 +1897,7 @@ const FFCodec ff_libaom_av1_encoder = {
+     .priv_data_size = sizeof(AOMContext),
+     .init           = av1_init,
+     FF_CODEC_ENCODE_CB(aom_encode),
++    .flush          = aom_flush,
+     .close          = aom_free,
+     .caps_internal  = FF_CODEC_CAP_NOT_INIT_THREADSAFE |
+                       FF_CODEC_CAP_INIT_CLEANUP |

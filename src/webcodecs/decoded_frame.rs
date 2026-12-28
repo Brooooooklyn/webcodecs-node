@@ -13,21 +13,24 @@
 //! - a lossy WebP that is not simple lossy: BGRA or BGRX, with libwebp's bytes (see `webp_rgb`)
 //! - AVIF: YUV planes, or BGRA or BGRX with CrabbyAvif's bytes, by Chrome's rule (see `avif_frame`)
 //!
-//! Hardware frames keep the label they had before (I420 for p010 and its siblings):
-//! how to expose them is a separate product decision. `copyTo()` refuses to read
-//! them as I420 because their memory does not match.
+//! A frame downloaded from a hardware surface follows the same rules: nv12 is NV12, and p010 and
+//! its siblings, which have no WebCodecs format, become I420P10 and its siblings.
 
 use crate::codec::{CodecError, Frame};
 use crate::ffi::accessors::{
-  ffframe_convert_decoded, ffframe_get_color_primaries, ffframe_get_colorspace,
-  ffframe_palette_has_alpha, ffpixfmt_describe,
+  ffframe_convert_decoded, ffframe_get_color_primaries, ffframe_get_color_trc,
+  ffframe_get_colorspace, ffframe_palette_has_alpha, ffpixfmt_describe,
 };
 use crate::ffi::avutil::av_frame_copy_props;
-use crate::ffi::{AVCodecID, AVColorRange, AVColorSpace, AVPixelFormat, check_error};
+use crate::ffi::{
+  AVCodecID, AVColorPrimaries, AVColorRange, AVColorSpace, AVColorTransferCharacteristic,
+  AVPixelFormat, check_error,
+};
 use crate::webcodecs::VideoPixelFormat;
 use crate::webcodecs::avif::AvifImage;
 use crate::webcodecs::avif_rgb::avif_to_bgra;
 use crate::webcodecs::image_hints::PixelHint;
+use crate::webcodecs::video_frame::color_range;
 use pixel_simd::{Alpha, Be16, Plane, Yuva420};
 
 // libavutil/pixdesc.h AV_PIX_FMT_FLAG_*
@@ -45,10 +48,8 @@ pub(crate) enum DecodedSource {
   /// says it:
   /// - `alpha`: the alpha it declares (WebP alpha flag; PNG: see `image_hints`). Chrome labels
   ///   the image BGRA or BGRX by it.
-  /// - `yuv`: whether Chrome decodes the image to YUV planes (AVIF: see `avif_frame`, and
-  ///   FFmpeg's single frame of an AVIF that `avif::parse` declines; WebP: a simple lossy file,
-  ///   whose first chunk is VP8). FFmpeg's AVIF YUV planes stay YUV either way; only planar RGB
-  ///   (gbrp) follows `yuv`.
+  /// - `yuv`: whether Chrome decodes the image to YUV planes (AVIF: see `avif_frame`; WebP: a simple
+  ///   lossy file, whose first chunk is VP8).
   /// - `pixels`: what a PNG header says about pixels FFmpeg decodes differently.
   Image {
     codec: AVCodecID,
@@ -56,10 +57,8 @@ pub(crate) enum DecodedSource {
     yuv: Option<bool>,
     pixels: PixelHint,
   },
-  /// VideoDecoder, software decoder
+  /// VideoDecoder
   Video,
-  /// VideoDecoder, frame downloaded from a hardware surface
-  HardwareVideo,
 }
 
 struct PixDesc {
@@ -80,6 +79,12 @@ fn describe(raw: i32) -> Result<PixDesc, CodecError> {
     log2_chroma_h: out[3],
     depth: out[4],
   })
+}
+
+/// The pixels, across and down, that share a chroma sample
+pub(crate) fn chroma_sample(frame: &Frame) -> Option<(u32, u32)> {
+  let desc = describe(frame.format_raw()).ok()?;
+  Some((1 << desc.log2_chroma_w, 1 << desc.log2_chroma_h))
 }
 
 /// What to do with a decoded frame.
@@ -156,15 +161,13 @@ fn choose(frame: &mut Frame, source: DecodedSource) -> Result<Choice, CodecError
     _ => None,
   };
   if let Some(yuv) = relabel {
-    frame.set_format(yuv);
+    frame.relabel(yuv)?;
     frame.set_color_range(AVColorRange::Jpeg);
     let format = VideoPixelFormat::from_av_format(yuv).unwrap_or(VideoPixelFormat::I420);
     return Ok(Choice::Keep(format));
   }
 
   match source {
-    // Unchanged from before this mapping existed (see the module comment).
-    DecodedSource::HardwareVideo => Ok(Choice::Keep(VideoPixelFormat::I420)),
     DecodedSource::Video => {
       // Chrome reports RGB video as I444 with the G, B, R planes.
       if let Some(format) = planar_rgb_format(av) {
@@ -210,20 +213,46 @@ fn choose(frame: &mut Frame, source: DecodedSource) -> Result<Choice, CodecError
 /// frame's (the AV1 sequence header: Chrome ignores the colr of a track). Where CrabbyAvif cannot
 /// convert, Chrome fails the decode, and so does this.
 pub(crate) fn avif_frame(
-  color: Frame,
+  mut color: Frame,
   alpha: Option<&Frame>,
   image: &AvifImage,
 ) -> Result<(Frame, VideoPixelFormat), CodecError> {
-  let (matrix, primaries, full_range) = match image.nclx {
-    Some(nclx) => (nclx.matrix.into(), nclx.primaries.into(), nclx.full_range),
-    None => unsafe {
-      (
-        ffframe_get_colorspace(color.as_ptr()),
-        ffframe_get_color_primaries(color.as_ptr()),
-        color.color_range() == AVColorRange::Jpeg,
-      )
-    },
-  };
+  let nclx = image.nclx.map(|nclx| {
+    let codes = [nclx.matrix, nclx.primaries, nclx.transfer].map(i32::from);
+    (codes, nclx.full_range)
+  });
+  let ([matrix, primaries, transfer], full_range) = nclx.unwrap_or_else(|| {
+    let frame = color.as_ptr();
+    let codes = unsafe {
+      [
+        ffframe_get_colorspace(frame),
+        ffframe_get_color_primaries(frame),
+        ffframe_get_color_trc(frame),
+      ]
+    };
+    (codes, color.color_range() == AVColorRange::Jpeg)
+  });
+  // Chrome's tags: MIAF's defaults for what is unspecified, and sRGB's transfer for BT.709's
+  color.set_colorspace(match AVColorSpace::from_code(matrix) {
+    // BT.470BG's is the same
+    AVColorSpace::Unspecified | AVColorSpace::Bt470bg => AVColorSpace::Smpte170m,
+    matrix => matrix,
+  });
+  color.set_color_primaries(match AVColorPrimaries::from_code(primaries) {
+    AVColorPrimaries::Unspecified => AVColorPrimaries::Bt709,
+    primaries => primaries,
+  });
+  color.set_color_trc(match AVColorTransferCharacteristic::from_code(transfer) {
+    AVColorTransferCharacteristic::Unspecified | AVColorTransferCharacteristic::Bt709 => {
+      AVColorTransferCharacteristic::Iec61966_2_1
+    }
+    transfer => transfer,
+  });
+  if let Some((primaries, transfer)) = image.profile {
+    color.set_color_primaries(primaries);
+    color.set_color_trc(transfer);
+  }
+  color.set_color_range(color_range(full_range));
   let gray = describe(color.format_raw())?.nb_components == 1;
   if image.color.len() == 1 && alpha.is_none() && !gray && !matches!(matrix, 16 | 17) {
     let source = DecodedSource::Image {
@@ -301,7 +330,7 @@ fn skia_image(
     frame.make_writable()?;
     edit_pixels(&mut frame, swap, alpha)?;
   }
-  frame.set_format(AVPixelFormat::Bgra);
+  frame.relabel(AVPixelFormat::Bgra)?;
   frame.set_colorspace(AVColorSpace::Rgb);
   frame.set_color_range(AVColorRange::Jpeg);
   Ok((frame, format))
@@ -442,6 +471,17 @@ fn video_target(desc: &PixDesc) -> VideoPixelFormat {
   }
 }
 
+/// A picture of a video with a plane each for U and V, as every format with alpha has them. What
+/// comes from hardware has both in one plane.
+pub(crate) fn separate_chroma(frame: Frame) -> Result<Frame, CodecError> {
+  let (frame, format) = decoded_frame_format(frame, DecodedSource::Video)?;
+  if format != VideoPixelFormat::NV12 {
+    return Ok(frame);
+  }
+  let desc = describe(frame.format_raw())?;
+  convert(&frame, VideoPixelFormat::I420, &desc, false)
+}
+
 /// Convert `src` to `format`.
 fn convert(
   src: &Frame,
@@ -465,27 +505,14 @@ fn convert(
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::ffi::avutil::pix_fmt_named;
 
   fn desc(name: &str) -> PixDesc {
-    let c = std::ffi::CString::new(name).unwrap();
-    let raw = unsafe { crate::ffi::avutil::av_get_pix_fmt(c.as_ptr()) };
-    describe(raw).unwrap()
+    describe(pix_fmt_named(name)).unwrap()
   }
 
-  #[test]
-  fn image_formats_have_ffmpegs_values() {
-    use AVPixelFormat as P;
-    for (name, format) in [
-      ("gray16be", P::Gray16be),
-      ("ya16be", P::Ya16be),
-      ("rgb48be", P::Rgb48be),
-      ("rgba64be", P::Rgba64be),
-    ] {
-      let c = std::ffi::CString::new(name).unwrap();
-      let raw = unsafe { crate::ffi::avutil::av_get_pix_fmt(c.as_ptr()) };
-      assert_eq!(raw, format.as_raw(), "{name}");
-      assert_eq!(AVPixelFormat::from_raw(raw), format, "{name}");
-    }
+  fn video(name: &str) -> Frame {
+    Frame::new_video_named(64, 48, name)
   }
 
   /// FFmpeg's Y, U, V, A planes and Chrome 155's bytes for lossy WebPs with an ALPH chunk.
@@ -565,6 +592,77 @@ mod tests {
     assert_eq!(video_target(&desc("yuv420p9le")), F::I420P10);
     assert_eq!(video_target(&desc("yuv422p14le")), F::I422P12);
     assert_eq!(video_target(&desc("yuva444p12le")), F::I444AP10);
+    assert_eq!(video_target(&desc("rgb24")), F::BGRX);
+    assert_eq!(video_target(&desc("gbrap")), F::BGRA);
+  }
+
+  /// What the hardware decoders of the platforms download (av_hwframe_transfer_get_formats): VAAPI
+  /// and D3D11 nv12, p010, p012, yuyv422, y210, y212, vuyx, xv30, xv36; VideoToolbox nv12, p010,
+  /// nv16, p210, nv24, p410 and their 16-bit forms; CUDA nv12, p010, p016, yuv444p.
+  #[test]
+  fn hardware_frames_keep_chroma_and_depth() {
+    use VideoPixelFormat as F;
+    for (downloaded, expected) in [
+      ("nv12", F::NV12),
+      ("p010le", F::I420P10),
+      ("p012le", F::I420P12),
+      ("p016le", F::I420P12),
+      ("nv16", F::I422),
+      ("yuyv422", F::I422),
+      ("y210le", F::I422P10),
+      ("p210le", F::I422P10),
+      ("y212le", F::I422P12),
+      ("p216le", F::I422P12),
+      ("nv24", F::I444),
+      ("vuyx", F::I444),
+      ("yuv444p", F::I444),
+      ("xv30le", F::I444P10),
+      ("p410le", F::I444P10),
+      ("xv36le", F::I444P12),
+      ("p416le", F::I444P12),
+    ] {
+      let frame = video(downloaded);
+      let (converted, actual) = decoded_frame_format(frame, DecodedSource::Video).unwrap();
+      assert_eq!(actual, expected, "{downloaded}");
+      assert_eq!(
+        converted.format(),
+        expected.to_av_format(),
+        "{downloaded}: the memory matches the label"
+      );
+    }
+  }
+
+  #[test]
+  fn p010_samples_become_i420p10() {
+    let frame = video("p010le");
+    let fill = |plane: usize, samples: [u16; 2]| {
+      let size = frame.linesize(plane) as usize * if plane == 0 { 48 } else { 24 };
+      // SAFETY: the plane has that many bytes, and nothing else uses them now.
+      let bytes = unsafe { std::slice::from_raw_parts_mut(frame.data(plane).cast_mut(), size) };
+      for (i, sample) in bytes.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+        // P010 keeps its ten bits at the top.
+        sample.copy_from_slice(&(samples[i % 2] << 6).to_le_bytes());
+      }
+    };
+    fill(0, [721, 721]);
+    fill(1, [300, 900]);
+    let (converted, _) = decoded_frame_format(frame, DecodedSource::Video).unwrap();
+    for (plane, expected) in [(0, 721u16), (1, 300), (2, 900)] {
+      let row = &converted.plane_data(plane).unwrap()[..64];
+      assert!(
+        row
+          .as_chunks::<2>()
+          .0
+          .iter()
+          .all(|sample| u16::from_le_bytes(*sample) == expected),
+        "plane {plane}"
+      );
+    }
+  }
+
+  #[test]
+  fn video_targets_of_formats_without_a_webcodecs_name() {
+    use VideoPixelFormat as F;
     assert_eq!(video_target(&desc("p010le")), F::I420P10);
     assert_eq!(video_target(&desc("nv16")), F::I422);
     assert_eq!(video_target(&desc("rgb24")), F::BGRX);

@@ -8,7 +8,7 @@
 import type { VideoColorSpaceInit } from '../../index.js'
 
 /** [YG, YB, UB, UG, VG, VR] */
-export type LibyuvTable = readonly [number, number, number, number, number, number]
+type LibyuvTable = readonly [number, number, number, number, number, number]
 
 export const LIBYUV = {
   I601: [18997, -1160, 128, 25, 52, 102],
@@ -39,17 +39,17 @@ function yuvPixel(y16: number, u: number, v: number, t: LibyuvTable): [number, n
 }
 
 /** 8-bit Y, U, V -> [R, G, B]. */
-export function yuvPixel8(y: number, u: number, v: number, t: LibyuvTable): [number, number, number] {
+function yuvPixel8(y: number, u: number, v: number, t: LibyuvTable): [number, number, number] {
   return yuvPixel(y * 0x0101, u, v, t)
 }
 
 /** 10-bit Y, U, V -> [R, G, B]. libyuv cuts chroma to 8 bits first. */
-export function yuvPixel10(y: number, u: number, v: number, t: LibyuvTable): [number, number, number] {
+function yuvPixel10(y: number, u: number, v: number, t: LibyuvTable): [number, number, number] {
   return yuvPixel((y << 6) | (y >> 4), Math.min(u >> 2, 255), Math.min(v >> 2, 255), t)
 }
 
 /** Planar YUV samples; `u`/`v` rows are `ceil(width / 2^hs)` samples wide. */
-export interface YuvPlanes {
+interface YuvPlanes {
   width: number
   /** log2 chroma subsampling: I420 1/1, I422 1/0, I444 0/0 */
   hs: number

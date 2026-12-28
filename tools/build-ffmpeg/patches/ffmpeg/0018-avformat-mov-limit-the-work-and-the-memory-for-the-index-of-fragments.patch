@@ -1,0 +1,187 @@
+Date: Wed, 23 Dec 2026 12:21:00 +0000
+Subject: avformat/mov: limit the work and the memory for the index of
+ fragments
+
+- An entry of a sidx box has 12 bytes, and allocated 64 bytes for each stream.
+  A file of 1.2 MB with 1000 tracks took 4 GB. The file size now limits this.
+- Every trun box searched all later fragments for samples that were already
+  read, although there are none unless the caller had seeked. With a large sidx
+  box, a file of 1.6 MB took 13 seconds, and one of 7 MB many minutes. Remember
+  the end of the fragments that can have such samples.
+- Sidx boxes whose entries come between each other moved the rest of the index
+  for each entry, and trun boxes whose composition offsets fall changed all
+  samples each. Limit how many entries one file can move or change this way.
+- Each sidx box searched the whole index for the first stream with a sidx box.
+- mov_read_sidx() believed the number of entries, and read them from what
+  follows the box. A list of small boxes read the rest of the file many times.
+---
+ libavformat/isom.h |  3 +++
+ libavformat/mov.c  | 64 ++++++++++++++++++++++++++++++++++------------
+ 2 files changed, 50 insertions(+), 17 deletions(-)
+
+diff --git a/libavformat/isom.h b/libavformat/isom.h
+index a7cbb34..7a4e04d 100644
+--- a/libavformat/isom.h
++++ b/libavformat/isom.h
+@@ -167,6 +167,8 @@ typedef struct MOVFragmentIndex {
+     int allocated_size;
+     int complete;
+     int current;
++    int nb_read;             ///< no item from this one on has samples in the index
++    int64_t nb_stream_info;  ///< of all items
+     int nb_items;
+     MOVFragmentIndexItem * item;
+ } MOVFragmentIndex;
+@@ -362,6 +364,7 @@ typedef struct MOVContext {
+     int has_looked_for_mfra;
+     int use_tfdt;
+     MOVFragmentIndex frag_index;
++    int64_t index_changes;       ///< later changes to entries of the indexes
+     int atom_depth;
+     unsigned int aax_mode;  ///< 'aax' file has been detected
+     uint8_t file_key[20];
+diff --git a/libavformat/mov.c b/libavformat/mov.c
+index 2fb9920..4f449f4 100644
+--- a/libavformat/mov.c
++++ b/libavformat/mov.c
+@@ -1790,6 +1790,24 @@ static int search_frag_timestamp(AVFormatContext *s, MOVFragmentIndex *frag_inde
+     return a;
+ }
+ 
++/* A list in the wrong order moves the rest of an index for each new entry */
++#define MAX_INDEX_CHANGES (1 << 30)
++
++static int count_index_changes(MOVContext *c, int changes)
++{
++    if (c->index_changes > MAX_INDEX_CHANGES)
++        return AVERROR_INVALIDDATA;
++    c->index_changes += changes;
++    if (c->index_changes <= MAX_INDEX_CHANGES)
++        return 0;
++    av_log(c->fc, AV_LOG_ERROR, "Too many changes to the index\n");
++    return AVERROR_INVALIDDATA;
++}
++
++/* How many MOVFragmentStreamInfo a file always gets. An entry of a sidx box has
++ * 12 bytes, and makes one of 64 bytes for each stream. */
++#define MIN_STREAM_INFO (1 << 20)
++
+ static int update_frag_index(MOVContext *c, int64_t offset)
+ {
+     int index, i;
+@@ -1802,6 +1820,17 @@ static int update_frag_index(MOVContext *c, int64_t offset)
+         c->frag_index.item[index].moof_offset == offset)
+         return index;
+ 
++    if (c->frag_index.nb_stream_info > MIN_STREAM_INFO) {
++        int64_t size = avio_size(c->fc->pb);
++        if (size > 0 && c->frag_index.nb_stream_info > size / 8) {
++            av_log(c->fc, AV_LOG_ERROR, "Too many fragments for the size of the file\n");
++            return -1;
++        }
++    }
++
++    if (count_index_changes(c, c->frag_index.nb_items - index) < 0)
++        return -1;
++
+     // offset is not yet in frag index.
+     // Insert new item at index (sorted by moof offset)
+     item = av_fast_realloc(c->frag_index.item,
+@@ -1847,6 +1876,9 @@ static int update_frag_index(MOVContext *c, int64_t offset)
+     item->moof_offset = offset;
+     item->stream_info = frag_stream_info;
+     c->frag_index.nb_items++;
++    c->frag_index.nb_stream_info += item->nb_stream_info;
++    if (index < c->frag_index.nb_read)
++        c->frag_index.nb_read++;
+ 
+     return index;
+ }
+@@ -1859,7 +1891,7 @@ static void fix_frag_index_entries(MOVFragmentIndex *frag_index, int index,
+ 
+     if (index < 0)
+         return;
+-    for (i = index; i < frag_index->nb_items; i++) {
++    for (i = index; i < frag_index->nb_read; i++) {
+         frag_stream_info = get_frag_stream_info(frag_index, i, id);
+         if (frag_stream_info && frag_stream_info->index_entry >= 0)
+             frag_stream_info->index_entry += entries;
+@@ -6030,7 +6062,7 @@ static int mov_read_trun(MOVContext *c, AVIOContext *pb, MOVAtom atom)
+     // and it's samples are in index_entries at the given position.
+     // New index entries will be inserted before the index_entry found.
+     index_entry_pos = sti->nb_index_entries;
+-    for (i = c->frag_index.current + 1; i < c->frag_index.nb_items; i++) {
++    for (i = c->frag_index.current + 1; i < c->frag_index.nb_read; i++) {
+         frag_stream_info = get_frag_stream_info(&c->frag_index, i, frag->track_id);
+         if (frag_stream_info && frag_stream_info->index_entry >= 0) {
+             next_frag_index = i;
+@@ -6182,6 +6214,7 @@ static int mov_read_trun(MOVContext *c, AVIOContext *pb, MOVAtom atom)
+         frag_stream_info->index_entry = index_entry_pos;
+         if (frag_stream_info->index_base < 0)
+             frag_stream_info->index_base = index_entry_pos;
++        c->frag_index.nb_read = FFMAX(c->frag_index.nb_read, c->frag_index.current + 1);
+     }
+ 
+     if (index_entry_pos > 0)
+@@ -6287,6 +6320,9 @@ static int mov_read_trun(MOVContext *c, AVIOContext *pb, MOVAtom atom)
+     // The timestamps in the index are early by dts_shift, which is added again
+     // for the pts. Keep it that way if a sample of this run raised it.
+     if (sc->dts_shift > dts_shift) {
++        int ret = count_index_changes(c, sti->nb_index_entries);
++        if (ret < 0)
++            return ret;
+         for (int i = 0; i < sti->nb_index_entries; i++)
+             sti->index_entries[i].timestamp = av_sat_sub64(sti->index_entries[i].timestamp,
+                                                            sc->dts_shift - dts_shift);
+@@ -6330,7 +6366,7 @@ static int mov_read_sidx(MOVContext *c, AVIOContext *pb, MOVAtom atom)
+     int64_t offset = av_sat_add64(avio_tell(pb), atom.size), pts, timestamp;
+     uint8_t version, is_complete;
+     int64_t offadd;
+-    unsigned i, j, track_id, item_count;
++    unsigned i, track_id, item_count;
+     AVStream *st = NULL;
+     AVStream *ref_st = NULL;
+     MOVStreamContext *sc, *ref_sc = NULL;
+@@ -6381,7 +6417,7 @@ static int mov_read_sidx(MOVContext *c, AVIOContext *pb, MOVAtom atom)
+     avio_rb16(pb); // reserved
+ 
+     item_count = avio_rb16(pb);
+-    if (item_count == 0)
++    if (item_count == 0 || atom.size < (version ? 32 : 24) + item_count * 12LL)
+         return AVERROR_INVALIDDATA;
+ 
+     for (i = 0; i < item_count; i++) {
+@@ -6431,19 +6467,11 @@ static int mov_read_sidx(MOVContext *c, AVIOContext *pb, MOVAtom atom)
+     }
+ 
+     if (is_complete) {
+-        // Find first entry in fragment index that came from an sidx.
+-        // This will pretty much always be the first entry.
+-        for (i = 0; i < c->frag_index.nb_items; i++) {
+-            MOVFragmentIndexItem * item = &c->frag_index.item[i];
+-            for (j = 0; ref_st == NULL && j < item->nb_stream_info; j++) {
+-                MOVFragmentStreamInfo * si;
+-                si = &item->stream_info[j];
+-                if (si->sidx_pts != AV_NOPTS_VALUE) {
+-                    ref_st = c->fc->streams[j];
+-                    ref_sc = ref_st->priv_data;
+-                    break;
+-                }
+-            }
++        // The other streams get the duration of the first one with an sidx
++        for (i = 0; i < c->fc->nb_streams && !ref_st; i++) {
++            ref_sc = c->fc->streams[i]->priv_data;
++            if (ref_sc->has_sidx)
++                ref_st = c->fc->streams[i];
+         }
+         if (ref_st) for (i = 0; i < c->fc->nb_streams; i++) {
+             st = c->fc->streams[i];
+@@ -11818,6 +11846,8 @@ static int mov_read_packet(AVFormatContext *s, AVPacket *pkt)
+             mov->frag_index.nb_items = 0;
+             mov->frag_index.allocated_size = 0;
+             mov->frag_index.current = -1;
++            mov->frag_index.nb_read = 0;
++            mov->frag_index.nb_stream_info = 0;
+             mov->frag_index.complete = 0;
+         }
+ 

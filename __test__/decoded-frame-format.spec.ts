@@ -287,7 +287,13 @@ const IMAGE_CASES: [string, Uint8Array, string, VideoPixelFormat, number[]][] = 
     [0, 0, 0, 255, 255, 255, 255, 0, 119, 119, 119, 255, 255, 255, 255, 0],
   ],
   // RGBA is swapped to BGRA, not premultiplied: the alpha-0 pixel keeps its color
-  ['RGBA PNG (rgba)', png(2, 1, 6, 8, [[10, 20, 30, 40, 50, 60, 70, 0]]), 'image/png', 'BGRA', [30, 20, 10, 40, 70, 60, 50, 0]],
+  [
+    'RGBA PNG (rgba)',
+    png(2, 1, 6, 8, [[10, 20, 30, 40, 50, 60, 70, 0]]),
+    'image/png',
+    'BGRA',
+    [30, 20, 10, 40, 70, 60, 50, 0],
+  ],
   [
     'RGB PNG with tRNS (rgba)',
     png(3, 1, 2, 8, [[1, 2, 3, 10, 20, 30, 1, 2, 3]], [['tRNS', [0, 1, 0, 2, 0, 3]]]),
@@ -348,7 +354,10 @@ const IMAGE_CASES: [string, Uint8Array, string, VideoPixelFormat, number[]][] = 
     ]),
     'image/gif',
     'BGRX',
-    [0, 0, 255, 255, 0, 255, 0, 255, 255, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255],
+    [
+      0, 0, 255, 255, 0, 255, 0, 255, 255, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 255, 0, 255, 0,
+      255, 0, 0, 255, 255,
+    ],
   ],
   [
     '24-bit BMP (bgr24)',
@@ -414,12 +423,18 @@ const IMAGE_CASES: [string, Uint8Array, string, VideoPixelFormat, number[]][] = 
     bmp(5, 2, 4, [], { compression: 2, palette: GIF_PALETTE, raw: [5, 0x12, 0, 0, 0, 3, 0x30, 0x20, 0, 1] }),
     'image/bmp',
     'BGRX',
-    [255, 255, 255, 255, 0, 0, 255, 255, 255, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255].concat(
-      [0, 255, 0, 255, 255, 0, 0, 255, 0, 255, 0, 255, 255, 0, 0, 255, 0, 255, 0, 255],
-    ),
+    [255, 255, 255, 255, 0, 0, 255, 255, 255, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255].concat([
+      0, 255, 0, 255, 255, 0, 0, 255, 0, 255, 0, 255, 255, 0, 0, 255, 0, 255, 0, 255,
+    ]),
   ],
   // 32-bit: alpha only from a V3+ bitfield alpha mask, or a V4+ BI_RGB alpha mask
-  ['32-bit BMP with alpha bytes (bgra)', bmp(2, 1, 32, [[30, 20, 10, 128, 60, 50, 40, 0]]), 'image/bmp', 'BGRX', [30, 20, 10, 255, 60, 50, 40, 255]],
+  [
+    '32-bit BMP with alpha bytes (bgra)',
+    bmp(2, 1, 32, [[30, 20, 10, 128, 60, 50, 40, 0]]),
+    'image/bmp',
+    'BGRX',
+    [30, 20, 10, 255, 60, 50, 40, 255],
+  ],
   [
     'V3 BMP with BI_RGB and an alpha mask (bgra)',
     bmp(2, 1, 32, [[30, 20, 10, 128, 60, 50, 40, 0]], { header: 56, masks: BGRA_MASKS }),
@@ -685,7 +700,11 @@ test('ImageDecoder: a BMP bitfield mask the image crate rejects fails the metada
       name: 'InvalidStateError',
       message: 'Failed to retrieve track metadata.',
     })
-    await t.throwsAsync(pending, { instanceOf: DOMException, name: 'EncodingError', message: 'Failed to decode frame at index 0' })
+    await t.throwsAsync(pending, {
+      instanceOf: DOMException,
+      name: 'EncodingError',
+      message: 'Failed to decode frame at index 0',
+    })
     t.true(decoder.closed)
   }
 })
@@ -938,7 +957,7 @@ test('ImageDecoder: a JPEG with a desired area at least its own decodes at full 
   }
 })
 
-test("ImageDecoder: four-colors.jpg at desired sizes has Chrome's size and bytes, with Chrome's 32-bit math", async (t) => {
+test("ImageDecoder: four-colors.jpg at desired sizes has Chrome's size and bytes", async (t) => {
   const data = wptFixture('four-colors.jpg')
   // sha256 of Chrome's copyTo() bytes (BGRX)
   const full = 'da76d824e943b611eba6c53b51254d65789dc0e2d5722ea3f10469666fce7d8a'
@@ -954,10 +973,13 @@ test("ImageDecoder: four-colors.jpg at desired sizes has Chrome's size and bytes
     [160.9, 120.9, [160, 120], half],
     [319, 239, [280, 210], sevenEighths],
     [40, 30, [40, 30], eighth],
-    // 4 bytes per desired pixel wrap at 2^32 (to 262144 and 18532 bytes)
-    [65536, 16385, [280, 210], sevenEighths],
-    [46341, 46341, [40, 30], eighth],
+    // 1/8 is the smallest that libjpeg can do
+    [39, 30, [40, 30], eighth],
+    [1, 1, [40, 30], eighth],
     [640, 480, [320, 240], full],
+    // Chrome refuses these: their pixels need more than INT_MAX bytes
+    [46341, 46341, [320, 240], full],
+    [65536, 16384, [320, 240], full],
     // 0 (also null), or a side of 2^31 or more (a negative int): no desired size
     [0, 120, [320, 240], full],
     [null, 120, [320, 240], full],
@@ -971,9 +993,6 @@ test("ImageDecoder: four-colors.jpg at desired sizes has Chrome's size and bytes
     t.is(sha256((await rawCopy(image)).bytes), hash, label)
     image.close()
   }
-  // the budget wraps to 0: under 1/64 of the image
-  const decoder = new ImageDecoder({ data, type: 'image/jpeg', desiredWidth: 65536, desiredHeight: 16384 })
-  await t.throwsAsync(decoder.tracks.ready, { name: 'InvalidStateError', message: 'Failed to retrieve track metadata.' })
 })
 
 // ============================================================================
@@ -1125,7 +1144,7 @@ test("ImageDecoder: an AVIF with the identity matrix and an alpha plane decodes 
 const avifFixture = (name: string) =>
   new Uint8Array(readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'fixtures/avif', name)))
 
-// [fixture (avifenc 1.4.2, 64x48), ImageDecoderInit, then Chrome 155's format, size, frame count
+// [fixture (avifenc 1.4.2, 64x48; grid8_100x90a: tiles of libaom), ImageDecoderInit, then Chrome 155's format, size, frame count
 // and the sha256 of each frame's copyTo() bytes]. Chrome keeps the YUV planes of one image
 // without alpha, unless it is 4:0:0 or YCgCo-Re/Ro. Any other image is BGRA when it has an alpha
 // image (even one whose samples are all 255), else BGRX.
@@ -1154,11 +1173,28 @@ const AVIF_CASES: [string, Record<string, unknown>, VideoPixelFormat, [number, n
   ['odd8_444a.avif', {}, 'BGRA', [33, 17], 1, ['bf1ab6699fda669efb8ebdd8fd981f5c1586115e8c2c0eda09a6dcdab25eff57']],
   // a8_420 with the nclx matrix patched to BT.709 (the AV1 sequence header says BT.601): the
   // item's nclx wins
-  ['cpatch_m1_420a.avif', {}, 'BGRA', [64, 48], 1, ['25fb011f3b3e84b281eef8b8f255aeeea9ccfd4e7a68015786c0c661c5768696']],
+  [
+    'cpatch_m1_420a.avif',
+    {},
+    'BGRA',
+    [64, 48],
+    1,
+    ['25fb011f3b3e84b281eef8b8f255aeeea9ccfd4e7a68015786c0c661c5768696'],
+  ],
   // a8_420 with iloc v2 and the colour item in 'idat', as 2 extents in reverse order
   ['idat8_420a.avif', {}, 'BGRA', [64, 48], 1, ['e9ea7a5738019e824d3a4048bfebf4a1b2d5f66a497b6b444df1667b8f6fcc66']],
-  // avifenc --progressive: an item in 2 extents, which FFmpeg's mov demuxer cannot read
+  // avifenc --progressive: an item in 2 extents
   ['prog8_420.avif', {}, 'I420', [64, 48], 1, ['381aafb402b14a233d14a58489c086c48ec0de61f4bcc00313a8b8c11906803f']],
+  // four 64x64 tiles, and four that stick out of the picture, each with its own alpha item
+  ['grid8_420.avif', {}, 'I420', [128, 128], 1, ['bb3ecf30875be831274210fd24ac23e46642d2e700cf67ef6a32ed62d16b024a']],
+  [
+    'grid8_100x90a.avif',
+    {},
+    'BGRA',
+    [100, 90],
+    1,
+    ['bb0be6fedd7125cdd27d10c97f6a8c06b8bab6c3fb6ef444baed1f6ccf7fb2a2'],
+  ],
   // no alpha, but 4:0:0 or YCgCo-Re
   ['s10_400.avif', {}, 'BGRX', [64, 48], 1, ['94364978ed150d6a3974f676af44f5204964fef827681bc558658f4495591e29']],
   ['nm16_444_10.avif', {}, 'BGRX', [64, 48], 1, ['188a34848b8092799c3e054c8d828cc9c1066ae7aedbc511353e23276f5810f8']],
@@ -1307,12 +1343,13 @@ test('ImageDecoder: AVIF track times are f64 seconds truncated to microseconds, 
   }
 })
 
-// 256-byte chunks, 5 ms apart
-const avifStream = (data: Uint8Array) => {
+// 256-byte chunks, 5 ms apart, but the last one not before `rest`
+const avifStream = (data: Uint8Array, rest?: Promise<void>) => {
   let offset = 0
   return new ReadableStream<Uint8Array>({
     async pull(controller) {
       await new Promise((resolve) => setTimeout(resolve, 5))
+      if (offset + 256 >= data.length) await rest
       if (offset >= data.length) return controller.close()
       controller.enqueue(data.slice(offset, offset + 256))
       offset += 256
@@ -1334,7 +1371,9 @@ const avifErrorStream = (data: Uint8Array) => {
 }
 
 test('ImageDecoder: a streamed AVIF with an alpha track is BGRA from its first frame, like Chrome', async (t) => {
-  const decoder = new ImageDecoder({ data: avifStream(avifFixture('panim8_420a.avif')), type: 'image/avif' })
+  let sendRest!: () => void
+  const rest = new Promise<void>((resolve) => (sendRest = resolve))
+  const decoder = new ImageDecoder({ data: avifStream(avifFixture('panim8_420a.avif'), rest), type: 'image/avif' })
   const { image } = await decoder.decode({ frameIndex: 0 })
   t.false(decoder.complete)
   t.is(decoder.tracks.selectedTrack?.frameCount, 3)
@@ -1343,6 +1382,7 @@ test('ImageDecoder: a streamed AVIF with an alpha track is BGRA from its first f
   t.is(image.format, 'BGRA')
   t.is(sha256((await rawCopy(image)).bytes), AVIF_CASES.find((c) => c[0] === 'panim8_420a.avif')![5][0])
   image.close()
+  sendRest()
   await decoder.completed
   decoder.close()
 })
@@ -1376,7 +1416,10 @@ test('ImageDecoder: an AVIF whose track samples end past its data fails the meta
   const data = avifFixture('avis1_8_420.avif')
   new DataView(data.buffer).setUint32(Buffer.from(data).indexOf('stsc') + 16, 3)
   const decoder = new ImageDecoder({ data, type: 'image/avif' })
-  await t.throwsAsync(decoder.tracks.ready, { name: 'InvalidStateError', message: 'Failed to retrieve track metadata.' })
+  await t.throwsAsync(decoder.tracks.ready, {
+    name: 'InvalidStateError',
+    message: 'Failed to retrieve track metadata.',
+  })
 })
 
 test('ImageDecoder: a complete AVIF fails the metadata at its first track sample past the data, before it lists the others', (t) => {
@@ -1451,11 +1494,15 @@ test('ImageDecoder: a streamed AVIF track that ends before its last samples fail
   // A decode() made before the data ended, of a frame whose samples never come (cut 100 bytes
   // into sample 1)
   const early = new ImageDecoder({ data: avifStream(data.slice(0, 2041)), type: 'image/avif' })
-  await t.throwsAsync(early.decode({ frameIndex: 1 }), {
+  const failing = t.throwsAsync(early.decode({ frameIndex: 1 }), {
     name: 'EncodingError',
     message: 'Failed to decode frame at index 1',
   })
-  t.is(early.tracks.selectedTrack?.frameCount, 3)
+  await early.tracks.ready
+  const track = early.tracks.selectedTrack
+  await failing
+  t.is(track?.frameCount, 3)
+  t.is(early.tracks.length, 0)
   t.true(early.closed)
 })
 
@@ -1707,6 +1754,13 @@ test('ImageDecoder: reset() keeps terminal-stream rules for a truncated AVIF ite
       'Failed to decode frame at index 0',
       true,
     ],
+    [
+      'last tile of a grid',
+      avifFixture('grid8_420.avif').slice(0, -100),
+      'EncodingError',
+      'Failed to decode frame at index 0',
+      true,
+    ],
   ] as const
   for (const [cut, data, name, message, closes] of cuts) {
     for (const [end, stream] of [
@@ -1754,7 +1808,7 @@ test('ImageDecoder: a complete AVIF that ends before a box its brands need fails
     t.true(decoder.complete)
     t.true(decoder.closed)
     // Chrome ends the data on a stream error as at its end. (Chrome then resolves `completed`;
-    // here it rejects with the stream's error, for every format.)
+    // here it rejects with a NotReadableError, for every format.)
     const failing = new ImageDecoder({ data: avifErrorStream(data), type: 'image/avif' })
     const failed = failing.completed
     await t.throwsAsync(failing.tracks.ready, metadataError, `${label}, stream error`)
@@ -1766,7 +1820,10 @@ test('ImageDecoder: a complete AVIF that ends before a box its brands need fails
 
 test('ImageDecoder: a streamed AVIF track whose samples never came before a stream error fails decode(), like Chrome', async (t) => {
   // anim8_420: moov ends at byte 993, sample 0 starts at byte 1001
-  const decoder = new ImageDecoder({ data: avifErrorStream(avifFixture('anim8_420.avif').slice(0, 1001)), type: 'image/avif' })
+  const decoder = new ImageDecoder({
+    data: avifErrorStream(avifFixture('anim8_420.avif').slice(0, 1001)),
+    type: 'image/avif',
+  })
   const pending = decoder.decode()
   await decoder.tracks.ready
   t.is(decoder.tracks.selectedTrack?.frameCount, 3)
@@ -1780,7 +1837,7 @@ test("ImageDecoder: a streamed AVIF whose samples pass Chrome's 256 MB size hint
   const data = avifFixture('anim8_420.avif')
   new DataView(data.buffer).setUint32(Buffer.from(data).indexOf('stco') + 12, 0x10000000 - 100)
   const metadataError = { name: 'InvalidStateError', message: 'Failed to retrieve track metadata.' }
-  const streamed = new ImageDecoder({ data: avifStream(data), type: 'image/avif' })
+  const streamed = new ImageDecoder({ data: avifStream(data, new Promise(() => {})), type: 'image/avif' })
   const completed = streamed.completed
   await t.throwsAsync(streamed.tracks.ready, metadataError)
   // before the data ended
@@ -1790,12 +1847,53 @@ test("ImageDecoder: a streamed AVIF whose samples pass Chrome's 256 MB size hint
   await t.throwsAsync(whole.tracks.ready, metadataError)
 })
 
-test('ImageDecoder: a grid AVIF still decodes with FFmpeg, to its first tile', async (t) => {
-  // Chrome 155 decodes all 4 tiles (I420 128x128); grids are not read like CrabbyAvif yet
-  const image = await decodeImage(avifFixture('grid8_420.avif'), 'image/avif')
-  t.is(image.format, 'I420')
-  t.deepEqual([image.codedWidth, image.codedHeight], [64, 64])
-  image.close()
+/** An AVIF fixture with other bytes after the first `box` */
+function patchedAvif(name: string, box: string, offset: number, bytes: number[]) {
+  const data = avifFixture(name)
+  data.set(bytes, Buffer.from(data).indexOf(box) + 4 + offset)
+  return data
+}
+
+test('ImageDecoder: a grid AVIF whose tiles do not make its picture fails, like Chrome', async (t) => {
+  // four tiles of 64x64. 'mdat' starts with version, flags, rows - 1, columns - 1, width, height
+  const layout = (rows: number, columns: number, width: number, height: number) =>
+    patchedAvif('grid8_420.avif', 'mdat', 0, [0, 0, rows - 1, columns - 1, 0, width, 0, height])
+  const metadataError = { name: 'InvalidStateError', message: 'Failed to retrieve track metadata.' }
+  const decodeError = { name: 'EncodingError', message: 'Failed to decode frame at index 0' }
+  for (const [label, data] of [
+    ['3 rows', layout(3, 2, 128, 128)],
+    ['no width', layout(2, 2, 0, 128)],
+    ['version 1', patchedAvif('grid8_420.avif', 'mdat', 0, [1])],
+  ] as const) {
+    const decoder = new ImageDecoder({ data, type: 'image/avif' })
+    await t.throwsAsync(decoder.tracks.ready, metadataError, label)
+  }
+  for (const [label, data] of [
+    ['wider than its tiles', layout(2, 2, 130, 128)],
+    ['a column outside', layout(1, 4, 128, 64)],
+    ['another size than its item', layout(2, 2, 126, 128)],
+  ] as const) {
+    const decoder = new ImageDecoder({ data, type: 'image/avif' })
+    await decoder.tracks.ready
+    await t.throwsAsync(decoder.decode(), decodeError, label)
+  }
+})
+
+test("ImageDecoder: an AVIF has the colour space of its nclx, with Chrome's defaults", async (t) => {
+  // colour type 'nclx', then 16-bit primaries, transfer and matrix, and the range
+  const still = (primaries: number, transfer: number, matrix: number, range: number) =>
+    patchedAvif('s8_420.avif', 'colr', 4, [0, primaries, 0, transfer, 0, matrix, range])
+  const srgb = 'iec61966-2-1'
+  for (const [label, data, primaries, transfer, matrix, fullRange] of [
+    ['BT.2100 PQ', still(9, 16, 9, 0), 'bt2020', 'pq', 'bt2020-ncl', false],
+    ['BT.709', still(1, 1, 1, 0x80), 'bt709', srgb, 'bt709', true],
+    ['unspecified', still(2, 2, 2, 0x80), 'bt709', srgb, 'smpte170m', true],
+    ['a grid with alpha', avifFixture('grid8_100x90a.avif'), 'smpte432', 'pq', 'rgb', true],
+  ] as const) {
+    const image = await decodeImage(data, 'image/avif')
+    t.like(image.colorSpace.toJSON(), { primaries, transfer, matrix, fullRange }, label)
+    image.close()
+  }
 })
 
 // ============================================================================
@@ -1833,6 +1931,10 @@ test('VideoDecoder: RGB H.264 (gbrp) decodes to I444 holding the G, B, R planes,
   const rgba = new Uint8Array(frame.allocationSize({ format: 'RGBA' }))
   await frame.copyTo(rgba, { format: 'RGBA' })
   t.deepEqual(Array.from(rgba.subarray(0, 8)), [0, 0, 255, 255, 16, 0, 239, 255])
+  const rect = { x: 5, y: 3, width: 2, height: 1 }
+  const bgrx = new Uint8Array(8)
+  await frame.copyTo(bgrx, { format: 'BGRX', rect })
+  t.deepEqual(Array.from(bgrx), [175, 48, 80, 255, 159, 48, 96, 255])
   frame.close()
 })
 

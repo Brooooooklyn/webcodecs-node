@@ -1,3 +1,11 @@
+// Notices of libyuv and CrabbyAvif, for the code this file ports from them, changed in 2026:
+// Copyright 2011 The LibYuv Project Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be found in
+// licenses/libyuv-LICENSE.txt. An additional intellectual property rights grant can be found
+// in licenses/libyuv-PATENTS.txt.
+// Copyright 2024 Google LLC
+// Licensed under the Apache License, Version 2.0, in licenses/crabbyavif-LICENSE.txt.
+
 //! wasm32 simd128 rows of `avif` (the SSE2 rows of `x86`; simd128 has no 16-bit multiply-high,
 //! so (y16 * YG) >> 16 takes the high halves of 32-bit products). Each does whole vectors from
 //! the start and returns how many pixels (sample pairs for the upsampling) it did; the scalar

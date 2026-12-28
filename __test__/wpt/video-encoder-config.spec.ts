@@ -163,6 +163,27 @@ const validButUnsupportedConfigs = [
     },
   },
   {
+    comment: 'Too strenuous accelerated encoding parameters',
+    config: {
+      codec: 'vp8',
+      hardwareAcceleration: 'prefer-hardware' as const,
+      width: 30000,
+      height: 30000,
+      bitrate: 1,
+      framerate: 240,
+    },
+  },
+  {
+    comment: 'Odd sized frames for H264',
+    config: {
+      codec: 'avc1.42001E',
+      width: 641,
+      height: 480,
+      bitrate: 1000000,
+      framerate: 24,
+    },
+  },
+  {
     comment: 'Possible future H264 codec string',
     config: {
       codec: 'avc1.FF000b',
@@ -242,15 +263,12 @@ for (const entry of validButUnsupportedConfigs) {
     encoder.configure(entry.config)
 
     // Flush should reject
-    try {
-      await encoder.flush()
-      t.fail('flush should reject')
-    } catch (error) {
-      t.truthy(error, 'flush should reject with error')
-    }
+    const flushError = await t.throwsAsync(encoder.flush())
+    t.true((flushError as unknown) instanceof DOMException)
+    t.is(flushError?.name, 'NotSupportedError', 'flush should reject with the same error')
 
     t.true(isErrorCallbackCalled, 'error callback should be called')
-    t.truthy(errorReceived, 'error should be received')
+    t.true((errorReceived as unknown) instanceof DOMException)
     t.is((errorReceived as unknown as DOMException).name, 'NotSupportedError', 'error should be NotSupportedError')
     t.is(encoder.state, 'closed', 'encoder should be closed after error')
   })
@@ -271,6 +289,7 @@ const validConfigs = [
       bitrate: 5000000,
       framerate: 24,
       avc: { format: 'annexb' as const },
+      futureConfigFeature: 'foo',
     },
   },
   {
@@ -284,7 +303,9 @@ const validConfigs = [
       bitrateMode: 'variable' as const,
       framerate: 60,
       scalabilityMode: 'L1T2',
+      futureConfigFeature: 'foo',
       latencyMode: 'quality' as const,
+      avc: { format: 'annexb' as const },
     },
   },
   {
@@ -297,6 +318,7 @@ const validConfigs = [
       bitrate: 7000000,
       bitrateMode: 'constant' as const,
       framerate: 25,
+      futureConfigFeature: 'foo',
       latencyMode: 'realtime' as const,
       alpha: 'discard' as const,
     },
@@ -307,12 +329,7 @@ for (const entry of validConfigs) {
   test(`VideoEncoder.isConfigSupported() supports: ${entry.comment}`, async (t) => {
     const config = entry.config
     const support = await VideoEncoder.isConfigSupported(config)
-
-    // Skip if not supported on this platform
-    if (!support.supported) {
-      t.pass(`Codec ${config.codec} not supported on this platform`)
-      return
-    }
+    t.true(support.supported)
 
     const newConfig = support.config
 

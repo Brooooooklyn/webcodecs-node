@@ -1,0 +1,26 @@
+Date: Fri, 25 Dec 2026 03:56:14 +0000
+Subject: avcodec/libvpxenc: make the chroma of odd alpha pictures wide
+ enough
+
+The alpha encoder gets grey chroma planes, whose stride vpx_img_wrap() rounds
+down for an odd width. The encoders round the width up, and so read one sample
+past the row. That was the first one of the next row, but for a picture of one
+row it was past the end of the buffer.
+---
+ libavcodec/libvpxenc.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/libavcodec/libvpxenc.c b/libavcodec/libvpxenc.c
+index 3bc2302..84dae4f 100644
+--- a/libavcodec/libvpxenc.c
++++ b/libavcodec/libvpxenc.c
+@@ -1966,6 +1966,9 @@ static int realloc_alpha_uv(AVCodecContext *avctx, int width, int height)
+ 
+         vpx_img_wrap(rawimg_alpha, alpha_fmt, width, height, 1,
+                      (unsigned char*)1);
++        /* vpx_img_wrap() rounds down, but the encoders read (width + 1) / 2 samples */
++        stride[VPX_PLANE_U] =
++        stride[VPX_PLANE_V] = AV_CEIL_RSHIFT(width, 1) << (ctx->rawimg.bit_depth > 8);
+         planes[VPX_PLANE_U] = av_malloc_array(stride[VPX_PLANE_U], height);
+         planes[VPX_PLANE_V] = av_malloc_array(stride[VPX_PLANE_V], height);
+         if (!planes[VPX_PLANE_U] || !planes[VPX_PLANE_V])
