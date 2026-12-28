@@ -806,7 +806,7 @@ impl Packager {
     match self {
       Self::Plain => add_chunk(EncodedData::Packet(packet), start, samples)?,
       Self::Adts(header) => {
-        let data = header.wrap(packet.as_slice());
+        let data = header.wrap(packet.as_slice())?;
         add_chunk(EncodedData::Bytes(data), start, samples)?;
       }
       Self::Opus {

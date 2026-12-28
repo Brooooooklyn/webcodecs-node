@@ -128,7 +128,7 @@ impl Resampler {
       self.source.sample_rate as u64,
       self.target.sample_rate as u64,
     );
-    let missing = (self.received * target).div_ceil(source) - self.produced;
+    let missing = missing_samples(self.received, self.produced, source, target);
     // More than the taps of swresample's filter, which grows with the rate ratio.
     // Nothing comes out before audio fills it, not even at the end, so silence
     // has to follow audio that is shorter.
@@ -174,6 +174,12 @@ impl Resampler {
     self.produced += converted as u64;
     Ok(output)
   }
+}
+
+fn missing_samples(received: u64, produced: u64, source: u64, target: u64) -> u128 {
+  (u128::from(received) * u128::from(target))
+    .div_ceil(u128::from(source))
+    .saturating_sub(u128::from(produced))
 }
 
 fn plane_count(spec: AudioSpec) -> usize {
@@ -418,5 +424,23 @@ mod tests {
         assert!(diff <= 1, "{format:?} -> S16 sample diff {diff} > 1");
       }
     }
+  }
+
+  #[test]
+  fn drain_missing_samples_avoids_u64_overflow_and_underflow() {
+    // Large received count that would overflow `received * target` in u64.
+    let huge = u64::MAX / 2;
+    assert_eq!(missing_samples(huge, huge - 5, 48_000, 48_000), 5);
+    // When produced exceeds expected by 1, saturate to 0 instead of underflowing.
+    assert_eq!(missing_samples(441, 481, 44_100, 48_000), 0);
+    assert_eq!(missing_samples(441, 480, 44_100, 48_000), 0);
+    assert_eq!(missing_samples(441, 479, 44_100, 48_000), 1);
+
+    // Resampler::drain() itself handles produced > expected without panicking.
+    let source = spec(1, 44_100, AVSampleFormat::Flt);
+    let target = spec(1, 48_000, AVSampleFormat::Flt);
+    let mut resampler = Resampler::new(source, target, None).unwrap();
+    resampler.produced = 10;
+    assert_eq!(resampler.drain().unwrap().nb_samples(), 0);
   }
 }

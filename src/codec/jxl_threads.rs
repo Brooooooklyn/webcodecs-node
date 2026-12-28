@@ -33,6 +33,8 @@ struct Job {
   function: Function,
   start: u32,
   end: u32,
+  /// Actual number of threads working on this job (caller + spawned workers)
+  threads: usize,
 }
 
 // SAFETY: libjxl lets every thread call `function` with `opaque`, until the run ends
@@ -61,12 +63,12 @@ struct Shared {
 
 impl Shared {
   /// Work on the job until it has no task left
-  fn work(&self, job: Job, thread: usize, threads: usize) {
+  fn work(&self, job: Job, thread: usize) {
     let mut next = self.next.load(Ordering::Relaxed);
     while next < job.end {
       // Large pieces first, for few changes of `next`, and small ones at the end, so that all
       // threads finish at about the same time
-      let piece = ((job.end - next) as usize / (threads * 4)).max(1) as u32;
+      let piece = ((job.end - next) as usize / (job.threads * 4)).max(1) as u32;
       let end = next + piece;
       let taken = self
         .next
@@ -84,7 +86,7 @@ impl Shared {
   }
 
   /// What a thread of the pool does
-  fn serve(&self, thread: usize, threads: usize) {
+  fn serve(&self, thread: usize) {
     let mut seen = 0;
     loop {
       let job = {
@@ -100,7 +102,7 @@ impl Shared {
           self.start.wait(&mut state);
         }
       };
-      self.work(job, thread, threads);
+      self.work(job, thread);
       let mut state = self.state.lock();
       state.working -= 1;
       if state.working == 0 {
@@ -147,7 +149,7 @@ impl Pool {
       (1..most)
         .map_while(|thread| {
           let shared = self.shared.clone();
-          (self.spawn)(Box::new(move || shared.serve(thread, most)))
+          (self.spawn)(Box::new(move || shared.serve(thread)))
             .inspect_err(|error| {
               tracing::debug!(target: "webcodecs", "JPEG XL: {thread} of {most} threads: {error}");
             })
@@ -189,26 +191,27 @@ impl Pool {
         function,
         start,
         end,
+        threads,
       };
-      self.run_on(job, threads);
+      self.run_on(job);
     }
     self.running.store(false, Ordering::Release);
     ready
   }
 
-  fn run_on(&self, job: Job, threads: usize) {
+  fn run_on(&self, job: Job) {
     let shared = &*self.shared;
     shared.next.store(job.start, Ordering::Relaxed);
-    if threads > 1 {
+    if job.threads > 1 {
       let mut state = shared.state.lock();
       state.job = Some(job);
       state.number += 1;
-      state.working = threads - 1;
+      state.working = job.threads - 1;
       drop(state);
       shared.start.notify_all();
     }
-    shared.work(job, 0, threads);
-    if threads > 1 {
+    shared.work(job, 0);
+    if job.threads > 1 {
       let mut state = shared.state.lock();
       while state.working > 0 {
         shared.finished.wait(&mut state);
@@ -395,6 +398,28 @@ mod tests {
         assert_eq!(run(&pool, &seen, 0), SUCCESS);
         seen.check(0);
         assert_eq!(seen.threads.load(Ordering::Relaxed), left + 1);
+      }
+      // Verify the Job passed to workers carries the actual thread count (`others.len() + 1`),
+      // not `most` (8).
+      if left > 0 {
+        unsafe extern "C" fn check_job_threads(opaque: *mut c_void, _task: u32, _thread: usize) {
+          let (pool, expected) = unsafe { &*opaque.cast::<(&Pool, usize)>() };
+          assert_eq!(pool.shared.state.lock().job.unwrap().threads, *expected);
+        }
+        unsafe extern "C" fn ok_init(_opaque: *mut c_void, _threads: usize) -> c_int {
+          SUCCESS
+        }
+        let expected = (&pool, left + 1);
+        let status = unsafe {
+          pool.run(
+            ptr::from_ref(&expected).cast_mut().cast(),
+            ok_init,
+            check_job_threads,
+            0,
+            32,
+          )
+        };
+        assert_eq!(status, SUCCESS);
       }
     }
   }

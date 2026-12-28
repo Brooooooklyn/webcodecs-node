@@ -200,18 +200,18 @@ impl VideoFrame {
     color_space.unwrap_or_default()
   }
 
-  /// Get whether this VideoFrame has been closed (W3C WebCodecs spec)
+  /// Get whether this VideoFrame has been closed (package extension; not part of the W3C WebCodecs spec)
   #[napi(catch_unwind, getter)]
   pub fn closed(&self) -> bool {
     self.inner.lock().is_none()
   }
 
-  /// Get the number of planes in this VideoFrame (W3C WebCodecs spec)
+  /// Get the number of planes in this VideoFrame (package extension; not part of the W3C WebCodecs spec)
   /// The number depends on the pixel format:
-  /// - RGBA, RGBX, BGRA, BGRX: 1 plane
+  /// - RGBA, RGBX, BGRA, BGRX (and opaque RGBA16Float): 1 plane
   /// - NV12, NV21: 2 planes
-  /// - I420, I422, I444: 3 planes
-  /// - I420A, I422A, I444A: 4 planes
+  /// - I420, I422, I444, I420P10, I422P10, I444P10, I420P12, I422P12, I444P12: 3 planes
+  /// - I420A, I422A, I444A, I420AP10, I422AP10, I444AP10: 4 planes
   #[napi(catch_unwind, getter)]
   pub fn number_of_planes(&self, env: Env) -> Result<u32> {
     self

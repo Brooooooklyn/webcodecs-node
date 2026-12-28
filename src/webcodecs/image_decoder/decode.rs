@@ -310,6 +310,12 @@ impl DecodeWork {
     } else {
       let core = Core::for_frame(&self.inner, epoch).await;
       abort_if_reset(&self.inner, epoch)?;
+      {
+        let guard = self.inner.lock();
+        if guard.closed {
+          return Err(closed_error(&guard, frame_index));
+        }
+      }
       let inner = self.inner.clone();
       let decode = move || decode_frame(&inner, frame_index, epoch);
       core.run(decode).await?

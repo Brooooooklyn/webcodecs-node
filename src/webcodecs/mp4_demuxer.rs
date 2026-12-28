@@ -2,8 +2,8 @@
 
 use crate::codec::demuxer::{InputContainer, MediaType};
 use crate::webcodecs::demuxer_base::{
-  Demuxer, DemuxerAudioDecoderConfig, DemuxerChunk, DemuxerInit, DemuxerTrackInfo,
-  DemuxerVideoDecoderConfig, demuxer_members,
+  Demuxer, DemuxerAudioDecoderConfig, DemuxerInit, DemuxerTrackInfo, DemuxerVideoDecoderConfig,
+  demuxer_members,
 };
 use crate::webcodecs::webidl;
 use napi::bindgen_prelude::*;

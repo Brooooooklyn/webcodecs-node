@@ -18,7 +18,7 @@ use super::geometry::{
 };
 use super::init::VideoFrameConstructorInit;
 use super::layout::{resolve_layout, row_bytes, row_count};
-use super::resource::VideoFrameResource;
+use super::resource::{VideoFrameResource, set_packed_rgb_opaque};
 use super::{PlaneLayout, VideoColorSpace, VideoFrame, VideoFrameInner, VideoPixelFormat};
 
 /// A @napi-rs/canvas Canvas, found by duck typing: width, height and a data() method, but no
@@ -141,6 +141,11 @@ impl VideoFrame {
       dom_exception(DOMExceptionName::OperationError, &message)
     })?;
     data.read(|bytes| copy_planes(&mut frame, bytes, format, (width, height), &layout))?;
+    // When created from a Canvas with `alpha: 'discard'`, replace alpha with 255 on the owned
+    // native frame instead of mutating the caller's JS buffer in place.
+    if init.alpha == Some(AlphaOption::Discard) && format == VideoPixelFormat::RGBX {
+      set_packed_rgb_opaque(&mut frame)?;
+    }
 
     // https://w3c.github.io/webcodecs/#videoframe-pick-color-space
     let color_space = if init.color_space.is_some() {
@@ -202,7 +207,14 @@ impl VideoFrame {
       .map_err(|_| Error::from_reason("Canvas.data() call failed"))?;
     let pixels = unsafe { buffer_source::inspect(env.raw(), pixels.raw())? }
       .ok_or_else(|| type_error("Canvas.data() did not return a buffer"))?;
-    let expected = width as usize * height as usize * 4;
+    let expected = (width as usize)
+      .checked_mul(height as usize)
+      .and_then(|n| n.checked_mul(4))
+      .ok_or_else(|| {
+        type_error(&format!(
+          "Canvas size {width} x {height} exceeds implementation limit."
+        ))
+      })?;
     if pixels.len() < expected {
       return Err(type_error(&format!(
         "Canvas data buffer too small: need {expected} bytes, got {}",
@@ -211,12 +223,9 @@ impl VideoFrame {
     }
 
     // "When alpha is 'discard', the alpha plane should be discarded and replaced with an opaque
-    // alpha value (255)."
+    // alpha value (255)." `from_buffer` copies the pixels first (supporting SharedArrayBuffer and
+    // leaving the caller's buffer untouched) and then sets alpha to 255 on the owned frame.
     let format = if init.alpha == Some(AlphaOption::Discard) {
-      pixels.write_with(pixels.len(), |pixels| {
-        pixel_simd::edit_bgra(pixels, false, pixel_simd::Alpha::Opaque);
-        Ok(())
-      })?;
       VideoPixelFormat::RGBX
     } else {
       VideoPixelFormat::RGBA

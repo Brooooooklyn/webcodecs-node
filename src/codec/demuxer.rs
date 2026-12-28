@@ -240,6 +240,9 @@ pub struct DemuxerContext {
   first_packets: usize,
   /// By stream, for the packets without a duration: that of pictures which come at even times
   even_durations: HashMap<i32, i64>,
+  /// By stream, for VP8/VP9 fragmented MP4 tracks: exact `(dts, duration)` of fragment-end samples
+  /// followed by a timestamp discontinuity
+  vpx_gap_durations: HashMap<i32, HashMap<i64, i64>>,
 }
 
 impl DemuxerContext {
@@ -329,6 +332,7 @@ impl DemuxerContext {
       first_index_size: 0,
       first_packets: 0,
       even_durations: HashMap::new(),
+      vpx_gap_durations: HashMap::new(),
     };
     demuxer.parse_streams();
     // avformat_find_stream_info() fills in guesses for what the file does not say
@@ -395,12 +399,18 @@ impl DemuxerContext {
     let mut streams = std::mem::take(&mut demuxer.streams);
     // Of fragments from a pipe FFmpeg has only seen the first
     let is_end_known = is_seekable || !movie.is_fragmented;
-    for (stream, declared) in streams.iter_mut().zip(declared) {
-      // What the container says is about pictures of the size that it gives. The bitstream may crop
-      // them, for example from 1088 rows to 1080.
-      stream.display_aspect = declared.display_aspect.or(stream.display_aspect);
+    for stream in &mut streams {
+      let prior = declared.iter().find(|d| d.index == stream.index);
+      if let Some(prior) = prior {
+        // What the container says is about pictures of the size that it gives. The bitstream may crop
+        // them, for example from 1088 rows to 1080.
+        stream.display_aspect = prior.display_aspect.or(stream.display_aspect);
+      }
       // SAFETY: the stream belongs to the context
       let of_context = stream_at(stream.index as u32);
+      if of_context.is_null() {
+        continue;
+      }
       if container == InputContainer::Matroska {
         if demuxer.is_without_rate(stream.index) {
           // FFmpeg counted the durations of one unit
@@ -417,7 +427,7 @@ impl DemuxerContext {
         demuxer.even_durations.insert(stream.index, duration as i64);
       }
       // The delay is in samples of the declared rate, not of the one that SBR makes of it
-      stream.late = demuxer.uncounted_delay(&declared);
+      stream.late = demuxer.uncounted_delay(prior.unwrap_or(stream));
       let times = times_in_header.get(stream.index as usize);
       let &(start, duration) = times.unwrap_or(&(0, 0));
       let id = unsafe { ffstream_get_id(of_context) } as u32;
@@ -427,6 +437,12 @@ impl DemuxerContext {
       let in_header = (duration > 0).then(|| start.max(0).saturating_add(duration));
       let end = end.or(in_header).map(|end| end.saturating_sub(stream.late));
       stream.duration = end.filter(|end| *end > 0 && is_end_known);
+      if matches!(stream.codec_id, AVCodecID::Vp8 | AVCodecID::Vp9) {
+        let gaps = movie.fragment_gap_durations(id, stream.time_base());
+        if !gaps.is_empty() {
+          demuxer.vpx_gap_durations.insert(stream.index, gaps);
+        }
+      }
     }
     demuxer.duration = match container {
       InputContainer::IsoBmff => end_of_movie(&streams),
@@ -618,11 +634,12 @@ impl DemuxerContext {
   pub fn read_packet(&mut self) -> Result<Option<(super::Packet, i32)>, CodecError> {
     let mut packet = super::Packet::new()?;
 
-    let ret = loop {
+    let (ret, from_probe) = loop {
+      let from_probe = self.first_packets > 0;
       self.first_packets = self.first_packets.saturating_sub(1);
       let ret = unsafe { av_read_frame(self.ptr.as_ptr(), packet.as_mut_ptr()) };
       if ret < 0 || packet.flags() & pkt_flag::CORRUPT == 0 {
-        break ret;
+        break (ret, from_probe);
       }
       packet.unref();
     };
@@ -640,13 +657,46 @@ impl DemuxerContext {
     }
 
     let stream_index = packet.stream_index();
-    if packet.duration() == 1 && self.is_without_rate(stream_index) {
+    if packet.duration() == 1 && self.may_have_made_up_unit_duration(stream_index, from_probe) {
       packet.set_duration(0);
     }
     if self.container == InputContainer::IsoBmff {
       self.restore_duration(&mut packet);
     }
     Ok(Some((packet, stream_index)))
+  }
+
+  /// Whether a Matroska packet duration of 1 unit could have been synthesized by FFmpeg rather
+  /// than read from an explicit `BlockDuration`.
+  ///
+  /// Marked streams (e.g. H.264/AV1) always synthesize `duration = 1` via `MARK`, and packets
+  /// buffered during `find_stream_info` may have been computed before `drop_made_up_durations`.
+  /// Once probe packets are drained on an unmarked parserless stream whose `r_frame_rate` is
+  /// `INT_MAX/1` (with `tb.den < INT_MAX * tb.num`), FFmpeg synthesizes `0`, so `duration == 1`
+  /// is a genuine 1-tick `BlockDuration`.
+  fn may_have_made_up_unit_duration(&self, stream_index: i32, from_probe: bool) -> bool {
+    let Some(&(_, time_base)) = self
+      .videos_without_rate
+      .iter()
+      .find(|(index, _)| *index == stream_index)
+    else {
+      return false;
+    };
+    if from_probe || self.marked.iter().any(|(index, _)| *index == stream_index) {
+      return true;
+    }
+    if i64::from(time_base.den) >= i64::from(i32::MAX) * i64::from(time_base.num.max(0)) {
+      return true;
+    }
+    let Some(index) = u32::try_from(stream_index).ok() else {
+      return true;
+    };
+    // SAFETY: the stream belongs to the context
+    let stream = unsafe { fffmt_get_stream(self.ptr.as_ptr(), index) };
+    if stream.is_null() {
+      return true;
+    }
+    unsafe { real_frame_rate(stream) != AVRational::new(i32::MAX, 1) }
   }
 
   /// Give a packet of VP8 or VP9 in MP4 the duration that it has in the file. FFmpeg makes one up from
@@ -656,6 +706,13 @@ impl DemuxerContext {
       return;
     };
     if !matches!(info.codec_id, AVCodecID::Vp8 | AVCodecID::Vp9) {
+      return;
+    }
+    if let Some(gaps) = self.vpx_gap_durations.get(&info.index)
+      && let Some(&duration) = gaps.get(&packet.dts())
+      && duration > 0
+    {
+      packet.set_duration(duration);
       return;
     }
     // The last one lasts until the end of the track
@@ -774,7 +831,10 @@ impl DemuxerContext {
     self.mark(true);
 
     match ret {
-      0.. => Ok(()),
+      0.. => {
+        self.first_packets = 0;
+        Ok(())
+      }
       // FFmpeg's "no" here, not the errno of the same value
       -1 => Err(CodecError::Container(
         "the stream has no key frame to seek to".into(),

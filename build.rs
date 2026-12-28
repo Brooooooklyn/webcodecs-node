@@ -67,9 +67,17 @@ const DEFAULT_FFMPEG_ARCHIVE_SHA256: &[(&str, &str)] = &[
   ),
 ];
 
+enum FfmpegSource {
+  CustomDir,
+  Archive,
+  System,
+}
+
 fn main() {
   // NAPI-RS build setup
   napi_build::setup();
+
+  println!("cargo:rerun-if-env-changed=SKIP_FFMPEG_BUILD");
 
   // Skip FFmpeg operations when building standalone binaries (e.g., build-ffmpeg)
   // This is needed because the build-ffmpeg binary doesn't need FFmpeg to compile,
@@ -85,33 +93,31 @@ fn main() {
   let target_env = env::var("CARGO_CFG_TARGET_ENV").expect("CARGO_CFG_TARGET_ENV not set");
 
   // Get FFmpeg directory
-  let ffmpeg_dir = get_ffmpeg_dir(&target_os, &target_arch, &target_env);
+  let (ffmpeg_dir, ffmpeg_source) = get_ffmpeg_dir(&target_os, &target_arch, &target_env);
 
   // Compile C accessor library
-  compile_accessors(&ffmpeg_dir, &target_os, &target_arch, &target_env);
+  compile_accessors(&ffmpeg_dir, &target_os);
 
   // Compile Chrome's libjpeg-turbo and the Blink-style JPEG decoder
   compile_libjpeg_turbo(&ffmpeg_dir, &target_os, &target_arch);
 
   // Link FFmpeg libraries
-  link_ffmpeg(&ffmpeg_dir, &target_os, None);
+  link_ffmpeg(&ffmpeg_dir, ffmpeg_source, &target_os, None);
 
-  // Re-run if these files change
-  println!("cargo:rerun-if-changed=src/ffi/accessors.c");
+  // Re-run if these files or env vars change
   println!("cargo:rerun-if-changed=build.rs");
   println!("cargo:rerun-if-env-changed=FFMPEG_DIR");
   println!("cargo:rerun-if-env-changed=FFMPEG_GITHUB_REPO");
   println!("cargo:rerun-if-env-changed=FFMPEG_RELEASE_TAG");
   println!("cargo:rerun-if-env-changed=FFMPEG_ARCHIVE_SHA256");
   println!("cargo:rerun-if-env-changed=FFMPEG_SKIP_DOWNLOAD");
-  println!("cargo:rerun-if-env-changed=SKIP_FFMPEG_BUILD");
 }
 
 /// Get FFmpeg installation directory
-fn get_ffmpeg_dir(target_os: &str, target_arch: &str, target_env: &str) -> PathBuf {
+fn get_ffmpeg_dir(target_os: &str, target_arch: &str, target_env: &str) -> (PathBuf, FfmpegSource) {
   // 1. Check for custom FFMPEG_DIR environment variable (explicit override)
   if let Ok(dir) = env::var("FFMPEG_DIR") {
-    return PathBuf::from(dir);
+    return (PathBuf::from(dir), FfmpegSource::CustomDir);
   }
 
   let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
@@ -126,7 +132,7 @@ fn get_ffmpeg_dir(target_os: &str, target_arch: &str, target_env: &str) -> PathB
       "cargo:warning=Using bundled FFmpeg at {}",
       bundled_target.display()
     );
-    return bundled_target;
+    return (bundled_target, FfmpegSource::Archive);
   }
 
   // Also check legacy platform naming (e.g., ffmpeg/darwin-arm64/)
@@ -141,12 +147,12 @@ fn get_ffmpeg_dir(target_os: &str, target_arch: &str, target_env: &str) -> PathB
   };
   let bundled = manifest_dir.join("ffmpeg").join(platform);
   if bundled.exists() {
-    return bundled;
+    return (bundled, FfmpegSource::Archive);
   }
 
   // 3. Try downloading from GitHub Releases (preferred over system packages)
   if let Some(downloaded) = download_ffmpeg_from_release(&target_triple) {
-    return downloaded;
+    return (downloaded, FfmpegSource::Archive);
   }
 
   // 4. pkg-config on Unix systems
@@ -164,7 +170,7 @@ fn get_ffmpeg_dir(target_os: &str, target_arch: &str, target_env: &str) -> PathB
           "cargo:warning=Using system FFmpeg from pkg-config: {}",
           path.display()
         );
-        return path;
+        return (path, FfmpegSource::System);
       }
     }
   }
@@ -188,7 +194,7 @@ fn get_ffmpeg_dir(target_os: &str, target_arch: &str, target_env: &str) -> PathB
         "cargo:warning=Using system FFmpeg from common path: {}",
         p.display()
       );
-      return p;
+      return (p, FfmpegSource::System);
     }
   }
 
@@ -328,7 +334,7 @@ fn download_ffmpeg_from_release(target: &str) -> Option<PathBuf> {
       .args([
         "-NoProfile",
         "-Command",
-        "Expand-Archive -LiteralPath $env:WEBCODECS_ARCHIVE -DestinationPath $env:WEBCODECS_DEST -Force",
+        "$ErrorActionPreference = 'Stop'; Expand-Archive -LiteralPath $env:WEBCODECS_ARCHIVE -DestinationPath $env:WEBCODECS_DEST -Force",
       ])
       .status()
   } else {
@@ -394,7 +400,7 @@ fn sha256_file(path: &Path) -> std::io::Result<String> {
 }
 
 /// Compile the C accessor library
-fn compile_accessors(ffmpeg_dir: &Path, target_os: &str, target_arch: &str, target_env: &str) {
+fn compile_accessors(ffmpeg_dir: &Path, target_os: &str) {
   let include_dir = ffmpeg_dir.join("include");
 
   let mut build = cc::Build::new();
@@ -405,21 +411,8 @@ fn compile_accessors(ffmpeg_dir: &Path, target_os: &str, target_arch: &str, targ
     .warnings(true)
     .extra_warnings(true);
 
-  match target_os {
-    "macos" => {
-      build.flag("-Wno-deprecated-declarations");
-    }
-    "linux" => {
-      build
-        .flag_if_supported("-static")
-        .cpp_link_stdlib_static(true)
-        .cpp_set_stdlib(if target_arch == "arm" || target_env == "musl" {
-          "stdc++"
-        } else {
-          "c++"
-        });
-    }
-    _ => {}
+  if target_os == "macos" {
+    build.flag("-Wno-deprecated-declarations");
   }
 
   // Compile
@@ -503,6 +496,8 @@ fn compile_libjpeg_turbo(ffmpeg_dir: &Path, target_os: &str, target_arch: &str) 
     base.flag("-include").flag(&prefix);
   }
 
+  base.define("NO_GETENV", None).define("NO_PUTENV", None);
+
   // Chromium's simd target: the dispatcher (jsimd.c), the Neon kernels and the NASM objects.
   let mut objects = Vec::new();
   if let Some(files) = &simd {
@@ -526,7 +521,6 @@ fn compile_libjpeg_turbo(ffmpeg_dir: &Path, target_os: &str, target_arch: &str) 
     }
   }
 
-  base.define("NO_GETENV", None).define("NO_PUTENV", None);
   // The decoder first: the linker reads it before the library it calls.
   base
     .clone()
@@ -573,7 +567,29 @@ fn compile_libjpeg_turbo(ffmpeg_dir: &Path, target_os: &str, target_arch: &str) 
   lib.objects(objects).compile("jpeg_turbo");
 
   println!("cargo:rerun-if-changed=src/ffi/jpeg_blink.c");
-  println!("cargo:rerun-if-changed=vendor/libjpeg-turbo");
+  watch_tree(&vendor);
+}
+
+fn watch_tree(root: &Path) {
+  let mut files = Vec::new();
+  let mut stack = vec![root.to_path_buf()];
+  while let Some(dir) = stack.pop() {
+    let entries = fs::read_dir(&dir)
+      .unwrap_or_else(|error| panic!("failed to read {}: {error}", dir.display()));
+    for entry in entries {
+      let entry = entry.expect("dir entry");
+      let path = entry.path();
+      if path.is_dir() {
+        stack.push(path);
+      } else {
+        files.push(path);
+      }
+    }
+  }
+  files.sort();
+  for path in files {
+    println!("cargo:rerun-if-changed={}", path.display());
+  }
 }
 
 /// Assemble libjpeg-turbo's x86_64 SIMD code (the .asm files in `files`) with NASM and the
@@ -658,20 +674,45 @@ fn assemble_libjpeg_turbo(
 }
 
 /// Link FFmpeg libraries (static only)
-fn link_ffmpeg(ffmpeg_dir: &Path, target_os: &str, extra_lib_dir: Option<&PathBuf>) {
+fn link_ffmpeg(
+  ffmpeg_dir: &Path,
+  ffmpeg_source: FfmpegSource,
+  target_os: &str,
+  extra_lib_dir: Option<&PathBuf>,
+) {
   let lib_dir = ffmpeg_dir.join("lib");
 
   // Always use static linking - panic if static libs not found
-  link_static_ffmpeg(&lib_dir, target_os, extra_lib_dir);
+  link_static_ffmpeg(&lib_dir, ffmpeg_source, target_os, extra_lib_dir);
 
   // Platform-specific system libraries
   link_platform_libraries(target_os);
 }
 
 /// Link FFmpeg statically using full paths to .a files
-fn link_static_ffmpeg(lib_dir: &Path, target_os: &str, extra_lib_dir: Option<&PathBuf>) {
+fn link_static_ffmpeg(
+  lib_dir: &Path,
+  ffmpeg_source: FfmpegSource,
+  target_os: &str,
+  extra_lib_dir: Option<&PathBuf>,
+) {
+  // Get target architecture for platform-specific library selection
+  let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+  let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+  let is_cross_compiling = match (env::var("TARGET"), env::var("HOST")) {
+    (Ok(target), Ok(host)) => target != host,
+    _ => false,
+  };
+  let allow_linux_system_paths = target_os == "linux"
+    && !is_cross_compiling
+    && matches!(
+      ffmpeg_source,
+      FfmpegSource::System | FfmpegSource::CustomDir
+    );
+
   // Get codec library paths, with lib_dir as highest priority
-  let mut codec_lib_paths = get_codec_library_paths(target_os);
+  let mut codec_lib_paths =
+    get_codec_library_paths(target_os, &target_arch, allow_linux_system_paths);
   // Insert lib_dir at the front so downloaded/bundled FFmpeg libs are found first
   codec_lib_paths.insert(0, lib_dir.to_path_buf());
   // Add extra lib dir (e.g., downloaded macOS static libs) if provided
@@ -711,10 +752,6 @@ fn link_static_ffmpeg(lib_dir: &Path, target_os: &str, extra_lib_dir: Option<&Pa
       );
     }
   }
-
-  // Get target architecture for platform-specific library selection
-  let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
-  let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
 
   // Codec libraries - order matters for linking
   // Required libraries first, then optional
@@ -861,45 +898,32 @@ fn link_static_ffmpeg(lib_dir: &Path, target_os: &str, extra_lib_dir: Option<&Pa
           // has its own sysroot and doesn't respect our -L paths.
           // Using rustc-link-arg with full paths bypasses library search entirely.
           //
-          // Try multiarch path first (what cross toolchains expect), then LLVM path
+          // Try multiarch path first (what cross toolchains expect), then installed LLVM dirs
           let multiarch_dir = if target_arch == "x86_64" {
             "/usr/lib/x86_64-linux-gnu"
           } else {
             "/usr/lib/aarch64-linux-gnu"
           };
-          let llvm_dir = "/usr/lib/llvm-18/lib";
+          let llvm_dirs = find_llvm_dirs();
 
-          // Find libc++.a
-          let libcpp_multiarch = format!("{}/libc++.a", multiarch_dir);
-          let libcpp_llvm = format!("{}/libc++.a", llvm_dir);
-          let libcpp = if Path::new(&libcpp_multiarch).exists() {
-            &libcpp_multiarch
-          } else if Path::new(&libcpp_llvm).exists() {
-            &libcpp_llvm
-          } else {
-            panic!(
-              "libc++.a not found at {} or {}. Install libc++-dev package.",
-              libcpp_multiarch, libcpp_llvm
-            );
-          };
+          let libcpp =
+            find_linux_llvm_lib(multiarch_dir, &llvm_dirs, "libc++.a").unwrap_or_else(|| {
+              panic!(
+                "libc++.a not found in {} or /usr/lib/llvm-*/lib. Install libc++-dev package.",
+                multiarch_dir
+              );
+            });
+          let libcppabi =
+            find_linux_llvm_lib(multiarch_dir, &llvm_dirs, "libc++abi.a").unwrap_or_else(|| {
+              panic!(
+                "libc++abi.a not found in {} or /usr/lib/llvm-*/lib. Install libc++abi-dev package.",
+                multiarch_dir
+              );
+            });
 
-          // Find libc++abi.a
-          let libcppabi_multiarch = format!("{}/libc++abi.a", multiarch_dir);
-          let libcppabi_llvm = format!("{}/libc++abi.a", llvm_dir);
-          let libcppabi = if Path::new(&libcppabi_multiarch).exists() {
-            &libcppabi_multiarch
-          } else if Path::new(&libcppabi_llvm).exists() {
-            &libcppabi_llvm
-          } else {
-            panic!(
-              "libc++abi.a not found at {} or {}. Install libc++abi-dev package.",
-              libcppabi_multiarch, libcppabi_llvm
-            );
-          };
-
-          println!("cargo:warning=Using libc++ from: {}", libcpp);
-          println!("cargo:rustc-link-arg={}", libcpp);
-          println!("cargo:rustc-link-arg={}", libcppabi);
+          println!("cargo:warning=Using libc++ from: {}", libcpp.display());
+          println!("cargo:rustc-link-arg={}", libcpp.display());
+          println!("cargo:rustc-link-arg={}", libcppabi.display());
 
           // On aarch64, LLVM uses outline atomics by default for compatibility with
           // older ARM64 CPUs without LSE (Large System Extensions). This generates
@@ -910,21 +934,17 @@ fn link_static_ffmpeg(lib_dir: &Path, target_os: &str, extra_lib_dir: Option<&Pa
           // - LLVM generates: __aarch64_ldadd4_acq_rel (LLVM outline atomics)
           // These are incompatible ABIs. We MUST use LLVM's libclang_rt.builtins.
           if target_arch == "aarch64" {
-            let clang_rt_path =
-              "/usr/lib/llvm-18/lib/clang/18/lib/linux/libclang_rt.builtins-aarch64.a";
-            if Path::new(clang_rt_path).exists() {
-              println!(
-                "cargo:warning=Using compiler-rt builtins from: {}",
-                clang_rt_path
-              );
-              println!("cargo:rustc-link-arg={}", clang_rt_path);
-            } else {
+            let clang_rt_path = find_linux_aarch64_clang_rt(&llvm_dirs).unwrap_or_else(|| {
               panic!(
-                "libclang_rt.builtins-aarch64.a not found at {}. \
-                 Install libclang-rt-18-dev package.",
-                clang_rt_path
+                "libclang_rt.builtins-aarch64.a not found via clang or under /usr/lib/llvm-*. \
+                 Install libclang-rt-dev (or libclang-rt-18-dev) package."
               );
-            }
+            });
+            println!(
+              "cargo:warning=Using compiler-rt builtins from: {}",
+              clang_rt_path.display()
+            );
+            println!("cargo:rustc-link-arg={}", clang_rt_path.display());
           }
         }
       }
@@ -937,8 +957,114 @@ fn link_static_ffmpeg(lib_dir: &Path, target_os: &str, extra_lib_dir: Option<&Pa
   }
 }
 
+/// Scan `/usr/lib/llvm-*` directories and return `(major_version, path)` sorted highest-first.
+fn find_llvm_dirs() -> Vec<(u32, PathBuf)> {
+  let mut dirs: Vec<(u32, PathBuf)> = fs::read_dir("/usr/lib")
+    .into_iter()
+    .flatten()
+    .flatten()
+    .filter_map(|entry| {
+      let name = entry.file_name();
+      let name = name.to_str()?;
+      let version = name.strip_prefix("llvm-")?.parse::<u32>().ok()?;
+      let path = entry.path();
+      path.is_dir().then_some((version, path))
+    })
+    .collect();
+  dirs.sort_by_key(|(version, _)| std::cmp::Reverse(*version));
+  dirs
+}
+
+fn find_linux_llvm_lib(
+  multiarch_dir: &str,
+  llvm_dirs: &[(u32, PathBuf)],
+  filename: &str,
+) -> Option<PathBuf> {
+  let multiarch = Path::new(multiarch_dir).join(filename);
+  if multiarch.exists() {
+    return Some(multiarch);
+  }
+  for (_, llvm_dir) in llvm_dirs {
+    let candidate = llvm_dir.join("lib").join(filename);
+    if candidate.exists() {
+      return Some(candidate);
+    }
+  }
+  let fallback = Path::new("/usr/lib/llvm-18/lib").join(filename);
+  fallback.exists().then_some(fallback)
+}
+
+fn find_linux_aarch64_clang_rt(llvm_dirs: &[(u32, PathBuf)]) -> Option<PathBuf> {
+  if let Ok(output) = Command::new("clang")
+    .arg("--print-file-name=libclang_rt.builtins-aarch64.a")
+    .output()
+    && output.status.success()
+  {
+    let candidate = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+    if candidate.is_absolute() && candidate.exists() {
+      return Some(candidate);
+    }
+  }
+
+  if let Ok(output) = Command::new("clang").arg("--print-resource-dir").output()
+    && output.status.success()
+  {
+    let resource_dir = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+    if resource_dir.is_absolute() {
+      for rel in [
+        "lib/linux/libclang_rt.builtins-aarch64.a",
+        "lib/aarch64-unknown-linux-gnu/libclang_rt.builtins.a",
+      ] {
+        let candidate = resource_dir.join(rel);
+        if candidate.exists() {
+          return Some(candidate);
+        }
+      }
+    }
+  }
+
+  for (major, llvm_dir) in llvm_dirs {
+    let clang_base = llvm_dir.join("lib/clang");
+    let direct = clang_base
+      .join(major.to_string())
+      .join("lib/linux/libclang_rt.builtins-aarch64.a");
+    if direct.exists() {
+      return Some(direct);
+    }
+
+    let mut subdirs: Vec<PathBuf> = fs::read_dir(&clang_base)
+      .into_iter()
+      .flatten()
+      .flatten()
+      .map(|entry| entry.path())
+      .filter(|path| path.is_dir())
+      .collect();
+    subdirs.sort();
+    subdirs.reverse();
+    for subdir in subdirs {
+      for rel in [
+        "lib/linux/libclang_rt.builtins-aarch64.a",
+        "lib/aarch64-unknown-linux-gnu/libclang_rt.builtins.a",
+      ] {
+        let candidate = subdir.join(rel);
+        if candidate.exists() {
+          return Some(candidate);
+        }
+      }
+    }
+  }
+
+  let fallback =
+    PathBuf::from("/usr/lib/llvm-18/lib/clang/18/lib/linux/libclang_rt.builtins-aarch64.a");
+  fallback.exists().then_some(fallback)
+}
+
 /// Get codec library search paths
-fn get_codec_library_paths(target_os: &str) -> Vec<PathBuf> {
+fn get_codec_library_paths(
+  target_os: &str,
+  target_arch: &str,
+  allow_linux_system_paths: bool,
+) -> Vec<PathBuf> {
   let mut paths = Vec::new();
 
   // Add paths from LIBRARY_PATH environment variable (Unix) or LIB (Windows)
@@ -949,9 +1075,16 @@ fn get_codec_library_paths(target_os: &str) -> Vec<PathBuf> {
   };
 
   if let Ok(lib_path) = env::var(lib_path_var) {
-    for path in lib_path.split(separator) {
+    for path in lib_path.split(separator).filter(|p| !p.is_empty()) {
       paths.push(PathBuf::from(path));
     }
+  }
+
+  // On Linux, codec libraries are linked with `-Wl,--whole-archive`. When using a
+  // self-contained archive or cross-compiling, do not search host `/usr/lib*` directories,
+  // which could pull in unrelated or wrong-architecture host static libraries.
+  if target_os == "linux" && !allow_linux_system_paths {
+    return paths;
   }
 
   // Add common paths based on OS
@@ -964,8 +1097,11 @@ fn get_codec_library_paths(target_os: &str) -> Vec<PathBuf> {
     "linux" => {
       paths.push(PathBuf::from("/usr/lib"));
       paths.push(PathBuf::from("/usr/local/lib"));
-      paths.push(PathBuf::from("/usr/lib/x86_64-linux-gnu"));
-      paths.push(PathBuf::from("/usr/lib/aarch64-linux-gnu"));
+      match target_arch {
+        "x86_64" => paths.push(PathBuf::from("/usr/lib/x86_64-linux-gnu")),
+        "aarch64" => paths.push(PathBuf::from("/usr/lib/aarch64-linux-gnu")),
+        _ => {}
+      }
     }
     "windows" => {
       // Common Windows FFmpeg install locations
@@ -1042,55 +1178,79 @@ fn link_platform_libraries(target_os: &str) {
       // and not linked, causing crashes in FFmpeg's VideoToolbox code that
       // uses __builtin_available(macOS 12.0, ...) for API version checks.
       // We link libclang_rt.osx.a which contains ___isPlatformVersionAtLeast.
-      //
-      // Find the clang runtime library path dynamically using xcode-select
       let mut clang_rt_found = false;
 
-      // Get the Xcode developer directory dynamically
-      let developer_dir = Command::new("xcode-select")
-        .args(["-p"])
+      // Prefer clang's own resource dir, which works for both Xcode.app and Command Line Tools.
+      if let Ok(output) = Command::new("xcrun")
+        .args(["clang", "--print-resource-dir"])
         .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_else(|| "/Applications/Xcode.app/Contents/Developer".to_string());
-
-      // Get the clang version from the toolchain
-      if let Ok(clang_output) = Command::new("xcrun").args(["clang", "--version"]).output()
-        && clang_output.status.success()
+        && output.status.success()
       {
-        let version_str = String::from_utf8_lossy(&clang_output.stdout);
-        // Extract version number (e.g., "clang version 17.0.0" -> "17")
-        if let Some(ver_line) = version_str.lines().next()
-          && let Some(ver_start) = ver_line.find("version ")
-        {
-          let ver_part = &ver_line[ver_start + 8..];
-          if let Some(major_end) = ver_part.find('.') {
-            let major_version = &ver_part[..major_end];
-            let clang_rt_path = format!(
-              "{}/Toolchains/XcodeDefault.xctoolchain/usr/lib/clang/{}/lib/darwin/libclang_rt.osx.a",
-              developer_dir, major_version
-            );
-            if Path::new(&clang_rt_path).exists() {
-              println!("cargo:rustc-link-arg={}", clang_rt_path);
-              clang_rt_found = true;
-            }
+        let resource_dir = String::from_utf8_lossy(&output.stdout);
+        let resource_dir = resource_dir.trim();
+        if !resource_dir.is_empty() {
+          let clang_rt_path = Path::new(resource_dir).join("lib/darwin/libclang_rt.osx.a");
+          if clang_rt_path.exists() {
+            println!("cargo:rustc-link-arg={}", clang_rt_path.display());
+            clang_rt_found = true;
           }
         }
       }
 
-      // Fallback: try to find any version in the clang lib directory
       if !clang_rt_found {
-        let clang_lib_base = format!(
-          "{}/Toolchains/XcodeDefault.xctoolchain/usr/lib/clang",
-          developer_dir
-        );
-        if let Ok(entries) = fs::read_dir(&clang_lib_base) {
-          for entry in entries.flatten() {
-            let path = entry.path().join("lib/darwin/libclang_rt.osx.a");
-            if path.exists() {
-              println!("cargo:rustc-link-arg={}", path.display());
-              clang_rt_found = true;
+        // Fallback: find the clang runtime library path via xcode-select
+        let developer_dir = Command::new("xcode-select")
+          .args(["-p"])
+          .output()
+          .ok()
+          .filter(|o| o.status.success())
+          .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+          .unwrap_or_else(|| "/Applications/Xcode.app/Contents/Developer".to_string());
+
+        // Get the clang version from the toolchain
+        if let Ok(clang_output) = Command::new("xcrun").args(["clang", "--version"]).output()
+          && clang_output.status.success()
+        {
+          let version_str = String::from_utf8_lossy(&clang_output.stdout);
+          // Extract version number (e.g., "clang version 17.0.0" -> "17")
+          if let Some(ver_line) = version_str.lines().next()
+            && let Some(ver_start) = ver_line.find("version ")
+          {
+            let ver_part = &ver_line[ver_start + 8..];
+            if let Some(major_end) = ver_part.find('.') {
+              let major_version = &ver_part[..major_end];
+              let clang_rt_path = format!(
+                "{}/Toolchains/XcodeDefault.xctoolchain/usr/lib/clang/{}/lib/darwin/libclang_rt.osx.a",
+                developer_dir, major_version
+              );
+              if Path::new(&clang_rt_path).exists() {
+                println!("cargo:rustc-link-arg={}", clang_rt_path);
+                clang_rt_found = true;
+              }
+            }
+          }
+        }
+
+        // Fallback: try to find any version in the clang lib directory
+        if !clang_rt_found {
+          for clang_lib_base in [
+            format!(
+              "{}/Toolchains/XcodeDefault.xctoolchain/usr/lib/clang",
+              developer_dir
+            ),
+            format!("{}/usr/lib/clang", developer_dir),
+          ] {
+            if let Ok(entries) = fs::read_dir(&clang_lib_base) {
+              for entry in entries.flatten() {
+                let path = entry.path().join("lib/darwin/libclang_rt.osx.a");
+                if path.exists() {
+                  println!("cargo:rustc-link-arg={}", path.display());
+                  clang_rt_found = true;
+                  break;
+                }
+              }
+            }
+            if clang_rt_found {
               break;
             }
           }

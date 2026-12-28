@@ -85,6 +85,9 @@ pub(super) async fn read(
   stream_ended: bool,
 ) -> Result<()> {
   let core = Core::for_read(inner).await;
+  if inner.lock().closed {
+    return Err(invalid_state_error("ImageDecoder is closed"));
+  }
   let inner = inner.clone();
   let read = move || read_data(&inner, FrameCall::Probe, data_complete, stream_ended);
   core.run(read).await?

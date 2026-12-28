@@ -284,25 +284,45 @@ fn length_of(blocks: &[Vec<u8>]) -> usize {
 
 /// Appends zeros until there are `length` bytes
 fn extend_to(blocks: &mut Vec<Vec<u8>>, length: usize) -> Result<(), TryReserveError> {
+  extend_to_with(blocks, length, |block, additional| {
+    block.try_reserve_exact(additional)
+  })
+}
+
+fn extend_to_with(
+  blocks: &mut Vec<Vec<u8>>,
+  length: usize,
+  mut reserve: impl FnMut(&mut Vec<u8>, usize) -> Result<(), TryReserveError>,
+) -> Result<(), TryReserveError> {
   while length_of(blocks) < length {
-    if length_of(blocks).is_multiple_of(BLOCK) {
-      blocks.try_reserve(1)?;
-      blocks.push(Vec::new());
-    }
     let missing = length - length_of(blocks);
-    let is_first = blocks.len() == 1;
-    if let Some(block) = blocks.last_mut() {
-      let filled = (block.len() + missing).min(BLOCK);
-      if filled > block.capacity() {
-        // A small file has a small block. It grows to powers of two, and `BLOCK` is one.
-        let capacity = if is_first {
-          filled.next_power_of_two()
-        } else {
-          BLOCK
-        };
-        block.try_reserve_exact(capacity - block.len())?;
-      }
+    if blocks.last().is_none_or(|block| block.len() == BLOCK) {
+      let filled = missing.min(BLOCK);
+      // A small file has a small block. It grows to powers of two, and `BLOCK` is one.
+      let capacity = if blocks.is_empty() {
+        filled.next_power_of_two()
+      } else {
+        BLOCK
+      };
+      blocks.try_reserve(1)?;
+      let mut block = Vec::new();
+      reserve(&mut block, capacity)?;
       block.resize(filled, 0);
+      blocks.push(block);
+    } else {
+      let is_first = blocks.len() == 1;
+      if let Some(block) = blocks.last_mut() {
+        let filled = (block.len() + missing).min(BLOCK);
+        if filled > block.capacity() {
+          let capacity = if is_first {
+            filled.next_power_of_two()
+          } else {
+            BLOCK
+          };
+          reserve(block, capacity - block.len())?;
+        }
+        block.resize(filled, 0);
+      }
     }
   }
   Ok(())
@@ -556,6 +576,33 @@ mod tests {
       assert!(blocks.iter().all(|block| block.capacity() <= BLOCK));
       assert!(blocks.concat() == expected, "step {step}");
     }
+  }
+
+  #[test]
+  fn extend_to_leaves_no_empty_block_after_oom() {
+    let oom = || Vec::<u8>::new().try_reserve_exact(usize::MAX).unwrap_err();
+    let mut blocks = Vec::new();
+    // OOM on the first block leaves blocks empty
+    assert!(extend_to_with(&mut blocks, 16, |_, _| Err(oom())).is_err());
+    assert!(blocks.is_empty());
+    assert_eq!(length_of(&blocks), 0);
+
+    // Retry succeeds up to a full block
+    extend_to(&mut blocks, BLOCK).unwrap();
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(length_of(&blocks), BLOCK);
+
+    // OOM on the second block must not leave a 0-len trailing Vec that corrupts length_of()
+    assert!(extend_to_with(&mut blocks, BLOCK + 100, |_, _| Err(oom())).is_err());
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(length_of(&blocks), BLOCK);
+    assert!(blocks.iter().all(|block| !block.is_empty()));
+
+    // Retrying after OOM produces exact length and valid blocks
+    extend_to(&mut blocks, BLOCK + 100).unwrap();
+    assert_eq!(blocks.len(), 2);
+    assert_eq!(length_of(&blocks), BLOCK + 100);
+    assert_eq!(blocks[1].len(), 100);
   }
 
   /// A pipe that never has more than some bytes

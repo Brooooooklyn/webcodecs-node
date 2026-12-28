@@ -23,7 +23,7 @@ use std::ptr;
 use napi::bindgen_prelude::*;
 use napi::{check_status, sys};
 
-use super::error::{failed, native_range_error, throw_type_error, type_error};
+use super::error::{failed, native_range_error, throw_type_error, type_error, undefined};
 use super::intrinsics::{self, Intrinsic};
 use super::webidl::sequence;
 use crate::codec::packet::MAX_DATA_SIZE;
@@ -111,7 +111,7 @@ impl RawBufferSource {
     let source = create_uint8_view(self.env, self.buffer, self.byte_offset, self.len)?;
     let copy = new_uint8_array(self.env, self.len)?;
     typed_array_set(self.env, copy.value, source)?;
-    let copy = locate_array(self.env, copy.value, self.len)
+    let copy = locate_array(self.env, copy.value, self.len)?
       .ok_or_else(|| failed("Shared buffer copy destination was detached"))?;
     // SAFETY: the array has `len` bytes there, and no JS runs until `read` returns.
     read(unsafe { std::slice::from_raw_parts(copy.data, self.len) })
@@ -179,12 +179,35 @@ impl RawBufferSource {
     // SAFETY: the new array has `len` zeroed bytes, and no JS runs until `write` returns.
     write(unsafe { std::slice::from_raw_parts_mut(temporary.data, len) })?;
     for range in ranges() {
+      // Open a short-lived handle scope per range so copying strided 4K/8K frames into a
+      // SharedArrayBuffer uses O(1) V8 handles instead of O(height).
+      let _scope = HandleScope::open(self.env)?;
       let source = create_uint8_view(self.env, temporary.buffer, range.start, range.len())?;
       let offset = self.byte_offset + range.start;
       let target = create_uint8_view(self.env, self.buffer, offset, range.len())?;
       typed_array_set(self.env, target, source)?;
     }
     Ok(())
+  }
+}
+
+struct HandleScope {
+  env: sys::napi_env,
+  scope: sys::napi_handle_scope,
+}
+
+impl HandleScope {
+  fn open(env: sys::napi_env) -> Result<Self> {
+    let mut scope = ptr::null_mut();
+    check_status!(unsafe { sys::napi_open_handle_scope(env, &mut scope) })?;
+    Ok(Self { env, scope })
+  }
+}
+
+impl Drop for HandleScope {
+  fn drop(&mut self) {
+    // SAFETY: `self.scope` was opened on `self.env` and is closed in LIFO order.
+    unsafe { sys::napi_close_handle_scope(self.env, self.scope) };
   }
 }
 
@@ -214,19 +237,66 @@ impl TransferList {
     if self.0.is_empty() {
       return Ok(());
     }
-    let mut list = env.create_array(self.0.len() as u32)?;
+    let raw_env = env.raw();
+    let mut list = ptr::null_mut();
+    check_status!(unsafe { sys::napi_create_array_with_length(raw_env, self.0.len(), &mut list) })?;
     for (index, buffer) in self.0.iter().enumerate() {
-      list.set(index as u32, unsafe {
-        Unknown::from_raw_unchecked(env.raw(), *buffer)
-      })?;
+      let key = env.create_string(index.to_string())?.raw();
+      define_property(raw_env, list, key, *buffer)?;
     }
-    let mut options = Object::new(env)?;
-    options.set("transfer", list)?;
-    let clone: Function<FnArgs<((), Object)>, Unknown> =
-      env.get_global()?.get_named_property("structuredClone")?;
-    // Unlike call(), apply() leaves an exception pending, so that the end of the env stays one.
-    clone.apply((), ((), options).into()).map(drop)
+    let mut options = ptr::null_mut();
+    check_status!(unsafe { sys::napi_create_object(raw_env, &mut options) })?;
+    let transfer_key = env.create_string("transfer")?.raw();
+    define_property(raw_env, options, transfer_key, list)?;
+
+    let clone = match intrinsics::get(raw_env, Intrinsic::StructuredClone) {
+      Some(clone) => clone,
+      None => {
+        let clone: Unknown = env.get_global()?.get_named_property("structuredClone")?;
+        if clone.get_type()? != ValueType::Function {
+          return Err(failed("structuredClone is unavailable"));
+        }
+        clone.raw()
+      }
+    };
+    let receiver = undefined(env);
+    let args = [receiver, options];
+    let mut result = ptr::null_mut();
+    // Leaves any JS exception (such as DataCloneError) pending, so that env termination stays one.
+    check_status!(unsafe {
+      sys::napi_call_function(
+        raw_env,
+        receiver,
+        clone,
+        args.len(),
+        args.as_ptr(),
+        &mut result,
+      )
+    })?;
+    Ok(())
   }
+}
+
+/// Defines an own data property without invoking setters on `Object.prototype` or `Array.prototype`.
+fn define_property(
+  env: sys::napi_env,
+  object: sys::napi_value,
+  key: sys::napi_value,
+  value: sys::napi_value,
+) -> Result<()> {
+  let property = sys::napi_property_descriptor {
+    utf8name: ptr::null(),
+    name: key,
+    method: None,
+    getter: None,
+    setter: None,
+    value,
+    attributes: sys::PropertyAttributes::writable
+      | sys::PropertyAttributes::enumerable
+      | sys::PropertyAttributes::configurable,
+    data: ptr::null_mut(),
+  };
+  check_status!(unsafe { sys::napi_define_properties(env, object, 1, &property) })
 }
 
 fn create_uint8_view(
@@ -658,6 +728,30 @@ pub(crate) fn uint8_array_of(
   Ok(unsafe { Unknown::from_raw_unchecked(env.raw(), array.value) })
 }
 
+/// A `Uint16Array` with a copy of `samples`, in V8 memory (see [`new_uint8_array`]).
+pub(crate) fn uint16_array_of<'env>(env: &'env Env, samples: &[u16]) -> Result<Unknown<'env>> {
+  let byte_len = samples
+    .len()
+    .checked_mul(2)
+    .ok_or_else(|| native_range_error(env, "Uint16Array is too large"))?;
+  // SAFETY: `u16` has no padding, `u8` has alignment 1, and `byte_len == samples.len() * 2`.
+  let bytes = unsafe { std::slice::from_raw_parts(samples.as_ptr().cast::<u8>(), byte_len) };
+  let buffer = new_array_buffer(env.raw(), bytes)?;
+  let mut array = ptr::null_mut();
+  check_status!(unsafe {
+    sys::napi_create_typedarray(
+      env.raw(),
+      sys::TypedarrayType::uint16_array,
+      samples.len(),
+      buffer,
+      0,
+      &mut array,
+    )
+  })?;
+  // SAFETY: a value of the current handle scope
+  Ok(unsafe { Unknown::from_raw_unchecked(env.raw(), array) })
+}
+
 /// An `ArrayBuffer` with a copy of `bytes` (see [`new_uint8_array`]).
 pub(crate) fn new_array_buffer(env: sys::napi_env, bytes: &[u8]) -> Result<sys::napi_value> {
   let array = new_uint8_array(env, bytes.len())?;
@@ -686,17 +780,20 @@ struct NewArray {
 /// after `worker.terminate()`.
 fn new_uint8_array(env: sys::napi_env, length: usize) -> Result<NewArray> {
   let value = construct_uint8_array(env, &[number(env, length)?])?;
-  locate_array(env, value, length)
+  locate_array(env, value, length)?
     .ok_or_else(|| failed(format!("new Uint8Array({length}) did not make one")))
 }
 
-/// Where an array that we made is. None if it is no `Uint8Array` with `length` bytes any more, after
-/// functions that the page replaced.
-fn locate_array(env: sys::napi_env, value: sys::napi_value, length: usize) -> Option<NewArray> {
-  let (mut kind, mut found) = (TYPED_ARRAY_TYPE_NOT_REPORTED, 0);
+/// Where an array that we made is. None if it is no `Uint8Array` owning a non-shared `ArrayBuffer`
+/// of `length` bytes at offset 0 (e.g. after functions that the page replaced).
+fn locate_array(
+  env: sys::napi_env,
+  value: sys::napi_value,
+  length: usize,
+) -> Result<Option<NewArray>> {
+  let (mut kind, mut found, mut byte_offset) = (TYPED_ARRAY_TYPE_NOT_REPORTED, 0, 0);
   let (mut data, mut buffer) = (ptr::null_mut(), ptr::null_mut());
   let status = unsafe {
-    let no_offset = ptr::null_mut();
     sys::napi_get_typedarray_info(
       env,
       value,
@@ -704,18 +801,32 @@ fn locate_array(env: sys::napi_env, value: sys::napi_value, length: usize) -> Op
       &mut found,
       &mut data,
       &mut buffer,
-      no_offset,
+      &mut byte_offset,
     )
   };
-  let is_ours = status == sys::Status::napi_ok
-    && kind == sys::TypedarrayType::uint8_array
-    && found == length
-    && (length == 0 || !data.is_null());
-  is_ours.then_some(NewArray {
+  if status != sys::Status::napi_ok
+    || kind != sys::TypedarrayType::uint8_array
+    || found != length
+    || byte_offset != 0
+    || (length > 0 && data.is_null())
+  {
+    return Ok(None);
+  }
+  if is_shared_buffer(env, buffer)? {
+    return Ok(None);
+  }
+  let mut buffer_data = ptr::null_mut();
+  let mut buffer_length = 0usize;
+  let ab_status =
+    unsafe { sys::napi_get_arraybuffer_info(env, buffer, &mut buffer_data, &mut buffer_length) };
+  if ab_status != sys::Status::napi_ok || buffer_length != length {
+    return Ok(None);
+  }
+  Ok(Some(NewArray {
     value,
     buffer,
     data: data.cast(),
-  })
+  }))
 }
 
 #[cfg(test)]

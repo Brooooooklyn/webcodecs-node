@@ -71,13 +71,15 @@ impl ImageDecoderInner {
   /// tests, which have no JS thread.
   pub(super) fn update_js(&self) {
     if let Some((js, inner)) = self.js.as_ref().zip(self.this.upgrade()) {
-      js.run(Box::new(move |env| update(env, &inner)));
+      let update_fn = self.ops.0.update;
+      js.run(Box::new(move |env| update_fn(env.raw(), &inner)));
     }
   }
 }
 
-fn update(env: &Env, inner: &Arc<Mutex<ImageDecoderInner>>) {
-  update_list(env, inner);
+pub(super) fn update_raw(env: napi::sys::napi_env, inner: &Arc<Mutex<ImageDecoderInner>>) {
+  let env = Env::from_raw(env);
+  update_list(&env, inner);
   update_loop(inner);
 }
 
@@ -92,13 +94,16 @@ pub(super) fn spawn_work<T: Send + 'static>(
   spawn(async move {
     let result = AssertUnwindSafe(work).catch_unwind().await;
     let result = result.unwrap_or_else(|_| Err(Error::from_reason("The decoder panicked")));
-    let js = inner.lock().js.clone();
+    let (js, update_fn) = {
+      let guard = inner.lock();
+      (guard.js.clone(), guard.ops.0.update)
+    };
     // Not under the lock: once the env has ended, this drops `done`, which can take it
     // (`DecodeTurn`)
     if let Some(js) = js {
       js.run(Box::new(move |env| {
         done(env, result);
-        update(env, &inner);
+        update_fn(env.raw(), &inner);
       }));
     }
   });

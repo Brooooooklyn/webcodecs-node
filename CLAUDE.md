@@ -179,7 +179,7 @@ The modules `ffi`, `codec` and `webcodecs` are private, so rustc finds unused co
 - **Fallback**: an encoder that fails before its first packet is replaced by the next candidate, and its frames are encoded again (`session.rs`).
 - **FLAC and ALAC** have 24 or 16 bits per sample. The format of the first audio decides, so the encoder may be opened again before it (`fit_depth()` in `codec/audio/encoder.rs`).
 - **Media Foundation**: FFmpeg gives its count of the platform back twice when the machine has no encoder for a codec, which stops the encoders on other threads. `codec/media_foundation.rs` takes one more before.
-- **Hardware**: frames live in system memory and are uploaded. `no-preference` uses hardware on macOS only. The paths for Linux and Windows are tested with substitutes, not with GPUs.
+- **Hardware**: frames live in system memory and are uploaded. `no-preference` uses hardware on macOS only. NVENC/NVDEC on Linux and Media Foundation/D3D11 on Windows have been tested manually on NVIDIA RTX hardware; CI runs Linux and Windows without GPUs and the other backends (VAAPI, QSV, AMF) are only tested with substitutes.
 
 ## Decoders: what is not obvious
 

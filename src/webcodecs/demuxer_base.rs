@@ -23,7 +23,7 @@ use crate::webcodecs::encoded_audio_chunk::{
 use crate::webcodecs::encoded_video_chunk::{
   EncodedVideoChunk, EncodedVideoChunkInner, EncodedVideoChunkType,
 };
-use crate::webcodecs::error::{codec_error, construct, failed, throw_as_native_error, type_error};
+use crate::webcodecs::error::{codec_error, construct, failed, type_error};
 use crate::webcodecs::external_memory::Reporting;
 use crate::webcodecs::orientation::Orientation;
 use crate::webcodecs::video_frame::VideoColorSpaceInit;
@@ -85,6 +85,10 @@ fn already_loaded_error() -> Error {
 
 fn closed_error() -> Error {
   failed("Demuxer is closed")
+}
+
+fn callback_active_error() -> Error {
+  failed("Cannot iterate while a callback demux operation is in progress")
 }
 
 /// What to do with a URL, for the error of a file that could not be opened. A file may have such a
@@ -288,6 +292,10 @@ pub struct DemuxerInner {
   reads: Arc<AtomicU64>,
   /// Ends with the last task of `in_order`
   last_task: Mutex<Option<oneshot::Receiver<()>>>,
+  /// Resolved on the JS thread when the previous async iterator chunk settles, preserving strict
+  /// FIFO JS settlement order across queued iterator reads and letting a subsequent `demux()` /
+  /// `demuxAsync()` clone-wait without hiding the tail from later iterator calls.
+  last_iterator_settled: Mutex<Option<watch::Receiver<bool>>>,
   pub(crate) calls: Arc<Calls>,
 }
 
@@ -481,8 +489,8 @@ impl Source {
   }
 
   /// Whether `next_chunk` has a chunk without reading
-  fn has_chunk(&self, status: &Mutex<DemuxerStatus>) -> bool {
-    let selected = status.lock().selected_tracks();
+  fn has_chunk(&self, status: &DemuxerStatus) -> bool {
+    let selected = status.selected_tracks();
     let mut packets = self.ahead.iter().flatten().flatten();
     packets.any(|(_, stream)| selected.contains(&Some(*stream)))
   }
@@ -710,6 +718,7 @@ impl DemuxerInner {
       closed: watch::Sender::new(false),
       reads: Arc::default(),
       last_task: Mutex::new(None),
+      last_iterator_settled: Mutex::new(None),
       calls: Arc::new(calls),
     }
   }
@@ -728,8 +737,11 @@ impl DemuxerInner {
       self.status.lock().state,
       DemuxerState::Closed | DemuxerState::Failed(_)
     );
-    if !is_used && let Some(mut source) = self.source.try_lock() {
-      *source = None;
+    if !is_used
+      && let Some(mut source) = self.source.try_lock()
+      && source.take().is_some()
+    {
+      self.calls.release_input(None);
     }
   }
 
@@ -773,7 +785,7 @@ impl DemuxerInner {
     if !self.begin_load() {
       return env.spawn_future(async { Err::<(), _>(already_loaded_error()) });
     }
-    self.spawn_load(env, format!("'{path}'"), move || {
+    self.spawn_load(env, format!("'{path}'"), None, move || {
       FileInput::open(&path).map_err(|error| format!("{error}{}", url_advice(&path)))
     })
   }
@@ -791,14 +803,21 @@ impl DemuxerInner {
   ) -> Result<PromiseRaw<'env, ()>> {
     // SAFETY: `data` is an argument of the current native call.
     let source = unsafe { buffer_source::inspect_uint8_array(env.raw(), data.raw()) };
-    let source = source.map_err(|error| throw_as_native_error(env, type_error(&error.reason)))?;
+    let source = source.map_err(|error| type_error(&error.reason))?;
     if !self.begin_load() {
       return env.spawn_future(async { Err::<(), _>(already_loaded_error()) });
     }
     match source.to_vec() {
       Ok(bytes) => {
-        object.report_input(bytes.len());
-        self.spawn_load(env, "buffer".into(), move || Ok(BufferInput::new(bytes)))
+        let generation = object.report_input(bytes.len());
+        let spawned = self.spawn_load(env, "buffer".into(), Some(generation), move || {
+          Ok(BufferInput::new(bytes))
+        });
+        if spawned.is_err() {
+          self.status.lock().loading = false;
+          object.report_input(0);
+        }
+        spawned
       }
       Err(error) => {
         self.status.lock().loading = false;
@@ -813,6 +832,7 @@ impl DemuxerInner {
     self: &Arc<Self>,
     env: &'env Env,
     source: String,
+    input_generation: Option<u64>,
     open: impl FnOnce() -> std::result::Result<I, String> + Send + 'static,
   ) -> Result<PromiseRaw<'env, ()>> {
     let load = self.clone().run_until_closed(move |inner| {
@@ -829,7 +849,7 @@ impl DemuxerInner {
           Source::open(input, inner.container)
         })
         .map_err(|e| failed(format!("Failed to open {source}: {e}")));
-      inner.finish_load(opened)
+      inner.finish_load(opened, input_generation)
     });
     env.spawn_future(async {
       load
@@ -839,8 +859,8 @@ impl DemuxerInner {
   }
 
   /// Take the source that a load has opened.
-  fn finish_load(&self, opened: Result<Source>) -> Result<()> {
-    self.with_source(|source| {
+  fn finish_load(&self, opened: Result<Source>, input_generation: Option<u64>) -> Result<()> {
+    let result = self.with_source(|source| {
       let mut status = self.status.lock();
       status.loading = false;
       if status.state == DemuxerState::Closed {
@@ -862,7 +882,13 @@ impl DemuxerInner {
       status.state = DemuxerState::Ready;
       *source = Some(opened);
       Ok(())
-    })
+    });
+    if result.is_err()
+      && let Some(generation) = input_generation
+    {
+      self.calls.release_input(Some(generation));
+    }
+    result
   }
 
   // ------------------------------------------------------------------------
@@ -916,6 +942,11 @@ impl DemuxerInner {
   /// Select the track of a type by index
   pub fn select_track(&self, index: u32, media_type: MediaType) -> Result<()> {
     let mut status = self.status.lock();
+    match &status.state {
+      DemuxerState::Closed => return Err(closed_error()),
+      DemuxerState::Failed(reason) => return Err(failed(reason)),
+      _ => {}
+    }
     let status = &mut *status;
     let (selected, name) = match media_type {
       MediaType::Audio => (&mut status.selected_audio_track, "an audio"),
@@ -1032,8 +1063,11 @@ impl DemuxerInner {
   pub(crate) fn take_chunk(&self) -> Option<Result<DemuxerChunk>> {
     let chunk = {
       let mut source = self.source.try_lock()?;
-      if !source.as_ref()?.has_chunk(&self.status) {
-        return None;
+      {
+        let status = self.status.lock();
+        if !source.as_ref()?.has_chunk(&status) {
+          return None;
+        }
       }
       self.chunk_from(&mut source)
     };
@@ -1094,29 +1128,67 @@ impl DemuxerInner {
     last_task.is_some()
   }
 
-  /// Read a chunk for the async iterator. Calls get their chunks in the order in
-  /// which they are made, though each one reads on some other thread.
-  pub fn next_chunk(
+  /// Whether an earlier async iterator result is still waiting to settle on the JS thread.
+  fn is_iterator_settling(&self) -> bool {
+    let mut last = self.last_iterator_settled.lock();
+    last.take_if(|rx| *rx.borrow() || rx.has_changed().is_err());
+    last.is_some()
+  }
+
+  /// Read a chunk for the async iterator. Every chunk and EOF read chains its JS settlement behind
+  /// earlier pending iterator reads before calling into Node-API, preserving strict FIFO JS order
+  /// even under re-entrant `async_hooks` promise callbacks without blocking synchronous `seek()`.
+  pub fn next_chunk<'env>(
     self: &Arc<Self>,
-  ) -> impl Future<Output = Result<Option<DemuxerChunk>>> + Send + 'static {
+    env: &'env Env,
+  ) -> Result<PromiseRaw<'env, SettledChunk>> {
     // Start before napi-rs makes the promise: JS can run there, and its seek() waits for this read.
-    let ready = (!self.is_task_waiting())
-      .then(|| self.take_chunk())
-      .flatten();
-    let chunk = match ready {
-      Some(chunk) => Either::Left(chunk),
-      None => Either::Right(self.in_order(|inner| inner.read_chunk(READ_AHEAD_PACKETS))),
+    let waiting = self.is_task_waiting();
+    let settling = self.is_iterator_settling();
+    let early = {
+      let status = self.status.lock();
+      if status.callback_demux_active {
+        Some(Err(callback_active_error()))
+      } else if let Err(error) = status.check_loaded() {
+        Some(Err(error))
+      } else if status.state == DemuxerState::EndOfStream && !waiting {
+        Some(Ok(None))
+      } else {
+        None
+      }
+    };
+    if !settling && let Some(result) = early {
+      return settled_promise(env, result);
+    }
+    // Reserve settlement order BEFORE env.spawn_future() creates the JS Promise, so even a
+    // re-entrant `async_hooks.init` / `promiseResolve` calling `next()` chains strictly after us.
+    let (done, wait) = watch::channel(false);
+    let prev_settled = self.last_iterator_settled.lock().replace(wait);
+    let chunk = match early {
+      Some(result) => Either::Left(result),
+      None => match (!waiting).then(|| self.take_chunk()).flatten() {
+        Some(chunk) => Either::Left(chunk.map(Some)),
+        None => Either::Right(self.in_order(|inner| inner.read_chunk(READ_AHEAD_PACKETS))),
+      },
     };
     // No chunk after close(), nor when the runtime ends with the env
-    async {
-      match chunk {
-        Either::Left(chunk) => chunk.map(Some),
+    let future = async move {
+      let result = match chunk {
+        Either::Left(chunk) => chunk,
         Either::Right(chunk) => {
           let chunk = chunk.await.ok().flatten();
           chunk.unwrap_or_else(|| Err(closed_error()))
         }
+      };
+      if let Some(mut prev) = prev_settled {
+        let _ = prev.wait_for(|done| *done).await;
       }
-    }
+      Ok(SettledChunk {
+        result,
+        _delivered: Some(done),
+      })
+    };
+    env.spawn_future(future)
   }
 
   /// `demux()` and `demuxAsync()`: read up to `max_packets` chunks and pass them
@@ -1135,9 +1207,26 @@ impl DemuxerInner {
       status.check_readable()?;
       status.callback_demux_active = true;
     }
-    let session = Session(self.clone());
+    let (done, over) = oneshot::channel::<()>();
+    let wait_for = self.last_task.lock().replace(over);
+    // Clone rather than take so subsequent iterator calls in the same turn still chain after any
+    // earlier pending iterator result.
+    let wait_settled = {
+      let mut last = self.last_iterator_settled.lock();
+      last.take_if(|rx| *rx.borrow() || rx.has_changed().is_err());
+      last.clone()
+    };
+    let session = Session {
+      inner: self.clone(),
+      _done: done,
+    };
     let working = object.work(self.calls.clone());
-    Ok(session.run(working, max_packets.unwrap_or(u32::MAX)))
+    Ok(session.run(
+      working,
+      wait_for,
+      wait_settled,
+      max_packets.unwrap_or(u32::MAX),
+    ))
   }
 
   /// Read chunks and pass them on one by one. No packet is read that was not asked for.
@@ -1169,13 +1258,34 @@ impl DemuxerInner {
 }
 
 /// A demux()/demuxAsync() call that owns the packet stream. No thread waits for JS in it.
-struct Session(Arc<DemuxerInner>);
+struct Session {
+  inner: Arc<DemuxerInner>,
+  /// Dropped after `Session::drop` clears `callback_demux_active`, releasing `last_task`.
+  _done: oneshot::Sender<()>,
+}
 
 impl Session {
-  async fn run(self, working: Working, max_packets: u32) -> Result<()> {
-    let inner = self.0.clone();
+  async fn run(
+    self,
+    working: Working,
+    wait_for: Option<oneshot::Receiver<()>>,
+    wait_settled: Option<watch::Receiver<bool>>,
+    max_packets: u32,
+  ) -> Result<()> {
+    let inner = self.inner.clone();
     let mut outputs = PendingOutputs::default();
-    let deliver = inner.deliver_chunks(max_packets, &mut outputs);
+    let deliver = async {
+      if let Some(previous) = wait_for {
+        let _ = previous.await;
+      }
+      if let Some(mut settled) = wait_settled {
+        let _ = settled.wait_for(|done| *done).await;
+        // Wait one JS-thread turn after the final iterator promise settled so its microtasks run
+        // before callback delivery starts.
+        inner.calls.fence().await;
+      }
+      inner.deliver_chunks(max_packets, &mut outputs).await
+    };
     let result = match inner.until_closed(deliver).await {
       Some(result) if !*inner.closed.borrow() => result,
       // Ending it with close() is not a failure
@@ -1218,14 +1328,14 @@ impl From<Error> for Failure {
 impl Drop for Session {
   fn drop(&mut self) {
     {
-      let mut status = self.0.status.lock();
+      let mut status = self.inner.status.lock();
       status.callback_demux_active = false;
       // A limited batch can be followed by another one
       if status.state == DemuxerState::Demuxing {
         status.state = DemuxerState::Ready;
       }
     }
-    self.0.drop_unused_source();
+    self.inner.drop_unused_source();
   }
 }
 
@@ -1321,6 +1431,57 @@ pub async fn run_blocking<T: Send + 'static>(
     .map_err(|e| Error::from_reason(format!("Task error: {}", e)))?
 }
 
+/// Resolve or reject an iterator chunk promise synchronously on the JS thread without spawning a
+/// worker task, preserving exact FIFO microtask order for ready chunks.
+fn settled_promise<'env>(
+  env: &'env Env,
+  result: Result<Option<DemuxerChunk>>,
+) -> Result<PromiseRaw<'env, SettledChunk>> {
+  let (mut deferred, mut promise) = (std::ptr::null_mut(), std::ptr::null_mut());
+  napi::check_status!(unsafe {
+    napi::sys::napi_create_promise(env.raw(), &mut deferred, &mut promise)
+  })?;
+  match result {
+    Ok(chunk) => match unsafe { ToNapiValue::to_napi_value(env.raw(), chunk) } {
+      Ok(value) => unsafe {
+        let _ = napi::sys::napi_resolve_deferred(env.raw(), deferred, value);
+      },
+      Err(error) => unsafe {
+        let _ = napi::sys::napi_reject_deferred(
+          env.raw(),
+          deferred,
+          super::error::error_value(env, error),
+        );
+      },
+    },
+    Err(error) => unsafe {
+      let _ =
+        napi::sys::napi_reject_deferred(env.raw(), deferred, super::error::error_value(env, error));
+    },
+  }
+  Ok(PromiseRaw::new(env.raw(), promise))
+}
+
+/// Wrapper around `Result<Option<DemuxerChunk>>` whose `ToNapiValue` releases `_delivered` on the
+/// JS thread right as the iterator's promise settles (whether resolved or rejected), so subsequent
+/// iterator results and callback demuxing run strictly after earlier queued iterator handlers.
+pub struct SettledChunk {
+  result: Result<Option<DemuxerChunk>>,
+  _delivered: Option<watch::Sender<bool>>,
+}
+
+impl ToNapiValue for SettledChunk {
+  unsafe fn to_napi_value(env: napi::sys::napi_env, val: Self) -> Result<napi::sys::napi_value> {
+    let SettledChunk { result, _delivered } = val;
+    // SAFETY: delegates to Option<DemuxerChunk>'s ToNapiValue on the JS thread
+    let value = result.and_then(|chunk| unsafe { ToNapiValue::to_napi_value(env, chunk) });
+    if let Some(done) = _delivered {
+      done.send_replace(true);
+    }
+    value
+  }
+}
+
 /// The members of a demuxer class. The classes differ in their name, their
 /// documentation and the container they accept.
 macro_rules! demuxer_members {
@@ -1377,9 +1538,8 @@ macro_rules! demuxer_members {
       pub fn next_chunk<'env>(
         &self,
         env: &'env Env,
-      ) -> Result<PromiseRaw<'env, Option<DemuxerChunk>>> {
-        let chunk = self.inner.next_chunk();
-        webidl::no_promise_when_env_ends(env, env.spawn_future(chunk))
+      ) -> Result<PromiseRaw<'env, $crate::webcodecs::demuxer_base::SettledChunk>> {
+        webidl::no_promise_when_env_ends(env, self.inner.next_chunk(env))
       }
 
       /// Get all tracks

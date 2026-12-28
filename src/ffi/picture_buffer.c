@@ -5,6 +5,7 @@
 #include <libavutil/frame.h>
 #include <libavutil/imgutils.h>
 #include <libavutil/mem.h>
+#include <limits.h>
 #include <stdint.h>
 
 #ifdef __GLIBC__
@@ -28,9 +29,10 @@ int ffframe_get_picture_buffer(AVFrame *frame, int align, size_t least, uint8_t 
                                void (*release)(void *size, uint8_t *data)) {
   ptrdiff_t linesizes[4];
   size_t sizes[4], total = 4 * (PLANE_PADDING + align);
-  int rows = FFALIGN(frame->height, 32);
   int ret = av_image_check_size(frame->width, frame->height, 0, NULL);
   if (ret < 0) return ret;
+  if (frame->height > INT_MAX - 31) return AVERROR(EINVAL);
+  int rows = FFALIGN(frame->height, 32);
   // The smallest alignment of the width that aligns the first plane
   for (int i = 1; i <= align; i += i) {
     ret = av_image_fill_linesizes(frame->linesize, frame->format, FFALIGN(frame->width, i));
@@ -60,7 +62,10 @@ int ffframe_get_picture_buffer(AVFrame *frame, int align, size_t least, uint8_t 
     return AVERROR(ENOMEM);
   }
   ret = av_image_fill_pointers(frame->data, frame->format, rows, data, frame->linesize);
-  if (ret < 0) return ret;
+  if (ret < 0) {
+    av_buffer_unref(&frame->buf[0]);
+    return ret;
+  }
   for (int i = 1; i < 4; i++) {
     if (frame->data[i]) frame->data[i] += i * PLANE_PADDING;
     frame->data[i] = (uint8_t *)FFALIGN((uintptr_t)frame->data[i], align);

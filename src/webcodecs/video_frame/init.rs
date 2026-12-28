@@ -16,7 +16,7 @@ use super::{DOMRectInit, PlaneLayout, VideoColorSpaceInit, VideoFrameMetadata, V
 #[napi(object, object_from_js = false)]
 #[expect(dead_code, reason = "only a type for index.d.ts")]
 pub struct VideoFrameInit {
-  /// Timestamp in microseconds (required per spec when creating from VideoFrame)
+  /// Timestamp in microseconds (optional when creating from another VideoFrame; required when creating from a Canvas)
   pub timestamp: Option<i64>,
   /// Duration in microseconds (optional)
   pub duration: Option<i64>,

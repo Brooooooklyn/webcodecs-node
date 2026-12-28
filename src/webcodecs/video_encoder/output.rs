@@ -2,12 +2,14 @@
 
 use crate::codec::encoder::{ColorTags, EncodedPacket, VideoCodec};
 use crate::codec::{EncodedData, Frame};
-use crate::ffi::{AVCodecID, AVColorRange};
+use crate::ffi::{
+  AVCodecID, AVColorPrimaries, AVColorRange, AVColorSpace, AVColorTransferCharacteristic,
+};
 use crate::webcodecs::bitstream;
 use crate::webcodecs::bitstream::h264::is_avcc;
 use crate::webcodecs::bitstream::nal::{annexb_nals, to_length_prefixed};
 use crate::webcodecs::buffer_source::NewUint8Array;
-use crate::webcodecs::video_frame::color_range;
+use crate::webcodecs::video_frame::{VideoColorSpace, color_range};
 use crate::webcodecs::{
   EncodedVideoChunk, EncodedVideoChunkInner, EncodedVideoChunkType, VideoColorPrimaries,
   VideoColorSpaceInit, VideoMatrixCoefficients, VideoTransferCharacteristics,
@@ -174,23 +176,42 @@ impl DecoderConfig {
   }
 }
 
-/// The colours of a VideoFrame. A member that WebCodecs has no name for is missing in its
-/// colour space, but `frame` still knows it. Without any member the colours are unspecified.
-pub(super) fn color_tags(color_space: &VideoColorSpaceInit, frame: &Frame) -> ColorTags {
-  let VideoColorSpaceInit {
-    primaries,
-    transfer,
-    matrix,
-    full_range,
-  } = color_space;
-  if primaries.is_none() && transfer.is_none() && matrix.is_none() && full_range.is_none() {
-    return ColorTags::default();
-  }
-  ColorTags {
-    primaries: primaries.map_or_else(|| frame.color_primaries(), VideoColorPrimaries::to_av),
-    transfer: transfer.map_or_else(|| frame.color_trc(), VideoTransferCharacteristics::to_av),
-    matrix: matrix.map_or_else(|| frame.colorspace(), VideoMatrixCoefficients::to_av),
-    range: full_range.map_or_else(|| frame.color_range(), color_range),
+/// The colours of a VideoFrame. When `color_space` was derived from an AVFrame, a member that
+/// WebCodecs has no name for falls back to `frame`'s own H.273 tag (even if all four fall outside
+/// WebCodecs' enum subset). An explicit empty `colorSpace: {}` or `colorSpaceConversion: "none"`
+/// stays unspecified.
+pub(super) fn color_tags(color_space: &VideoColorSpace, frame: &Frame) -> ColorTags {
+  if color_space.uses_frame_tags() {
+    ColorTags {
+      primaries: color_space
+        .primaries()
+        .map_or_else(|| frame.color_primaries(), VideoColorPrimaries::to_av),
+      transfer: color_space
+        .transfer()
+        .map_or_else(|| frame.color_trc(), VideoTransferCharacteristics::to_av),
+      matrix: color_space
+        .matrix()
+        .map_or_else(|| frame.colorspace(), VideoMatrixCoefficients::to_av),
+      range: color_space
+        .full_range()
+        .map_or_else(|| frame.color_range(), color_range),
+    }
+  } else {
+    ColorTags {
+      primaries: color_space
+        .primaries()
+        .map_or(AVColorPrimaries::Unspecified, VideoColorPrimaries::to_av),
+      transfer: color_space.transfer().map_or(
+        AVColorTransferCharacteristic::Unspecified,
+        VideoTransferCharacteristics::to_av,
+      ),
+      matrix: color_space
+        .matrix()
+        .map_or(AVColorSpace::Unspecified, VideoMatrixCoefficients::to_av),
+      range: color_space
+        .full_range()
+        .map_or(AVColorRange::Unspecified, color_range),
+    }
   }
 }
 
@@ -204,5 +225,39 @@ fn color_space(color: &ColorTags) -> VideoColorSpaceInit {
       AVColorRange::Mpeg => Some(false),
       AVColorRange::Unspecified => None,
     },
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::ffi::AVPixelFormat;
+  use crate::webcodecs::video_frame::color_space_from_frame;
+
+  #[test]
+  fn color_tags_keep_out_of_enum_frame_tags_but_honour_explicit_empty() {
+    let mut frame = Frame::new_video(4, 4, AVPixelFormat::Yuv420p).unwrap();
+    frame.set_color_primaries(AVColorPrimaries::Smpte431);
+    frame.set_color_trc(AVColorTransferCharacteristic::Gamma22);
+    frame.set_colorspace(AVColorSpace::Fcc);
+    frame.set_color_range(AVColorRange::Unspecified);
+
+    let from_frame = color_space_from_frame(&frame);
+    assert_eq!(
+      color_tags(&from_frame, &frame),
+      ColorTags {
+        primaries: AVColorPrimaries::Smpte431,
+        transfer: AVColorTransferCharacteristic::Gamma22,
+        matrix: AVColorSpace::Fcc,
+        range: AVColorRange::Unspecified,
+      }
+    );
+
+    let explicit_empty = VideoColorSpace::from_init(Some(VideoColorSpaceInit::default()));
+    assert_eq!(color_tags(&explicit_empty, &frame), ColorTags::default());
+    assert_eq!(
+      color_tags(&VideoColorSpace::default(), &frame),
+      ColorTags::default()
+    );
   }
 }

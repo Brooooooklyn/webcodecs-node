@@ -15,90 +15,60 @@ mod codec;
 mod webcodecs;
 
 use napi_derive::module_init;
-use std::ffi::CStr;
 use std::io::Write;
-use std::os::raw::{c_char, c_int, c_void};
+use std::os::raw::{c_char, c_int};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 
-/// FFmpeg log callback that redirects to tracing
+/// FFmpeg log callback that redirects to tracing.
 ///
-/// This callback is called by FFmpeg for all log messages. It formats the message
-/// using FFmpeg's internal formatter and then dispatches to the appropriate
-/// tracing macro based on the log level.
+/// Invoked by the C trampoline in `src/ffi/accessors.c`, which filters by
+/// `av_log_get_level()` and formats the real C `va_list` via `av_log_format_line2`.
 ///
 /// Log messages are filtered by the `ffmpeg` target, so users can control
 /// FFmpeg logging independently via tracing subscriber configuration.
-unsafe extern "C" fn ffmpeg_log_callback(
-  ptr: *mut c_void,
-  level: c_int,
-  fmt: *const c_char,
-  vl: *mut c_void,
-) {
-  // Skip if level is below our threshold (higher number = more verbose)
-  let current_level = unsafe { ffi::avutil::av_log_get_level() };
-  if level > current_level {
-    return;
-  }
-
-  // Format the message using FFmpeg's internal formatter
-  // Buffer size of 1024 is standard for FFmpeg log lines
-  let mut line_buf = [0u8; 1024];
-  let mut print_prefix: c_int = 1;
-
-  let len = unsafe {
-    ffi::avutil::av_log_format_line2(
-      ptr,
-      level,
-      fmt,
-      vl,
-      line_buf.as_mut_ptr() as *mut c_char,
-      line_buf.len() as c_int,
-      &mut print_prefix,
-    )
-  };
-
-  if len <= 0 {
-    return;
-  }
-
-  // Convert to string, trimming trailing newline
-  let msg = match CStr::from_bytes_until_nul(&line_buf) {
-    Ok(cstr) => cstr.to_string_lossy(),
-    Err(_) => return,
-  };
-  let msg = msg.trim_end();
-
-  if msg.is_empty() {
-    return;
-  }
-
-  let level = if ffi::log::QuietLog::is_active() {
-    level.max(ffi::avutil::log_level::VERBOSE)
-  } else {
-    level
-  };
-
-  // Dispatch to appropriate tracing level
-  // FFmpeg log levels: QUIET=-8, PANIC=0, FATAL=8, ERROR=16, WARNING=24, INFO=32, VERBOSE=40, DEBUG=48, TRACE=56
-  match level {
-    l if l <= ffi::avutil::log_level::FATAL => {
-      tracing::error!(target: "ffmpeg", "{}", msg);
+unsafe extern "C" fn ffmpeg_log_callback(level: c_int, msg: *const c_char, len: usize) {
+  let _ = catch_unwind(AssertUnwindSafe(|| {
+    if msg.is_null() || len == 0 {
+      return;
     }
-    l if l <= ffi::avutil::log_level::ERROR => {
-      tracing::error!(target: "ffmpeg", "{}", msg);
+    // SAFETY: `ff_av_log_trampoline` passes a valid stack buffer of `len` bytes.
+    let bytes = unsafe { std::slice::from_raw_parts(msg.cast::<u8>(), len) };
+    let msg = String::from_utf8_lossy(bytes);
+    let msg = msg.trim_end();
+
+    if msg.is_empty() {
+      return;
     }
-    l if l <= ffi::avutil::log_level::WARNING => {
-      tracing::warn!(target: "ffmpeg", "{}", msg);
+
+    let level = if ffi::log::QuietLog::is_active() {
+      level.max(ffi::avutil::log_level::VERBOSE)
+    } else {
+      level
+    };
+
+    // Dispatch to appropriate tracing level
+    // FFmpeg log levels: QUIET=-8, PANIC=0, FATAL=8, ERROR=16, WARNING=24, INFO=32, VERBOSE=40, DEBUG=48, TRACE=56
+    match level {
+      l if l <= ffi::avutil::log_level::FATAL => {
+        tracing::error!(target: "ffmpeg", "{}", msg);
+      }
+      l if l <= ffi::avutil::log_level::ERROR => {
+        tracing::error!(target: "ffmpeg", "{}", msg);
+      }
+      l if l <= ffi::avutil::log_level::WARNING => {
+        tracing::warn!(target: "ffmpeg", "{}", msg);
+      }
+      l if l <= ffi::avutil::log_level::INFO => {
+        tracing::info!(target: "ffmpeg", "{}", msg);
+      }
+      l if l <= ffi::avutil::log_level::VERBOSE => {
+        tracing::debug!(target: "ffmpeg", "{}", msg);
+      }
+      _ => {
+        tracing::trace!(target: "ffmpeg", "{}", msg);
+      }
     }
-    l if l <= ffi::avutil::log_level::INFO => {
-      tracing::info!(target: "ffmpeg", "{}", msg);
-    }
-    l if l <= ffi::avutil::log_level::VERBOSE => {
-      tracing::debug!(target: "ffmpeg", "{}", msg);
-    }
-    _ => {
-      tracing::trace!(target: "ffmpeg", "{}", msg);
-    }
-  }
+  }));
 }
 
 /// Module initialization - called when the native module is loaded
@@ -135,7 +105,7 @@ fn init() {
   };
   unsafe {
     ffi::avutil::av_log_set_level(ffmpeg_level);
-    ffi::avutil::av_log_set_callback(Some(ffmpeg_log_callback));
+    ffi::accessors::ff_set_log_callback(Some(ffmpeg_log_callback));
   }
   // stdout belongs to the application, which may write media to it.
   let log = tracing_subscriber::fmt::layer().with_writer(std::io::stderr);
@@ -181,7 +151,7 @@ mod tests {
   #[test]
   fn looking_for_hardware_is_silent() {
     unsafe {
-      ffi::avutil::av_log_set_callback(Some(ffmpeg_log_callback));
+      ffi::accessors::ff_set_log_callback(Some(ffmpeg_log_callback));
     }
     // Hardware of another platform is missing everywhere.
     let missing = if cfg!(target_os = "macos") {
@@ -289,6 +259,29 @@ mod tests {
     assert!(missing.is_empty(), "add catch_unwind to {missing:#?}");
   }
 
+  #[test]
+  fn ffmpeg_log_callback_handles_edge_inputs_without_unwinding() {
+    let output = log_of(|| unsafe {
+      ffmpeg_log_callback(ffi::avutil::log_level::ERROR, std::ptr::null(), 5);
+      ffmpeg_log_callback(ffi::avutil::log_level::ERROR, c"   \n".as_ptr(), 4);
+      let line = b"hello from ffmpeg\n";
+      ffmpeg_log_callback(
+        ffi::avutil::log_level::WARNING,
+        line.as_ptr().cast(),
+        line.len(),
+      );
+      let _quiet = ffi::log::QuietLog::start();
+      ffmpeg_log_callback(
+        ffi::avutil::log_level::ERROR,
+        line.as_ptr().cast(),
+        line.len(),
+      );
+    });
+    assert!(output.contains("WARN ffmpeg"));
+    assert!(output.contains("hello from ffmpeg"));
+    assert!(!output.contains("ERROR ffmpeg"));
+  }
+
   /// These functions of napi-rs leak what they get when a worker is terminated. The memory of the
   /// buffers can also be freed too early (`new_array_buffer()`).
   #[test]
@@ -301,6 +294,10 @@ mod tests {
       (
         concat!("Uint8Array", "::new("),
         "buffer_source::NewUint8Array",
+      ),
+      (
+        concat!("Uint16Array", "::new("),
+        "buffer_source::uint16_array_of()",
       ),
       (
         concat!("ArrayBuffer", "::from_data("),

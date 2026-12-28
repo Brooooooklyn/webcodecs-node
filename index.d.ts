@@ -87,6 +87,42 @@ export type VideoDecoderAddEventListenerOptions = AddEventListenerOptions
 export type VideoDecoderEventListenerOptions = EventListenerOptions
 
 // ============================================================================
+// Codec Init Types
+// ============================================================================
+
+/** Init options for VideoEncoder */
+export interface VideoEncoderInit {
+  /** Output callback for encoded video chunks */
+  output: (chunk: EncodedVideoChunk, metadata?: EncodedVideoChunkMetadata) => void
+  /** Error callback */
+  error: (error: DOMException) => void
+}
+
+/** Init options for VideoDecoder */
+export interface VideoDecoderInit {
+  /** Output callback for decoded video frames */
+  output: (frame: VideoFrame) => void
+  /** Error callback */
+  error: (error: DOMException) => void
+}
+
+/** Init options for AudioEncoder */
+export interface AudioEncoderInit {
+  /** Output callback for encoded audio chunks */
+  output: (chunk: EncodedAudioChunk, metadata?: EncodedAudioChunkMetadata) => void
+  /** Error callback */
+  error: (error: DOMException) => void
+}
+
+/** Init options for AudioDecoder */
+export interface AudioDecoderInit {
+  /** Output callback for decoded audio data */
+  output: (data: AudioData) => void
+  /** Error callback */
+  error: (error: DOMException) => void
+}
+
+// ============================================================================
 // Muxer/Demuxer Types
 // ============================================================================
 
@@ -98,30 +134,30 @@ export type MuxerState = 'configuring' | 'muxing' | 'finalized' | 'failed' | 'cl
 
 /** Init options for Mp4Demuxer */
 export interface Mp4DemuxerInit {
-  /** Callback for video chunks. May return a promise, see `demux()`. */
-  videoOutput?: (chunk: EncodedVideoChunk) => void
-  /** Callback for audio chunks. May return a promise, see `demux()`. */
-  audioOutput?: (chunk: EncodedAudioChunk) => void
+  /** Callback for video chunks. May return a Promise, see `demux()`. */
+  videoOutput?: ((chunk: EncodedVideoChunk) => void) | ((chunk: EncodedVideoChunk) => Promise<void>)
+  /** Callback for audio chunks. May return a Promise, see `demux()`. */
+  audioOutput?: ((chunk: EncodedAudioChunk) => void) | ((chunk: EncodedAudioChunk) => Promise<void>)
   /** Error callback (required) */
   error: (error: Error) => void
 }
 
 /** Init options for WebMDemuxer */
 export interface WebMDemuxerInit {
-  /** Callback for video chunks. May return a promise, see `demux()`. */
-  videoOutput?: (chunk: EncodedVideoChunk) => void
-  /** Callback for audio chunks. May return a promise, see `demux()`. */
-  audioOutput?: (chunk: EncodedAudioChunk) => void
+  /** Callback for video chunks. May return a Promise, see `demux()`. */
+  videoOutput?: ((chunk: EncodedVideoChunk) => void) | ((chunk: EncodedVideoChunk) => Promise<void>)
+  /** Callback for audio chunks. May return a Promise, see `demux()`. */
+  audioOutput?: ((chunk: EncodedAudioChunk) => void) | ((chunk: EncodedAudioChunk) => Promise<void>)
   /** Error callback (required) */
   error: (error: Error) => void
 }
 
 /** Init options for MkvDemuxer */
 export interface MkvDemuxerInit {
-  /** Callback for video chunks. May return a promise, see `demux()`. */
-  videoOutput?: (chunk: EncodedVideoChunk) => void
-  /** Callback for audio chunks. May return a promise, see `demux()`. */
-  audioOutput?: (chunk: EncodedAudioChunk) => void
+  /** Callback for video chunks. May return a Promise, see `demux()`. */
+  videoOutput?: ((chunk: EncodedVideoChunk) => void) | ((chunk: EncodedVideoChunk) => Promise<void>)
+  /** Callback for audio chunks. May return a Promise, see `demux()`. */
+  audioOutput?: ((chunk: EncodedAudioChunk) => void) | ((chunk: EncodedAudioChunk) => Promise<void>)
   /** Error callback (required) */
   error: (error: Error) => void
 }
@@ -164,21 +200,30 @@ export interface MuxerAudioTrackConfig {
  * ```typescript
  * for await (const chunk of demuxer) {
  *   if (chunk.chunkType === 'video') {
- *     videoDecoder.decode(chunk.videoChunk!)
+ *     videoDecoder.decode(chunk.videoChunk)
  *   } else {
- *     audioDecoder.decode(chunk.audioChunk!)
+ *     audioDecoder.decode(chunk.audioChunk)
  *   }
  * }
  * ```
  */
-export interface DemuxerChunk {
-  /** Type of chunk: 'video' or 'audio' */
-  chunkType: 'video' | 'audio'
-  /** Video chunk (present when chunkType is 'video') */
-  videoChunk?: EncodedVideoChunk
-  /** Audio chunk (present when chunkType is 'audio') */
-  audioChunk?: EncodedAudioChunk
-}
+export type DemuxerChunk =
+  | {
+      /** Type of chunk: 'video' */
+      chunkType: 'video'
+      /** Video chunk */
+      videoChunk: EncodedVideoChunk
+      /** Audio chunk (not present for video chunks) */
+      audioChunk?: undefined
+    }
+  | {
+      /** Type of chunk: 'audio' */
+      chunkType: 'audio'
+      /** Audio chunk */
+      audioChunk: EncodedAudioChunk
+      /** Video chunk (not present for audio chunks) */
+      videoChunk?: undefined
+    }
 
 /**
  * Adds async iterator support to Mp4Demuxer.
@@ -269,10 +314,10 @@ export declare class AudioData {
    * Timestamp is preserved after close per W3C spec
    */
   get timestamp(): number
-  /** Get whether this AudioData has been closed (W3C WebCodecs spec) */
+  /** Get whether this AudioData has been closed (package extension; not part of the W3C WebCodecs spec) */
   get closed(): boolean
   /**
-   * Get the number of planes in this AudioData (W3C WebCodecs spec)
+   * Get the number of planes in this AudioData (package extension; not part of the W3C WebCodecs spec)
    * For interleaved formats: 1
    * For planar formats: numberOfChannels
    */
@@ -582,7 +627,7 @@ export declare class ImageDecoder {
    * Resolves when all the data is here. Rejects with an AbortError when the decoder closes before,
    * and with a NotReadableError when the stream fails.
    */
-  get completed(): Promise<undefined>
+  get completed(): Promise<void>
   /** The MIME type, in lower case */
   get type(): string
   /** The tracks of the image: always the same object */
@@ -1025,7 +1070,7 @@ export declare class VideoColorSpace {
    *
    * Per W3C spec, toJSON() returns explicit null for unset fields.
    */
-  toJSON(): object
+  toJSON(): VideoColorSpaceInit
 }
 
 /**
@@ -1265,15 +1310,15 @@ export declare class VideoFrame {
   get duration(): number | null
   /** Get the color space parameters */
   get colorSpace(): VideoColorSpace
-  /** Get whether this VideoFrame has been closed (W3C WebCodecs spec) */
+  /** Get whether this VideoFrame has been closed (package extension; not part of the W3C WebCodecs spec) */
   get closed(): boolean
   /**
-   * Get the number of planes in this VideoFrame (W3C WebCodecs spec)
+   * Get the number of planes in this VideoFrame (package extension; not part of the W3C WebCodecs spec)
    * The number depends on the pixel format:
-   * - RGBA, RGBX, BGRA, BGRX: 1 plane
+   * - RGBA, RGBX, BGRA, BGRX (and opaque RGBA16Float): 1 plane
    * - NV12, NV21: 2 planes
-   * - I420, I422, I444: 3 planes
-   * - I420A, I422A, I444A: 4 planes
+   * - I420, I422, I444, I420P10, I422P10, I444P10, I420P12, I422P12, I444P12: 3 planes
+   * - I420A, I422A, I444A, I420AP10, I422AP10, I444AP10: 4 planes
    */
   get numberOfPlanes(): number
   /**
@@ -1727,7 +1772,7 @@ export interface EncodedVideoChunkMetadataJs {
    * The encoded alpha plane of a VP8 or VP9 chunk, which WebM and MKV files
    * have next to the picture (BlockAdditions).
    */
-  alphaSideData?: Uint8Array
+  alphaSideData?: AllowSharedBufferSource
 }
 
 /** Type of encoded video chunk */
@@ -2118,7 +2163,7 @@ export interface VideoFrameCopyToOptions {
 
 /** Options for creating a VideoFrame from an image source (VideoFrameInit per spec) */
 export interface VideoFrameInit {
-  /** Timestamp in microseconds (required per spec when creating from VideoFrame) */
+  /** Timestamp in microseconds (optional when creating from another VideoFrame; required when creating from a Canvas) */
   timestamp?: number
   /** Duration in microseconds (optional) */
   duration?: number

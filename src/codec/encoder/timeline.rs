@@ -37,7 +37,7 @@ pub fn frame_time(rate: AVRational) -> i64 {
 }
 
 /// Measures how long frames last.
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Pace {
   /// What a frame usually lasts: first what the application says, then what was measured.
   usual: Option<i64>,
@@ -111,6 +111,21 @@ pub struct PacketTimes {
   pub decode_timestamp: i64,
 }
 
+/// Snapshot of the timeline's cross-encoder state so a failed hardware trial can be replayed
+/// without double-counting timestamps, pace or pause debt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimelineCheckpoint {
+  previous_timestamp: Option<i64>,
+  pace: Pace,
+  debt: i64,
+}
+
+impl TimelineCheckpoint {
+  pub fn forget_pace(&mut self) {
+    self.pace = Pace::default();
+  }
+}
+
 #[derive(Debug, Default)]
 pub struct Timeline {
   /// Sorted by position. Finished entries stay while decode times can still refer to them.
@@ -130,6 +145,22 @@ impl Timeline {
     self.entries.clear();
     self.pending = 0;
     self.next_position = 0;
+  }
+
+  /// Snapshot `(previous_timestamp, pace, debt)` before starting a hardware trial.
+  pub fn checkpoint(&self) -> TimelineCheckpoint {
+    TimelineCheckpoint {
+      previous_timestamp: self.previous_timestamp,
+      pace: self.pace.clone(),
+      debt: self.debt,
+    }
+  }
+
+  /// Restore `(previous_timestamp, pace, debt)` before replaying a failed hardware trial.
+  pub fn restore(&mut self, checkpoint: TimelineCheckpoint) {
+    self.previous_timestamp = checkpoint.previous_timestamp;
+    self.pace = checkpoint.pace;
+    self.debt = checkpoint.debt;
   }
 
   /// Whether every frame has come out as a packet.
@@ -515,5 +546,26 @@ mod tests {
       let times = timeline.take(0, garbage).unwrap();
       assert_eq!(times.decode_timestamp, timestamp);
     }
+  }
+
+  #[test]
+  fn checkpoint_restores_timestamp_pace_and_debt() {
+    let mut timeline = Timeline::default();
+    let checkpoint = timeline.checkpoint();
+    let first_run: Vec<Slot> = [0, 40_000, 300_000, 340_000, 380_000]
+      .map(|ts| timeline.push(ts, None, FPS_30))
+      .into_iter()
+      .collect();
+    let after_first = timeline.checkpoint();
+    assert_ne!(after_first, checkpoint);
+
+    timeline.restart();
+    timeline.restore(checkpoint);
+    let replayed: Vec<Slot> = [0, 40_000, 300_000, 340_000, 380_000]
+      .map(|ts| timeline.push(ts, None, FPS_30))
+      .into_iter()
+      .collect();
+    assert_eq!(replayed, first_run);
+    assert_eq!(timeline.checkpoint(), after_first);
   }
 }

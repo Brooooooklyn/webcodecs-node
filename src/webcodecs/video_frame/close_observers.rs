@@ -9,7 +9,7 @@ use napi::bindgen_prelude::*;
 use napi::threadsafe_function::UnknownReturnValue;
 use napi_derive::napi;
 
-use crate::webcodecs::error::throw_invalid_state_error;
+use crate::webcodecs::error::{throw_invalid_state_error, unless_env_ends};
 use crate::webcodecs::event_target;
 use crate::webcodecs::js_ref::JsRef;
 use crate::webcodecs::webidl::Instance;
@@ -197,39 +197,48 @@ pub fn register_video_frame_close_observer(
   frame: Instance<VideoFrame>,
   callback: FunctionRef<(), UnknownReturnValue>,
 ) -> Result<()> {
+  unless_env_ends(&env, register_observer(&env, &frame, callback), || ())
+}
+
+#[cfg_attr(test, allow(dead_code))]
+fn register_observer(
+  env: &Env,
+  frame: &Instance<VideoFrame>,
+  callback: FunctionRef<(), UnknownReturnValue>,
+) -> Result<()> {
   if frame.closed() {
-    return throw_invalid_state_error(&env, "VideoFrame is closed");
+    return throw_invalid_state_error(env, "VideoFrame is closed");
   }
-  let callback = callback.borrow_back(&env)?;
+  let callback = callback.borrow_back(env)?;
   // Reserve the id and find or make the frame's holder under a short borrow.
   // Linking a new holder can run JS when code that ran before this module
   // loaded replaced WeakMap methods, and that JS may close or register on
   // frames, so no borrow is held across it.
   let key = frame.close_observers.key();
-  let (id, anchor) = with_observers(&env, key, |observers| {
+  let (id, anchor) = with_observers(env, key, |observers| {
     let id = observers.next_id;
     observers.next_id += 1;
-    (id, observers.holder.prepare(&env, &env))
+    (id, observers.holder.prepare(env, env))
   });
   let anchor = anchor?;
   if let Some(ref anchor) = anchor
-    && let Err(error) = event_target::link_holder(&env, frame.0.value, anchor)
+    && let Err(error) = event_target::link_holder(env, frame.0.value, anchor)
   {
     // An unlinked holder keeps nothing alive: forget it so the next
     // registration makes a new one.
-    with_observers(&env, key, |observers| {
+    with_observers(env, key, |observers| {
       observers.holder.clear();
     });
     return Err(error);
   }
   let holder = anchor.map(|anchor| anchor.holder);
-  let reference = event_target::anchor_callback(&env, &env, holder, id, callback.raw())?;
+  let reference = event_target::anchor_callback(env, env, holder, id, callback.raw())?;
   // JS that ran while linking may have closed the frame.
   if frame.closed() {
-    event_target::release_callback(&env, holder, id, reference);
-    return throw_invalid_state_error(&env, "VideoFrame is closed");
+    event_target::release_callback(env, holder, id, reference);
+    return throw_invalid_state_error(env, "VideoFrame is closed");
   }
-  with_observers(&env, key, |observers| {
+  with_observers(env, key, |observers| {
     observers.callbacks.push((id, reference));
   });
   Ok(())

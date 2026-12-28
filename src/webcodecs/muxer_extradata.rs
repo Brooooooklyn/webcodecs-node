@@ -221,9 +221,10 @@ pub fn adts_header_len(chunk: &[u8]) -> Option<usize> {
     return None;
   }
   let has_crc = chunk[1] & 1 == 0;
+  let header_len = if has_crc { 9 } else { 7 };
   let frame_len =
     usize::from(chunk[3] & 0b11) << 11 | usize::from(chunk[4]) << 3 | usize::from(chunk[5] >> 5);
-  (frame_len == chunk.len()).then_some(if has_crc { 9 } else { 7 })
+  (frame_len == chunk.len() && chunk.len() >= header_len).then_some(header_len)
 }
 
 /// The AudioSpecificConfig that an ADTS header stands for.
@@ -231,6 +232,9 @@ fn adts_config(chunk: &[u8]) -> Option<[u8; 2]> {
   adts_header_len(chunk)?;
   let object_type = (chunk[2] >> 6) + 1;
   let rate_index = chunk[2] >> 2 & 0b1111;
+  if rate_index >= 13 {
+    return None;
+  }
   let channels = (chunk[2] & 1) << 2 | chunk[3] >> 6;
   Some(audio_specific_config(object_type, rate_index, channels))
 }
@@ -518,6 +522,41 @@ mod tests {
     assert!(audio_extradata(&sbr, None, Some(&[1, 2])).is_err());
     let odd_rate = track(AVCodecID::Aac, "mp4a.40.2", 47_999, 2);
     assert!(audio_extradata(&odd_rate, None, None).is_err());
+  }
+
+  #[test]
+  fn adts_with_crc_requires_at_least_nine_bytes() {
+    // protection_absent = 0 (CRC present -> 9-byte header)
+    let crc_7 = [0xFF, 0xF0, 0x50, 0x80, 0x00, 0xFF, 0xFC];
+    let crc_8 = [0xFF, 0xF0, 0x50, 0x80, 0x01, 0x1F, 0xFC, 0x00];
+    let crc_9 = [0xFF, 0xF0, 0x50, 0x80, 0x01, 0x3F, 0xFC, 0x00, 0x00];
+    let crc_11 = [0xFF, 0xF0, 0x50, 0x80, 0x01, 0x7F, 0xFC, 0x00, 0x00, 1, 2];
+    assert_eq!(adts_header_len(&crc_7), None);
+    assert_eq!(adts_header_len(&crc_8), None);
+    assert_eq!(adts_header_len(&crc_9), Some(9));
+    assert_eq!(adts_header_len(&crc_11), Some(9));
+  }
+
+  #[test]
+  fn adts_config_rejects_reserved_and_escape_rate_indices() {
+    let odd_rate = track(AVCodecID::Aac, "mp4a.40.2", 47_999, 2);
+    for rate_index in 13u8..=15 {
+      // LC (profile = 1), stereo, 9 bytes in all, invalid sampling_frequency_index
+      let adts = [
+        0xFF,
+        0xF1,
+        0x40 | (rate_index << 2),
+        0x80,
+        0x01,
+        0x3F,
+        0xFC,
+        1,
+        2,
+      ];
+      assert_eq!(adts_header_len(&adts), Some(7));
+      assert_eq!(adts_config(&adts), None, "rate_index {rate_index}");
+      assert!(audio_extradata(&odd_rate, None, Some(&adts)).is_err());
+    }
   }
 
   #[test]

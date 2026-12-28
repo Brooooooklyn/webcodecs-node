@@ -57,6 +57,17 @@ impl HwDeviceContext {
     KNOWN_DEVICES.check(device_type, false, || Self::opens(device_type))
   }
 
+  /// Opens a hardware device once, using the discovery cache to skip devices known to be missing
+  /// and recording availability on the first attempt.
+  pub fn open_if_present(device_type: AVHWDeviceType) -> CodecResult<Self> {
+    KNOWN_DEVICES.open(device_type, || {
+      let _quiet = QuietLog::start();
+      Self::new(device_type).inspect_err(|error| {
+        tracing::debug!(target: "webcodecs", ?device_type, %error, "No such hardware device");
+      })
+    })
+  }
+
   fn opens(device_type: AVHWDeviceType) -> bool {
     // A missing device is the normal case, not an error to report.
     let _quiet = QuietLog::start();
@@ -93,6 +104,34 @@ impl KnownDevices {
         present
       }
     }
+  }
+
+  /// Opens a device if it is not known to be missing, recording availability on first attempt so
+  /// callers do not open+drop once to check presence and immediately open a second time.
+  fn open<T>(
+    &self,
+    device_type: AVHWDeviceType,
+    open: impl FnOnce() -> CodecResult<T>,
+  ) -> CodecResult<T> {
+    {
+      let mut known = self.0.lock();
+      match known.iter().find(|(known, _)| *known == device_type) {
+        Some((_, false)) => {
+          return Err(CodecError::HardwareError(format!(
+            "No {device_type:?} device"
+          )));
+        }
+        Some((_, true)) => {
+          // Already known present; release the discovery lock before creating a new context.
+        }
+        None => {
+          let result = open();
+          known.push((device_type, result.is_ok()));
+          return result;
+        }
+      }
+    }
+    open()
   }
 }
 
@@ -133,6 +172,42 @@ mod tests {
     assert!(!known.check(AVHWDeviceType::Cuda, true, || false));
     // It was there, so an encoder may still try it.
     assert!(known.check(AVHWDeviceType::Cuda, false, || unreachable!()));
+  }
+
+  #[test]
+  fn open_if_present_opens_once_and_caches_availability() {
+    let known = KnownDevices(Mutex::new(Vec::new()));
+    let mut opens = 0;
+    let first = known
+      .open(AVHWDeviceType::Vaapi, || {
+        opens += 1;
+        Ok(42)
+      })
+      .unwrap();
+    assert_eq!((first, opens), (42, 1));
+    // Cached as present: check(false) does not re-probe.
+    assert!(known.check(AVHWDeviceType::Vaapi, false, || unreachable!()));
+    // Subsequent open creates a fresh context.
+    let second = known
+      .open(AVHWDeviceType::Vaapi, || {
+        opens += 1;
+        Ok(99)
+      })
+      .unwrap();
+    assert_eq!((second, opens), (99, 2));
+
+    // A missing device is tried once, then rejected from cache.
+    let mut missing_opens = 0;
+    for _ in 0..3 {
+      let err = known
+        .open::<()>(AVHWDeviceType::Cuda, || {
+          missing_opens += 1;
+          Err(CodecError::HardwareError("absent".into()))
+        })
+        .unwrap_err();
+      assert!(matches!(err, CodecError::HardwareError(_)));
+    }
+    assert_eq!(missing_opens, 1);
   }
 
   #[test]

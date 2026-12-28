@@ -933,13 +933,8 @@ Cflags: -I${{includedir}}{}
     Ok(())
   }
 
-  /// Run configure script
-  fn run_configure(&self, dir: &Path, args: &[&str]) -> io::Result<()> {
-    let mut cmd = Command::new("./configure");
-    cmd.args(args).current_dir(dir);
-
-    // Set PKG_CONFIG_PATH to find our built dependencies
-    // Check multiple possible locations (lib, lib64, share)
+  /// Build the PKG_CONFIG_PATH value for our prefix and any existing PKG_CONFIG_PATH
+  fn pkg_config_path(&self) -> String {
     let mut pkg_paths = vec![
       self.prefix.join("lib").join("pkgconfig"),
       self.prefix.join("lib64").join("pkgconfig"),
@@ -949,11 +944,20 @@ Cflags: -I${{includedir}}{}
     if !existing_pkg_path.is_empty() {
       pkg_paths.push(PathBuf::from(&existing_pkg_path));
     }
-    let full_pkg_path = pkg_paths
+    pkg_paths
       .iter()
       .map(|p| p.to_string_lossy().to_string())
       .collect::<Vec<_>>()
-      .join(":");
+      .join(":")
+  }
+
+  /// Run configure script
+  fn run_configure(&self, dir: &Path, args: &[&str]) -> io::Result<()> {
+    let mut cmd = Command::new("./configure");
+    cmd.args(args).current_dir(dir);
+
+    // Set PKG_CONFIG_PATH to find our built dependencies
+    let full_pkg_path = self.pkg_config_path();
     cmd.env("PKG_CONFIG_PATH", &full_pkg_path);
 
     // For cross-compilation, configure pkg-config properly
@@ -1350,16 +1354,14 @@ Cflags: -I${{includedir}}{}
       );
       fs::write(&mri_script, mri_content)?;
 
-      // Use zig ar for cross-compilation, system ar otherwise
-      let ar_cmd = if self.use_zig { "zig" } else { "ar" };
-      let ar_args: Vec<&str> = if self.use_zig {
-        vec!["ar", "-M"]
-      } else {
-        vec!["-M"]
-      };
-
+      let ar = self.get_ar();
+      let mut ar_parts = ar.split_whitespace();
+      let ar_cmd = ar_parts.next().unwrap_or("ar");
       let mut cmd = Command::new(ar_cmd);
-      cmd.args(&ar_args).stdin(fs::File::open(&mri_script)?);
+      cmd
+        .args(ar_parts)
+        .arg("-M")
+        .stdin(fs::File::open(&mri_script)?);
       self.run_command(&mut cmd)?;
     }
 
@@ -2433,16 +2435,29 @@ Cflags: -I${{includedir}}
     Ok(())
   }
 
-  /// Check if VAAPI development headers are available
+  /// Check if VAAPI development headers are available for the target
   fn check_vaapi_available(&self) -> bool {
-    // Check via pkg-config
-    Command::new("pkg-config")
+    let is_glibc = match &self.target {
+      Some(target) => target.ends_with("-gnu"),
+      None => cfg!(target_env = "gnu"),
+    };
+    if !self.is_native_build() || !is_glibc {
+      return false;
+    }
+
+    // Match the pkg-config environment that run_configure passes to FFmpeg's ./configure
+    let full_pkg_path = self.pkg_config_path();
+    let mut cmd = Command::new("pkg-config");
+    cmd
       .args(["--exists", "libva"])
+      .env("PKG_CONFIG_PATH", &full_pkg_path)
       .stdout(Stdio::null())
-      .stderr(Stdio::null())
-      .status()
-      .map(|s| s.success())
-      .unwrap_or(false)
+      .stderr(Stdio::null());
+    if self.target.is_some() {
+      cmd.env("PKG_CONFIG_LIBDIR", &full_pkg_path);
+      cmd.env("PKG_CONFIG_ALLOW_CROSS", "1");
+    }
+    cmd.status().map(|s| s.success()).unwrap_or(false)
   }
 
   /// Check prerequisites

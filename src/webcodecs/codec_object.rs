@@ -126,6 +126,11 @@ impl CodecObject {
     self.callbacks.call(env, callback, &[error]);
   }
 
+  /// Report an uncaught exception in the codec's async context.
+  pub(crate) fn report(&self, env: &Env, exception: sys::napi_value) {
+    self.callbacks.report(env, exception);
+  }
+
   /// Hand an output to JS.
   pub(crate) fn output(&self, env: &Env, output: Output) {
     let Some(callback) = self.callbacks.get(OUTPUT) else {
@@ -141,11 +146,17 @@ impl CodecObject {
 
   /// Run the dequeue event. `size`: of the queue now
   pub(crate) fn dequeue(&self, env: &Env, size: u32) {
+    struct ResetSize<'a>(&'a Cell<Option<u32>>);
+    impl Drop for ResetSize<'_> {
+      fn drop(&mut self) {
+        self.0.set(None);
+      }
+    }
     self.size_during_event.set(Some(size));
+    let _reset = ResetSize(&self.size_during_event);
     let scope = self.callbacks.scope();
     let event = DispatchedEvent::dequeue();
     dispatch(env, &self.listeners, self.codec(env), &event, scope);
-    self.size_during_event.set(None);
   }
 
   pub(crate) fn dispatch(&self, env: &Env, event: &DispatchedEvent) {
@@ -224,7 +235,14 @@ pub(crate) fn reject(
   error: sys::napi_value,
 ) {
   for promise in promises {
-    unsafe { sys::napi_reject_deferred(env.raw(), promise, error) };
+    let status = unsafe { sys::napi_reject_deferred(env.raw(), promise, error) };
+    // Node-API settles nothing while an exception is pending: clear it and reject so the remaining
+    // deferreds in the loop are not leaked.
+    if status == sys::Status::napi_pending_exception
+      && let Ok(Some(exception)) = take_pending_exception(env)
+    {
+      unsafe { sys::napi_reject_deferred(env.raw(), promise, exception.raw()) };
+    }
   }
 }
 

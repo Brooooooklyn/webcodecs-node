@@ -95,6 +95,12 @@ enum Task {
     done: oneshot::Sender<Result<PassedOn>>,
   },
   Error(String, oneshot::Sender<()>),
+  /// Release `ExternalMemory` reported for `loadBuffer()` on the JS thread.
+  /// `Some(generation)` only releases if no newer `loadBuffer()` has replaced it;
+  /// `None` releases unconditionally after entering `Failed` / `Closed`.
+  ReleaseInput(Option<u64>),
+  /// Round-trip fence on the JS thread so earlier microtasks complete before callback delivery
+  Fence(oneshot::Sender<()>),
   /// The end of an `Untold`
   Told,
   /// The end of a `Working`
@@ -150,6 +156,18 @@ impl Calls {
     self.add(Task::Error(error.reason.clone(), done));
     let _ = returned.await;
   }
+
+  /// Ask the JS thread to release `ExternalMemory` reported for `loadBuffer()`.
+  pub(crate) fn release_input(&self, generation: Option<u64>) {
+    self.add(Task::ReleaseInput(generation));
+  }
+
+  /// Wait for one JS-thread wakeup turn so any earlier settled promises have run their microtasks.
+  pub(crate) async fn fence(&self) {
+    let (done, arrived) = oneshot::channel();
+    self.add(Task::Fence(done));
+    let _ = arrived.await;
+  }
 }
 
 /// Only the JS thread uses it.
@@ -160,6 +178,8 @@ pub(crate) struct DemuxerObject {
   tasks: Tasks,
   /// The bytes given to loadBuffer()
   input: Cell<ExternalMemory>,
+  /// Monotonic counter so a failed load's release cannot clear a subsequent loadBuffer()
+  input_generation: Cell<u64>,
   /// Weak: its `calls` own this object
   inner: OnceCell<Weak<DemuxerInner>>,
   /// How many `Untold` there are
@@ -188,6 +208,7 @@ impl DemuxerObject {
       callbacks: Callbacks::new(env, &demuxer, class, callbacks)?,
       tasks: tasks.clone(),
       input: Cell::default(),
+      input_generation: Cell::new(0),
       inner: OnceCell::new(),
       untold: Rc::default(),
     });
@@ -207,15 +228,25 @@ impl DemuxerObject {
     Working(calls)
   }
 
-  /// loadBuffer() copied so many bytes.
-  pub(crate) fn report_input(&self, bytes: usize) {
-    let input = ExternalMemory::default();
-    input.report_open(bytes);
-    self.input.set(input);
+  /// loadBuffer() copied so many bytes (or 0 to release).
+  pub(crate) fn report_input(&self, bytes: usize) -> u64 {
+    let generation = self.input_generation.get().wrapping_add(1);
+    self.input_generation.set(generation);
+    if bytes == 0 {
+      self.input.take();
+    } else {
+      let input = ExternalMemory::default();
+      input.report_open(bytes);
+      self.input.set(input);
+    }
+    generation
   }
 
   /// No callback runs any more.
   pub(crate) fn close(&self, env: &Env) {
+    self
+      .input_generation
+      .set(self.input_generation.get().wrapping_add(1));
     self.input.take();
     self.callbacks.release(env);
   }
@@ -261,6 +292,14 @@ impl DemuxerObject {
           let error = error_value(env, failed(reason));
           self.callbacks.call(env, callback, &[error]);
         }
+        let _ = done.send(());
+      }
+      Some(Task::ReleaseInput(generation)) => {
+        if generation.is_none_or(|expected| expected == self.input_generation.get()) {
+          self.input.take();
+        }
+      }
+      Some(Task::Fence(done)) => {
         let _ = done.send(());
       }
       Some(Task::Told) => {

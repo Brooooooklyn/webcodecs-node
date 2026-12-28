@@ -315,6 +315,28 @@ impl AlphaDecoder {
 /// Errors close the decoder. They are an EncodingError unless they begin with another name.
 type DecodeResult = Result<(), String>;
 
+/// Result of decoding one chunk: separates deterministic pre-decode validation refusals (which no
+/// other device or software decoder would accept either) from decoder/device errors that warrant
+/// replacing hardware during a trial.
+enum ChunkError {
+  Refused(String),
+  Decoder(String),
+}
+
+impl ChunkError {
+  fn into_message(self) -> String {
+    match self {
+      Self::Refused(error) | Self::Decoder(error) => error,
+    }
+  }
+}
+
+impl From<String> for ChunkError {
+  fn from(error: String) -> Self {
+    Self::Decoder(error)
+  }
+}
+
 pub(super) struct DecoderSession {
   plan: DecoderPlan,
   context: CodecContext,
@@ -408,8 +430,11 @@ impl DecoderSession {
     out: &mut dyn Sink<VideoFrame>,
   ) -> DecodeResult {
     let result = self.decode_chunk(chunk, out);
+    if let Err(ChunkError::Refused(error)) = result {
+      return Err(error);
+    }
     let Some(trial) = self.hardware_trial.as_mut() else {
-      return result;
+      return result.map_err(ChunkError::into_message);
     };
     trial.push(chunk.clone());
     let held_back = match self.plan.codec {
@@ -418,7 +443,8 @@ impl DecoderSession {
     };
     let silent = trial.len() >= SILENT_HARDWARE_CHUNKS + usize::from(held_back);
     match result {
-      Err(error) => self.replace_hardware(&error, out),
+      Err(ChunkError::Decoder(error)) => self.replace_hardware(&error, out),
+      Err(ChunkError::Refused(error)) => Err(error),
       Ok(()) if silent => self.replace_hardware(NO_OUTPUT, out),
       Ok(()) => Ok(()),
     }
@@ -449,6 +475,7 @@ impl DecoderSession {
     self.devices_out += 1;
     // The chunks bring everything again.
     self.sets.clear();
+    self.left_out = hevc::LeftOut::default();
     self.alpha = None;
     self.idle = true;
     self.reopen(self.sps, true, out)?;
@@ -491,7 +518,11 @@ impl DecoderSession {
     Ok(())
   }
 
-  fn decode_chunk(&mut self, chunk: &SharedChunk, out: &mut dyn Sink<VideoFrame>) -> DecodeResult {
+  fn decode_chunk(
+    &mut self,
+    chunk: &SharedChunk,
+    out: &mut dyn Sink<VideoFrame>,
+  ) -> Result<(), ChunkError> {
     let data = chunk.data.as_slice();
     if data.is_empty() {
       return self.refuse("Cannot decode empty frame data", out);
@@ -499,13 +530,13 @@ impl DecoderSession {
     if self.plan.codec == AVCodecID::Av1 {
       // One temporal unit per chunk is the rule. Like Chrome this gives the frames of all: libaom
       // would give only the last of a packet.
-      for (count, unit) in av1::temporal_units(data).enumerate() {
-        if count == MAX_TEMPORAL_UNITS {
-          return self.refuse(
-            &format!("The chunk has more than {count} temporal units"),
-            out,
-          );
-        }
+      if av1::temporal_units(data).nth(MAX_TEMPORAL_UNITS).is_some() {
+        return self.refuse(
+          &format!("The chunk has more than {MAX_TEMPORAL_UNITS} temporal units"),
+          out,
+        );
+      }
+      for unit in av1::temporal_units(data) {
         self.follow_picture_size(unit, &[], out)?;
         self.decode_access_unit(chunk, &av1::without_t35_metadata(unit), &[], out)?;
       }
@@ -513,7 +544,8 @@ impl DecoderSession {
     }
     if !matches!(self.plan.codec, AVCodecID::H264 | AVCodecID::Hevc) {
       self.follow_picture_size(data, &[], out)?;
-      return self.decode_access_unit(chunk, data, &[], out);
+      self.decode_access_unit(chunk, data, &[], out)?;
+      return Ok(());
     }
 
     let (codec, framing) = (self.plan.codec, self.plan.framing);
@@ -537,17 +569,17 @@ impl DecoderSession {
       AVCodecID::Hevc => hevc::without_long_hdr10_plus(&data, &nals),
       _ => self.with_earlier_sets(&data, &nals),
     };
-    self.decode_access_unit(chunk, filtered.as_deref().unwrap_or(&data), &nals, out)
+    self.decode_access_unit(chunk, filtered.as_deref().unwrap_or(&data), &nals, out)?;
+    Ok(())
   }
 
   /// The error for a chunk that the decoder does not get. The pictures that it holds back are of
   /// earlier chunks, which come out before the error, as does an error of theirs.
-  fn refuse(&mut self, error: &str, out: &mut dyn Sink<VideoFrame>) -> DecodeResult {
-    // Hardware that has given nothing yet is replaced first, and gets the chunks again.
-    if !self.idle && self.hardware_trial.is_none() {
-      self.drain_context(out)?;
+  fn refuse(&mut self, error: &str, out: &mut dyn Sink<VideoFrame>) -> Result<(), ChunkError> {
+    if !self.idle {
+      self.drain(out).map_err(ChunkError::Refused)?;
     }
-    Err(error.into())
+    Err(ChunkError::Refused(error.into()))
   }
 
   /// Decodes `data` of the chunk. `nals`: its NAL units, for a codec that has them.
@@ -1182,6 +1214,47 @@ mod tests {
     session.drain(&mut frames).unwrap();
     assert_eq!(timestamps(&frames), expected(10));
     assert_eq!(session.devices_out, FAULTY.len());
+  }
+
+  #[test]
+  fn deterministic_refusal_does_not_cycle_hardware_devices() {
+    ASKED.take();
+    let mut plan = plan(false);
+    plan.hardware = FAULTY;
+    let mut session = DecoderSession::open_with(plan, faulty).unwrap();
+    // open_with tried Qsv (missing) and opened Cuda.
+    assert_eq!(
+      ASKED.take(),
+      vec![Some(AVHWDeviceType::Qsv), Some(AVHWDeviceType::Cuda)]
+    );
+    assert!(session.hardware_trial.is_some());
+
+    let empty = Arc::new(EncodedVideoChunkInner {
+      data: EncodedData::Bytes(Vec::new()),
+      chunk_type: EncodedVideoChunkType::Key,
+      timestamp_us: 0,
+      duration_us: None,
+      dts_us: None,
+    });
+    let mut frames = Vec::new();
+    let error = session.decode(&empty, &mut frames).unwrap_err();
+    assert!(error.contains("empty frame data"), "{error}");
+    // Must not cycle through Vaapi, D3d11va, or software.
+    assert_eq!(ASKED.take(), Vec::<Option<AVHWDeviceType>>::new());
+    assert_eq!(session.devices_out, 1);
+  }
+
+  #[test]
+  fn replace_hardware_resets_hevc_left_out_state() {
+    let mut session = DecoderSession::open(plan(false)).unwrap();
+    session.hardware_trial = Some(Vec::new());
+    // BLA picture sets rasl = true so a following RASL picture is considered left out.
+    assert!(!session.left_out.includes(&[&[16 << 1, 1, 0x80]], false));
+    assert!(session.left_out.includes(&[&[8 << 1, 1, 0x80]], false));
+
+    let mut frames = Vec::new();
+    session.replace_hardware("test", &mut frames).unwrap();
+    assert!(!session.left_out.includes(&[&[8 << 1, 1, 0x80]], false));
   }
 
   thread_local! {

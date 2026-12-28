@@ -4,6 +4,8 @@
  */
 
 #include <math.h>
+#include <stdarg.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -15,6 +17,7 @@
 #include <libavutil/frame.h>
 #include <libavutil/hwcontext.h>
 #include <libavutil/imgutils.h>
+#include <libavutil/log.h>
 #include <libavutil/mem.h>
 #include <libavutil/opt.h>
 #include <libavutil/pixdesc.h>
@@ -783,7 +786,7 @@ int64_t ffstream_get_time_to_next(AVStream* stream, int64_t timestamp, int64_t k
         known = INT64_MAX;
     }
     if (next) {
-        int is_next = FFMAX(entry->pos, next->pos) < known || next->pos == entry->pos + entry->size;
+        int is_next = FFMAX(entry->pos, next->pos) < known || next->pos == av_sat_add64(entry->pos, entry->size);
         return is_next ? av_sat_sub64(next->timestamp, timestamp) : 0;
     }
     return known == INT64_MAX && end != AV_NOPTS_VALUE ? av_sat_sub64(end, timestamp) : 0;
@@ -1001,15 +1004,22 @@ void fffio_set_seekable(AVIOContext* ctx, int seekable) {
  */
 int ff_choose_format(const enum AVPixelFormat *pix_fmts, int hw_pix_fmt) {
     int hardware = AV_PIX_FMT_NONE;
+    int software = AV_PIX_FMT_NONE;
+    int software_has_alpha = 0;
     for (const enum AVPixelFormat *p = pix_fmts; *p != AV_PIX_FMT_NONE; p++) {
-        const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(*p);
         if (*p == (enum AVPixelFormat)hw_pix_fmt) {
             hardware = *p;
-        } else if (desc && !(desc->flags & AV_PIX_FMT_FLAG_HWACCEL)) {
-            // The best software format comes first.
-            int alpha = desc->flags & AV_PIX_FMT_FLAG_ALPHA;
-            return hardware == AV_PIX_FMT_NONE || alpha ? *p : hardware;
+        } else if (software == AV_PIX_FMT_NONE) {
+            const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(*p);
+            if (desc && !(desc->flags & AV_PIX_FMT_FLAG_HWACCEL)) {
+                // The best software format comes first.
+                software = *p;
+                software_has_alpha = (desc->flags & AV_PIX_FMT_FLAG_ALPHA) != 0;
+            }
         }
+    }
+    if (software != AV_PIX_FMT_NONE && (hardware == AV_PIX_FMT_NONE || software_has_alpha)) {
+        return software;
     }
     return hardware;
 }
@@ -1818,4 +1828,53 @@ HIDDEN void *JxlThreadParallelRunnerCreate(const void *memory_manager, size_t th
 
 HIDDEN void JxlThreadParallelRunnerDestroy(void *pool) {
   webcodecs_jxl_threads_destroy(pool);
+}
+
+// ============================================================================
+// FFmpeg Logging Trampoline (formats va_list in C to avoid Rust FFI va_list UB)
+// ============================================================================
+
+typedef void (*FfLogCallback)(int level, const char *msg, size_t len);
+
+static FfLogCallback ff_log_cb = NULL;
+
+static FfLogCallback ff_load_log_callback(void) {
+#if defined(__GNUC__) || defined(__clang__)
+  return __atomic_load_n(&ff_log_cb, __ATOMIC_ACQUIRE);
+#else
+  return ff_log_cb;
+#endif
+}
+
+static void ff_store_log_callback(FfLogCallback cb) {
+#if defined(__GNUC__) || defined(__clang__)
+  __atomic_store_n(&ff_log_cb, cb, __ATOMIC_RELEASE);
+#else
+  ff_log_cb = cb;
+#endif
+}
+
+static void ff_av_log_trampoline(void *ptr, int level, const char *fmt, va_list vl) {
+  FfLogCallback cb = ff_load_log_callback();
+  if (!cb || level > av_log_get_level()) {
+    return;
+  }
+  char line_buf[1024];
+  int print_prefix = 1;
+  int len = av_log_format_line2(ptr, level, fmt, vl, line_buf, (int)sizeof(line_buf), &print_prefix);
+  if (len <= 0) {
+    return;
+  }
+  size_t out_len = (size_t)len < sizeof(line_buf) - 1 ? (size_t)len : sizeof(line_buf) - 1;
+  cb(level, line_buf, out_len);
+}
+
+void ff_set_log_callback(FfLogCallback cb) {
+  if (cb) {
+    ff_store_log_callback(cb);
+    av_log_set_callback(ff_av_log_trampoline);
+  } else {
+    av_log_set_callback(av_log_default_callback);
+    ff_store_log_callback(NULL);
+  }
 }

@@ -6,6 +6,7 @@
   'use strict'
   const { defineProperty, entries, getOwnPropertyDescriptor, getOwnPropertyDescriptors, getPrototypeOf } = Object
   const { apply } = Reflect
+  const { TypeError } = globalThis
   const none = []
 
   /** napi-rs throws a plain Error with this code when an accessor gets a `this` of another class. */
@@ -47,6 +48,8 @@
    * outlives it. It is not an async generator: that would let a next() wait for the one before, so
    * a seek() after both came between them. But like one, it reads no more after it has ended.
    */
+  const BUSY_ERROR = 'Cannot iterate while a callback demux operation is in progress'
+
   const iterateChunks = (demuxer, nextChunk) => {
     let hasEnded = false
     return {
@@ -54,11 +57,15 @@
       async next() {
         if (hasEnded) return { value: undefined, done: true }
         let value
+        let busy = false
         try {
           value = await apply(nextChunk, demuxer, none)
+        } catch (error) {
+          if (error?.message === BUSY_ERROR) busy = true
+          throw error
         } finally {
-          // Also when it threw
-          if (!value) hasEnded = true
+          // End on EOF and terminal errors, but leave the iterator open after a temporary busy error.
+          if (!value && !busy) hasEnded = true
         }
         return value ? { value, done: false } : { value: undefined, done: true }
       },

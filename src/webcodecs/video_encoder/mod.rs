@@ -176,7 +176,7 @@ impl VideoEncoder {
       duration: frame.duration(),
       options: options.unwrap_or_default(),
       orientation,
-      color_space: frame.color_space().to_init(),
+      color_space: frame.color_space(),
     };
     self.codec.process(&env, request)
   }

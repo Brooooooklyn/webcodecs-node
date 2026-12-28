@@ -1,5 +1,7 @@
 //! AAC-LC framing: ADTS headers
 
+use crate::codec::{CodecError, CodecResult};
+
 /// The sample rates that have a number in MPEG-4 audio
 pub const SAMPLE_RATES: [u32; 13] = [
   96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025, 8_000,
@@ -40,9 +42,19 @@ impl AdtsHeader {
   }
 
   /// The frame behind its header
-  pub fn wrap(&self, frame: &[u8]) -> Vec<u8> {
-    let size = frame.len() + ADTS_HEADER_SIZE;
-    debug_assert!(size < 1 << 13);
+  pub fn wrap(&self, frame: &[u8]) -> CodecResult<Vec<u8>> {
+    const MAX_ADTS_FRAME_SIZE: usize = (1 << 13) - 1;
+    let size = frame.len().checked_add(ADTS_HEADER_SIZE).ok_or_else(|| {
+      CodecError::InvalidState(format!(
+        "ADTS frame too large: {} payload bytes",
+        frame.len()
+      ))
+    })?;
+    if size > MAX_ADTS_FRAME_SIZE {
+      return Err(CodecError::InvalidState(format!(
+        "ADTS frame too large: {size} bytes (max {MAX_ADTS_FRAME_SIZE})"
+      )));
+    }
     // MPEG-4 with no CRC, AAC-LC, unknown buffer fullness, one frame
     let header = [
       0xff,
@@ -56,7 +68,7 @@ impl AdtsHeader {
     let mut data = Vec::with_capacity(size);
     data.extend_from_slice(&header);
     data.extend_from_slice(frame);
-    data
+    Ok(data)
   }
 }
 
@@ -67,7 +79,7 @@ mod tests {
   #[test]
   fn adts_header_fields() {
     let frame = vec![0xaa; 300];
-    let data = AdtsHeader::new(44_100, 2).unwrap().wrap(&frame);
+    let data = AdtsHeader::new(44_100, 2).unwrap().wrap(&frame).unwrap();
     assert_eq!(&data[7..], &frame[..]);
     assert_eq!(&data[..2], [0xff, 0xf1]);
     // profile 1 (LC), index 4, channel configuration 2
@@ -75,6 +87,20 @@ mod tests {
     let size = ((data[3] as usize & 3) << 11) | ((data[4] as usize) << 3) | (data[5] as usize >> 5);
     assert_eq!(size, 307);
     assert_eq!(data[3] >> 6, 2);
+  }
+
+  #[test]
+  fn adts_rejects_oversize_frame() {
+    let header = AdtsHeader::new(48_000, 2).unwrap();
+    let max_payload = (1 << 13) - 1 - ADTS_HEADER_SIZE;
+    let exact = header.wrap(&vec![0u8; max_payload]).unwrap();
+    assert_eq!(exact.len(), (1 << 13) - 1);
+    let encoded_size =
+      ((exact[3] as usize & 3) << 11) | ((exact[4] as usize) << 3) | (exact[5] as usize >> 5);
+    assert_eq!(encoded_size, (1 << 13) - 1);
+
+    let err = header.wrap(&vec![0u8; max_payload + 1]).unwrap_err();
+    assert!(matches!(err, CodecError::InvalidState(_)));
   }
 
   #[test]

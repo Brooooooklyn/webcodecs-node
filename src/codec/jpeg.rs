@@ -27,6 +27,35 @@ pub struct JpegInfo {
   pub format: AVPixelFormat,
 }
 
+fn read_header_info(
+  data: &[u8],
+  scale_num: u32,
+  allow_yuv: bool,
+) -> Result<Option<(JpegInfo, bool)>, CodecError> {
+  let mut out = [0 as c_int; 6];
+  let read = check_error_except_eagain(unsafe {
+    blink_jpeg_info(
+      data.as_ptr(),
+      data.len(),
+      scale_num as c_int,
+      allow_yuv.into(),
+      out.as_mut_ptr(),
+    )
+  })?;
+  Ok(read.map(|_| {
+    (
+      JpegInfo {
+        width: out[0] as u32,
+        height: out[1] as u32,
+        output_width: out[2] as u32,
+        output_height: out[3] as u32,
+        format: AVPixelFormat::from_raw(out[4]),
+      },
+      out[5] != 0,
+    )
+  }))
+}
+
 /// Read the header for a decode at `scale_num`/8 of the size
 /// (JPEGImageDecoder::DesiredScaleNumerator: 1-8, 8 is full size).
 ///
@@ -37,23 +66,7 @@ pub fn jpeg_info(
   scale_num: u32,
   allow_yuv: bool,
 ) -> Result<Option<JpegInfo>, CodecError> {
-  let mut out = [0 as c_int; 5];
-  let read = check_error_except_eagain(unsafe {
-    blink_jpeg_info(
-      data.as_ptr(),
-      data.len(),
-      scale_num as c_int,
-      allow_yuv.into(),
-      out.as_mut_ptr(),
-    )
-  })?;
-  Ok(read.map(|_| JpegInfo {
-    width: out[0] as u32,
-    height: out[1] as u32,
-    output_width: out[2] as u32,
-    output_height: out[3] as u32,
-    format: AVPixelFormat::from_raw(out[4]),
-  }))
+  Ok(read_header_info(data, scale_num, allow_yuv)?.map(|(info, _)| info))
 }
 
 /// What a decode of the data so far gives.
@@ -69,15 +82,27 @@ pub enum JpegDecode {
 /// Decode a JPEG at `scale_num`/8 of its size, as Chrome does (`allow_yuv`: see [`jpeg_info`]).
 /// An error is an image that Chrome fails to decode.
 pub fn decode_jpeg(data: &[u8], scale_num: u32, allow_yuv: bool) -> Result<JpegDecode, CodecError> {
-  let Some(info) = jpeg_info(data, scale_num, allow_yuv)? else {
+  let Some((info, lacks_data)) = read_header_info(data, scale_num, allow_yuv)? else {
     return Ok(JpegDecode::Incomplete {
       rows_started: false,
     });
   };
-  // av_frame_get_buffer: an image too large to allocate is an error, not an abort.
-  let mut frame = Frame::new_video(info.output_width, info.output_height, info.format)?;
+  let mut frame = if lacks_data {
+    None
+  } else {
+    // av_frame_get_buffer: an image too large to allocate is an error, not an abort.
+    Some(Frame::new_video(
+      info.output_width,
+      info.output_height,
+      info.format,
+    )?)
+  };
   let mut rows_started: c_int = 0;
-  let mut exif = Vec::with_capacity(BLINK_JPEG_EXIF_MAX);
+  let mut exif = if lacks_data {
+    Vec::new()
+  } else {
+    Vec::with_capacity(BLINK_JPEG_EXIF_MAX)
+  };
   let mut exif_size = 0;
   let decoded = check_error_except_eagain(unsafe {
     blink_jpeg_decode(
@@ -85,17 +110,25 @@ pub fn decode_jpeg(data: &[u8], scale_num: u32, allow_yuv: bool) -> Result<JpegD
       data.len(),
       scale_num as c_int,
       allow_yuv.into(),
-      frame.as_mut_ptr(),
+      frame
+        .as_mut()
+        .map_or(std::ptr::null_mut(), Frame::as_mut_ptr),
       &mut rows_started,
-      exif.as_mut_ptr(),
+      if lacks_data {
+        std::ptr::null_mut()
+      } else {
+        exif.as_mut_ptr()
+      },
       &mut exif_size,
     )
   })?;
-  // SAFETY: the decoder wrote that many bytes, never more than BLINK_JPEG_EXIF_MAX
-  unsafe { exif.set_len(exif_size) };
-  Ok(match decoded {
-    Some(_) => JpegDecode::Frame { frame, exif },
-    None => JpegDecode::Incomplete {
+  Ok(match (decoded, frame) {
+    (Some(_), Some(frame)) => {
+      // SAFETY: the decoder wrote that many bytes, never more than BLINK_JPEG_EXIF_MAX
+      unsafe { exif.set_len(exif_size) };
+      JpegDecode::Frame { frame, exif }
+    }
+    _ => JpegDecode::Incomplete {
       rows_started: rows_started != 0,
     },
   })
@@ -395,9 +428,9 @@ mod tests {
     }
   }
 
-  /// Where the marker of the frame header is: SOF0 or SOF2
+  /// Where the marker of the frame header is: SOF0, SOF2, or SOF9
   fn frame_header(data: &[u8]) -> usize {
-    let is_frame = |w: &[u8]| w == [0xFF, 0xC0] || w == [0xFF, 0xC2];
+    let is_frame = |w: &[u8]| w == [0xFF, 0xC0] || w == [0xFF, 0xC2] || w == [0xFF, 0xC9];
     data.windows(2).position(is_frame).unwrap()
   }
 
@@ -454,6 +487,64 @@ mod tests {
         assert_eq!(matches!(result, JpegDecode::Frame { .. }), decodes);
       }
     }
+  }
+
+  // A giant picture lacking data must be caught before allocating an AVFrame or calling
+  // jpeg_start_decompress() (whose virtual coefficient arrays would take gigabytes).
+  #[test]
+  fn a_giant_picture_lacking_data_skips_frame_and_coef_allocations() {
+    for data in [
+      fixture!("420-37x9.jpg"),
+      fixture!("444-progressive-33x17.jpg"),
+    ] {
+      // 65500 x 8000 is within Blink's INT32_MAX/4 limit, and would allocate >2 GiB for BGRA
+      // and >3 GiB for progressive coefficient buffers if not rejected before allocation.
+      let huge = resized(data, 65500, 8000);
+      for allow_yuv in [false, true] {
+        let (info, lacks_data) = read_header_info(&huge, 8, allow_yuv).unwrap().unwrap();
+        assert_eq!((info.width, info.height), (65500, 8000));
+        assert!(lacks_data);
+        assert!(matches!(
+          decode_jpeg(&huge, 8, allow_yuv),
+          Ok(JpegDecode::Incomplete { rows_started: true })
+        ));
+      }
+    }
+
+    // Progressive giant JPEG whose first SOS only has 1 of 3 components: rows have not started,
+    // so neither 8-bit nor 12-bit fails at the first row.
+    let mut partial_scan = resized(fixture!("444-progressive-33x17.jpg"), 65500, 8000);
+    let sos = partial_scan
+      .windows(2)
+      .position(|w| w == [0xFF, 0xDA])
+      .unwrap();
+    let sos_len = usize::from(u16::from_be_bytes([
+      partial_scan[sos + 2],
+      partial_scan[sos + 3],
+    ]));
+    // Single-component DC scan (component 1, DC table 0, Ss=0, Se=0, Ah=0, Al=1)
+    partial_scan.splice(
+      sos..sos + 2 + sos_len,
+      [0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x00, 0x01],
+    );
+    assert!(matches!(
+      decode_jpeg(&partial_scan, 8, true),
+      Ok(JpegDecode::Incomplete {
+        rows_started: false
+      })
+    ));
+    set_precision(&mut partial_scan, 12);
+    assert!(matches!(
+      decode_jpeg(&partial_scan, 8, true),
+      Ok(JpegDecode::Incomplete {
+        rows_started: false
+      })
+    ));
+
+    // Arithmetic giant JPEG still fails validation without allocating.
+    let arith_huge = resized(fixture!("arithmetic.jpg"), 65500, 8000);
+    assert!(read_header_info(&arith_huge, 8, true).unwrap().unwrap().1);
+    assert!(decode_jpeg(&arith_huge, 8, true).is_err());
   }
 
   // Also when the data ends inside of the first scan, and while a stream is open

@@ -18,12 +18,32 @@ impl QuietLog {
   }
 
   pub fn is_active() -> bool {
-    QUIET.get() > 0
+    QUIET.try_with(Cell::get).unwrap_or(0) > 0
   }
 }
 
 impl Drop for QuietLog {
   fn drop(&mut self) {
-    QUIET.set(QUIET.get() - 1);
+    let _ = QUIET.try_with(|quiet| quiet.set(quiet.get().saturating_sub(1)));
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn quiet_log_nests_on_current_thread() {
+    assert!(!QuietLog::is_active());
+    {
+      let _outer = QuietLog::start();
+      assert!(QuietLog::is_active());
+      {
+        let _inner = QuietLog::start();
+        assert!(QuietLog::is_active());
+      }
+      assert!(QuietLog::is_active());
+    }
+    assert!(!QuietLog::is_active());
   }
 }

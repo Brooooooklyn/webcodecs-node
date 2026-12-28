@@ -351,6 +351,266 @@ test('every chunk comes once, however a demuxer is asked for them', async (t) =>
   demuxer.close()
 })
 
+test('async iterator next() rejects while demux() is active instead of stealing chunks', async (t) => {
+  const { video } = await demuxAll(Mp4Demuxer, BUNNY)
+  const expected = video.map((chunk) => chunk.timestamp)
+  const seen: number[] = []
+  let resume!: () => void
+  const gate = new Promise<void>((resolve) => (resume = resolve))
+  let firstChunkArrived!: () => void
+  const firstChunk = new Promise<void>((resolve) => (firstChunkArrived = resolve))
+  let inCallbackNext: Promise<IteratorResult<unknown>> | undefined
+
+  const demuxer: Mp4Demuxer = new Mp4Demuxer({
+    videoOutput: (chunk) => {
+      seen.push(chunk.timestamp)
+      if (seen.length === 1) {
+        inCallbackNext = demuxer[Symbol.asyncIterator]().next()
+        firstChunkArrived()
+        return gate
+      }
+    },
+    error: (error) => t.fail(error.message),
+  })
+  await demuxer.load(BUNNY)
+  demuxer.demux()
+
+  await firstChunk
+  const activeMessage = 'Cannot iterate while a callback demux operation is in progress'
+  await t.throwsAsync(inCallbackNext!, { message: activeMessage })
+  await t.throwsAsync(demuxer[Symbol.asyncIterator]().next(), { message: activeMessage })
+
+  resume()
+  while (demuxer.state !== 'ended') {
+    await new Promise((resolve) => setTimeout(resolve, 5))
+  }
+  t.deepEqual(seen, expected)
+  demuxer.close()
+})
+
+test('iterator next() calls queued before demux() settle in order before callback delivery', async (t) => {
+  const expected: number[] = []
+  const reference = new Mp4Demuxer({
+    videoOutput: (chunk) => expected.push(chunk.timestamp),
+    error: (error) => t.fail(error.message),
+  })
+  await reference.load(BUNNY)
+  await reference.demuxAsync()
+  reference.close()
+  t.true(expected.length > 10)
+
+  const order: string[] = []
+  const timestamps: number[] = []
+  const demuxer = new Mp4Demuxer({
+    videoOutput: (chunk) => {
+      order.push('cb')
+      timestamps.push(chunk.timestamp)
+    },
+    error: (error) => t.fail(error.message),
+  })
+  await demuxer.load(BUNNY)
+
+  const iterator = demuxer[Symbol.asyncIterator]()
+  const queued = Array.from({ length: 8 }, (_, idx) =>
+    iterator.next().then((item) => {
+      t.false(item.done)
+      order.push(`iter:${idx}`)
+      if (!item.done && item.value.chunkType === 'video') {
+        timestamps.push(item.value.videoChunk.timestamp)
+      }
+    }),
+  )
+  const demuxDone = demuxer.demuxAsync()
+
+  await Promise.all([...queued, demuxDone])
+
+  // Every queued iterator handler must run before the first callback delivery.
+  const firstCb = order.indexOf('cb')
+  t.true(firstCb >= 8, `first callback ran at index ${firstCb}: ${order.slice(0, 12).join(', ')}`)
+  t.deepEqual(
+    order.slice(0, 8),
+    Array.from({ length: 8 }, (_, idx) => `iter:${idx}`),
+  )
+  t.deepEqual(timestamps, expected)
+  demuxer.close()
+})
+
+test('temporary demux busy error does not exhaust an active async iterator', async (t) => {
+  const seen: number[] = []
+  let resume!: () => void
+  const gate = new Promise<void>((resolve) => (resume = resolve))
+  let arrived!: () => void
+  const first = new Promise<void>((resolve) => (arrived = resolve))
+
+  const demuxer = new Mp4Demuxer({
+    videoOutput: (chunk) => {
+      seen.push(chunk.timestamp)
+      if (seen.length === 1) {
+        arrived()
+        return gate
+      }
+    },
+    error: (error) => t.fail(error.message),
+  })
+  await demuxer.load(BUNNY)
+
+  const iterator = demuxer[Symbol.asyncIterator]()
+  const firstFromIter = await iterator.next()
+  t.false(firstFromIter.done)
+
+  const batch = demuxer.demuxAsync(1)
+  await first
+  await t.throwsAsync(iterator.next(), {
+    message: 'Cannot iterate while a callback demux operation is in progress',
+  })
+
+  resume()
+  await batch
+
+  // Same iterator must stay open and yield the next chunk after the callback batch completes.
+  const resumed = await iterator.next()
+  t.false(resumed.done)
+  demuxer.close()
+})
+
+test('pipelined iterator EOF settles strictly after all earlier queued chunks', async (t) => {
+  const demuxer = new Mp4Demuxer({ error: (error) => t.fail(error.message) })
+  await demuxer.load(BUNNY)
+
+  const iterator = demuxer[Symbol.asyncIterator]()
+  const seen: string[] = []
+  let chunks = 0
+  let sawDone = false
+
+  // Queue well past EOF in a single turn (small_buck_bunny has ~1419 chunks).
+  const calls = Array.from({ length: 1500 }, () =>
+    iterator.next().then((item) => {
+      if (item.done) {
+        sawDone = true
+        seen.push('done')
+      } else {
+        t.false(sawDone, `chunk arrived after done (after ${chunks} chunks)`)
+        chunks++
+        seen.push('chunk')
+      }
+    }),
+  )
+  await Promise.all(calls)
+  t.true(chunks > 1000, `expected > 1000 chunks, got ${chunks}`)
+  t.true(sawDone)
+  t.is(seen.indexOf('done'), chunks)
+  demuxer.close()
+})
+
+test('buffered iterator reads stay in order when async_hooks re-enters next()', async (t) => {
+  const { createHook } = await import('node:async_hooks')
+  const demuxer = new Mp4Demuxer({ error: (error) => t.fail(error.message) })
+  await demuxer.load(BUNNY)
+
+  const iterator = demuxer[Symbol.asyncIterator]()
+  const seen: number[] = []
+  let reentered = false
+  let secondPromise: Promise<void> | undefined
+
+  const hook = createHook({
+    promiseResolve() {
+      if (!reentered) {
+        reentered = true
+        secondPromise = iterator.next().then((item) => {
+          if (!item.done) seen.push(1)
+        })
+      }
+    },
+  })
+  hook.enable()
+  try {
+    const firstPromise = iterator.next().then((item) => {
+      if (!item.done) seen.push(0)
+    })
+    await firstPromise
+    if (secondPromise) await secondPromise
+  } finally {
+    hook.disable()
+  }
+
+  t.true(reentered)
+  t.deepEqual(seen, [0, 1])
+  demuxer.close()
+})
+
+test('next() after close() in the same turn settles strictly after an earlier next()', async (t) => {
+  // Buffered case: warm up read-ahead with one read so the first next() takes a buffered chunk.
+  {
+    const demuxer = new Mp4Demuxer({ error: (error) => t.fail(error.message) })
+    await demuxer.load(BUNNY)
+    const iterator = demuxer[Symbol.asyncIterator]()
+    const warmup = await iterator.next()
+    t.false(warmup.done)
+
+    const order: string[] = []
+    const first = iterator.next().then(
+      (item) => {
+        t.false(item.done)
+        order.push('chunk')
+      },
+      () => order.push('first-err'),
+    )
+    demuxer.close()
+    const second = iterator.next().then(
+      () => order.push('second-ok'),
+      () => order.push('closed-err'),
+    )
+    await Promise.all([first, second])
+    t.deepEqual(order, ['chunk', 'closed-err'])
+  }
+
+  // Unbuffered case: first next() fails on close(), and second next() still settles after it.
+  {
+    const demuxer = new Mp4Demuxer({ error: (error) => t.fail(error.message) })
+    await demuxer.load(BUNNY)
+    const iterator = demuxer[Symbol.asyncIterator]()
+
+    const order: string[] = []
+    const first = iterator.next().then(
+      () => order.push('chunk'),
+      () => order.push('first-err'),
+    )
+    demuxer.close()
+    const second = iterator.next().then(
+      () => order.push('second-ok'),
+      () => order.push('closed-err'),
+    )
+    await Promise.all([first, second])
+    t.deepEqual(order, ['first-err', 'closed-err'])
+  }
+
+  // Same-turn handoff: buffered next(), demuxAsync(1), close(), next() still settles chunk first.
+  {
+    const demuxer = new Mp4Demuxer({ videoOutput: () => {}, error: () => {} })
+    await demuxer.load(BUNNY)
+    const iterator = demuxer[Symbol.asyncIterator]()
+    const warmup = await iterator.next()
+    t.false(warmup.done)
+
+    const order: string[] = []
+    const first = iterator.next().then(
+      (item) => {
+        t.false(item.done)
+        order.push('chunk')
+      },
+      () => order.push('first-err'),
+    )
+    const batch = demuxer.demuxAsync(1).catch(() => {})
+    demuxer.close()
+    const second = iterator.next().then(
+      () => order.push('second-ok'),
+      () => order.push('closed-err'),
+    )
+    await Promise.all([first, batch, second])
+    t.deepEqual(order, ['chunk', 'closed-err'])
+  }
+})
+
 test('no chunk comes after close() in a callback', async (t) => {
   const muxer = new MkvMuxer()
   muxer.addVideoTrack({ codec: 'vp8', width: WIDTH, height: HEIGHT })

@@ -160,6 +160,11 @@ impl AudioDecoderSession {
       if samples == 0 {
         continue;
       }
+      if frame.channels() == 0 {
+        return Err(CodecError::InvalidState(
+          "decoded audio frame has no channels".into(),
+        ));
+      }
       // Some streams repeat the rate in every frame, whatever the configuration says
       if !SAMPLE_RATES.contains(&sample_rate) {
         return Err(CodecError::InvalidState(format!(

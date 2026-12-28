@@ -114,7 +114,7 @@ Contents: [Breaking changes](#breaking-changes) · [Specification and Chrome com
 
 #### Hardware acceleration
 
-- `prefer-hardware` tries the encoders and decoders of the platform on Linux and Windows too. 1.5.0 always ended in software there. These paths have only been tested with substitutes so far, not with real GPUs.
+- `prefer-hardware` tries the encoders and decoders of the platform on Linux and Windows too. 1.5.0 always ended in software there. NVENC and NVDEC on Linux and Media Foundation and Direct3D 11 on Windows have been tested manually on NVIDIA RTX hardware, while CI runs Linux and Windows without GPUs and the other backends (VAAPI, Quick Sync and AMF) have only been tested with substitutes, so `no-preference` stays software outside macOS.
 
 #### Exports, types and platforms
 

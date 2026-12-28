@@ -394,7 +394,7 @@ impl<'a> BmpDecoder<'a> {
                 out.black(count)?;
               }
               out.black(dx)?;
-              count += dx;
+              count = count.saturating_add(dx);
             }
             // absolute run, padded to 2 bytes
             n => {
@@ -417,7 +417,7 @@ impl<'a> BmpDecoder<'a> {
                   )?;
                 }
               }
-              count += n;
+              count = count.saturating_add(n);
             }
           },
           // encoded run; RLE8 and RLE24 runs stop at the row end
@@ -440,7 +440,7 @@ impl<'a> BmpDecoder<'a> {
                 )?;
               }
             }
-            count += n;
+            count = count.saturating_add(n);
           }
         }
       }
@@ -654,6 +654,31 @@ mod tests {
     data.extend([0; 24]);
     let bmp = BmpDecoder::new(&data).unwrap();
     assert_eq!(bmp.check(), Err(TRUNCATED));
+  }
+
+  #[test]
+  fn rle8_runs_past_row_end_saturate_and_fail_on_delta() {
+    // 2x2 8-bit RLE8 BMP with 1 palette entry (4 bytes)
+    let mut data = b"BM".to_vec();
+    data.extend([0; 8]);
+    data.extend(58u32.to_le_bytes()); // data_offset = 14 + 40 + 4
+    data.extend(40u32.to_le_bytes()); // header_size
+    data.extend(2i32.to_le_bytes()); // width = 2
+    data.extend(2i32.to_le_bytes()); // height = 2
+    data.extend([1, 0, 8, 0]); // planes=1, bit_count=8
+    data.extend(BI_RLE8.to_le_bytes());
+    data.extend([0; 12]);
+    data.extend(1u32.to_le_bytes()); // colors_used = 1
+    data.extend([0; 4]);
+    data.extend([255, 0, 0, 0]); // palette[0]
+    // Repeated encoded runs clamped at row end, then a vertical delta (dx=0, dy=1)
+    for _ in 0..16 {
+      data.extend([255, 0]);
+    }
+    data.extend([0, 2, 0, 1, 0, 1]);
+    let bmp = BmpDecoder::new(&data).unwrap();
+    assert_eq!(bmp.check(), Err(CORRUPT));
+    assert_eq!(decode(&bmp), Err(CORRUPT));
   }
 
   #[test]

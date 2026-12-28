@@ -11,6 +11,9 @@ use std::os::raw::{c_char, c_int, c_uint, c_void};
 /// AVCodecContext.get_buffer2
 pub type GetBuffer = unsafe extern "C" fn(*mut AVCodecContext, *mut AVFrame, c_int) -> c_int;
 
+/// Formatted FFmpeg log callback invoked by the C trampoline in `accessors.c`.
+pub type FfLogCallback = unsafe extern "C" fn(level: c_int, msg: *const c_char, len: usize);
+
 /// `RcMatrixRow` in accessors.c: `pixels` samples of 16-bit luma and of 8-bit U, V and alpha to
 /// RGBA or BGRA pixels. `constants` is 0, 2 or 4 for BT.601, BT.709 or BT.2020, plus 1 for full
 /// range.
@@ -380,6 +383,9 @@ unsafe extern "C" {
   pub fn ffframe_add_full_roi(frame: *mut AVFrame, offset_num: c_int, offset_den: c_int) -> c_int;
   /// Set the crop fields to a rect of the frame, for av_frame_apply_cropping()
   pub fn ffframe_set_crop(frame: *mut AVFrame, x: c_int, y: c_int, width: c_int, height: c_int);
+  /// Install a log callback that receives messages formatted in C with a real `va_list`,
+  /// or pass `None` to restore FFmpeg's default callback.
+  pub fn ff_set_log_callback(cb: Option<FfLogCallback>);
 }
 
 /// Encoder flag AV_CODEC_CAP_ENCODER_FLUSH: avcodec_flush_buffers() works on the encoder
@@ -412,4 +418,52 @@ pub mod codec_flag2 {
 
   /// Leave priming samples in the decoded frames instead of dropping them
   pub const SKIP_MANUAL: c_int = 1 << 29;
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::ffi::AVPixelFormat;
+  use crate::ffi::avutil::{av_frame_alloc, av_frame_free};
+  use crate::ffi::picture_buffer::ffframe_get_picture_buffer;
+
+  #[test]
+  fn choose_format_scans_past_software_formats_for_hwaccel() {
+    use AVPixelFormat as F;
+    let choose = |offered: &[F]| {
+      let offered: Vec<_> = offered
+        .iter()
+        .chain([&F::None])
+        .map(|format| format.as_raw())
+        .collect();
+      F::from_raw(unsafe { ff_choose_format(offered.as_ptr(), F::Cuda.as_raw()) })
+    };
+    // Software listed before hwaccel still picks the requested hardware format.
+    assert_eq!(choose(&[F::Yuv420p, F::Vaapi, F::Cuda]), F::Cuda);
+    // An alpha software format listed before hwaccel still wins over hardware.
+    assert_eq!(choose(&[F::Yuva420p, F::Yuv420p, F::Cuda]), F::Yuva420p);
+    // Multiple software formats with no matching hwaccel pick the first one.
+    assert_eq!(choose(&[F::Yuv420p, F::Rgba, F::Vaapi]), F::Yuv420p);
+  }
+
+  unsafe extern "C" fn dummy_take(_size: usize) -> *mut u8 {
+    std::ptr::null_mut()
+  }
+
+  unsafe extern "C" fn dummy_release(_size: *mut c_void, _data: *mut u8) {}
+
+  #[test]
+  fn picture_buffer_rejects_overflowing_height_before_aligning() {
+    let mut frame = unsafe { av_frame_alloc() };
+    assert!(!frame.is_null());
+    unsafe {
+      ffframe_set_width(frame, 1);
+      ffframe_set_height(frame, c_int::MAX);
+      ffframe_set_format(frame, AVPixelFormat::Yuv420p.as_raw());
+      let ret = ffframe_get_picture_buffer(frame, 32, 0, dummy_take, dummy_release);
+      assert!(ret < 0, "expected error for height=INT_MAX, got {ret}");
+      assert!(ffframe_data(frame, 0).is_null());
+      av_frame_free(&mut frame);
+    }
+  }
 }

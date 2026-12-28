@@ -5,17 +5,19 @@
 //! list, the list's of the tracks. A strong reference from here to any of them would keep them, and
 //! all that they lead to, alive for ever.
 
-use super::promises::{
-  Promised, clear_pending_exception, reject_calls, rejection_value, settle_promise,
-};
-use super::state::{ImageDecoderInner, update_loop};
+use super::promises::{Promised, clear_pending_exception, rejection_value, settle_promise};
+use super::state::{ImageDecoderInner, ModuleOps, update_loop};
 use crate::webcodecs::js_ref::JsRef;
 use crate::webcodecs::webidl::{UnsignedLong, boolean, illegal_constructor};
 use napi::bindgen_prelude::*;
 use napi::{check_status, sys};
 use napi_derive::napi;
 use parking_lot::Mutex;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::mem::ManuallyDrop;
 use std::ptr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 /// The property of a list with its `ready`
@@ -59,15 +61,60 @@ pub(super) struct Tracks {
   /// Whether JS sees them in the list. Once they no longer are, a track is on its own: its values
   /// stay, and selecting it does nothing.
   listed: bool,
-  list: Option<ListRef>,
+  /// How many indexed JS properties (`"0"`, `"1"`, ...) are currently defined on the list object
+  js_listed: usize,
+  /// `(owning_env, list_id)` in `TRACK_LISTS` of the module copy that created the list
+  list: Option<(usize, u64)>,
 }
 
-/// A weak reference to the list
-struct ListRef(JsRef);
+static NEXT_LIST_ID: AtomicU64 = AtomicU64::new(1);
 
-// SAFETY: only the JS thread uses it, and it drops it in the finalizer of the list, which keeps the
-// `Tracks`.
-unsafe impl Send for ListRef {}
+thread_local! {
+  /// Weak references to each env's `ImageTrackList` objects, keyed by `(napi_env, list_id)`.
+  /// Cleaned up before the env ends (`cleanup_track_lists`), so late finalizers or cross-env calls
+  /// never touch a freed or foreign `napi_env`. `process.exit()` runs no cleanup hooks, so
+  /// `ManuallyDrop` avoids calling `napi_delete_reference` during process exit.
+  static TRACK_LISTS: ManuallyDrop<RefCell<HashMap<usize, HashMap<u64, JsRef>>>> =
+    ManuallyDrop::default();
+}
+
+fn register_track_list(env: &Env, list_id: u64, weak: JsRef) -> Result<()> {
+  let key = env.raw() as usize;
+  TRACK_LISTS.with(|all| {
+    let mut all = all.borrow_mut();
+    let lists = match all.entry(key) {
+      std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+      std::collections::hash_map::Entry::Vacant(entry) => {
+        // SAFETY: on the env's JS thread; the hook's data is the env pointer, used only as the key
+        let status = unsafe {
+          sys::napi_add_env_cleanup_hook(env.raw(), Some(cleanup_track_lists), env.raw().cast())
+        };
+        check_status!(status)?;
+        entry.insert(HashMap::new())
+      }
+    };
+    lists.insert(list_id, weak);
+    Ok(())
+  })
+}
+
+unsafe extern "C" fn cleanup_track_lists(env: *mut std::ffi::c_void) {
+  let removed = TRACK_LISTS.with(|all| {
+    let mut all = all.borrow_mut();
+    let removed = all.remove(&(env as usize));
+    all.shrink_to_fit();
+    removed
+  });
+  drop(removed);
+}
+
+fn remove_track_list(env: usize, list_id: u64) {
+  let removed = TRACK_LISTS.with(|all| {
+    let mut all = all.borrow_mut();
+    all.get_mut(&env)?.remove(&list_id)
+  });
+  drop(removed);
+}
 
 impl Tracks {
   /// What a read found. Later reads find the same tracks, maybe with more frames.
@@ -151,30 +198,11 @@ impl ImageTrack {
   #[napi(catch_unwind, setter, ts_args_type = "selected: boolean")]
   pub fn set_selected(&self, env: Env, selected: Unknown) -> Result<()> {
     let selected = boolean(selected)?;
-    {
-      let mut tracks = self.tracks.lock();
-      let listed = tracks.listed;
-      if self.track(&mut tracks).selected == selected {
-        return Ok(());
-      }
-      if listed {
-        for track in &mut tracks.tracks {
-          track.selected = false;
-        }
-      }
-      self.track(&mut tracks).selected = selected;
-      if !listed {
-        return Ok(());
-      }
-    }
     // Like Chrome, whose decoder starts anew (ImageDecoderExternal::UpdateSelectedTrack)
-    if let Some(decoder) = self.decoder.upgrade() {
-      let (id, made) = {
-        let mut decoder = decoder.lock();
-        decoder.change_track();
-        (decoder.id, decoder.next_decode)
-      };
-      reject_calls(&env, id, made, "Aborted by track change");
+    if let Some((decoder, id, made, ops)) =
+      select_track(&self.tracks, &self.decoder, self.index, selected)
+    {
+      (ops.0.reject_calls)(env.raw(), &decoder, id, made, "Aborted by track change");
       update_loop(&decoder);
     }
     Ok(())
@@ -189,10 +217,56 @@ impl ImageTrack {
   }
 }
 
+/// Update `selected` on track `index`, locking `decoder` before `tracks` to match the lock order
+/// and close-race invariant. Returns the decoder info needed to reject pending decode() calls only
+/// when the decoder is still open and the tracks are still listed.
+fn select_track(
+  tracks: &Arc<Mutex<Tracks>>,
+  decoder: &Weak<Mutex<ImageDecoderInner>>,
+  index: usize,
+  selected: bool,
+) -> Option<(Arc<Mutex<ImageDecoderInner>>, u64, u64, ModuleOps)> {
+  let Some(decoder) = decoder.upgrade() else {
+    let mut tracks = tracks.lock();
+    if tracks.tracks[index].selected != selected {
+      if tracks.listed {
+        for track in &mut tracks.tracks {
+          track.selected = false;
+        }
+      }
+      tracks.tracks[index].selected = selected;
+    }
+    return None;
+  };
+  let mut guard = decoder.lock();
+  let mut tracks = tracks.lock();
+  if tracks.tracks[index].selected == selected {
+    return None;
+  }
+  if guard.closed || !tracks.listed {
+    // Once the decoder is closed (even before hide_tracks runs on the JS thread) or the tracks are
+    // no longer listed, the track is on its own: update only its own selected flag without touching
+    // other tracks or the decoder.
+    tracks.tracks[index].selected = selected;
+    return None;
+  }
+  for track in &mut tracks.tracks {
+    track.selected = false;
+  }
+  tracks.tracks[index].selected = selected;
+  drop(tracks);
+  guard.change_track();
+  let (id, made, ops) = (guard.id, guard.next_decode, guard.ops);
+  drop(guard);
+  Some((decoder, id, made, ops))
+}
+
 /// The tracks of an image. Empty until `ready` resolves, and once the decoder is closed.
 #[napi]
 pub struct ImageTrackList {
   tracks: Arc<Mutex<Tracks>>,
+  env: usize,
+  list_id: u64,
 }
 
 #[napi]
@@ -251,6 +325,7 @@ impl ImageTrackList {
 impl Drop for ImageTrackList {
   fn drop(&mut self) {
     self.tracks.lock().list = None;
+    remove_track_list(self.env, self.list_id);
   }
 }
 
@@ -260,13 +335,18 @@ pub(super) fn new_list<'env>(
   tracks: &Arc<Mutex<Tracks>>,
   ready: sys::napi_value,
 ) -> Result<Object<'env>> {
+  let list_id = NEXT_LIST_ID.fetch_add(1, Ordering::Relaxed);
+  let env_key = env.raw() as usize;
   let list = ImageTrackList {
     tracks: tracks.clone(),
+    env: env_key,
+    list_id,
   };
   let list = list.into_instance(env)?.as_object(env);
-  let weak = JsRef::weak(env, list.raw())?;
-  tracks.lock().list = Some(ListRef(weak));
   define(env, &list, READY, ready, PropertyAttributes::Default)?;
+  let weak = JsRef::weak(env, list.raw())?;
+  register_track_list(env, list_id, weak)?;
+  tracks.lock().list = Some((env_key, list_id));
   Ok(list)
 }
 
@@ -298,12 +378,12 @@ pub(super) fn define(
 pub(super) fn update_list(env: &Env, inner: &Arc<Mutex<ImageDecoderInner>>) {
   let (id, tracks, ready, closed) = {
     let mut guard = inner.lock();
-    (
-      guard.id,
-      guard.tracks.clone(),
-      guard.settle_ready(),
-      guard.closed,
-    )
+    let ready = if guard.env == 0 || guard.env == env.raw() as usize {
+      guard.settle_ready()
+    } else {
+      None
+    };
+    (guard.id, guard.tracks.clone(), ready, guard.closed)
   };
   if let Some(ready) = ready {
     if ready.is_ok()
@@ -330,7 +410,7 @@ fn show_tracks(
     tracks.listed = true;
     tracks.tracks.len()
   };
-  // JS has no list, and so no decoder
+  // JS has no list (or this is not the list's owning env), and so no decoder
   let Some(list) = list_object(env, tracks) else {
     return Ok(());
   };
@@ -350,18 +430,27 @@ fn show_tracks(
     )?;
     let seen = PropertyAttributes::Enumerable | PropertyAttributes::Configurable;
     define(env, &list, index.to_string(), track, seen)?;
+    tracks.lock().js_listed = index + 1;
   }
   Ok(())
 }
 
-fn hide_tracks(env: &Env, tracks: &Arc<Mutex<Tracks>>) {
+pub(super) fn hide_tracks(env: &Env, tracks: &Arc<Mutex<Tracks>>) {
+  let env_key = env.raw() as usize;
   let count = {
     let mut tracks = tracks.lock();
-    if !std::mem::replace(&mut tracks.listed, false) {
+    tracks.listed = false;
+    if tracks
+      .list
+      .is_none_or(|(owner_env, _)| owner_env != env_key)
+    {
       return;
     }
-    tracks.tracks.len()
+    std::mem::take(&mut tracks.js_listed)
   };
+  if count == 0 {
+    return;
+  }
   if let Some(mut list) = list_object(env, tracks) {
     for index in 0..count {
       if list.delete_element(index as u32).is_err() {
@@ -372,6 +461,85 @@ fn hide_tracks(env: &Env, tracks: &Arc<Mutex<Tracks>>) {
 }
 
 fn list_object<'env>(env: &'env Env, tracks: &Arc<Mutex<Tracks>>) -> Option<Object<'env>> {
-  let list = tracks.lock().list.as_ref()?.0.get()?;
+  let (owner_env, list_id) = tracks.lock().list?;
+  if owner_env != env.raw() as usize {
+    return None;
+  }
+  let list = TRACK_LISTS.with(|all| all.borrow().get(&owner_env)?.get(&list_id)?.get())?;
   Some(Object::from_raw(env.raw(), list))
+}
+
+#[cfg(test)]
+mod tests {
+  use super::super::testing::decoder;
+  use super::{ImageTrackData, select_track};
+  use crate::ffi::AVCodecID;
+  use std::sync::{Arc, Weak};
+
+  #[test]
+  fn set_selected_after_background_close_does_not_mutate_other_tracks_or_decoder() {
+    let inner = decoder(b"", AVCodecID::Av1, "image/avif");
+    let tracks = {
+      let mut guard = inner.lock();
+      let mut tracks = guard.tracks.lock();
+      tracks.update(
+        vec![ImageTrackData::new(1, None), ImageTrackData::new(2, None)],
+        0,
+      );
+      tracks.listed = true;
+      drop(tracks);
+      guard.frame_failed = Some(0);
+      guard.frames_failed = true;
+      guard.failed_frames.insert(0);
+      guard.tracks.clone()
+    };
+    // Background close sets `closed = true` before `hide_tracks` runs on the JS thread (`listed`
+    // is still `true`).
+    inner.lock().close();
+    let epoch_after_close = inner.lock().cache_epoch;
+    let weak = Arc::downgrade(&inner);
+    assert!(select_track(&tracks, &weak, 1, true).is_none());
+    {
+      let tracks = tracks.lock();
+      // Other track's `selected` was NOT mutated; only track 1 updated its own value.
+      assert!(tracks.tracks[0].selected);
+      assert!(tracks.tracks[1].selected);
+    }
+    // `decoder.change_track()` did NOT run, so failure state and epoch stay intact.
+    let guard = inner.lock();
+    assert_eq!(guard.cache_epoch, epoch_after_close);
+    assert_eq!(guard.frame_failed, Some(0));
+    assert!(guard.frames_failed);
+    assert!(guard.failed_frames.contains(&0));
+  }
+
+  #[test]
+  fn set_selected_on_open_decoder_switches_track_and_changes_decoder() {
+    let inner = decoder(b"", AVCodecID::Av1, "image/avif");
+    let tracks = {
+      let guard = inner.lock();
+      let mut tracks = guard.tracks.lock();
+      tracks.update(
+        vec![ImageTrackData::new(1, None), ImageTrackData::new(2, None)],
+        0,
+      );
+      tracks.listed = true;
+      drop(tracks);
+      guard.tracks.clone()
+    };
+    let weak = Arc::downgrade(&inner);
+    assert!(select_track(&tracks, &weak, 1, true).is_some());
+    {
+      let tracks = tracks.lock();
+      assert!(!tracks.tracks[0].selected);
+      assert!(tracks.tracks[1].selected);
+    }
+    assert_eq!(inner.lock().cache_epoch, 1);
+
+    // If the decoder is gone, `listed` still governs track updates cleanly.
+    assert!(select_track(&tracks, &Weak::new(), 0, true).is_none());
+    let tracks = tracks.lock();
+    assert!(tracks.tracks[0].selected);
+    assert!(!tracks.tracks[1].selected);
+  }
 }

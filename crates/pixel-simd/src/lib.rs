@@ -350,7 +350,7 @@ fn palette_to_bgra_with(
   );
   let per_byte = (8 / bits) as usize;
   assert!(
-    src.len() * per_byte >= dst.len() / 4,
+    src.len().saturating_mul(per_byte) >= dst.len() / 4,
     "palette_to_bgra: short source"
   );
   // Each path does whole source bytes, and leaves to the scalar code 8-bit rows whose palette

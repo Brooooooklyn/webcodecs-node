@@ -2,7 +2,7 @@
 
 use std::ops::RangeInclusive;
 
-use super::bits::{BitReader, Bytes, unescape};
+use super::bits::{BitReader, Bytes};
 use super::h264::{length_size, push_units};
 use super::nal::annexb_nals;
 use crate::ffi::avutil::is_patched_ffmpeg;
@@ -14,9 +14,9 @@ pub const NAL_AUD: u8 = 35;
 const NAL_FILLER: u8 = 38;
 const NAL_PREFIX_SEI: u8 = 39;
 
-/// nal_unit_type of a NAL unit, which is not empty.
+/// nal_unit_type of a NAL unit, or 0 if empty.
 pub fn nal_type(nal: &[u8]) -> u8 {
-  nal[0] >> 1 & 0x3f
+  nal.first().map_or(0, |byte| byte >> 1 & 0x3f)
 }
 
 pub fn is_parameter_set(nal: &[u8]) -> bool {
@@ -298,6 +298,43 @@ pub fn without_long_hdr10_plus(data: &[u8], nals: &[&[u8]]) -> Option<Vec<u8>> {
   changed
 }
 
+/// Streams a NAL unit payload without emulation prevention bytes (`0x00 0x00 0x03`), allocating
+/// nothing even on arbitrarily large SEI NALs.
+struct Unescaped<'a> {
+  rest: &'a [u8],
+  zeros: usize,
+}
+
+impl<'a> Unescaped<'a> {
+  fn new(payload: &'a [u8]) -> Self {
+    Self {
+      rest: payload,
+      zeros: 0,
+    }
+  }
+
+  fn next_byte(&mut self) -> Option<u8> {
+    while let Some((&byte, tail)) = self.rest.split_first() {
+      self.rest = tail;
+      if self.zeros >= 2 && byte == 3 {
+        self.zeros = 0;
+        continue;
+      }
+      self.zeros = if byte == 0 { self.zeros + 1 } else { 0 };
+      return Some(byte);
+    }
+    None
+  }
+
+  fn skip(&mut self, mut count: usize) -> Option<()> {
+    while count > 0 {
+      self.next_byte()?;
+      count -= 1;
+    }
+    Some(())
+  }
+}
+
 fn has_long_hdr10_plus(nal: &[u8]) -> bool {
   /// user_data_registered_itu_t_t35
   const REGISTERED_USER_DATA: usize = 4;
@@ -309,31 +346,39 @@ fn has_long_hdr10_plus(nal: &[u8]) -> bool {
   if nal_type(nal) != NAL_PREFIX_SEI || nal.len() <= MAX_SIZE {
     return false;
   }
-  let messages = unescape(&nal[2..]);
-  let mut bytes = Bytes(&messages);
-  std::iter::from_fn(|| sei_message(&mut bytes)).any(|(kind, payload)| {
-    kind == REGISTERED_USER_DATA
-      && payload
-        .strip_prefix(&HDR10_PLUS)
-        .is_some_and(|metadata| metadata.len() > MAX_SIZE)
+  let mut bytes = Unescaped::new(&nal[2..]);
+  std::iter::from_fn(|| sei_message::<6>(&mut bytes)).any(|(kind, size, prefix)| {
+    kind == REGISTERED_USER_DATA && size > HDR10_PLUS.len() + MAX_SIZE && prefix == HDR10_PLUS
   })
 }
 
-/// The type and payload of an SEI message (ITU-T H.265, 7.3.5).
-fn sei_message<'a>(bytes: &mut Bytes<'a>) -> Option<(usize, &'a [u8])> {
-  // The sum of all bytes up to the first that is not 255
-  let mut number = || {
-    let mut sum = 0;
-    loop {
-      let byte = bytes.u8()?;
-      sum += usize::from(byte);
-      if byte != 255 {
-        return Some(sum);
-      }
+/// Reads an SEI variable-length integer (sum of bytes up to the first non-255 byte),
+/// failing on overflow or EOF.
+fn sei_number_from(bytes: &mut Unescaped<'_>, mut sum: usize) -> Option<usize> {
+  loop {
+    let byte = bytes.next_byte()?;
+    sum = sum.checked_add(usize::from(byte))?;
+    if byte != 255 {
+      return Some(sum);
     }
-  };
-  let (kind, size) = (number()?, number()?);
-  Some((kind, bytes.take(size)?))
+  }
+}
+
+/// The type, payload size, and up to `N` leading payload bytes of an SEI message (ITU-T H.265,
+/// 7.3.5). Advances past the entire payload, returning `None` if the stream ends early or overflows.
+fn sei_message<const N: usize>(bytes: &mut Unescaped<'_>) -> Option<(usize, usize, [u8; N])> {
+  let (kind, size) = (sei_number_from(bytes, 0)?, sei_number_from(bytes, 0)?);
+  // Removing emulation prevention bytes never lengthens the payload.
+  if size > bytes.rest.len() {
+    return None;
+  }
+  let mut prefix = [0u8; N];
+  let take = size.min(N);
+  for slot in &mut prefix[..take] {
+    *slot = bytes.next_byte()?;
+  }
+  bytes.skip(size - take)?;
+  Some((kind, size, prefix))
 }
 
 /// Fails when a picture parameter set lets pictures refer to themselves, or may do so.
@@ -678,5 +723,25 @@ mod tests {
       refuse_current_picture_reference(&[&[0x46, 1], &[1]]),
       Ok(())
     );
+  }
+
+  #[test]
+  fn nal_type_empty_and_sei_overflow_are_safe() {
+    assert_eq!(nal_type(&[]), 0);
+    assert_eq!(
+      sei_number_from(&mut Unescaped::new(&[255, 0]), usize::MAX - 255),
+      Some(usize::MAX)
+    );
+    assert_eq!(
+      sei_number_from(&mut Unescaped::new(&[255, 1]), usize::MAX - 255),
+      None
+    );
+    // HDR10+ message with emulation prevention bytes (0, 0, 3, 1 -> 0, 0, 1) inside payload
+    let mut escaped = vec![39 << 1, 1, 4, 255, 255, 255, 149]; // 914 bytes
+    escaped.extend_from_slice(&[0xb5, 0, 0x3c, 0, 1, 4]);
+    escaped.extend_from_slice(&[0, 0, 3, 1]); // 3 unescaped bytes from 4 raw bytes
+    escaped.resize(escaped.len() + (914 - 6 - 3), 1);
+    escaped.push(0x80);
+    assert!(has_long_hdr10_plus(&escaped));
   }
 }

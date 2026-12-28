@@ -3,6 +3,7 @@
 use super::io_buffer::InputStream;
 use crate::ffi::AVRational;
 use crate::ffi::avutil::av_rescale_q;
+use std::collections::HashMap;
 use std::io::{self, BufReader, Read, Seek};
 use std::iter::{repeat, repeat_n};
 use std::ops::Range;
@@ -60,6 +61,8 @@ pub struct Movie {
 #[derive(Debug, Default)]
 struct Track {
   id: u32,
+  /// Whether `stsd` declares a VP8 (`vp08`) or VP9 (`vp09`) sample entry
+  is_vpx: bool,
   edits: Vec<Edit>,
   /// How many samples the header has
   samples: u32,
@@ -72,6 +75,15 @@ struct Track {
   fragments_end: Option<i64>,
   /// How many samples were looked at for that
   fragment_samples: u64,
+  /// For VP8/VP9 fragmented tracks: `(last_sample_media_dts, last_sample_duration, end)` of the
+  /// previous fragment seen in forward order
+  last_fragment: Option<(i64, i64, i64)>,
+  /// For VP8/VP9 fragmented tracks: `(last_sample_media_dts, last_sample_duration)` at fragment
+  /// boundaries where the next fragment's `tfdt` jumps ahead of where the previous one ended
+  gap_durations: Vec<(i64, i64)>,
+  /// Whether any VP8/VP9 fragment overlapped a previous fragment (`tfdt < prev_end`) or omitted
+  /// `tfdt`, making DTS keys ambiguous across fragments
+  vpx_dts_ambiguous: bool,
 }
 
 /// An entry of an edit list. These say what is shown of the media of a track, one after the other.
@@ -177,6 +189,137 @@ impl Movie {
     (shown > 0).then_some(end)
   }
 
+  /// For a VP8 or VP9 fragmented track, the exact `(dts, duration)` (in FFmpeg's stream time base,
+  /// including any edit-list shift) of fragment-end samples followed by a timestamp discontinuity.
+  pub fn fragment_gap_durations(&self, id: u32, time_base: AVRational) -> HashMap<i64, i64> {
+    let mut found = self.tracks.iter().filter(|track| track.id == id);
+    let (Some(track), None) = (found.next(), found.next()) else {
+      return HashMap::new();
+    };
+    if track.vpx_dts_ambiguous
+      || track.gap_durations.is_empty()
+      || time_base.num <= 0
+      || time_base.den <= 0
+    {
+      return HashMap::new();
+    }
+    if self.time_scale == 0 && !track.edits.is_empty() {
+      return HashMap::new();
+    }
+    let units = |edit: &Edit| {
+      let num = i128::from(edit.duration) * i128::from(time_base.den);
+      let den = i128::from(self.time_scale.max(1)) * i128::from(time_base.num);
+      let rounded = if num >= 0 {
+        (num + den / 2) / den
+      } else {
+        (num - den / 2) / den
+      };
+      rounded.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+    };
+    let shift = match &track.edits[..] {
+      [empty, next, ..] if empty.is_empty() && !next.is_empty() => {
+        units(empty).saturating_sub(next.media_time.max(0))
+      }
+      [empty, ..] if empty.is_empty() => units(empty),
+      [first, ..] => first.media_time.max(0).saturating_neg(),
+      [] => 0,
+    };
+    let mut by_dts: HashMap<i64, Option<i64>> = HashMap::new();
+    for &(dts, duration) in &track.gap_durations {
+      let key = dts.saturating_add(shift);
+      by_dts
+        .entry(key)
+        .and_modify(|existing| {
+          if *existing != Some(duration) {
+            *existing = None;
+          }
+        })
+        .or_insert(Some(duration));
+    }
+    by_dts
+      .into_iter()
+      .filter_map(|(dts, duration)| duration.map(|d| (dts, d)))
+      .collect()
+  }
+
+  /// Read a fragment of a VP8/VP9 track in forward order, tracking both where the track ends and
+  /// any discontinuity between consecutive fragments.
+  fn read_vpx_track_fragment(
+    &mut self,
+    input: &mut BufReader<impl Read + Seek>,
+    range: Range<u64>,
+  ) -> io::Result<()> {
+    let mut track = None;
+    let mut duration = 0;
+    let mut start = None;
+    let (mut durations, mut offsets) = (Vec::new(), Vec::new());
+    for (kind, content) in boxes(input, range)? {
+      match &kind {
+        b"tfhd" => {
+          let content = read_content(input, content, 24)?;
+          let id = u32_at(&content, 4);
+          let found = self
+            .tracks
+            .iter_mut()
+            .find(|track| Some(track.id) == id && track.is_vpx);
+          let Some(found) = found else {
+            return Ok(());
+          };
+          duration = found.default_duration;
+          track = Some(found);
+          let flags = u32_at(&content, 0).unwrap_or(0);
+          // What can come before the duration
+          let at = 8 + optional(flags, 0x1) * 2 + optional(flags, 0x2);
+          if flags & 0x8 != 0 {
+            duration = u32_at(&content, at).unwrap_or(duration);
+          }
+        }
+        b"tfdt" => start = time_at(&read_content(input, content, 12)?, 4),
+        b"trun" => {
+          let content = read_content(input, content, MAX_LIST_SIZE)?;
+          parse_samples(&content, duration, &mut durations, &mut offsets);
+        }
+        _ => {}
+      }
+    }
+    let Some(track) = track else {
+      return Ok(());
+    };
+    let Some(&(_, last_dur)) = durations.iter().rev().find(|&&(count, _)| count > 0) else {
+      return Ok(());
+    };
+    let samples = durations.iter().map(|&(count, _)| u64::from(count)).sum();
+    let total_dur = total(durations.iter().copied());
+    let last_dur = i64::from(last_dur);
+    if let Some(start) = start {
+      if let Some((prev_last_dts, prev_last_dur, prev_end)) = track.last_fragment {
+        if start < prev_end {
+          track.vpx_dts_ambiguous = true;
+        } else if start > prev_end
+          && prev_last_dur > 0
+          && track.gap_durations.len() < MAX_FRAGMENT_BOXES
+        {
+          track.gap_durations.push((prev_last_dts, prev_last_dur));
+        }
+      }
+      let end = start.saturating_add(total_dur);
+      track.last_fragment = Some((end.saturating_sub(last_dur), last_dur, end));
+      let end_with_extra = end.saturating_add(extra_time(&durations, &offsets));
+      track.fragments_end = track.fragments_end.max(Some(end_with_extra));
+      track.fragment_samples = track.fragment_samples.saturating_add(samples);
+    } else {
+      // Without `tfdt`, FFmpeg can derive the fragment's decode time from `sidx` (potentially
+      // reusing an earlier DTS); disable DTS-only gap overrides for this track.
+      track.vpx_dts_ambiguous = true;
+      track.last_fragment = None;
+      track.fragments_end = None;
+      track.fragment_samples = u64::MAX;
+      track.durations.last = durations;
+      track.offsets.last = offsets;
+    }
+    Ok(())
+  }
+
   /// Read what a fragment has of one track. The fragments have to come from the last one on.
   fn read_track_fragment(
     &mut self,
@@ -193,7 +336,7 @@ impl Movie {
           let content = read_content(input, content, 24)?;
           let id = u32_at(&content, 4);
           let found = self.tracks.iter_mut().find(|track| Some(track.id) == id);
-          let Some(found) = found.filter(|track| !track.is_end_sure()) else {
+          let Some(found) = found.filter(|track| !track.is_vpx && !track.is_end_sure()) else {
             return Ok(());
           };
           duration = found.default_duration;
@@ -395,6 +538,7 @@ fn read_track(input: &mut BufReader<impl Read + Seek>, trak: Range<u64>) -> io::
         track.id = after_times(&read_content(input, content, 24)?).unwrap_or(0);
       }
       b"elst" => track.edits = parse_edits(&read_content(input, content, MAX_LIST_SIZE)?),
+      b"stsd" => track.is_vpx = has_vpx_sample_entry(input, content)?,
       b"stsz" | b"stz2" => {
         track.samples = u32_at(&read_content(input, content, 12)?, 8).unwrap_or(0);
       }
@@ -406,13 +550,32 @@ fn read_track(input: &mut BufReader<impl Read + Seek>, trak: Range<u64>) -> io::
   Ok(track)
 }
 
+/// Whether a `stsd` box declares a VP8 (`vp08`) or VP9 (`vp09`) sample entry.
+fn has_vpx_sample_entry(
+  input: &mut BufReader<impl Read + Seek>,
+  stsd: Range<u64>,
+) -> io::Result<bool> {
+  let Some(entries) = stsd.start.checked_add(8).filter(|&start| start <= stsd.end) else {
+    return Ok(false);
+  };
+  let count = u32_at(&read_content(input, stsd.start..stsd.end, 8)?, 4).unwrap_or(0) as usize;
+  let entries = boxes(input, entries..stsd.end)?;
+  Ok(
+    entries
+      .iter()
+      .take(count)
+      .any(|(kind, _)| matches!(kind, b"vp08" | b"vp09")),
+  )
+}
+
 /// Find out when the samples in the fragments of each track end
 fn read_fragments(
   input: &mut BufReader<impl Read + Seek>,
   range: Range<u64>,
   movie: &mut Movie,
 ) -> io::Result<()> {
-  let has_skipped = read_last_fragments(input, range.clone(), movie, true)?;
+  let has_vpx = movie.tracks.iter().any(|track| track.is_vpx);
+  let has_skipped = read_last_fragments(input, range.clone(), movie, !has_vpx)?;
   if has_skipped && movie.tracks.iter().any(Track::is_empty) {
     // It can have ended long before the others
     read_last_fragments(input, range, movie, false)?;
@@ -447,8 +610,38 @@ fn read_last_fragments(
           single: single.map(|last| last.start),
         }
       });
+      if movie.tracks.iter().any(|track| track.is_vpx) {
+        for track in &mut movie.tracks {
+          if track.is_vpx && track.samples > 0 && track.durations.is_whole {
+            let mut left = track.samples;
+            let mut decoded = 0_i64;
+            let mut last_dur = 0_i64;
+            for &(count, value) in &track.durations.first {
+              let count = count.min(left);
+              if count > 0 {
+                left -= count;
+                decoded = decoded.saturating_add(i64::from(count).saturating_mul(value.into()));
+                last_dur = i64::from(value);
+              }
+            }
+            if last_dur > 0 {
+              track.last_fragment = Some((decoded.saturating_sub(last_dur), last_dur, decoded));
+            }
+          }
+        }
+        for fragment in &fragments {
+          for (kind, content) in boxes(input, fragment.clone())? {
+            if &kind == b"traf" {
+              movie.read_vpx_track_fragment(input, content)?;
+            }
+          }
+        }
+      }
       while let Some(fragment) = fragments.pop()
-        && !movie.tracks.iter().all(Track::is_end_sure)
+        && !movie
+          .tracks
+          .iter()
+          .all(|track| track.is_vpx || track.is_end_sure())
       {
         for (kind, content) in boxes(input, fragment)?.into_iter().rev() {
           if &kind == b"traf" {
@@ -684,12 +877,13 @@ fn i64_at(content: &[u8], start: usize) -> Option<i64> {
   Some(i64::from_be_bytes(*field))
 }
 
-/// The entries of an `elst` box, as many as it has room for
+/// The entries of an `elst` box, as many as it declares and has room for
 fn parse_edits(content: &[u8]) -> Vec<Edit> {
   let Some((version_and_count, entries)) = content.split_at_checked(8) else {
     return Vec::new();
   };
   let is_long = version_and_count[0] == 1;
+  let count = u32_at(version_and_count, 4).unwrap_or(0) as usize;
   let edit = |entry: &[u8]| {
     Some(if is_long {
       Edit {
@@ -705,7 +899,11 @@ fn parse_edits(content: &[u8]) -> Vec<Edit> {
     })
   };
   let size = if is_long { 20 } else { 12 };
-  entries.chunks_exact(size).filter_map(edit).collect()
+  entries
+    .chunks_exact(size)
+    .take(count)
+    .filter_map(edit)
+    .collect()
 }
 
 #[cfg(test)]
@@ -1120,5 +1318,125 @@ mod tests {
     for time_base in [AVRational::new(1, i32::MAX), AVRational::new(0, 0)] {
       movie.end_of_track(1, time_base, true, i64::MAX);
     }
+  }
+
+  #[test]
+  fn parse_edits_ignores_trailing_padding_past_entry_count() {
+    // Version 0: entry_count = 1, followed by 1 real entry and 24 bytes of trailing padding
+    let mut v0 = fields(0, &[1, 1000, 40, 0x1_0000]);
+    v0.extend([0x00, 0x00, 0x03, 0xE8, 0x00, 0x00, 0x00, 0x00, 0, 1, 0, 0]);
+    v0.extend([0xFF; 12]);
+    assert_eq!(
+      parse_edits(&v0),
+      vec![Edit {
+        duration: 1000,
+        media_time: 40
+      }]
+    );
+
+    // Version 1: entry_count = 1, followed by 1 real entry (20 bytes) and 20 bytes of trailing padding
+    let mut v1 = fields(1, &[1]);
+    v1.extend(2000i64.to_be_bytes());
+    v1.extend((-1i64).to_be_bytes());
+    v1.extend(0x0001_0000u32.to_be_bytes());
+    v1.extend(9999i64.to_be_bytes());
+    v1.extend(0i64.to_be_bytes());
+    v1.extend(0x0001_0000u32.to_be_bytes());
+    assert_eq!(
+      parse_edits(&v1),
+      vec![Edit {
+        duration: 2000,
+        media_time: -1
+      }]
+    );
+  }
+
+  #[test]
+  fn vpx_fragment_gaps_record_last_sample_durations() {
+    let track_with_codec = |id: u32, codec: &[u8; 4], edits: &[[i32; 2]]| {
+      let entry = mp4_box(codec, &[&[0; 16]]);
+      let stsd = mp4_box(b"stsd", &[&fields(0, &[1]), &entry]);
+      let stbl = mp4_box(b"stbl", &[&stsd]);
+      let mut list = vec![edits.len() as u32];
+      list.extend(
+        edits
+          .iter()
+          .flat_map(|edit| [edit[0] as u32, edit[1] as u32, 0x1_0000]),
+      );
+      mp4_box(
+        b"trak",
+        &[
+          &mp4_box(b"tkhd", &[&fields(0, &[0, 0, id, 0, 0])]),
+          &mp4_box(b"edts", &[&mp4_box(b"elst", &[&fields(0, &list)])]),
+          &mp4_box(b"mdia", &[&mp4_box(b"minf", &[&stbl])]),
+        ],
+      )
+    };
+    let time_base = AVRational::new(1, 1000);
+    let header = moov(&[
+      &track_with_codec(1, b"vp09", &[]),
+      &track_with_codec(2, b"avc1", &[]),
+      &mp4_box(b"mvex", &[]),
+    ]);
+
+    // Contiguous fragments produce no gap overrides
+    let contiguous = read_file(&[
+      &header,
+      &fragment(1, Some(0), &[(40, 0), (60, 0)]),
+      &fragment(1, Some(100), &[(40, 0)]),
+    ]);
+    assert!(contiguous.fragment_gap_durations(1, time_base).is_empty());
+    assert_eq!(contiguous.end_of_track(1, time_base, true, 0), Some(140));
+
+    // Gap between fragment 1 (ends at 100) and fragment 2 (starts at 1000) records (40 -> 60)
+    // Non-VPx track 2 with a gap is untouched
+    let gapped = read_file(&[
+      &header,
+      &fragment(1, Some(0), &[(40, 0), (60, 0)]),
+      &fragment(1, Some(1000), &[(50, 0)]),
+      &fragment(1, Some(2000), &[(40, 0)]),
+      &fragment(2, Some(0), &[(40, 0)]),
+      &fragment(2, Some(1000), &[(40, 0)]),
+    ]);
+    let gaps = gapped.fragment_gap_durations(1, time_base);
+    assert_eq!(gaps.get(&40), Some(&60));
+    assert_eq!(gaps.get(&1000), Some(&50));
+    assert_eq!(gaps.len(), 2);
+    assert!(gapped.fragment_gap_durations(2, time_base).is_empty());
+    assert_eq!(gapped.end_of_track(1, time_base, true, 0), Some(2040));
+
+    // Edit list shifts the reported gap sample DTS to match FFmpeg's stream timestamps
+    let shifted_header = moov(&[
+      &track_with_codec(1, b"vp08", &[[500, -1], [0, 20]]),
+      &mp4_box(b"mvex", &[]),
+    ]);
+    let shifted = read_file(&[
+      &shifted_header,
+      &fragment(1, Some(0), &[(40, 0), (60, 0)]),
+      &fragment(1, Some(1000), &[(40, 0)]),
+    ]);
+    let gaps = shifted.fragment_gap_durations(1, time_base);
+    assert_eq!(gaps.get(&(40 + 500 - 20)), Some(&60));
+    assert_eq!(gaps.len(), 1);
+
+    // Fragment without tfdt disables DTS-only overrides for the whole track (even after earlier
+    // gapped fragments, since sidx may map the tfdt-less fragment onto an earlier DTS)
+    let without_tfdt = read_file(&[
+      &header,
+      &fragment(1, Some(0), &[(100, 0)]),
+      &fragment(1, Some(500), &[(40, 0)]),
+      &fragment(1, None, &[(400, 0)]),
+    ]);
+    assert!(without_tfdt.fragment_gap_durations(1, time_base).is_empty());
+
+    // Overlapping fragments can share a DTS with different durations; suppress ambiguous overrides
+    let overlapping = read_file(&[
+      &header,
+      &fragment(1, Some(0), &[(40, 0)]),
+      &fragment(1, Some(200), &[(40, 0)]),
+      &fragment(1, Some(0), &[(20, 0)]),
+      &fragment(1, Some(200), &[(40, 0)]),
+    ]);
+    assert!(overlapping.fragment_gap_durations(1, time_base).is_empty());
   }
 }

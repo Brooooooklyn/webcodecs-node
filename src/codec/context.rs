@@ -121,10 +121,7 @@ impl CodecContext {
         "{codec_id:?} cannot be decoded with {hw:?}"
       )));
     };
-    if !HwDeviceContext::is_present(hw) {
-      return Err(CodecError::HardwareError(format!("No {hw:?} device")));
-    }
-    let device = HwDeviceContext::new(hw)?;
+    let device = HwDeviceContext::open_if_present(hw)?;
     let mut ctx = Self::from_codec(native_decoder(codec_id))?;
     ctx.set_hw_device(&device);
     unsafe { ffi::accessors::ffctx_set_hw_get_format(ctx.as_mut_ptr(), pix_fmt) };
@@ -314,7 +311,11 @@ impl CodecContext {
         packets.push(pkt);
       }
       // Retry sending frame
-      self.send_frame(frame)?;
+      if !self.send_frame(frame)? {
+        return Err(CodecError::InvalidState(
+          "The encoder accepts no frame although its output was read".into(),
+        ));
+      }
     }
 
     // Receive all available packets

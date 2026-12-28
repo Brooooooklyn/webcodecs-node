@@ -15,14 +15,13 @@ use std::time::{Duration, Instant};
 use napi::bindgen_prelude::*;
 
 use super::CodecState;
-use super::codec_object::{
-  CodecInit, CodecObject, new_promise, reject, report, thrown_value, wake_js,
-};
+use super::codec_object::{CodecInit, CodecObject, new_promise, reject, thrown_value, wake_js};
 use super::codec_queue::{CodecQueue, Item, Output, Wakeups};
 use super::env_workers;
 use super::error::{
-  abort_error, construct, dom_exception_for_rejection, error_as_dom_exception, invalid_state_error,
-  panic_payload_message, take_pending_exception, throw_invalid_state_error, unless_env_ends,
+  abort_error, construct, dom_exception_for_rejection, env_ends, error_as_dom_exception,
+  error_value, failed, invalid_state_error, panic_payload_message, take_pending_exception,
+  throw_invalid_state_error, unless_env_ends,
 };
 use super::event_target::{
   AddEventListenerOptions, DispatchedEvent, EventHandler, EventListener, EventListenerOptions,
@@ -94,6 +93,16 @@ enum Command<W: CodecWork> {
 
 type Queue<W> = Arc<CodecQueue<Command<W>>>;
 
+#[derive(Clone, Copy)]
+struct SpawnedWorker {
+  generation: u64,
+  id: ThreadId,
+  env: usize,
+  /// Of the module copy that spawned the worker, so `close()` from a duplicate `.node` copy in the
+  /// same process still joins it in the spawning copy's `WORKERS` map.
+  join: fn(usize, ThreadId, Instant),
+}
+
 /// The JS side of a codec. Its state is what the specification makes it: configure() sets it to
 /// "configured" also for a config that turns out not to be supported, and an error closes the
 /// codec when its callback runs, not when the worker finds it.
@@ -101,9 +110,7 @@ pub(crate) struct Codec<W: CodecWork> {
   js: JsSide<W>,
   wake: Arc<Wake>,
   /// Started by the first command, and again by the first one after reset(). Until then, the old one
-  worker: Cell<Option<(u64, ThreadId)>>,
-  /// A microtask is on its way that lets the worker take the new commands
-  releasing: Rc<Cell<bool>>,
+  worker: Cell<Option<SpawnedWorker>>,
 }
 
 impl<W: CodecWork> Codec<W> {
@@ -116,6 +123,7 @@ impl<W: CodecWork> Codec<W> {
     let js = JsSide {
       queue: Queue::<W>::default(),
       object: CodecObject::new(env, this.object, W::NAME, init)?,
+      releasing: Rc::default(),
     };
     let side = js.clone();
     let wake = Wake::new(env, move |env| side.deliver(env))?;
@@ -125,7 +133,6 @@ impl<W: CodecWork> Codec<W> {
       js,
       wake,
       worker: Cell::default(),
-      releasing: Rc::default(),
     })
   }
 
@@ -184,10 +191,15 @@ impl<W: CodecWork> Codec<W> {
     if self
       .worker
       .get()
-      .is_none_or(|worker| worker.0 != generation)
+      .is_none_or(|worker| worker.generation != generation)
     {
-      let worker = self.start_worker(env, generation)?;
-      self.worker.set(Some((generation, worker)));
+      let id = self.start_worker(env, generation)?;
+      self.worker.set(Some(SpawnedWorker {
+        generation,
+        id,
+        env: env.raw() as usize,
+        join: env_workers::join_of,
+      }));
     }
     let counts = matches!(command, Command::Process(_));
     self.js.queue.add(command, counts);
@@ -196,14 +208,17 @@ impl<W: CodecWork> Codec<W> {
 
   /// Let the worker take the commands from a microtask on, so that close() and reset() drop the
   /// work of the calls right before them. Making a promise can run user JS (async_hooks), which
-  /// can call back into the codec, so this comes last.
+  /// can call back into the codec, so this comes last. Also schedules `self.wake` as a macrotask
+  /// fallback so a no-op `Promise.prototype.then` shim (installed before or after import) cannot
+  /// permanently stall the queue.
   fn release(&self, env: &Env) {
-    if !self.releasing.replace(true) {
+    if !self.js.releasing.replace(true) {
       let queue = self.js.queue.clone();
-      let releasing = self.releasing.clone();
+      let releasing = self.js.releasing.clone();
       let release = move || {
-        releasing.set(false);
-        queue.release();
+        if releasing.replace(false) {
+          queue.release();
+        }
       };
       let microtask = release.clone();
       let scheduled = PromiseRaw::resolve(env, ()).and_then(|promise| {
@@ -213,9 +228,10 @@ impl<W: CodecWork> Codec<W> {
         })
       });
       if scheduled.is_err() {
-        // Page code replaced Promise.prototype.then.
         let _ = take_pending_exception(env);
         release();
+      } else {
+        self.wake.call();
       }
     }
     self.js.keep_alive();
@@ -247,18 +263,27 @@ impl<W: CodecWork> Codec<W> {
   fn start_flush<'env>(&self, env: &'env Env) -> Result<PromiseRaw<'env, Unknown<'env>>> {
     // Before the state is read, as this can run user JS (see `release`)
     let (flush, promise) = new_promise(env)?;
-    let state = match self.state() {
-      CodecState::Configured => {
-        self.add(env, Command::Flush)?;
-        self.js.object.add_flush(flush);
-        self.release(env);
-        return Ok(promise);
-      }
-      CodecState::Unconfigured => "an unconfigured",
-      CodecState::Closed => "a closed",
+    let error = match self.state() {
+      CodecState::Configured => match self.add(env, Command::Flush) {
+        Ok(()) => {
+          self.js.object.add_flush(flush);
+          self.release(env);
+          return Ok(promise);
+        }
+        Err(error) => error,
+      },
+      CodecState::Unconfigured => invalid_state_error("Cannot flush an unconfigured codec"),
+      CodecState::Closed => invalid_state_error("Cannot flush a closed codec"),
     };
-    let error = invalid_state_error(&format!("Cannot flush {state} codec"));
-    reject(env, [flush], dom_exception_for_rejection(env, error)?.raw());
+    let fallback = Error::from_reason(error.reason.clone());
+    let reason = match dom_exception_for_rejection(env, error) {
+      Ok(exception) => exception.raw(),
+      Err(_) => error_value(env, fallback),
+    };
+    reject(env, [flush], reason);
+    if env_ends(env) {
+      return Err(failed("The environment ends"));
+    }
     Ok(promise)
   }
 
@@ -277,8 +302,8 @@ impl<W: CodecWork> Codec<W> {
     // So that the FFmpeg state is gone before the next codec is made, also that from before a reset()
     let deadline = Instant::now() + CALL_LIMIT;
     self.js.queue.wait_until_left(CALL_LIMIT);
-    if let Some((_, worker)) = self.worker.take() {
-      env_workers::join(env, worker, deadline);
+    if let Some(worker) = self.worker.take() {
+      (worker.join)(worker.env, worker.id, deadline);
     }
     self.js.abort_flushes(env)
   }
@@ -314,7 +339,8 @@ impl<W: CodecWork> Codec<W> {
   pub(crate) fn set_ondequeue(&self, env: &Env, handler: EventHandler) -> Result<()> {
     if let Some(codec) = self.js.object.codec(env) {
       let listeners = &self.js.object.listeners;
-      listeners.set_ondequeue(env, codec, handler)?;
+      let set = listeners.set_ondequeue(env, codec, handler);
+      unless_env_ends(env, set, || ())?;
     }
     self.js.keep_alive();
     Ok(())
@@ -346,6 +372,8 @@ impl<W: CodecWork> Drop for Codec<W> {
 struct JsSide<W: CodecWork> {
   queue: Queue<W>,
   object: Rc<CodecObject>,
+  /// A microtask (with macrotask fallback on `Wake`) is on its way to release queued commands
+  releasing: Rc<Cell<bool>>,
 }
 
 impl<W: CodecWork> Clone for JsSide<W> {
@@ -353,19 +381,41 @@ impl<W: CodecWork> Clone for JsSide<W> {
     Self {
       queue: self.queue.clone(),
       object: self.object.clone(),
+      releasing: self.releasing.clone(),
     }
+  }
+}
+
+/// Ensures `output_done` runs even if delivering an output panics (caught by `wake::run_step`),
+/// so backpressure cannot wedge.
+struct OutputDone<'a, C> {
+  queue: &'a CodecQueue<C>,
+  generation: u64,
+  bytes: usize,
+}
+
+impl<C> Drop for OutputDone<'_, C> {
+  fn drop(&mut self) {
+    self.queue.output_done(self.generation, self.bytes);
   }
 }
 
 impl<W: CodecWork> JsSide<W> {
   /// One wakeup brings one item.
   fn deliver(&self, env: &Env) {
+    if self.releasing.replace(false) {
+      self.queue.release();
+    }
     if let Some(next) = self.queue.next() {
       match next.item {
         Item::Output(output) => {
           let bytes = output.bytes();
+          let _done = OutputDone {
+            queue: &self.queue,
+            generation: next.generation,
+            bytes,
+          };
           self.object.output(env, output);
-          self.queue.output_done(next.generation, bytes);
         }
         Item::Dequeue => self.object.dequeue(env, next.size),
         Item::Flushed => self.object.resolve_flush(env),
@@ -384,6 +434,9 @@ impl<W: CodecWork> JsSide<W> {
     // Runs page code if that replaced the global DOMException. It can call reset() or close().
     let error = error_as_dom_exception(env, error).map_err(|error| thrown_value(env, error));
     if self.queue.generation() != generation {
+      if let Err(thrown) = error {
+        self.object.report(env, thrown);
+      }
       return;
     }
     self.stop();
@@ -398,7 +451,7 @@ impl<W: CodecWork> JsSide<W> {
       }
       Err(thrown) => {
         reject(env, flushes, thrown);
-        report(env, thrown);
+        self.object.report(env, thrown);
       }
     }
   }
@@ -415,12 +468,24 @@ impl<W: CodecWork> JsSide<W> {
   fn abort_flushes(&self, env: &Env) -> Result<()> {
     // Page code that replaced the global DOMException runs here and can call flush() again.
     let flushes = self.object.take_flushes();
-    if !flushes.is_empty() {
-      let error = dom_exception_for_rejection(env, abort_error("The operation was aborted"))?;
-      reject(env, flushes, error.raw());
-    }
+    let result = if !flushes.is_empty() {
+      let aborted = abort_error("The operation was aborted");
+      let fallback = Error::from_reason(aborted.reason.clone());
+      match dom_exception_for_rejection(env, aborted) {
+        Ok(error) => {
+          reject(env, flushes, error.raw());
+          Ok(())
+        }
+        Err(error) => {
+          reject(env, flushes, error_value(env, fallback));
+          Err(error)
+        }
+      }
+    } else {
+      Ok(())
+    };
     self.keep_alive();
-    Ok(())
+    unless_env_ends(env, result, || ())
   }
 
   /// Runs after everything that changes what the codec has to do or who listens.
@@ -724,5 +789,35 @@ mod tests {
       items(&["fine", "luck", "fine"]),
       ["output", "output", error]
     );
+  }
+
+  #[test]
+  fn output_done_guard_releases_backpressure_on_unwind() {
+    let queue = Arc::new(CodecQueue::<u32>::default());
+    queue.add(0, true);
+    queue.add(1, true);
+    queue.release();
+    assert_eq!(queue.take(0), Some(0));
+    const LARGE: usize = 32 << 20;
+    for _ in 0..4 {
+      let _ = queue.send(0, false, Some(Item::Output(Output::new(LARGE, ()))));
+    }
+    let worker_queue = queue.clone();
+    let worker = std::thread::spawn(move || worker_queue.take(0));
+    let next = queue.next().unwrap();
+    let Item::Output(output) = next.item else {
+      panic!("expected output");
+    };
+    let unwound = catch_unwind(AssertUnwindSafe(|| {
+      let _done = OutputDone {
+        queue: &queue,
+        generation: next.generation,
+        bytes: output.bytes(),
+      };
+      panic!("simulated delivery panic");
+    }));
+    assert!(unwound.is_err());
+    // Dropping `_done` during unwind decremented waiting_outputs and unblocked the worker.
+    assert_eq!(worker.join().unwrap(), Some(1));
   }
 }

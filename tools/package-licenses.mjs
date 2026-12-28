@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { copyFile, cp, readFile, readdir, writeFile } from 'node:fs/promises'
+import { copyFile, cp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 
 import { parseTriple } from '@napi-rs/cli'
@@ -88,6 +88,7 @@ for (const suffix of suffixes) {
     // napi prepublish validates literal file entries; a directory entry fails.
     native.files = [...new Set([...native.files.filter((file) => !file.startsWith('licenses/')), ...requiredFiles])]
     for (const file of documents) await copyFile(join(root, file), join(dir, file))
+    await rm(join(dir, 'licenses'), { recursive: true, force: true })
     await cp(join(root, 'licenses'), join(dir, 'licenses'), { recursive: true })
     const readme = await readFile(join(dir, 'README.md'), 'utf8')
     await writeFile(join(dir, 'README.md'), readme.split(marker)[0].trimEnd() + '\n' + readmeNotice)

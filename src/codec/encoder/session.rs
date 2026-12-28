@@ -9,7 +9,7 @@ use super::backend::EncoderCandidate;
 use super::open_encoder::{ClosedEncoder, OpenEncoder, Trial};
 use super::picture::{PictureConverter, is_rgb};
 use super::settings::{ColorTags, FrameParams, VideoCodec, VideoEncoderSettings};
-use super::timeline::Timeline;
+use super::timeline::{Timeline, TimelineCheckpoint};
 
 /// Keeps a hardware encoder slot taken until it is dropped.
 pub type HardwarePermit = Box<dyn Send>;
@@ -126,6 +126,8 @@ pub struct EncoderSession {
   /// The last encoder of the stream that was closed.
   before: Option<ClosedEncoder>,
   timeline: Timeline,
+  /// Snapshot of `timeline` when the current hardware trial began, restored before replaying.
+  trial_timeline: Option<TimelineCheckpoint>,
   converter: PictureConverter,
   /// How many of the plan's hardware encoders are out for this stream: they had no slot for it,
   /// refused its settings or failed. The stream stays with the encoder that it got, also when a slot
@@ -142,6 +144,7 @@ impl EncoderSession {
       declared: None,
       before: None,
       timeline: Timeline::default(),
+      trial_timeline: None,
       converter: PictureConverter::default(),
       hardware_out: 0,
     }
@@ -201,20 +204,27 @@ impl EncoderSession {
     plan: EncoderPlan,
     out: &mut dyn Sink<EncodedPacket>,
   ) -> Result<(), SessionError> {
-    if self.plan.settings.frame_rate != plan.settings.frame_rate {
-      self.timeline.forget_pace();
-    }
+    let frame_rate_changed = self.plan.settings.frame_rate != plan.settings.frame_rate;
     if self.plan.differs_only_in_rate(&plan)
       && let Some(open) = &mut self.open
       && open
         .encoder
         .takes_live_rate(&self.plan.settings, &plan.settings)
     {
+      if frame_rate_changed {
+        self.timeline.forget_pace();
+        if let Some(checkpoint) = &mut self.trial_timeline {
+          checkpoint.forget_pace();
+        }
+      }
       open.set_rate(&self.plan.settings, &plan.settings)?;
       self.plan = plan;
       return Ok(());
     }
     self.finish(out)?;
+    if frame_rate_changed {
+      self.timeline.forget_pace();
+    }
     let is_new_stream = !self.plan.settings.describes_same_stream(&plan.settings);
     if is_new_stream {
       self.declared = None;
@@ -247,6 +257,7 @@ impl EncoderSession {
     if let Some(open) = self.open.take() {
       self.before = Some(open.close());
     }
+    self.trial_timeline = None;
     self.timeline.restart();
   }
 
@@ -313,6 +324,7 @@ impl EncoderSession {
     let mut work: Option<(Vec<(Frame, FrameParams)>, bool)> = None;
     loop {
       let failed = self.open.take();
+      let checkpoint = self.trial_timeline.take();
       self.close();
       let Some((encoder, trial)) = failed.and_then(OpenEncoder::end_trial) else {
         return Err(error);
@@ -325,6 +337,9 @@ impl EncoderSession {
         return Err(error);
       }
       tracing::warn!(target: "webcodecs", "Encoding again with another encoder: {error}");
+      if let Some(checkpoint) = checkpoint {
+        self.timeline.restore(checkpoint);
+      }
       self.hardware_out = trial.position + 1;
       let (frames, draining) = work.get_or_insert((trial.frames, trial.draining));
       match self.replay(frames, *draining, out) {
@@ -384,6 +399,7 @@ impl EncoderSession {
               frames: Vec::new(),
               draining: false,
             });
+            self.trial_timeline = Some(self.timeline.checkpoint());
             open.permit = Some(permit);
             self.hardware_out = position;
             return Ok(open);
@@ -1106,5 +1122,36 @@ mod tests {
     assert_eq!(uploaded.color_trc(), color.transfer);
     assert_eq!(uploaded.colorspace(), color.matrix);
     assert_eq!(uploaded.color_range(), color.range);
+  }
+
+  #[test]
+  fn replayed_frames_match_fresh_software_timeline_state() {
+    let (hw_plan, _gate) = silent_hardware(true, true);
+    let sw_plan = plan(hw_plan.settings.clone());
+    let mut replayed = EncoderSession::new(hw_plan);
+    let mut fresh = EncoderSession::new(sw_plan);
+
+    // Include a pause so debt accumulates and non-default spacing so pace advances.
+    let timestamps_us = [0, 40_000, 300_000, 340_000, 380_000, 420_000];
+    let mut replayed_out = Vec::new();
+    let mut fresh_out = Vec::new();
+    for (index, &timestamp) in timestamps_us.iter().enumerate() {
+      let frame = picture(index);
+      let params = FrameParams {
+        timestamp,
+        ..Default::default()
+      };
+      replayed.encode(&frame, params, &mut replayed_out).unwrap();
+      fresh.encode(&frame, params, &mut fresh_out).unwrap();
+    }
+
+    let summary = |packets: &[EncodedPacket]| -> Vec<(i64, i64, i64, Option<i64>)> {
+      packets
+        .iter()
+        .map(|p| (p.timestamp, p.packet.pts(), p.packet.dts(), p.duration))
+        .collect()
+    };
+    assert_eq!(summary(&replayed_out), summary(&fresh_out));
+    assert_eq!(replayed.timeline.checkpoint(), fresh.timeline.checkpoint());
   }
 }

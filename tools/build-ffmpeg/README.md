@@ -153,8 +153,7 @@ archives until both are changed:
 
 3. In `build.rs`, set `DEFAULT_FFMPEG_RELEASE_TAG` to the new tag, and replace the ten digests in
    `DEFAULT_FFMPEG_ARCHIVE_SHA256`.
-4. Change what is only true for the archives before: the name of the release above and in [CLAUDE.md](../../CLAUDE.md), and with
-   the patch `x265/0004` the sentence in the [README](../../README.md) of the package about threads that cannot start.
+4. Change what is only true for the archives before: the name of the release above and in [CLAUDE.md](../../CLAUDE.md).
 5. Commit this as one change. CI then builds and tests the addon with the new archives on all targets, and fails if the source
    archive is not the one that `build.rs` names.
 

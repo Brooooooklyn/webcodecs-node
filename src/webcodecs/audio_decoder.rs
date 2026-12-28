@@ -249,14 +249,28 @@ impl AudioDecoder {
       let config = AudioDecoderConfig::convert(config)?;
       // W3C WebCodecs spec: Validate config, reject with TypeError for invalid
       // https://w3c.github.io/webcodecs/#dom-audiodecoder-isconfigsupported
+      if config.codec.trim().is_empty() {
+        return Err(type_error("codec is required"));
+      }
+      if config.sample_rate == 0 {
+        return Err(type_error("sampleRate must be greater than 0"));
+      }
+      if config.number_of_channels == 0 {
+        return Err(type_error("numberOfChannels must be greater than 0"));
+      }
 
-      let supported = match check_decoder(&config) {
-        Ok(()) => true,
-        Err(ConfigError::Invalid(message)) => return Err(type_error(&message)),
-        Err(ConfigError::Unsupported(_)) => false,
+      let probe = AudioDecoderConfig {
+        codec: config.codec.clone(),
+        sample_rate: config.sample_rate,
+        number_of_channels: config.number_of_channels,
+        description: None,
       };
-
-      env.spawn_future(async move { Ok(AudioDecoderSupport { supported, config }) })
+      env.spawn_future(async move {
+        let supported = tokio::task::spawn_blocking(move || check_decoder(&probe).is_ok())
+          .await
+          .map_err(|error| Error::from_reason(error.to_string()))?;
+        Ok(AudioDecoderSupport { supported, config })
+      })
     })
   }
 

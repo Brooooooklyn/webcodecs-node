@@ -391,3 +391,61 @@ linuxTest('the worker thread of a codec ends after an error, while JS still hold
   `)
   t.deepEqual(JSON.parse(stdout), [5, 0, 1, 1, 'closed'])
 })
+
+test('replacing Promise.prototype.then with a no-op (before or after import) does not deadlock codec release', async (t) => {
+  for (const mode of ['after-import', 'during-import-then-restored'] as const) {
+    const setup =
+      mode === 'after-import'
+        ? `
+          const { VideoEncoder, VideoFrame } = require('./index.js')
+          const nativeThen = Promise.prototype.then
+          Promise.prototype.then = () => {}
+        `
+        : `
+          const nativeThen = Promise.prototype.then
+          Promise.prototype.then = () => {}
+          const { VideoEncoder, VideoFrame } = require('./index.js')
+          Promise.prototype.then = nativeThen
+        `
+    const stdout = await runNode(`
+      ${setup}
+      let chunks = 0
+      const timer = setTimeout(() => {
+        console.error('timed out waiting for encoded output (${mode})')
+        process.exit(1)
+      }, 15000)
+      const encoder = new VideoEncoder({
+        output: (chunk) => {
+          if (chunk.byteLength > 0) chunks++
+        },
+        error: (error) => {
+          console.error(error)
+          process.exit(1)
+        },
+      })
+      encoder.configure({ codec: 'vp8', width: 64, height: 64, bitrate: 100000 })
+      const frame = new VideoFrame(new Uint8Array(64 * 64 * 4), {
+        format: 'RGBA',
+        codedWidth: 64,
+        codedHeight: 64,
+        timestamp: 0,
+      })
+      encoder.encode(frame, { keyFrame: true })
+      frame.close()
+      nativeThen.call(
+        encoder.flush(),
+        () => {
+          clearTimeout(timer)
+          encoder.close()
+          console.log(JSON.stringify({ chunks }))
+        },
+        (error) => {
+          console.error(error)
+          process.exit(1)
+        },
+      )
+    `)
+    const { chunks } = JSON.parse(stdout) as { chunks: number }
+    t.true(chunks >= 1, `${mode}: expected at least 1 encoded chunk, got ${chunks}`)
+  }
+})

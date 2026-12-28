@@ -10,14 +10,24 @@ import test from 'ava'
 
 import {
   AudioData,
+  type AudioDataInit,
   AudioDecoder,
+  type AudioDecoderInit,
   AudioEncoder,
+  type AudioEncoderInit,
+  type DemuxerChunk,
   EncodedAudioChunk,
   EncodedVideoChunk,
   type EncodedVideoChunkMetadataJs,
   ImageDecoder,
+  Mp4Demuxer,
+  type Mp4DemuxerInit,
   Mp4Muxer,
+  VideoColorSpace,
+  VideoDecoder,
+  type VideoDecoderInit,
   VideoEncoder,
+  type VideoEncoderInit,
   VideoFrame,
   type VideoFrameBufferInit,
   WebMMuxer,
@@ -119,4 +129,105 @@ test('the decoderConfig of an AudioEncoder configures an AudioDecoder and a muxe
   encoder.close()
   decoder.close()
   muxer.close()
+})
+
+test('AudioDataInit.data accepts SharedArrayBuffer and Uint8Array<SharedArrayBuffer>', (t) => {
+  const fromSabInit: AudioDataInit = {
+    format: 'f32',
+    sampleRate: 48000,
+    numberOfFrames: 4,
+    numberOfChannels: 1,
+    timestamp: 0,
+    data: shared(new Uint8Array(16)),
+  }
+  const sharedView: Uint8Array<SharedArrayBuffer> = new Uint8Array(new SharedArrayBuffer(16))
+  const fromViewInit: AudioDataInit = {
+    format: 'f32',
+    sampleRate: 48000,
+    numberOfFrames: 4,
+    numberOfChannels: 1,
+    timestamp: 0,
+    data: sharedView,
+  }
+  const fromSab = new AudioData(fromSabInit)
+  const fromView = new AudioData(fromViewInit)
+  t.is(fromSab.numberOfFrames, 4)
+  t.is(fromView.numberOfFrames, 4)
+  fromSab.close()
+  fromView.close()
+})
+
+test('VideoColorSpace.toJSON() returns typed fields without casting', (t) => {
+  const colorSpace = new VideoColorSpace({
+    primaries: 'bt709',
+    transfer: 'iec61966-2-1',
+    matrix: 'rgb',
+    fullRange: true,
+  })
+  const json = colorSpace.toJSON()
+  t.is(json.primaries, 'bt709')
+  t.is(json.transfer, 'iec61966-2-1')
+  t.is(json.matrix, 'rgb')
+  t.is(json.fullRange, true)
+})
+
+test('codec init types, Mp4DemuxerInit callbacks, DemuxerChunk narrowing, and ImageDecoder.completed typecheck', async (t) => {
+  const videoEncoderInit: VideoEncoderInit = { output: () => {}, error: () => {} }
+  const videoDecoderInit: VideoDecoderInit = { output: (frame) => frame.close(), error: () => {} }
+  const audioEncoderInit: AudioEncoderInit = { output: () => {}, error: () => {} }
+  const audioDecoderInit: AudioDecoderInit = { output: (data) => data.close(), error: () => {} }
+  const codecs = [
+    new VideoEncoder(videoEncoderInit),
+    new VideoDecoder(videoDecoderInit),
+    new AudioEncoder(audioEncoderInit),
+    new AudioDecoder(audioDecoderInit),
+  ]
+  for (const codec of codecs) {
+    t.is(codec.state, 'unconfigured')
+    codec.close()
+  }
+
+  const videoChunks: EncodedVideoChunk[] = []
+  const audioChunks: EncodedAudioChunk[] = []
+  const syncInit: Mp4DemuxerInit = {
+    videoOutput: (chunk) => videoChunks.push(chunk),
+    audioOutput: (chunk) => audioChunks.push(chunk),
+    error: () => {},
+  }
+  const asyncInit: Mp4DemuxerInit = {
+    videoOutput: async (chunk) => {
+      videoChunks.push(chunk)
+    },
+    audioOutput: async (chunk) => {
+      audioChunks.push(chunk)
+    },
+    error: () => {},
+  }
+  const syncDemuxer = new Mp4Demuxer(syncInit)
+  const asyncDemuxer = new Mp4Demuxer(asyncInit)
+  await syncDemuxer.load(fileURLToPath(new URL('fixtures/small_buck_bunny.mp4', import.meta.url)))
+  let narrowedVideo = 0
+  let narrowedAudio = 0
+  for await (const chunk of syncDemuxer) {
+    const typed: DemuxerChunk = chunk
+    if (typed.chunkType === 'video') {
+      const video: EncodedVideoChunk = typed.videoChunk
+      narrowedVideo += video.byteLength > 0 ? 1 : 0
+    } else {
+      const audio: EncodedAudioChunk = typed.audioChunk
+      narrowedAudio += audio.byteLength > 0 ? 1 : 0
+    }
+    if (narrowedVideo > 0 && narrowedAudio > 0) break
+  }
+  t.true(narrowedVideo > 0)
+  t.true(narrowedAudio > 0)
+  syncDemuxer.close()
+  asyncDemuxer.close()
+
+  const png = readFileSync(fileURLToPath(new URL('fixtures/test.png', import.meta.url)))
+  const images = new ImageDecoder({ type: 'image/png', data: png })
+  const completed: Promise<void> = images.completed
+  await completed
+  t.true(images.complete)
+  images.close()
 })

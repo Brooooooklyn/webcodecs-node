@@ -67,11 +67,19 @@ impl AsyncScope {
   ) -> Option<Result<sys::napi_value>> {
     let scope = self.0.get()?;
     let run = intrinsics::get(env.raw(), Intrinsic::RunInAsyncScope)?;
-    // Callbacks have two arguments at most.
-    let mut all = [function, this, ptr::null_mut(), ptr::null_mut()];
-    let count = 2 + args.len();
-    all[2..count].copy_from_slice(args);
-    Some(call_function(env, scope, run, &all[..count]))
+    // Common case: callbacks have two arguments at most, so avoid allocating.
+    if args.len() <= 2 {
+      let mut all = [function, this, ptr::null_mut(), ptr::null_mut()];
+      let count = 2 + args.len();
+      all[2..count].copy_from_slice(args);
+      Some(call_function(env, scope, run, &all[..count]))
+    } else {
+      let mut all = Vec::with_capacity(2 + args.len());
+      all.push(function);
+      all.push(this);
+      all.extend_from_slice(args);
+      Some(call_function(env, scope, run, &all))
+    }
   }
 }
 

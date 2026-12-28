@@ -243,6 +243,9 @@ impl MuxerContext {
 
   /// Fails unless streams can be added and the header written.
   fn check_before_header(&self) -> Result<(), CodecError> {
+    if self.failed {
+      return Err(CodecError::InvalidState("the muxer failed before".into()));
+    }
     match self.layout {
       Some(_) => Err(CodecError::InvalidState("the header is written".into())),
       None => Ok(()),
@@ -351,6 +354,9 @@ impl MuxerContext {
   /// written. Only an MP4 file that is not fragmented takes it that late, and
   /// only before the first packet of the stream.
   pub fn set_extradata(&mut self, stream_index: i32, data: &[u8]) -> Result<(), CodecError> {
+    if self.failed {
+      return Err(CodecError::InvalidState("the muxer failed before".into()));
+    }
     let stream = self.stream(stream_index)?;
     set_extradata(unsafe { ffstream_get_codecpar(stream) }, data)
   }
@@ -361,6 +367,9 @@ impl MuxerContext {
     stream_index: i32,
     presentation: &Presentation,
   ) -> Result<(), CodecError> {
+    if self.failed {
+      return Err(CodecError::InvalidState("the muxer failed before".into()));
+    }
     let stream = self.stream(stream_index)?;
     // SAFETY: the stream belongs to `self`
     unsafe { set_presentation(stream, ffstream_get_codecpar(stream), presentation) }
@@ -696,6 +705,8 @@ mod tests {
     packet.set_stream_index(index);
     let later = [
       muxer.write_header(layout, &[0]),
+      muxer.set_extradata(index, &[1]),
+      muxer.set_presentation(index, &Presentation::default()),
       muxer.write_packet(&mut packet),
       muxer.write_queued(),
       muxer.flush(None),

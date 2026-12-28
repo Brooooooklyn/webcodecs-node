@@ -70,9 +70,11 @@ pub(crate) fn spawn(
   stop: impl Fn() + 'static,
 ) -> Result<ThreadId> {
   let key = env.raw() as usize;
-  if !WORKERS.with_borrow(|workers| workers.contains_key(&key)) {
-    env.add_env_cleanup_hook(key, |key| stop_all(key, END_LIMIT))?;
-  }
+  register_env(key, || {
+    env
+      .add_env_cleanup_hook(key, |key| stop_all(key, END_LIMIT))
+      .map(|_| ())
+  })?;
   let worker = EnvWorker::spawn(name, run, Box::new(stop))?;
   let id = worker.id();
   WORKERS.with_borrow_mut(|workers| {
@@ -83,12 +85,21 @@ pub(crate) fn spawn(
   Ok(id)
 }
 
-/// Wait for a worker thread that was told to end, though not longer than until `deadline`. JS thread
-pub(crate) fn join(env: &Env, id: ThreadId, deadline: Instant) {
-  join_of(env.raw() as usize, id, deadline);
+/// Record `key` in `WORKERS` as soon as the cleanup hook is installed (before spawning a thread),
+/// so a failed thread spawn cannot cause later retries to register duplicate cleanup hooks.
+fn register_env(key: usize, add_hook: impl FnOnce() -> Result<()>) -> Result<()> {
+  if !WORKERS.with_borrow(|workers| workers.contains_key(&key)) {
+    add_hook()?;
+    WORKERS.with_borrow_mut(|workers| {
+      workers.entry(key).or_default();
+    });
+  }
+  Ok(())
 }
 
-fn join_of(key: usize, id: ThreadId, deadline: Instant) {
+/// Wait for a worker thread of env `key` that was told to end, though not longer than until
+/// `deadline`. JS thread
+pub(crate) fn join_of(key: usize, id: ThreadId, deadline: Instant) {
   let worker = WORKERS.with_borrow_mut(|workers| {
     let workers = workers.get_mut(&key)?;
     let index = workers.iter().position(|worker| worker.id() == id)?;
@@ -191,5 +202,37 @@ mod tests {
   fn a_worker_that_panics_counts_as_ended() {
     let worker = EnvWorker::spawn("test", || panic!("expected"), Box::new(|| {})).unwrap();
     assert!(worker.join(Instant::now() + NO_LIMIT).is_none());
+  }
+
+  #[test]
+  fn register_env_only_adds_cleanup_hook_once_after_success() {
+    let key = 42;
+    let mut hooks = 0;
+    assert!(
+      register_env(key, || {
+        hooks += 1;
+        Err(Error::from_reason("hook failed"))
+      })
+      .is_err()
+    );
+    assert_eq!(hooks, 1);
+    assert!(
+      register_env(key, || {
+        hooks += 1;
+        Ok(())
+      })
+      .is_ok()
+    );
+    assert_eq!(hooks, 2);
+    // Even if spawning fails right after, the next retry does not register another hook.
+    assert!(
+      register_env(key, || {
+        hooks += 1;
+        Ok(())
+      })
+      .is_ok()
+    );
+    assert_eq!(hooks, 2);
+    stop_all(key, NO_LIMIT);
   }
 }

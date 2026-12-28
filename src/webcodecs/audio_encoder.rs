@@ -321,8 +321,14 @@ impl AudioEncoder {
 
       env.spawn_future(async move {
         // The encoder itself decides about rates, channels, bitrates and options
-        let supported =
-          settings.is_some_and(|settings| AudioEncoderSession::open(settings).is_ok());
+        let supported = match settings {
+          Some(settings) => {
+            tokio::task::spawn_blocking(move || AudioEncoderSession::open(settings).is_ok())
+              .await
+              .map_err(|error| Error::from_reason(error.to_string()))?
+          }
+          None => false,
+        };
         Ok(AudioEncoderSupport { supported, config })
       })
     })

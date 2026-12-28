@@ -494,7 +494,7 @@ On Windows x64, AV1 is encoded by rav1e, on all other platforms by libaom. With 
 | `no-preference` (default) | macOS: hardware, then software. Everywhere else: software     | Software              |
 | `prefer-software`         | Software                                                      | Software              |
 
-The hardware encoders and decoders of Linux and Windows are written against FFmpeg's sources and tested with substitutes, but nobody has validated them on real GPUs for this package yet. That is why they are only used on request.
+NVENC and NVDEC on Linux and Media Foundation and Direct3D 11 on Windows have been tested manually on NVIDIA RTX hardware, while CI runs Linux and Windows without GPUs and the other backends (VAAPI, Quick Sync and AMF) have only been tested with substitutes. That is why `no-preference` stays software outside macOS.
 
 | Platform | Encoders, in the order they are tried                                           | Decoders, in the order they are tried |
 | -------- | ------------------------------------------------------------------------------- | ------------------------------------- |
@@ -507,7 +507,7 @@ The hardware encoders and decoders of Linux and Windows are written against FFmp
 - **What goes to a hardware encoder**: 8-bit 4:2:0 video without alpha, without temporal layers (`scalabilityMode` `L1T2`, `L1T3`) and without `bitrateMode: 'quantizer'`. Everything else is encoded in software.
 - **When hardware fails**: an encoder or decoder that does not open, or fails before its first output, is replaced by the next one, and the frames or chunks it got are processed again. The exception is an encoder on macOS that opened with `prefer-hardware` and then fails: that is an error, as in Chrome. An encoder that fails three times in a row is left alone for a minute; `resetHardwareFallbackState()` ends that early, and also looks again for devices that were missing.
 - **Copies**: a `VideoFrame` lives in system memory. Encoding on hardware copies it to the device, NV12 and I420 without a conversion first where the encoder takes them, and a frame decoded on hardware is copied back. Nothing stays on the GPU between a decoder and an encoder.
-- **Rate changes**: when `configure()` only changes the bitrate, NVENC and Quick Sync go on with the new one, NVENC with a key frame. The other hardware encoders are flushed and opened again. A stream stays with the encoder that it started with, on hardware or in software, while `configure()` only changes `bitrate`, `bitrateMode`, `latencyMode` or `contentHint`, because each encoder has a `description` of its own. It moves to software for `bitrateMode: 'quantizer'`, which hardware does not take, and moves when `hardwareAcceleration` becomes `'prefer-hardware'` or `'prefer-software'`. Should a device give other parameter sets when it is opened again, a new `decoderConfig` comes with them.
+- **Rate changes**: when `configure()` only changes the bitrate, NVENC in `realtime` mode (with a key frame) and Quick Sync go on with the new one; NVENC in `quality` mode and the other hardware encoders are flushed and opened again. A stream stays with the encoder that it started with, on hardware or in software, while `configure()` only changes `bitrate`, `bitrateMode`, `latencyMode` or `contentHint`, because each encoder has a `description` of its own. It moves to software for `bitrateMode: 'quantizer'`, which hardware does not take, and moves when `hardwareAcceleration` becomes `'prefer-hardware'` or `'prefer-software'`. Should a device give other parameter sets when it is opened again, a new `decoderConfig` comes with them.
 
 `getHardwareAccelerators()` and `getAvailableHardwareAccelerators()` report the devices that open on this machine, and `getPreferredHardwareAccelerator()` the first of them that `prefer-hardware` would use. Whether a device takes a certain codec or size only shows when an encoder or decoder is opened on it.
 
@@ -646,7 +646,7 @@ frame.close()
 | RGBA, RGBX, BGRA, BGRX                                              | RGBA, RGBX, BGRA, BGRX | ✅                   |
 | RGBA, RGBX, BGRA, BGRX                                              | any YUV format         | ❌ NotSupportedError |
 
-Per WPT `videoFrame-copyTo-rgb.any.js`, RGB-to-YUV conversion throws `NotSupportedError`.
+Per WPT `videoFrame-copyTo-rgb.any.js`, RGB-to-YUV conversion is refused with `NotSupportedError` (`allocationSize()` throws, `copyTo()` rejects).
 
 Like Chrome, `copyTo()` accepts an explicit `format` only for RGBA, RGBX, BGRA and BGRX. Any other `format`, even the frame's own, rejects with `NotSupportedError`; leave `format` out to copy in the frame's own format. `allocationSize()` still accepts the frame's own format. Invalid arguments and options make `copyTo()` reject the returned promise (with `TypeError` or `NotSupportedError`) instead of throwing. Only a call on an object that is not a `VideoFrame` still throws.
 

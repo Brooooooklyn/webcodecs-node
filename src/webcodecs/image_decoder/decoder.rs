@@ -4,27 +4,162 @@ use super::decode::{DecodeTurn, DecodeWork};
 use super::failure::{apply_frame_failure, close_if_metadata_failed};
 use super::init::{ImageDecodeOptions, ImageDecodeResult, ImageDecoderInit, parse_mime_type};
 use super::jpeg_tries::{JpegPost, queue_jpeg_post};
-use super::js_thread::{JsThread, spawn_work};
+use super::js_thread::{JsThread, spawn_work, update_raw};
 use super::promises::{
   ABORTED_BY_CLOSE, Promised, abort_value, clear_pending_exception, create_call_promise,
-  create_promise, decode_rejection, give_up_promises, has_call, has_calls, push_call, reject_calls,
-  rejection_value, settle_call, settle_listed_call, settle_promise,
+  create_promise, decode_rejection, give_up_promises, has_call, has_calls, has_calls_for_env_raw,
+  has_promise_for_env, push_call, reject_calls, rejection_value, settle_call, settle_listed_call,
+  settle_promise,
 };
 use super::read::read;
-use super::state::{Closed, ImageDecoderInner, close_decoder, signal_tracks_ready, update_loop};
+use super::state::{
+  Closed, DecoderOps, ImageDecoderInner, ModuleOps, close_decoder, signal_tracks_ready, update_loop,
+};
 use super::stream::{StreamEnd, collect, end_with_frame_failure, end_with_panic};
 use super::stream_reader::{ReaderRefs, StreamReader, cancel_stream, release_refs, take_error};
-use super::tracks::{define, new_list, update_list};
+use super::tracks::{define, hide_tracks, new_list, update_list};
 use crate::ffi::AVCodecID;
 use crate::webcodecs::buffer_source::{self, Uint8ArrayCopy};
 use crate::webcodecs::error::{construct, invalid_state_error, throw_type_error};
 use crate::webcodecs::external_memory::{ExternalMemory, KeepsMemory};
 use crate::webcodecs::webidl::{FromDictionary, check_new, promise, string};
+use futures::future::FutureExt;
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
 use parking_lot::Mutex;
+use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
+
+pub(super) static THIS_DECODER_OPS: DecoderOps = DecoderOps {
+  push_call: push_call_raw,
+  has_call: has_call_raw,
+  has_calls,
+  settle_listed_call: settle_listed_call_raw,
+  reject_calls: reject_decoder_calls,
+  on_close: close_on_owning_module,
+  update: update_raw,
+};
+
+fn push_call_raw(
+  env: napi::sys::napi_env,
+  id: u64,
+  ticket: u64,
+  deferred: napi::sys::napi_deferred,
+) {
+  push_call(&Env::from_raw(env), id, ticket, deferred);
+}
+
+fn has_call_raw(env: napi::sys::napi_env, id: u64, ticket: u64) -> bool {
+  has_call(&Env::from_raw(env), id, ticket)
+}
+
+fn settle_listed_call_raw(
+  env: napi::sys::napi_env,
+  id: u64,
+  ticket: u64,
+  value: std::result::Result<napi::sys::napi_value, napi::sys::napi_value>,
+) {
+  settle_listed_call(&Env::from_raw(env), id, ticket, value);
+}
+
+fn reject_decoder_calls(
+  env: napi::sys::napi_env,
+  inner: &Arc<Mutex<ImageDecoderInner>>,
+  id: u64,
+  made: u64,
+  message: &'static str,
+) {
+  let env = Env::from_raw(env);
+  reject_calls(&env, id, made, message);
+  let (owner_env, js) = {
+    let guard = inner.lock();
+    (guard.env, guard.js.clone())
+  };
+  if owner_env != 0
+    && env.raw() as usize != owner_env
+    && has_calls_for_env_raw(owner_env, id, made)
+    && let Some(js) = js
+  {
+    let wake_inner = inner.clone();
+    js.run(Box::new(move |owner_env| {
+      reject_calls(owner_env, id, made, message);
+      update_loop(&wake_inner);
+    }));
+  }
+}
+
+fn close_on_owning_module(
+  env: napi::sys::napi_env,
+  inner: &Arc<Mutex<ImageDecoderInner>>,
+  stream: Option<&Arc<Mutex<ReaderRefs>>>,
+  incomplete: bool,
+  made: u64,
+) {
+  let env = Env::from_raw(env);
+  let (id, owner_env, js) = {
+    let guard = inner.lock();
+    (guard.id, guard.env, guard.js.clone())
+  };
+  if owner_env == 0 || env.raw() as usize == owner_env {
+    update_list(&env, inner);
+    if incomplete && has_promise_for_env(&env, id, Promised::Completed) {
+      let error = abort_value(&env, ABORTED_BY_CLOSE);
+      settle_promise(&env, id, Promised::Completed, Err(error));
+    }
+    reject_calls(&env, id, made, ABORTED_BY_CLOSE);
+    // Last, as it runs page code
+    if let Some(refs) = stream {
+      cancel_stream(&env, refs);
+    }
+    update_loop(inner);
+    return;
+  }
+  // Cross-env close(): immediately mark tracks unlisted and reject calls owned by the caller's
+  // env, then settle owning-env promises, clear track-list properties, and cancel the stream on
+  // the owning env via `js` (`Wake`).
+  let tracks = inner.lock().tracks.clone();
+  hide_tracks(&env, &tracks);
+  reject_calls(&env, id, made, ABORTED_BY_CLOSE);
+  if let Some(js) = js {
+    let wake_inner = inner.clone();
+    let wake_stream = stream.cloned();
+    js.run(Box::new(move |owner_env| {
+      update_list(owner_env, &wake_inner);
+      if incomplete && has_promise_for_env(owner_env, id, Promised::Completed) {
+        let error = abort_value(owner_env, ABORTED_BY_CLOSE);
+        settle_promise(owner_env, id, Promised::Completed, Err(error));
+      }
+      reject_calls(owner_env, id, made, ABORTED_BY_CLOSE);
+      if let Some(refs) = wake_stream.as_ref() {
+        cancel_stream(owner_env, refs);
+      }
+      update_loop(&wake_inner);
+    }));
+  } else {
+    update_loop(inner);
+  }
+}
+
+/// Decrements `calls` and notifies the owning env if a cross-env decode callback is dropped
+/// before running (because the caller's env tore down while the decode was still in flight).
+struct CrossEnvCall(Option<Arc<Mutex<ImageDecoderInner>>>);
+
+impl CrossEnvCall {
+  fn disarm(mut self) {
+    self.0 = None;
+  }
+}
+
+impl Drop for CrossEnvCall {
+  fn drop(&mut self) {
+    if let Some(inner) = self.0.take() {
+      let mut guard = inner.lock();
+      guard.calls -= 1;
+      guard.update_js();
+    }
+  }
+}
 
 /// Decodes JPEG, PNG, WebP, GIF, BMP, AVIF and JPEG XL images, also animated ones, to VideoFrames.
 ///
@@ -113,6 +248,8 @@ impl ImageDecoder {
     let memory = Arc::<Mutex<ExternalMemory>>::default();
     let inner = Arc::new(Mutex::new(ImageDecoderInner {
       id,
+      env: env.raw() as usize,
+      ops: ModuleOps(&THIS_DECODER_OPS),
       memory: Arc::downgrade(&memory),
       js: Some(JsThread::new(env)?),
       mime_type: init.mime_type.clone(),
@@ -149,19 +286,22 @@ impl ImageDecoder {
       settle_promise(env, id, Promised::Completed, Ok(()));
 
       // Like Chrome, a rejected metadata closes the decoder in a JS task of its own, so a decode()
-      // made before that task is still pending.
-      inner.lock().probing = true;
-      let read_inner = inner.clone();
-      let ready_inner = inner.clone();
-      spawn_work(
-        &inner,
-        async move { read(&read_inner, true, false).await },
-        move |_, _| {
-          ready_inner.lock().probing = false;
-          close_if_metadata_failed(&ready_inner);
-          signal_tracks_ready(&ready_inner);
-        },
-      );
+      // made before that task is still pending. Unsupported MIME types signal `tracks.ready`
+      // synchronously below and need no background probe.
+      if codec_id.is_some() {
+        inner.lock().probing = true;
+        let read_inner = inner.clone();
+        let ready_inner = inner.clone();
+        spawn_work(
+          &inner,
+          async move { read(&read_inner, true, false).await },
+          move |_, _| {
+            ready_inner.lock().probing = false;
+            close_if_metadata_failed(&ready_inner);
+            signal_tracks_ready(&ready_inner);
+          },
+        );
+      }
     } else if unsafe { init.data.cast::<ReadableStream<Uint8ArrayCopy>>() }.is_ok() {
       if let Some(transfer) = init.transfer {
         transfer.detach(env)?;
@@ -256,7 +396,7 @@ impl ImageDecoder {
 
   /// Resolves when all the data is here. Rejects with an AbortError when the decoder closes before,
   /// and with a NotReadableError when the stream fails.
-  #[napi(catch_unwind, getter, ts_return_type = "Promise<undefined>")]
+  #[napi(catch_unwind, getter, ts_return_type = "Promise<void>")]
   pub fn completed<'env>(&self, this: This<'env>) -> Result<Unknown<'env>> {
     this.get_named_property(COMPLETED)
   }
@@ -295,14 +435,23 @@ impl ImageDecoder {
     env: &'env Env,
     options: ImageDecodeOptions,
   ) -> Result<PromiseRaw<'env, ImageDecodeResult>> {
+    let id = self.id;
+    let inner = self.inner.clone();
+    let frame_index = options.frame_index.unwrap_or(0) as usize;
+    let (owner_env, ops) = {
+      let guard = inner.lock();
+      (guard.env, guard.ops)
+    };
+    let call_js = if owner_env != 0 && env.raw() as usize != owner_env {
+      Some(JsThread::new(env)?)
+    } else {
+      None
+    };
+
     // The call's promise. Like Chrome's, it is settled on the JS thread: by the work's callback
     // below, or at once by a reset() or a close() (see `DecodeCall`).
     let (deferred, promise) = create_call_promise(env)?;
     let promise = PromiseRaw::new(env.raw(), promise);
-
-    let id = self.id;
-    let inner = self.inner.clone();
-    let frame_index = options.frame_index.unwrap_or(0) as usize;
     // Read now: a decode() made before the decoder fails rejects differently from one made
     // after (see `closed_error`), and one made before a reset() rejects (see `abort_if_reset`).
     // Like Chrome, the calls are handled in call order: what one finds can depend on the frames
@@ -313,7 +462,7 @@ impl ImageDecoder {
     // waits for its turn. Those are calls made before a failure closed the decoder, which reject
     // on their turns (`closed_error`), and a call whose rejection is being made (page code can
     // run there, see the work's callback below).
-    let refused = if guard.closed && !has_calls(id) {
+    let refused = if guard.closed && !(ops.0.has_calls)(id) {
       Some(invalid_state_error("ImageDecoder is closed"))
     } else if let Some(error) = guard.unsupported() {
       Some(error)
@@ -358,7 +507,7 @@ impl ImageDecoder {
       closed: guard.closed,
     };
     drop(guard);
-    push_call(id, ticket, deferred);
+    (ops.0.push_call)(env.raw(), id, ticket, deferred);
     if let Some(post) = post {
       queue_jpeg_post(env, &inner, post);
     }
@@ -377,7 +526,7 @@ impl ImageDecoder {
     };
     let turn = DecodeTurn(inner.clone());
     let settle_inner = inner.clone();
-    spawn_work(&inner, work, move |env, result| {
+    let settle = move |env: &Env, result: Result<ImageDecodeResult>| {
       // A frame failure counts first (`apply_frame_failure`), then the next decode() call's
       // turn (see `DecodeTurn`)
       let result =
@@ -387,7 +536,7 @@ impl ImageDecoder {
       // The call's promise, unless a reset() or a close() rejected it first: like Chrome, which
       // drops the result of a decode in flight, the result is dropped here, with its frame
       // (never given to JS)
-      if !has_call(id, ticket) {
+      if !(ops.0.has_call)(env.raw(), id, ticket) {
         return;
       }
       let value = match result {
@@ -399,8 +548,26 @@ impl ImageDecoder {
         }
         Err(error) => Err(decode_rejection(env, error)),
       };
-      settle_listed_call(env, id, ticket, value);
-    });
+      (ops.0.settle_listed_call)(env.raw(), id, ticket, value);
+    };
+    if let Some(call_js) = call_js {
+      call_js.keep_loop_alive(true);
+      let wake_inner = inner.clone();
+      let done_js = call_js.clone();
+      let call_guard = CrossEnvCall(Some(inner.clone()));
+      spawn(async move {
+        let result = AssertUnwindSafe(work).catch_unwind().await;
+        let result = result.unwrap_or_else(|_| Err(Error::from_reason("The decoder panicked")));
+        call_js.run(Box::new(move |env| {
+          call_guard.disarm();
+          settle(env, result);
+          done_js.keep_loop_alive(false);
+          wake_inner.lock().update_js();
+        }));
+      });
+    } else {
+      spawn_work(&inner, work, settle);
+    }
     Ok(promise)
   }
 
@@ -408,19 +575,19 @@ impl ImageDecoder {
   /// The data and the tracks stay. Does nothing on a closed decoder.
   #[napi(catch_unwind)]
   pub fn reset(&self, env: Env) -> Result<()> {
-    let made = {
+    let (id, made, ops) = {
       let mut inner = self.inner.lock();
       if inner.closed {
         return Ok(());
       }
       inner.reset();
-      inner.next_decode
+      (inner.id, inner.next_decode, inner.ops)
     };
     // Like Chrome (ImageDecoderExternal::reset), every decode() call not settled yet rejects
     // now, in call order: one that waits for the tracks (they stay pending), for data, for its
     // frame work, or whose frame waits to be delivered. Its work ends on its turn
     // (`abort_if_reset`).
-    reject_calls(&env, self.id, made, "Aborted by reset.");
+    (ops.0.reject_calls)(env.raw(), &self.inner, id, made, "Aborted by reset.");
     update_loop(&self.inner);
     Ok(())
   }
@@ -434,17 +601,9 @@ impl ImageDecoder {
     // a failure closed the decoder first: those calls reject with EncodingError on their turns
     // (`closed_error`).
     if let Some(Closed { incomplete, made }) = close_decoder(&self.inner) {
-      update_list(&env, &self.inner);
-      if incomplete {
-        let error = abort_value(&env, ABORTED_BY_CLOSE);
-        settle_promise(&env, self.id, Promised::Completed, Err(error));
-      }
-      reject_calls(&env, self.id, made, ABORTED_BY_CLOSE);
-      // Last, as it runs page code
-      if let Some(refs) = self.stream.as_ref().and_then(Weak::upgrade) {
-        cancel_stream(&env, &refs);
-      }
-      update_loop(&self.inner);
+      let ops = self.inner.lock().ops;
+      let refs = self.stream.as_ref().and_then(Weak::upgrade);
+      (ops.0.on_close)(env.raw(), &self.inner, refs.as_ref(), incomplete, made);
     }
     Ok(())
   }

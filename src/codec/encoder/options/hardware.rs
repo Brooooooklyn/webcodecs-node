@@ -2,6 +2,7 @@
 
 use super::{EncoderOption, NO_PERIODIC_KEY_FRAMES, Options, rate};
 use crate::codec::encoder::backend::EncoderBackend;
+use crate::codec::encoder::level;
 use crate::codec::encoder::settings::{
   LevelVariant, RateControl, VideoCodec, VideoEncoderSettings,
 };
@@ -73,13 +74,37 @@ pub fn hardware(options: &mut Options, backend: EncoderBackend, settings: &Video
         .set("quality", if realtime { "speed" } else { "balanced" })
         .set("forced_idr", 1);
       // Without a level AMF writes a fixed one: 4.2 for H.264, 6.2 for HEVC.
-      if let Some(level) = settings.level {
-        // It has no name for 1b, which is 9 in some codec strings.
-        options.set("level", level.max(10));
-      }
-      if settings.codec == VideoCodec::Hevc {
-        let high = settings.level_variant == LevelVariant::HevcHighTier;
-        options.set("profile_tier", if high { "high" } else { "main" });
+      let frame_rate = settings.encoder_frame_rate().as_f64();
+      match settings.codec {
+        VideoCodec::H264 => {
+          if settings.level.is_some()
+            && let Some(level) = level::h264_level(settings, frame_rate)
+          {
+            // It has no name for 1b, which is 9 in some codec strings.
+            options.set("level", level.max(10));
+          }
+        }
+        VideoCodec::Hevc => {
+          let bumped = settings
+            .level
+            .and_then(|_| level::hevc_level(settings, frame_rate));
+          if let Some((level, _)) = bumped {
+            options.set("level", level);
+          }
+          let high = bumped.map_or(
+            settings.level_variant == LevelVariant::HevcHighTier,
+            |(_, high)| high,
+          );
+          options.set("profile_tier", if high { "high" } else { "main" });
+        }
+        VideoCodec::Av1 => {
+          // Valid AV1 seq_level_idx values are 0..=23 (levels 2.0..=7.3); 31 means unrestricted
+          // and has no AMF option.
+          if let Some(level) = settings.level.filter(|&level| level < 24) {
+            options.set("level", level);
+          }
+        }
+        VideoCodec::Vp8 | VideoCodec::Vp9 => {}
       }
       if realtime {
         // The flag has the wrapper ask for the packet of the last frame, and the depth wait for it.
@@ -273,7 +298,13 @@ mod tests {
 
   #[test]
   fn amf_gets_the_level_it_would_not_find_itself() {
+    use crate::ffi::AVRational;
+
     let mut settings = test_settings(VideoCodec::Hevc);
+    assert_eq!(
+      Given::new(encoder(EncoderBackend::Amf, STOCK), &settings).get("level"),
+      None
+    );
     settings.level = Some(120);
     let given = Given::new(encoder(EncoderBackend::Amf, STOCK), &settings);
     assert_eq!(given.get("level"), Some("120"));
@@ -282,12 +313,51 @@ mod tests {
     let given = Given::new(encoder(EncoderBackend::Amf, STOCK), &settings);
     assert_eq!(given.get("profile_tier"), Some("high"));
 
+    // HEVC level bumps when frame rate exceeds the codec string's level
+    let mut hevc_fast = test_settings(VideoCodec::Hevc);
+    (hevc_fast.width, hevc_fast.height) = (1280, 720);
+    hevc_fast.frame_rate = Some(AVRational::new(60, 1));
+    hevc_fast.level = Some(93);
+    let given = Given::new(encoder(EncoderBackend::Amf, STOCK), &hevc_fast);
+    assert_eq!(given.get("level"), Some("120"));
+    assert_eq!(given.get("profile_tier"), Some("main"));
+
+    // H.264 level 1b (9) is clamped to 10 for AMF when it actually fits 1b
     settings = test_settings(VideoCodec::H264);
+    assert_eq!(
+      Given::new(encoder(EncoderBackend::Amf, STOCK), &settings).get("level"),
+      None
+    );
+    (settings.width, settings.height) = (128, 96);
+    settings.rate_control = RateControl::Variable(100_000);
     settings.level = Some(9);
     settings.level_variant = LevelVariant::H264Level1b;
     let given = Given::new(encoder(EncoderBackend::Amf, STOCK), &settings);
     assert_eq!(given.get("level"), Some("10"));
     let given = Given::new(encoder(EncoderBackend::Nvenc, STOCK), &settings);
     assert_eq!(given.get("level"), None);
+
+    // H.264 level bumps when frame rate exceeds the codec string's level
+    let mut h264_fast = test_settings(VideoCodec::H264);
+    (h264_fast.width, h264_fast.height) = (1280, 720);
+    h264_fast.frame_rate = Some(AVRational::new(60, 1));
+    h264_fast.level = Some(31);
+    let given = Given::new(encoder(EncoderBackend::Amf, STOCK), &h264_fast);
+    assert_eq!(given.get("level"), Some("32"));
+
+    // AV1 passes valid seq_level_idx 0..=23 untouched (never clamped with .max(10)) and omits 31
+    let mut av1 = test_settings(VideoCodec::Av1);
+    for (level, expected) in [
+      (None, None),
+      (Some(0), Some("0")),
+      (Some(4), Some("4")),
+      (Some(9), Some("9")),
+      (Some(23), Some("23")),
+      (Some(31), None),
+    ] {
+      av1.level = level;
+      let given = Given::new(encoder(EncoderBackend::Amf, STOCK), &av1);
+      assert_eq!(given.get("level"), expected, "AV1 level {level:?}");
+    }
   }
 }

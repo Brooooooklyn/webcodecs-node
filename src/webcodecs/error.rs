@@ -130,13 +130,28 @@ pub fn native_type_error<'env>(env: &'env Env, message: &str) -> Result<Unknown<
 
 /// Throws a TypeError. The Err it returns stands for the pending exception.
 pub fn throw_type_error<T>(env: &Env, message: &str) -> Result<T> {
-  env.throw(native_type_error(env, message)?)?;
+  let thrown = native_type_error(env, message).and_then(|error| env.throw(error));
+  if env_ends(env) {
+    return Err(env_ending_error(
+      env,
+      thrown.err().unwrap_or_else(|| type_error(message)),
+    ));
+  }
+  thrown?;
   Err(type_error(message))
 }
 
 /// Throws a DOMException. The Err it returns stands for the pending exception.
 pub fn throw_dom_exception<T>(env: &Env, name: DOMExceptionName, message: &str) -> Result<T> {
-  env.throw(native_dom_exception(env, name.as_str(), message)?)?;
+  let thrown =
+    native_dom_exception(env, name.as_str(), message).and_then(|exception| env.throw(exception));
+  if env_ends(env) {
+    return Err(env_ending_error(
+      env,
+      thrown.err().unwrap_or_else(|| dom_exception(name, message)),
+    ));
+  }
+  thrown?;
   Err(dom_exception(name, message))
 }
 
@@ -166,7 +181,7 @@ pub fn take_pending_exception(env: &Env) -> Result<Option<Unknown<'_>>> {
 
 /// Whether no JS can run in `env` any more, after `worker.terminate()` or `process.exit()`. Not
 /// known while an exception is pending: then it says no.
-fn env_ends(env: &Env) -> bool {
+pub(crate) fn env_ends(env: &Env) -> bool {
   let mut pending = false;
   let mut equal = false;
   let value = undefined(env);
@@ -228,6 +243,15 @@ pub(crate) fn error_value(env: &Env, error: Error) -> napi::sys::napi_value {
   unsafe { ToNapiValue::to_napi_value(env.raw(), error) }.unwrap_or_else(|_| undefined(env))
 }
 
+/// A retained JS `TypeError` with no `code`, so napi-rs throws it as is and V8 does not forget
+/// termination (see [`unless_env_ends`]). Falls back to `fallback` if creating it also fails.
+fn env_ending_error(env: &Env, fallback: Error) -> Error {
+  match native_type_error(env, "The environment ends") {
+    Ok(error) => error.into(),
+    Err(_) => fallback,
+  }
+}
+
 /// For a synchronous method: throw the native JS error that `error`'s "Name: message" prefix
 /// names (a TypeError for "TypeError", a DOMException for a DOMException name), so JS gets a real
 /// `TypeError` / `DOMException` instead of a plain `Error` with the name in its message.
@@ -235,7 +259,13 @@ pub(crate) fn error_value(env: &Env, error: Error) -> napi::sys::napi_value {
 pub fn throw_as_native_error(env: &Env, error: Error) -> Error {
   let mut pending = false;
   unsafe { napi::sys::napi_is_exception_pending(env.raw(), &mut pending) };
-  if pending || error.status == Status::PendingException {
+  if pending {
+    return error;
+  }
+  if env_ends(env) {
+    return env_ending_error(env, error);
+  }
+  if error.status == Status::PendingException {
     return error;
   }
   let Some((name, message)) = error.reason.split_once(':') else {
@@ -249,6 +279,9 @@ pub fn throw_as_native_error(env: &Env, error: Error) -> Error {
   } else {
     return error;
   };
+  if env_ends(env) {
+    return env_ending_error(env, error);
+  }
   match thrown {
     Ok(()) => Error::new(Status::PendingException, error.reason),
     Err(_) => error,

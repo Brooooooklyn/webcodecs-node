@@ -6,7 +6,6 @@
 //! reorders pictures. Then both have to fit in what the container can hold.
 
 use crate::ffi::AVRational;
-use crate::ffi::avutil::av_rescale_q;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
@@ -513,8 +512,7 @@ impl TrackTimes {
 
   /// Convert from units of the stream to microseconds.
   pub fn microseconds(&self, time: i64) -> i64 {
-    // SAFETY: only computes
-    unsafe { av_rescale_q(time, self.time_base, AVRational::MICROSECONDS) }
+    rescale_round(time, self.time_base, AVRational::MICROSECONDS)
   }
 
   /// The timestamp for a picture in a file with an edit list. FFmpeg's demuxer leaves out one that
@@ -560,12 +558,16 @@ impl TrackTimes {
   }
 
   fn fit_one(&mut self, times: Times) -> Result<Times, TimeError> {
-    let convert = |time: i64| self.units(time.saturating_add(self.offset)) - self.offset();
+    let convert = |time: i64| {
+      self
+        .units(time.saturating_add(self.offset))
+        .saturating_sub(self.offset())
+    };
     let (pts, dts) = (convert(times.pts), convert(times.dts));
     let last = self.timeline.last_dts;
     let (pts, dts) = self.timeline.fit(pts, dts)?;
     if let Some(last) = last.filter(|last| *last < dts) {
-      self.step_before = std::mem::replace(&mut self.step, dts - last);
+      self.step_before = std::mem::replace(&mut self.step, dts.saturating_sub(last));
     }
     let duration = match times.duration {
       // After a pause, the file would last too long by the length of the pause
@@ -578,21 +580,52 @@ impl TrackTimes {
 
 /// How many chunks have to be there to tell when the pictures of a track start, with these at hand.
 fn chunks_to_open(held: &[ChunkTimes], depth: Option<usize>) -> usize {
-  let is_reordered = depth != Some(0) && held.iter().all(|chunk| chunk.dts.is_none());
   if held.iter().any(|chunk| chunk.pts < 0) {
-    CHUNKS_FOR_SPACING
-  } else if is_reordered {
+    return CHUNKS_FOR_SPACING;
+  }
+  let limit = depth.unwrap_or(MAX_REORDER) + 1;
+  let is_reordered = depth != Some(0) && held.iter().all(|chunk| chunk.dts.is_none());
+  // With explicit dts < 0 and pts > 0 on chunk 0, a leading picture with pts < 0 may still arrive
+  // while decode timestamps stay negative.
+  let may_lead_before_zero = depth != Some(0)
+    && held
+      .first()
+      .is_some_and(|first| first.pts > 0 && first.dts.is_some_and(|dts| dts < 0))
+    && held
+      .last()
+      .is_some_and(|last| last.dts.is_none_or(|dts| dts < 0));
+  if is_reordered || may_lead_before_zero {
     // Another one may come that is shown before zero
-    depth.unwrap_or(MAX_REORDER) + 1
+    limit
   } else {
     1
   }
 }
 
+/// Convert `value` from `from` units to `to` units, rounding halves away from zero (matching
+/// FFmpeg's `AV_ROUND_NEAR_INF`) and saturating to `i64`.
+fn rescale_round(value: i64, from: AVRational, to: AVRational) -> i64 {
+  let mut num = i128::from(from.num) * i128::from(to.den);
+  let mut den = i128::from(to.num) * i128::from(from.den);
+  if den == 0 {
+    return 0;
+  }
+  if den < 0 {
+    num = -num;
+    den = -den;
+  }
+  let product = i128::from(value) * num;
+  let rounded = if product >= 0 {
+    (product + den / 2) / den
+  } else {
+    (product - den / 2) / den
+  };
+  rounded.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+}
+
 /// Convert microseconds to units of `time_base`.
 pub fn from_microseconds(time: i64, time_base: AVRational) -> i64 {
-  // SAFETY: only computes
-  unsafe { av_rescale_q(time, AVRational::MICROSECONDS, time_base) }
+  rescale_round(time, AVRational::MICROSECONDS, time_base)
 }
 
 #[cfg(test)]
@@ -1135,5 +1168,125 @@ mod tests {
       })
       .unwrap();
     assert_eq!(ready[0].pts, 13);
+  }
+
+  #[test]
+  fn rescale_rounds_half_away_from_zero_and_saturates() {
+    let ms = AVRational::new(1, 1_000);
+    let fine = AVRational::new(1, 10_000_000);
+    assert_eq!(from_microseconds(6_500, ms), 7);
+    assert_eq!(from_microseconds(-6_500, ms), -7);
+    assert_eq!(from_microseconds(500, ms), 1);
+    assert_eq!(from_microseconds(-500, ms), -1);
+    assert_eq!(from_microseconds(499, ms), 0);
+    assert_eq!(from_microseconds(-499, ms), 0);
+    // Overflow saturates instead of wrapping to i64::MIN
+    assert_eq!(from_microseconds(i64::MAX, fine), i64::MAX);
+    assert_eq!(from_microseconds(i64::MIN, fine), i64::MIN);
+    // Zero denominator never panics
+    assert_eq!(from_microseconds(1_000, AVRational::new(1, 0)), 0);
+    assert_eq!(from_microseconds(1_000, AVRational::new(0, 1)), 0);
+    // Matroska limit (i64::MAX / 2 ms) saturates cleanly to i64::MAX us
+    let matroska = TrackTimes::new(
+      ms,
+      TimelineRules {
+        min_step: 0,
+        limit: i64::MAX / 2,
+      },
+      40_000,
+    );
+    assert_eq!(matroska.limit(), i64::MAX);
+    assert_eq!(matroska.microseconds(i64::MAX), i64::MAX);
+    assert_eq!(matroska.microseconds(i64::MIN), i64::MIN);
+    // fit_one does not underflow when subtracting a positive offset from i64::MIN units
+    let mut extreme = TrackTimes::new(
+      fine,
+      TimelineRules {
+        min_step: 0,
+        limit: i64::MAX / 2,
+      },
+      40_000,
+    );
+    extreme.set_offset(1_000);
+    let _ = extreme.push(ChunkTimes {
+      pts: i64::MIN,
+      dts: Some(i64::MIN),
+      duration: 0,
+    });
+  }
+
+  #[test]
+  fn explicit_negative_dts_with_positive_pts_waits_for_leading_pictures() {
+    // Open GOP with explicit dts < 0, pts > 0 on chunk 0 followed by a leading B-frame with pts < 0
+    let mut times = track(Some(2));
+    let (next, ready) = times
+      .push_picture(ChunkTimes {
+        pts: 80_000,
+        dts: Some(-80_000),
+        duration: 40_000,
+      })
+      .unwrap();
+    times = next;
+    assert!(ready.is_empty());
+    assert!(times.is_holding());
+
+    let (next, ready) = times
+      .push_picture(ChunkTimes {
+        pts: -40_000,
+        dts: Some(-40_000),
+        duration: 20_000,
+      })
+      .unwrap();
+    times = next;
+    // Now a pts < 0 chunk is present: opening waits for CHUNKS_FOR_SPACING and preserves pts < 0
+    assert!(ready.is_empty());
+    assert!(times.is_holding());
+    let released = times.release(false).unwrap();
+    assert!(released.iter().any(|packet| packet.pts < 0), "{released:?}");
+
+    // Opens immediately once dts reaches 0 with no pts < 0
+    let mut times = track(Some(2));
+    let (next, ready) = times
+      .push_picture(ChunkTimes {
+        pts: 80_000,
+        dts: Some(-80_000),
+        duration: 40_000,
+      })
+      .unwrap();
+    times = next;
+    assert!(ready.is_empty());
+    let (next, ready) = times
+      .push_picture(ChunkTimes {
+        pts: 40_000,
+        dts: Some(-40_000),
+        duration: 40_000,
+      })
+      .unwrap();
+    times = next;
+    assert!(ready.is_empty());
+    let (times, ready) = times
+      .push_picture(ChunkTimes {
+        pts: 0,
+        dts: Some(0),
+        duration: 40_000,
+      })
+      .unwrap();
+    assert_eq!(ready.len(), 3);
+    assert!(!times.is_holding());
+
+    // Bounded by depth + 1 even if dts stays negative
+    let mut times = track(Some(2));
+    for (i, dts) in [-120_000, -80_000, -40_000].into_iter().enumerate() {
+      let (next, ready) = times
+        .push_picture(ChunkTimes {
+          pts: 40_000 + i as i64 * 40_000,
+          dts: Some(dts),
+          duration: 40_000,
+        })
+        .unwrap();
+      times = next;
+      assert_eq!(ready.len(), if i < 2 { 0 } else { 3 });
+      assert_eq!(times.is_holding(), i < 2);
+    }
   }
 }

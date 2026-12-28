@@ -212,6 +212,9 @@ pub(crate) struct EventListeners {
   /// Of the codec, which all references belong to. `ondequeue` of another load of this module takes
   /// the codec too, but has an env that can end earlier.
   env: Env,
+  /// Of the module copy that created the codec, so a registration through a second `.node` copy
+  /// still roots `holder` in the codec's owning env store.
+  anchor_store: fn(&Env) -> Option<[sys::napi_value; 2]>,
   registry: RefCell<Registry>,
 }
 
@@ -233,6 +236,7 @@ impl EventListeners {
   pub(crate) fn new(env: &Env) -> Self {
     Self {
       env: *env,
+      anchor_store: listener_anchor_store,
       registry: RefCell::default(),
     }
   }
@@ -251,7 +255,12 @@ impl EventListeners {
     codec: Object,
   ) -> Result<(RefMut<'_, Registry>, Option<sys::napi_value>)> {
     // A call that runs while the holder is linked finds it recorded and does not link it again.
-    let anchor = self.registry.borrow_mut().holder.prepare(env, &self.env)?;
+    let anchor =
+      self
+        .registry
+        .borrow_mut()
+        .holder
+        .prepare_for_owner(env, &self.env, self.anchor_store)?;
     if let Some(anchor) = &anchor
       && let Err(error) = link_holder(env, codec.raw(), anchor)
     {
@@ -527,7 +536,7 @@ pub(crate) fn dispatch(
     snapshot
   };
 
-  if snapshot.is_empty() {
+  if snapshot.is_empty() && dispatched.event.is_none() {
     return;
   }
 
@@ -543,40 +552,42 @@ pub(crate) fn dispatch(
   let Ok(mut event_obj) = event else {
     return;
   };
-  let in_dispatch = Arc::new(AtomicBool::new(true));
+  let in_dispatch = Arc::new(AtomicBool::new(!snapshot.is_empty()));
   // The event→codec edge is a plain JS value under a global-registry Symbol
   // key — DOM keeps event.target alive after dispatch, and a GC-traceable JS
   // edge (unlike an opaque napi_ref) lets the whole codec/listener/event
   // cycle be collected once unreachable.
-  if let Some(ref codec) = codec_obj {
-    let _ = target_symbol(env).and_then(|key| define_value(env, event_obj.raw(), key, codec.raw()));
+  if let Some(ref codec) = codec_obj
+    && symbol_for(env, TARGET_SYM_DESC)
+      .and_then(|key| define_value(env, event_obj.raw(), key, codec.raw()))
+      .is_err()
+  {
+    let _ = take_pending_exception(env);
   }
 
   // The getters are real functions installed via Object.defineProperty —
   // `closure::function()` ties the closure to the function itself, so an accessor that somebody
   // extracted works also after the event is collected.
-  for name in ["target", "currentTarget"] {
+  {
     let flag = in_dispatch.clone();
-    let Ok(getter_fn) = function(env, name, move |ctx: Call| -> Result<Unknown> {
+    if let Ok(getter_fn) = function(env, "target", move |ctx: Call| -> Result<Unknown> {
       let this = ctx.this::<Object>()?;
-      let ours = sym_prop(ctx.env, this.raw()).ok();
+      let ours = sym_prop_or_none(ctx.env, this.raw(), TARGET_SYM_DESC);
       if flag.load(Ordering::SeqCst) {
         return match ours {
           Some(v) if !is_nullish(ctx.env.raw(), v.raw()) => Ok(as_static(v)),
           _ => null_unknown(ctx.env),
         };
       }
-      let native = forward_event_getter(ctx.env, this, name).ok();
+      let native = forward_event_getter_or_none(ctx.env, this, "target");
       if let Some(v) = native
         && !is_nullish(ctx.env.raw(), v.raw())
       {
         return Ok(as_static(v));
       }
-      // Native slot empty (never natively dispatched or dispatch finished):
-      // target still resolves to the codec (event.target persists after
-      // dispatch); currentTarget correctly stays null.
-      if name == "target"
-        && let Some(v) = ours
+      // Native slot empty (never natively dispatched): target still resolves to the codec
+      // (event.target persists after dispatch).
+      if let Some(v) = ours
         && !is_nullish(ctx.env.raw(), v.raw())
       {
         return Ok(as_static(v));
@@ -585,10 +596,33 @@ pub(crate) fn dispatch(
         Some(v) => Ok(as_static(v)),
         None => null_unknown(ctx.env),
       }
-    }) else {
-      continue;
-    };
-    define_getter(env, event_obj.raw(), name, getter_fn.raw());
+    }) {
+      define_getter(env, event_obj.raw(), "target", getter_fn.raw());
+    }
+  }
+
+  // DOM: even with zero listeners, dispatching an Event object sets `event.target` to the target.
+  if snapshot.is_empty() {
+    return;
+  }
+
+  {
+    let flag = in_dispatch.clone();
+    if let Ok(getter_fn) = function(env, "currentTarget", move |ctx: Call| -> Result<Unknown> {
+      let this = ctx.this::<Object>()?;
+      if flag.load(Ordering::SeqCst) {
+        return match sym_prop_or_none(ctx.env, this.raw(), TARGET_SYM_DESC) {
+          Some(v) if !is_nullish(ctx.env.raw(), v.raw()) => Ok(as_static(v)),
+          _ => null_unknown(ctx.env),
+        };
+      }
+      match forward_event_getter_or_none(ctx.env, this, "currentTarget") {
+        Some(v) => Ok(as_static(v)),
+        None => null_unknown(ctx.env),
+      }
+    }) {
+      define_getter(env, event_obj.raw(), "currentTarget", getter_fn.raw());
+    }
   }
 
   {
@@ -598,9 +632,7 @@ pub(crate) fn dispatch(
         return Ok(2); // Event.AT_TARGET
       }
       let this = ctx.this::<Object>()?;
-      forward_event_getter(ctx.env, this, "eventPhase")
-        .and_then(|v| unsafe { u32::from_napi_value(ctx.env.raw(), v.raw()) })
-        .or(Ok(0))
+      Ok(native_event_phase(ctx.env, this))
     }) {
       define_getter(env, event_obj.raw(), "eventPhase", phase_fn.raw());
     }
@@ -614,8 +646,12 @@ pub(crate) fn dispatch(
   // stop flag is set — matching DOM for an event dispatched natively later.
   let stop_immediate = Arc::new(AtomicBool::new(false));
   let define_method = |name: &str, method| {
-    let name = env.create_string(name);
-    let _ = name.and_then(|name| define_value(env, event_obj.raw(), name.raw(), method));
+    let defined = env
+      .create_string(name)
+      .and_then(|name| define_value(env, event_obj.raw(), name.raw(), method));
+    if defined.is_err() {
+      let _ = take_pending_exception(env);
+    }
   };
   {
     let flag = stop_immediate.clone();
@@ -649,7 +685,7 @@ pub(crate) fn dispatch(
       if !dispatching.load(Ordering::SeqCst) {
         return call_event_proto_method(ctx.env, this.raw(), "composedPath");
       }
-      let codec = sym_prop(ctx.env, this.raw())?;
+      let codec = sym_prop(ctx.env, this.raw(), TARGET_SYM_DESC)?;
       let mut path = ctx.env.create_array(1)?;
       path.set_element(0, codec)?;
       unsafe { Unknown::from_napi_value(ctx.env.raw(), path.raw()) }
@@ -714,8 +750,11 @@ pub(crate) fn dispatch(
 
   // Remove the dispatch-time method wrappers so listeners retaining the event
   // fall back to the prototype methods.
-  let _ = event_obj.delete_named_property("stopImmediatePropagation");
-  let _ = event_obj.delete_named_property("composedPath");
+  for name in ["stopImmediatePropagation", "composedPath"] {
+    if event_obj.delete_named_property(name).is_err() {
+      let _ = take_pending_exception(env);
+    }
+  }
 
   // DOM: every listener exception is reported (not propagated from
   // dispatchEvent). Schedule a rethrow on the microtask queue so each
@@ -839,15 +878,15 @@ fn null_unknown(env: &Env) -> Result<Unknown<'static>> {
 /// symbol needs no captured handle — getters fetch it fresh per call.
 const TARGET_SYM_DESC: &str = "webcodecs.codecTarget";
 
-/// `Symbol.for(TARGET_SYM_DESC)` via raw N-API (Symbol is a function value, so typed
+/// `Symbol.for(desc)` via raw N-API (Symbol is a function value, so typed
 /// property reads reject it).
-fn target_symbol(env: &Env) -> Result<sys::napi_value> {
+fn symbol_for(env: &Env, desc: &str) -> Result<sys::napi_value> {
   let env_raw = env.raw();
   unsafe {
     let global = env.get_global()?.raw();
     let sym_ctor = get_named_raw(env_raw, global, "Symbol")?;
     let sym_for = get_named_raw(env_raw, sym_ctor, "for")?;
-    let key = env.create_string(TARGET_SYM_DESC)?.raw();
+    let key = env.create_string(desc)?.raw();
     let mut sym = ptr::null_mut();
     check_status!(sys::napi_call_function(
       env_raw,
@@ -861,14 +900,23 @@ fn target_symbol(env: &Env) -> Result<sys::napi_value> {
   }
 }
 
-/// `this[Symbol.for(TARGET_SYM_DESC)]` — the event's dispatch target, stored
-/// as a plain JS value so the edge is visible to the garbage collector.
-fn sym_prop(env: &Env, this: sys::napi_value) -> Result<Unknown<'static>> {
+/// `this[Symbol.for(desc)]` — stored as a plain JS value so the edge is visible to the GC.
+fn sym_prop(env: &Env, this: sys::napi_value, desc: &str) -> Result<Unknown<'static>> {
   let env_raw = env.raw();
-  let sym = target_symbol(env)?;
+  let sym = symbol_for(env, desc)?;
   let mut v = ptr::null_mut();
   check_status!(unsafe { sys::napi_get_property(env_raw, this, sym, &mut v) })?;
   Ok(as_static(unsafe { Unknown::from_napi_value(env_raw, v)? }))
+}
+
+fn sym_prop_or_none(env: &Env, this: sys::napi_value, desc: &str) -> Option<Unknown<'static>> {
+  match sym_prop(env, this, desc) {
+    Ok(value) => Some(value),
+    Err(_) => {
+      let _ = take_pending_exception(env);
+      None
+    }
+  }
 }
 
 /// `a === b`. Runs no JS.
@@ -1003,6 +1051,14 @@ fn anchor_store(env: &Env, map: Intrinsic) -> Option<[sys::napi_value; 2]> {
   ])
 }
 
+fn listener_anchor_store(env: &Env) -> Option<[sys::napi_value; 2]> {
+  anchor_store(env, Intrinsic::ListenerAnchors)
+}
+
+fn callback_anchor_store(env: &Env) -> Option<[sys::napi_value; 2]> {
+  anchor_store(env, Intrinsic::CallbackAnchors)
+}
+
 /// An owner's weak reference to its holder (see [`anchor_store`]), so finding
 /// the holder runs no JS.
 #[derive(Default)]
@@ -1025,16 +1081,33 @@ impl HolderRef {
   /// no JS. None when the module runs without a store. `owner`: the env of the
   /// object that has this reference
   pub(crate) fn prepare(&mut self, env: &Env, owner: &Env) -> Result<Option<Anchor>> {
-    self.prepare_in(env, owner, Intrinsic::ListenerAnchors)
+    self.prepare_in(env, owner, listener_anchor_store)
+  }
+
+  /// Like [`Self::prepare`], querying `get_store` in the object's owning env so a caller from
+  /// another env or duplicate `.node` copy still roots `holder` in the owner's `ListenerAnchors`
+  /// store.
+  fn prepare_for_owner(
+    &mut self,
+    env: &Env,
+    owner: &Env,
+    get_store: fn(&Env) -> Option<[sys::napi_value; 2]>,
+  ) -> Result<Option<Anchor>> {
+    self.prepare_in(env, owner, get_store)
   }
 
   /// [`Self::prepare`] for the output and error callbacks of a codec.
   pub(crate) fn prepare_codec_callbacks(&mut self, env: &Env) -> Result<Option<Anchor>> {
-    self.prepare_in(env, env, Intrinsic::CallbackAnchors)
+    self.prepare_in(env, env, callback_anchor_store)
   }
 
-  fn prepare_in(&mut self, env: &Env, owner: &Env, map: Intrinsic) -> Result<Option<Anchor>> {
-    let Some(store) = anchor_store(env, map) else {
+  fn prepare_in(
+    &mut self,
+    env: &Env,
+    owner: &Env,
+    get_store: fn(&Env) -> Option<[sys::napi_value; 2]>,
+  ) -> Result<Option<Anchor>> {
+    let Some(store) = get_store(owner) else {
       return Ok(None);
     };
     if let Some(holder) = self.get() {
@@ -1108,10 +1181,30 @@ fn is_nullish(env: sys::napi_env, v: sys::napi_value) -> bool {
   )
 }
 
+fn forward_event_getter_or_none<'a>(
+  env: &'a Env,
+  this: Object<'_>,
+  name: &str,
+) -> Option<Unknown<'a>> {
+  match forward_event_getter(env, this, name) {
+    Ok(value) => Some(value),
+    Err(_) => {
+      let _ = take_pending_exception(env);
+      None
+    }
+  }
+}
+
+fn native_event_phase(env: &Env, this: Object<'_>) -> u32 {
+  forward_event_getter_or_none(env, this, "eventPhase")
+    .and_then(|v| unsafe { u32::from_napi_value(env.raw(), v.raw()) }.ok())
+    .unwrap_or(0)
+}
+
 /// Invoke `Event.prototype`'s native getter for `name` on `this`. Values are
 /// fetched fresh in the caller's handle scope, so this is safe to call at any
 /// time — including from retained events long after our dispatch returned.
-fn forward_event_getter<'a>(env: &'a Env, this: Object<'a>, name: &str) -> Result<Unknown<'a>> {
+fn forward_event_getter<'a>(env: &'a Env, this: Object<'_>, name: &str) -> Result<Unknown<'a>> {
   let env_raw = env.raw();
   unsafe {
     let global = env.get_global()?.raw();

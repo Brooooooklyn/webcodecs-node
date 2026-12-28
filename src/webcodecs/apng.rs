@@ -583,9 +583,12 @@ fn are_primaries(points: &[u8]) -> bool {
   let &[_, white_y, rx, ry, gx, gy, bx, by] = points.as_slice() else {
     return false;
   };
-  // The area of their triangle
+  if white_y == 0 || !points.iter().all(|&point| point <= 100_000) {
+    return false;
+  }
+  // The area of their triangle (every coordinate is in 0..=100_000, so this cannot overflow)
   let area = (gx - rx) * (by - ry) - (bx - rx) * (gy - ry);
-  white_y != 0 && area != 0 && points.iter().all(|&point| point <= 100_000)
+  area != 0
 }
 
 /// Those of 32 bits in the data of a chunk
@@ -820,22 +823,27 @@ impl PngLayout {
   /// file of 70 bytes can declare 2 GB of them.
   pub(crate) fn still_png(&self, data: &[u8], i: usize) -> Option<Vec<u8>> {
     let frame = &self.frames[i];
-    let size: usize = frame.data.iter().map(|(a, b)| b - a).sum();
+    let size = frame
+      .data
+      .iter()
+      .try_fold(0usize, |sum, &(a, b)| sum.checked_add(b - a))?;
+    u32::try_from(size).ok()?;
     if too_short(size, frame.rect.width(), frame.rect.height(), &self.ihdr) {
       return None;
     }
-    let mut out = Vec::with_capacity(8 + 25 + size + 12 + 64);
+    let capacity = size.checked_add(8 + 25 + 12 + 64)?;
+    let mut out = Vec::with_capacity(capacity);
     out.extend_from_slice(&SIGNATURE);
     let mut ihdr = self.ihdr;
     ihdr[..4].copy_from_slice(&frame.rect.width().to_be_bytes());
     ihdr[4..8].copy_from_slice(&frame.rect.height().to_be_bytes());
-    write_chunk(&mut out, b"IHDR", &[&ihdr]);
+    write_chunk(&mut out, b"IHDR", &[&ihdr])?;
     for &(a, b) in &self.kept {
       out.extend_from_slice(&data[a..b]);
     }
     let parts: Vec<&[u8]> = frame.data.iter().map(|&(a, b)| &data[a..b]).collect();
-    write_chunk(&mut out, b"IDAT", &parts);
-    write_chunk(&mut out, b"IEND", &[]);
+    write_chunk(&mut out, b"IDAT", &parts)?;
+    write_chunk(&mut out, b"IEND", &[])?;
     Some(out)
   }
 
@@ -896,9 +904,12 @@ pub(crate) fn blend_over(dst: [u8; 4], src: [u8; 4]) -> [u8; 4] {
   out
 }
 
-fn write_chunk(out: &mut Vec<u8>, kind: &[u8; 4], parts: &[&[u8]]) {
-  let length: usize = parts.iter().map(|p| p.len()).sum();
-  out.extend_from_slice(&(length as u32).to_be_bytes());
+fn write_chunk(out: &mut Vec<u8>, kind: &[u8; 4], parts: &[&[u8]]) -> Option<()> {
+  let length = parts
+    .iter()
+    .try_fold(0usize, |sum, part| sum.checked_add(part.len()))?;
+  let length = u32::try_from(length).ok()?;
+  out.extend_from_slice(&length.to_be_bytes());
   let start = out.len();
   out.extend_from_slice(kind);
   for part in parts {
@@ -906,6 +917,7 @@ fn write_chunk(out: &mut Vec<u8>, kind: &[u8; 4], parts: &[&[u8]]) {
   }
   let crc = crc32(&out[start..]);
   out.extend_from_slice(&crc.to_be_bytes());
+  Some(())
 }
 
 const CRC_TABLE: [u32; 256] = {
@@ -943,7 +955,7 @@ mod tests {
 
   pub(crate) fn chunk(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
-    write_chunk(&mut out, kind, &[payload]);
+    write_chunk(&mut out, kind, &[payload]).unwrap();
     out
   }
 
@@ -1518,5 +1530,24 @@ mod tests {
       )[3],
       (true, None)
     );
+  }
+
+  #[test]
+  fn chrm_with_u32_max_values_does_not_overflow() {
+    let encode =
+      |values: [u32; 8]| -> Vec<u8> { values.iter().flat_map(|v| v.to_be_bytes()).collect() };
+    // These extreme values would overflow i64 in `(gx - rx) * (by - ry)` if bounds were not
+    // checked first.
+    let overflow_case = encode([0, 1, 0, 0, u32::MAX, 0, 0, u32::MAX]);
+    let all_max = encode([u32::MAX; 8]);
+    assert!(!are_primaries(&overflow_case));
+    assert!(!are_primaries(&all_max));
+    let data = file(&[
+      ihdr(1, 1, 8, 2),
+      chunk(b"gAMA", &100_000u32.to_be_bytes()),
+      chunk(b"cHRM", &overflow_case),
+      chunk(b"IDAT", b""),
+    ]);
+    assert_eq!(ready(&data).colors, PngColors::Known(SRGB));
   }
 }

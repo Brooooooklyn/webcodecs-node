@@ -34,11 +34,17 @@ async function linkedCrates(target) {
   return [...found.values()].filter(({ source }) => source)
 }
 
+const noticePrefixes = ['license', 'licence', 'copying', 'copyright', 'notice', 'unlicense']
+
+function isNoticeFilename(name) {
+  const lower = name.toLowerCase()
+  return noticePrefixes.some((prefix) => lower.startsWith(prefix))
+}
+
 async function noticesOf(crate) {
   const directory = dirname(crate.manifest_path)
-  const names = (await readdir(directory)).filter((name) =>
-    /^(licen[cs]e|copying|copyright|notice|unlicense)/i.test(name),
-  )
+  const entries = await readdir(directory, { withFileTypes: true })
+  const names = entries.filter((entry) => entry.isFile() && isNoticeFilename(entry.name)).map((entry) => entry.name)
   const paths = names.sort((a, b) => (a < b ? -1 : 1)).map((name) => join(directory, name))
   if (paths.length === 0) {
     assert(

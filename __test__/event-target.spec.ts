@@ -1552,6 +1552,59 @@ test('VideoEncoder: retained event re-dispatched on a real EventTarget sees nati
   encoder.close()
 })
 
+test('VideoEncoder: dispatchEvent with no listeners still sets event.target', (t) => {
+  const encoder = new VideoEncoder({ output: () => {}, error: () => {} })
+  const event = new Event('dequeue')
+  t.is(event.target, null)
+  t.true(encoder.dispatchEvent(event))
+  t.is(event.target, encoder as unknown as EventTarget)
+  t.is(event.currentTarget, null)
+  t.is(event.eventPhase, 0)
+  encoder.close()
+})
+
+test('VideoEncoder: re-dispatching Event between codec and native EventTarget preserves native target forwarding', (t) => {
+  const encoder = new VideoEncoder({ output: () => {}, error: () => {} })
+  const other = new EventTarget()
+  const event = new Event('dequeue')
+
+  let seenDuringCodec: EventTarget | null = null
+  encoder.addEventListener('dequeue', (e) => {
+    seenDuringCodec = e.target
+  })
+
+  // Codec dispatch first: target stays encoder after dispatch.
+  encoder.dispatchEvent(event)
+  t.is(seenDuringCodec, encoder as unknown as EventTarget)
+  t.is(event.target, encoder as unknown as EventTarget)
+
+  // Native EventTarget dispatch: target and srcElement become `other`.
+  other.dispatchEvent(event)
+  t.is(event.target, other)
+  t.is(event.srcElement, other)
+
+  // Codec dispatch again: target is `encoder` during dispatch, then forwards native `other`
+  // without mutating the native slot (so a subsequent same-target native dispatch with zero
+  // listeners or listeners that don't read `event.target` still sees `other`).
+  seenDuringCodec = null
+  encoder.dispatchEvent(event)
+  t.is(seenDuringCodec, encoder as unknown as EventTarget)
+  t.is(event.currentTarget, null)
+  t.is(event.eventPhase, 0)
+  t.is(event.srcElement, other)
+
+  let seenType = ''
+  other.addEventListener('dequeue', (e) => {
+    seenType = e.type
+  })
+  other.dispatchEvent(event)
+  t.is(seenType, 'dequeue')
+  t.is(event.target, other)
+  t.is(event.srcElement, other)
+
+  encoder.close()
+})
+
 test('VideoEncoder: ondequeue participates in registration order', (t) => {
   const encoder = new VideoEncoder({
     output: () => {},

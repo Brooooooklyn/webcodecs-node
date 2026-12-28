@@ -87,6 +87,42 @@ export type VideoDecoderAddEventListenerOptions = AddEventListenerOptions
 export type VideoDecoderEventListenerOptions = EventListenerOptions
 
 // ============================================================================
+// Codec Init Types
+// ============================================================================
+
+/** Init options for VideoEncoder */
+export interface VideoEncoderInit {
+  /** Output callback for encoded video chunks */
+  output: (chunk: EncodedVideoChunk, metadata?: EncodedVideoChunkMetadata) => void
+  /** Error callback */
+  error: (error: DOMException) => void
+}
+
+/** Init options for VideoDecoder */
+export interface VideoDecoderInit {
+  /** Output callback for decoded video frames */
+  output: (frame: VideoFrame) => void
+  /** Error callback */
+  error: (error: DOMException) => void
+}
+
+/** Init options for AudioEncoder */
+export interface AudioEncoderInit {
+  /** Output callback for encoded audio chunks */
+  output: (chunk: EncodedAudioChunk, metadata?: EncodedAudioChunkMetadata) => void
+  /** Error callback */
+  error: (error: DOMException) => void
+}
+
+/** Init options for AudioDecoder */
+export interface AudioDecoderInit {
+  /** Output callback for decoded audio data */
+  output: (data: AudioData) => void
+  /** Error callback */
+  error: (error: DOMException) => void
+}
+
+// ============================================================================
 // Muxer/Demuxer Types
 // ============================================================================
 
@@ -98,30 +134,30 @@ export type MuxerState = 'configuring' | 'muxing' | 'finalized' | 'failed' | 'cl
 
 /** Init options for Mp4Demuxer */
 export interface Mp4DemuxerInit {
-  /** Callback for video chunks. May return a promise, see `demux()`. */
-  videoOutput?: (chunk: EncodedVideoChunk) => void
-  /** Callback for audio chunks. May return a promise, see `demux()`. */
-  audioOutput?: (chunk: EncodedAudioChunk) => void
+  /** Callback for video chunks. May return a Promise, see `demux()`. */
+  videoOutput?: ((chunk: EncodedVideoChunk) => void) | ((chunk: EncodedVideoChunk) => Promise<void>)
+  /** Callback for audio chunks. May return a Promise, see `demux()`. */
+  audioOutput?: ((chunk: EncodedAudioChunk) => void) | ((chunk: EncodedAudioChunk) => Promise<void>)
   /** Error callback (required) */
   error: (error: Error) => void
 }
 
 /** Init options for WebMDemuxer */
 export interface WebMDemuxerInit {
-  /** Callback for video chunks. May return a promise, see `demux()`. */
-  videoOutput?: (chunk: EncodedVideoChunk) => void
-  /** Callback for audio chunks. May return a promise, see `demux()`. */
-  audioOutput?: (chunk: EncodedAudioChunk) => void
+  /** Callback for video chunks. May return a Promise, see `demux()`. */
+  videoOutput?: ((chunk: EncodedVideoChunk) => void) | ((chunk: EncodedVideoChunk) => Promise<void>)
+  /** Callback for audio chunks. May return a Promise, see `demux()`. */
+  audioOutput?: ((chunk: EncodedAudioChunk) => void) | ((chunk: EncodedAudioChunk) => Promise<void>)
   /** Error callback (required) */
   error: (error: Error) => void
 }
 
 /** Init options for MkvDemuxer */
 export interface MkvDemuxerInit {
-  /** Callback for video chunks. May return a promise, see `demux()`. */
-  videoOutput?: (chunk: EncodedVideoChunk) => void
-  /** Callback for audio chunks. May return a promise, see `demux()`. */
-  audioOutput?: (chunk: EncodedAudioChunk) => void
+  /** Callback for video chunks. May return a Promise, see `demux()`. */
+  videoOutput?: ((chunk: EncodedVideoChunk) => void) | ((chunk: EncodedVideoChunk) => Promise<void>)
+  /** Callback for audio chunks. May return a Promise, see `demux()`. */
+  audioOutput?: ((chunk: EncodedAudioChunk) => void) | ((chunk: EncodedAudioChunk) => Promise<void>)
   /** Error callback (required) */
   error: (error: Error) => void
 }
@@ -164,21 +200,30 @@ export interface MuxerAudioTrackConfig {
  * ```typescript
  * for await (const chunk of demuxer) {
  *   if (chunk.chunkType === 'video') {
- *     videoDecoder.decode(chunk.videoChunk!)
+ *     videoDecoder.decode(chunk.videoChunk)
  *   } else {
- *     audioDecoder.decode(chunk.audioChunk!)
+ *     audioDecoder.decode(chunk.audioChunk)
  *   }
  * }
  * ```
  */
-export interface DemuxerChunk {
-  /** Type of chunk: 'video' or 'audio' */
-  chunkType: 'video' | 'audio'
-  /** Video chunk (present when chunkType is 'video') */
-  videoChunk?: EncodedVideoChunk
-  /** Audio chunk (present when chunkType is 'audio') */
-  audioChunk?: EncodedAudioChunk
-}
+export type DemuxerChunk =
+  | {
+      /** Type of chunk: 'video' */
+      chunkType: 'video'
+      /** Video chunk */
+      videoChunk: EncodedVideoChunk
+      /** Audio chunk (not present for video chunks) */
+      audioChunk?: undefined
+    }
+  | {
+      /** Type of chunk: 'audio' */
+      chunkType: 'audio'
+      /** Audio chunk */
+      audioChunk: EncodedAudioChunk
+      /** Video chunk (not present for audio chunks) */
+      videoChunk?: undefined
+    }
 
 /**
  * Adds async iterator support to Mp4Demuxer.

@@ -78,6 +78,35 @@ runTest("VideoFrame: alpha 'discard' makes the pixels of a Canvas opaque, and on
   t.deepEqual(canvas.data(), before)
 })
 
+test("VideoFrame: Canvas alpha 'discard' does not mutate input buffer and supports SharedArrayBuffer", async (t) => {
+  const initial = [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 0, 130, 140, 150, 128]
+  const expectedOpaque = initial.map((byte, i) => (i % 4 === 3 ? 255 : byte))
+
+  for (const backing of [new ArrayBuffer(initial.length), new SharedArrayBuffer(initial.length)]) {
+    const input = new Uint8Array(backing)
+    input.set(initial)
+    const mockCanvas = { width: 2, height: 2, data: () => input }
+
+    // Validation failure leaves caller's input buffer untouched
+    t.throws(() => new VideoFrame(mockCanvas as never, { timestamp: 0, alpha: 'discard', displayWidth: 0 }), {
+      instanceOf: TypeError,
+    })
+    t.deepEqual([...input], initial)
+
+    // Success leaves caller's input buffer untouched while the frame pixels become opaque
+    const frame = new VideoFrame(mockCanvas as never, { timestamp: 0, alpha: 'discard' })
+    try {
+      t.is(frame.format, 'RGBX')
+      t.deepEqual([...input], initial)
+      const copied = new Uint8Array(frame.allocationSize())
+      await frame.copyTo(copied)
+      t.deepEqual([...copied], expectedOpaque)
+    } finally {
+      frame.close()
+    }
+  }
+})
+
 runTest('VideoFrame: Canvas requires timestamp in init', (t) => {
   const canvas = createCanvas(100, 100)
 
@@ -393,6 +422,23 @@ test('VideoFrame: native float resource owns half bits across clone and close', 
     frame.close()
   }
   t.deepEqual(closed, ['source', 'clone'])
+})
+
+test('copyVideoFrameRGBA16Float: returns a V8-owned buffer that supports ArrayBuffer.prototype.transfer()', (t) => {
+  const expected = new Uint16Array([0x3000, 0x3802, 0x3b00, 0x3800, 0x3d00, 0x3400, 0xb000, 0x3c00])
+  const frame = createVideoFrameFromRGBA16Float(expected, {
+    codedWidth: 2,
+    codedHeight: 1,
+    timestamp: 0,
+  })
+  try {
+    const copy = copyVideoFrameRGBA16Float(frame)
+    const transferred = (copy.buffer as ArrayBuffer & { transfer(): ArrayBuffer }).transfer()
+    t.is(copy.buffer.byteLength, 0)
+    t.deepEqual(new Uint16Array(transferred), expected)
+  } finally {
+    frame.close()
+  }
 })
 
 test('VideoFrame: opaque float resource rejects public copy formats without losing metadata', async (t) => {

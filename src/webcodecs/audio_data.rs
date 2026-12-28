@@ -7,8 +7,8 @@ use crate::codec::Frame;
 use crate::ffi::AVSampleFormat;
 use crate::webcodecs::buffer_source::{self, BufferSource, TransferList};
 use crate::webcodecs::error::{
-  DOMExceptionName, native_range_error, throw_dom_exception, throw_invalid_state_error,
-  throw_type_error,
+  DOMExceptionName, native_range_error, throw_as_native_error, throw_dom_exception,
+  throw_invalid_state_error, throw_type_error,
 };
 use crate::webcodecs::external_memory::{ExternalMemory, KeepsMemory};
 use crate::webcodecs::webidl::{
@@ -500,13 +500,13 @@ impl AudioData {
     self.timestamp_us
   }
 
-  /// Get whether this AudioData has been closed (W3C WebCodecs spec)
+  /// Get whether this AudioData has been closed (package extension; not part of the W3C WebCodecs spec)
   #[napi(catch_unwind, getter)]
   pub fn closed(&self) -> bool {
     self.frame().is_none()
   }
 
-  /// Get the number of planes in this AudioData (W3C WebCodecs spec)
+  /// Get the number of planes in this AudioData (package extension; not part of the W3C WebCodecs spec)
   /// For interleaved formats: 1
   /// For planar formats: numberOfChannels
   #[napi(catch_unwind, getter)]
@@ -543,12 +543,18 @@ impl AudioData {
     catch_unwind,
     ts_args_type = "destination: AllowSharedBufferSource, options: AudioDataCopyToOptions"
   )]
-  pub fn copy_to(
-    &self,
-    env: Env,
-    destination: Unknown,
-    options: AudioDataCopyToOptions,
-  ) -> Result<()> {
+  pub fn copy_to(&self, env: Env, destination: Unknown, options: Unknown) -> Result<()> {
+    // WebIDL order: destination converts before options, so a bad destination throws without
+    // running options getters. Re-inspect destination after options convert since a getter may
+    // detach or shrink the buffer; no JS runs from there until the copy finishes.
+    buffer_source::copy_to_destination(env.raw(), &destination)?;
+    let options = AudioDataCopyToOptions::convert(options)
+      .map_err(|error| throw_as_native_error(&env, error))?;
+    let destination = buffer_source::copy_to_destination(env.raw(), &destination)?;
+    if destination.is_detached()? {
+      return throw_type_error(&env, "destination is detached");
+    }
+
     let frame = self.open_frame(&env)?;
     let src_format = self.format;
     let plan = compute_copy_plan(&env, src_format, &frame, &options)?;
@@ -559,7 +565,6 @@ impl AudioData {
     let num_frames = plan.copy_frames;
     let channels = frame.channels() as usize;
 
-    let destination = buffer_source::copy_to_destination(env.raw(), &destination)?;
     // The destination must hold element_count samples in the destination
     // format — not the source format's byte size (RangeError per W3C spec)
     let copy_size = plan.byte_size();

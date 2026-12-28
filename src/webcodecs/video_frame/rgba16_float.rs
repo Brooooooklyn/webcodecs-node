@@ -50,13 +50,17 @@ pub fn create_video_frame_from_rgba16_float(
 #[napi(
   catch_unwind,
   js_name = "copyVideoFrameRGBA16Float",
-  ts_args_type = "frame: VideoFrame"
+  ts_args_type = "frame: VideoFrame",
+  ts_return_type = "Uint16Array"
 )]
 #[cfg_attr(test, allow(dead_code))]
-pub fn copy_video_frame_rgba16_float(env: Env, frame: Instance<VideoFrame>) -> Result<Uint16Array> {
+pub fn copy_video_frame_rgba16_float<'env>(
+  env: &'env Env,
+  frame: Instance<VideoFrame>,
+) -> Result<Unknown<'env>> {
   frame
-    .copy_rgba16_float()
-    .map_err(|error| throw_as_native_error(&env, error))
+    .copy_rgba16_float(env)
+    .map_err(|error| throw_as_native_error(env, error))
 }
 
 impl VideoFrame {
@@ -117,7 +121,8 @@ impl VideoFrame {
   }
 
   /// Native consumer interop; returns an independent copy without changing public copyTo.
-  fn copy_rgba16_float(&self) -> Result<Uint16Array> {
-    self.with_inner(|inner| Ok(Uint16Array::new(inner.resource.rgba16_float()?.to_vec())))
+  fn copy_rgba16_float<'env>(&self, env: &'env Env) -> Result<Unknown<'env>> {
+    let samples = self.with_inner(|inner| Ok(inner.resource.rgba16_float()?.clone()))?;
+    buffer_source::uint16_array_of(env, &samples)
   }
 }

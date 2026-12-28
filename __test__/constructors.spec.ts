@@ -305,3 +305,48 @@ test('observers of one copy of the package on a frame of the other', async (t) =
     [0, 1, 2].flatMap((maker) => [0, 1, 2].map((observer) => `closed${maker}${observer}`)),
   )
 })
+
+test('a second file of the package can change an ImageTrack selection and settle pending decode()', async (t) => {
+  // On Node.js, V8 enforces a FunctionTemplate signature on prototype methods across addon copies
+  // (throwing Illegal invocation), whereas accessors like ImageTrack.prototype.selected enter the
+  // second copy's Rust code and must route reject_calls to the owning copy's DECODE_CALLS table.
+  const directory = mkdtempSync(join(tmpdir(), 'webcodecs-copy-'))
+  t.teardown(() => rmSync(directory, { recursive: true, force: true, maxRetries: 10 }))
+  const other = join(directory, 'image-decoder-copy.node')
+  const gif = join(import.meta.dirname, 'fixtures', 'animated.gif')
+  const script = `
+    const fs = require('node:fs')
+    const { ImageDecoder } = require('./index.js')
+    const file = Object.keys(require.cache).find((name) => name.endsWith('.node'))
+    const other = ${JSON.stringify(other)}
+    fs.copyFileSync(file, other)
+    const copy = { exports: {} }
+    process.dlopen(copy, other)
+    const gif = fs.readFileSync(${JSON.stringify(gif)})
+    const stream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(gif.subarray(0, 200))
+      },
+    })
+    const decoder = new ImageDecoder({ type: 'image/gif', data: stream })
+    decoder.tracks.ready.then(async () => {
+      const pending = decoder.decode({ frameIndex: 999 }).then(
+        () => 'resolved',
+        (error) => error.name + ': ' + error.message,
+      )
+      const { set } = Object.getOwnPropertyDescriptor(copy.exports.ImageTrack.prototype, 'selected')
+      set.call(decoder.tracks[0], false)
+      const settled = await pending
+      const selected = decoder.tracks[0].selected
+      decoder.close()
+      await decoder.completed.catch(() => {})
+      console.log(JSON.stringify({ settled, selected, closed: decoder.closed }))
+    })
+  `
+  const { stdout } = await runScript(script)
+  t.deepEqual(JSON.parse(stdout), {
+    settled: 'AbortError: Aborted by track change',
+    selected: false,
+    closed: true,
+  })
+})

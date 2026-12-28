@@ -70,6 +70,9 @@ jobs:
       - name: The source of the pinned FFmpeg release is published
         run: node tools/source-archive/check-published.mjs
 
+      - name: Loader and Cargo.toml match package.json version
+        run: node tools/check-loader-version.mjs
+
       - name: Lint
         run: pnpm lint
 
@@ -170,6 +173,16 @@ jobs:
       - uses: actions/checkout@v7
       - name: Install
         uses: dtolnay/rust-toolchain@nightly
+      - name: Cache cargo
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: asan-${{ matrix.part && 'node' || 'rust' }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: asan-${{ matrix.part && 'node' || 'rust' }}-cargo-
       - name: Install clang, libc++ and NASM
         run: |
           sudo apt-get update
@@ -389,6 +402,17 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: armv7-unknown-linux-gnueabihf
+
+      - name: Cache cargo
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: armv7-unknown-linux-gnueabihf-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: armv7-unknown-linux-gnueabihf-cargo-
 
       - name: Install dependencies
         run: pnpm install
@@ -612,23 +636,93 @@ jobs:
         uses: actions/attest-build-provenance@v4
         with:
           subject-path: npm/*/*.node
-      # The commit of `npm version`, also when it was merged as a pull request: then a merge commit has it
-      # as the title or as the second parent. That is what main was before when somebody pushes after a
-      # `git pull`. Other commits can start a line with a version number too.
+      # Trigger a release either when the commit subject is a version commit (e.g. `npm version`,
+      # including a merge commit whose title or second parent is one) or when `package.json`'s
+      # version strictly increased compared to `$BEFORE` (so a PR that bumps the version publishes
+      # regardless of merge strategy).
       - name: Look for a release
         id: release
         run: |
           version=$(node -p 'require("./package.json").version')
           release='^v?([0-9]+\.[0-9]+\.[0-9]+[^ ]*)( \(#[0-9]+\))?$'
           subject=$(git log -1 --pretty=%s)
-          if [[ ! $subject =~ $release && $(git rev-parse -q --verify HEAD^2) != "$BEFORE" ]]; then
+          if [[ ! $subject =~ $release && $(git rev-parse -q --verify HEAD^2 2> /dev/null || true) != "$BEFORE" ]]; then
             subject=$(git log -1 --pretty=%s HEAD^2 2> /dev/null || true)
           fi
-          if [[ ! $subject =~ $release ]]; then
+
+          should_release=false
+          if [[ $subject =~ $release ]]; then
+            if [[ ${BASH_REMATCH[1]} != "$version" ]]; then
+              echo "::error::The commit is about version ${BASH_REMATCH[1]}, but package.json has $version"
+              exit 1
+            fi
+            should_release=true
+          elif [[ -n "$BEFORE" && "$BEFORE" != 0000000000000000000000000000000000000000 ]]; then
+            if ! git cat-file -e "$BEFORE^{commit}" 2> /dev/null; then
+              if ! git fetch --depth=1 origin "$BEFORE"; then
+                echo "::error::Failed to fetch previous commit $BEFORE to compare package.json version"
+                exit 1
+              fi
+            fi
+            if ! before_pkg=$(git show "$BEFORE:package.json"); then
+              echo "::error::Failed to read package.json at previous commit $BEFORE"
+              exit 1
+            fi
+            cmp_status=0
+            BEFORE_PKG="$before_pkg" node -e '
+              let prevStr = ""
+              try {
+                const parsed = JSON.parse(process.env.BEFORE_PKG)
+                if (typeof parsed.version === "string") prevStr = parsed.version
+              } catch {
+                process.exit(2)
+              }
+              const isDigits = (s) => s.length > 0 && [...s].every((c) => c >= "0" && c <= "9")
+              const parse = (v) => {
+                const main = v.split("+", 1)[0]
+                const dash = main.indexOf("-")
+                const coreStr = dash === -1 ? main : main.slice(0, dash)
+                const pre = dash === -1 ? [] : main.slice(dash + 1).split(".")
+                const parts = coreStr.split(".")
+                if (parts.length !== 3 || !parts.every(isDigits) || pre.some((id) => id.length === 0)) return null
+                return { core: parts.map((p) => BigInt(p)), pre }
+              }
+              const cmp = (a, b) => {
+                for (let i = 0; i < 3; i++) {
+                  if (a.core[i] !== b.core[i]) return a.core[i] > b.core[i] ? 1 : -1
+                }
+                if (a.pre.length === 0 && b.pre.length === 0) return 0
+                if (a.pre.length === 0) return 1
+                if (b.pre.length === 0) return -1
+                const len = Math.min(a.pre.length, b.pre.length)
+                for (let i = 0; i < len; i++) {
+                  const x = a.pre[i], y = b.pre[i]
+                  if (x === y) continue
+                  const xn = isDigits(x), yn = isDigits(y)
+                  if (xn && yn) return BigInt(x) > BigInt(y) ? 1 : -1
+                  if (xn !== yn) return xn ? -1 : 1
+                  return x > y ? 1 : -1
+                }
+                return a.pre.length > b.pre.length ? 1 : a.pre.length < b.pre.length ? -1 : 0
+              }
+              const cur = parse(process.argv[1]), prev = parse(prevStr)
+              if (!cur || !prev) process.exit(2)
+              if (cmp(cur, prev) > 0) {
+                console.log(`package.json version bumped from ${prevStr} to ${process.argv[1]}`)
+                process.exit(0)
+              }
+              process.exit(1)
+            ' "$version" || cmp_status=$?
+            if [[ $cmp_status -eq 0 ]]; then
+              should_release=true
+            elif [[ $cmp_status -ne 1 ]]; then
+              echo "::error::Failed to compare package.json version ($version) against $BEFORE"
+              exit 1
+            fi
+          fi
+
+          if [[ $should_release != true ]]; then
             echo "Not a release, skipping publish"
-          elif [[ ${BASH_REMATCH[1]} != "$version" ]]; then
-            echo "::error::The commit is about version ${BASH_REMATCH[1]}, but package.json has $version"
-            exit 1
           elif [[ $version == *-* ]]; then
             echo "tag=next" >> "$GITHUB_OUTPUT"
           else

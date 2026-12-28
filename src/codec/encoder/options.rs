@@ -1294,28 +1294,39 @@ mod tests {
   fn hardware_encoders_know_all_their_options() {
     let mut found = 0;
     for codec in [VideoCodec::H264, VideoCodec::Hevc, VideoCodec::Av1] {
-      for profile in [66, 77, 100] {
-        for rate_control in [
-          RateControl::Constant(300_000),
-          RateControl::Variable(300_000),
-        ] {
-          for realtime in [true, false] {
-            let mut settings = test_settings(codec);
-            if codec == VideoCodec::H264 {
+      let levels: &[Option<u8>] = match codec {
+        VideoCodec::H264 => &[None, Some(31)],
+        VideoCodec::Hevc => &[None, Some(120)],
+        VideoCodec::Av1 => &[None, Some(4), Some(31)],
+        VideoCodec::Vp8 | VideoCodec::Vp9 => &[None],
+      };
+      let profiles: &[u8] = match codec {
+        VideoCodec::H264 => &[66, 77, 100],
+        VideoCodec::Hevc => &[1],
+        VideoCodec::Av1 | VideoCodec::Vp8 | VideoCodec::Vp9 => &[0],
+      };
+      for &level in levels {
+        for &profile in profiles {
+          for rate_control in [
+            RateControl::Constant(300_000),
+            RateControl::Variable(300_000),
+          ] {
+            for realtime in [true, false] {
+              let mut settings = test_settings(codec);
               settings.profile = profile;
-              settings.level = Some(31);
-            }
-            settings.rate_control = rate_control;
-            settings.realtime = realtime;
-            for backend in HARDWARE {
-              let Some(encoder) = EncoderCandidate::hardware(&settings, backend) else {
-                continue;
-              };
-              found += 1;
-              let mut context = CodecContext::new_encoder_by_name(encoder.name).unwrap();
-              for option in options(&encoder, &settings, &settings, ColorTags::default(), 4) {
-                let set = set_option(&mut context, &option);
-                assert!(set.is_ok(), "{} {option:?}: {set:?}", encoder.name);
+              settings.level = level;
+              settings.rate_control = rate_control;
+              settings.realtime = realtime;
+              for backend in HARDWARE {
+                let Some(encoder) = EncoderCandidate::hardware(&settings, backend) else {
+                  continue;
+                };
+                found += 1;
+                let mut context = CodecContext::new_encoder_by_name(encoder.name).unwrap();
+                for option in options(&encoder, &settings, &settings, ColorTags::default(), 4) {
+                  let set = set_option(&mut context, &option);
+                  assert!(set.is_ok(), "{} {option:?}: {set:?}", encoder.name);
+                }
               }
             }
           }

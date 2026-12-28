@@ -436,3 +436,44 @@ test('AudioData: copyTo() of no frames writes nothing', (t) => {
     audio.close()
   }
 })
+
+test('AudioData: copyTo() converts arguments before checking closed state and rejects detached buffers', (t) => {
+  const audio = generateSilence(16, 1, 48000, 'f32', 0)
+
+  // WebIDL order: destination converts before options getters run
+  let optionsRead = false
+  t.throws(
+    () =>
+      audio.copyTo(123 as never, {
+        get planeIndex() {
+          optionsRead = true
+          return 99
+        },
+      }),
+    { instanceOf: TypeError },
+  )
+  t.false(optionsRead)
+
+  // Detached ArrayBuffer throws TypeError even with frameCount: 0
+  const detached = new ArrayBuffer(64)
+  ;(detached as ArrayBuffer & { transfer(): ArrayBuffer }).transfer()
+  t.throws(() => audio.copyTo(detached, { planeIndex: 0, frameCount: 0 }), { instanceOf: TypeError })
+
+  // Options getter detaching destination throws TypeError even with frameCount: 0
+  const toDetach = new Uint8Array(64)
+  t.throws(
+    () =>
+      audio.copyTo(toDetach, {
+        get planeIndex() {
+          ;(toDetach.buffer as ArrayBuffer & { transfer(): ArrayBuffer }).transfer()
+          return 0
+        },
+        frameCount: 0,
+      }),
+    { instanceOf: TypeError },
+  )
+
+  // Invalid destination on a closed AudioData throws TypeError, not InvalidStateError
+  audio.close()
+  t.throws(() => audio.copyTo(123 as never, { planeIndex: 0 }), { instanceOf: TypeError })
+})

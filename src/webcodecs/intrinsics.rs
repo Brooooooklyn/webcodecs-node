@@ -9,6 +9,8 @@ use std::ptr;
 use napi::bindgen_prelude::*;
 use napi::{check_status, sys};
 
+use super::error::{env_ends, take_pending_exception};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Intrinsic {
   Uint8Array,
@@ -30,6 +32,8 @@ pub(crate) enum Intrinsic {
   AsyncResource,
   /// `AsyncResource.prototype.runInAsyncScope`
   RunInAsyncScope,
+  /// `globalThis.structuredClone`
+  StructuredClone,
 }
 
 thread_local! {
@@ -37,7 +41,8 @@ thread_local! {
   static KEPT: RefCell<HashMap<(usize, Intrinsic), sys::napi_ref>> = RefCell::default();
 }
 
-/// Lets go of the values of `env` when it ends. Runs when the module loads into it, before `keep`.
+/// Lets go of the values of `env` when it ends, and captures `structuredClone` so it resists later
+/// patching. Runs when the module loads into `env`, before `keep`.
 pub(crate) fn follow_env(env: &Env) -> Result<()> {
   // Before the env goes away, so a later one at the same address does not find them. Node.js does
   // not free references that it did not make itself.
@@ -49,6 +54,28 @@ pub(crate) fn follow_env(env: &Env) -> Result<()> {
       }
     });
   })?;
+  if let Err(error) = capture_structured_clone(env) {
+    if env_ends(env) {
+      return Err(error);
+    }
+    let _ = take_pending_exception(env);
+  }
+  Ok(())
+}
+
+fn capture_structured_clone(env: &Env) -> Result<()> {
+  let raw_env = env.raw();
+  let mut global = ptr::null_mut();
+  check_status!(unsafe { sys::napi_get_global(raw_env, &mut global) })?;
+  let mut clone = ptr::null_mut();
+  check_status!(unsafe {
+    sys::napi_get_named_property(raw_env, global, c"structuredClone".as_ptr(), &mut clone)
+  })?;
+  let mut kind = 0;
+  check_status!(unsafe { sys::napi_typeof(raw_env, clone, &mut kind) })?;
+  if kind == sys::ValueType::napi_function {
+    keep(env, Intrinsic::StructuredClone, clone)?;
+  }
   Ok(())
 }
 

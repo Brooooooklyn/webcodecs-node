@@ -41,7 +41,11 @@ pub(super) struct StreamReader {
 
 type ReadFn = FunctionRef<(), PromiseRaw<'static, Object<'static>>>;
 
-type CancelFn = FunctionRef<(), PromiseRaw<'static, Unknown<'static>>>;
+/// Owning `napi_env` and the reader's `cancel()` function reference
+type CancelFn = (
+  usize,
+  FunctionRef<(), PromiseRaw<'static, Unknown<'static>>>,
+);
 
 /// A stream's `onRead` and `onReadError`
 type Reactions = (FunctionRef<(), ()>, FunctionRef<(), ()>);
@@ -90,6 +94,12 @@ impl ReaderRefs {
   fn take(&mut self) -> (Option<ReadFn>, Option<CancelFn>, Option<Reactions>) {
     (self.read.take(), self.cancel.take(), self.reactions.take())
   }
+
+  /// Drop only read() and the reactions, leaving cancel() for close(), the collector's done
+  /// callback (`release_refs`), or env teardown (`release_streams`).
+  fn take_read_and_reactions(&mut self) -> (Option<ReadFn>, Option<Reactions>) {
+    (self.read.take(), self.reactions.take())
+  }
 }
 
 impl Drop for ReaderRefs {
@@ -127,10 +137,20 @@ pub(super) fn take_error(refs: &Mutex<ReaderRefs>) -> Option<sys::napi_value> {
 }
 
 /// On the JS thread: like Chrome, a decoder that closes cancels its stream. Runs the source's
-/// cancel(), and does nothing once the stream ended.
+/// cancel(), and does nothing once the stream ended or when called from another env.
 pub(super) fn cancel_stream(env: &Env, refs: &Mutex<ReaderRefs>) {
-  let cancel = refs.lock().cancel.take();
-  let cancelled = cancel.map(|cancel| {
+  let cancel = {
+    let mut refs = refs.lock();
+    if refs
+      .cancel
+      .as_ref()
+      .is_none_or(|(owner, _)| *owner != env.raw() as usize)
+    {
+      return;
+    }
+    refs.cancel.take()
+  };
+  let cancelled = cancel.map(|(_, cancel)| {
     let promise = cancel.borrow_back(env)?.call(())?;
     // Nobody waits for a cancel() that fails.
     promise.catch(|_: CallbackContext<Unknown>| Ok(()))?;
@@ -233,7 +253,7 @@ impl StreamReader {
     let read: Function<(), PromiseRaw<Object>> = reader.get_named_property("read")?;
     let read: ReadFn = read.bind(reader)?.create_ref()?;
     let cancel: Function<(), PromiseRaw<Unknown>> = reader.get_named_property("cancel")?;
-    let cancel: CancelFn = cancel.bind(reader)?.create_ref()?;
+    let cancel: CancelFn = (env.raw() as usize, cancel.bind(reader)?.create_ref()?);
     let refs = Arc::new(Mutex::new(ReaderRefs {
       read: Some(read),
       cancel: Some(cancel),
@@ -454,9 +474,12 @@ impl JsReader {
   }
 
   /// On the JS thread, when nothing reads on: let go of read() and the reactions, which hold this
-  /// stream (see `ReaderRefs`)
+  /// stream (see `ReaderRefs`). Leaves `cancel` intact for close(), the collector's done callback
+  /// (`release_refs`), or env teardown (`release_streams`) so a microtask/macrotask race when the
+  /// collector stops early never skips `cancel_stream`.
   pub(super) fn drop_reactions(&self) {
-    release_refs(&self.refs);
+    let taken = self.refs.lock().take_read_and_reactions();
+    drop(taken);
   }
 }
 

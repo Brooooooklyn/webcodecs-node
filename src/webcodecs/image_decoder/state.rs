@@ -1,11 +1,12 @@
 //! The state of an ImageDecoder, shared by the JS thread, the collector of its stream and the decode work
 
+use super::decoder::THIS_DECODER_OPS;
 use super::frame_cache::FrameCache;
 use super::frames::{Image, Session};
 use super::init::ColorSpaceConversion;
 use super::js_thread::JsThread;
-use super::promises::{ABORTED_BY_CLOSE, has_calls};
-use super::stream_reader::StreamItem;
+use super::promises::ABORTED_BY_CLOSE;
+use super::stream_reader::{ReaderRefs, StreamItem};
 use super::tracks::Tracks;
 use super::webp::WebpState;
 use crate::ffi::AVCodecID;
@@ -20,11 +21,51 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
+pub(super) type OnCloseFn = fn(
+  napi::sys::napi_env,
+  &Arc<Mutex<ImageDecoderInner>>,
+  Option<&Arc<Mutex<ReaderRefs>>>,
+  bool,
+  u64,
+);
+
+/// Operations bound to the module copy that constructed an `ImageDecoder`, so a second copy of the
+/// `.node` addon invoking prototype methods on this decoder reaches the owning copy's thread-local
+/// `PROMISES`, `DECODE_CALLS`, `TRACK_LISTS`, and `OPEN_STREAMS`.
+pub(super) struct DecoderOps {
+  pub(super) push_call: fn(napi::sys::napi_env, u64, u64, napi::sys::napi_deferred),
+  pub(super) has_call: fn(napi::sys::napi_env, u64, u64) -> bool,
+  pub(super) has_calls: fn(u64) -> bool,
+  pub(super) settle_listed_call: fn(
+    napi::sys::napi_env,
+    u64,
+    u64,
+    std::result::Result<napi::sys::napi_value, napi::sys::napi_value>,
+  ),
+  pub(super) reject_calls:
+    fn(napi::sys::napi_env, &Arc<Mutex<ImageDecoderInner>>, u64, u64, &'static str),
+  pub(super) on_close: OnCloseFn,
+  pub(super) update: fn(napi::sys::napi_env, &Arc<Mutex<ImageDecoderInner>>),
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ModuleOps(pub(super) &'static DecoderOps);
+
+impl Default for ModuleOps {
+  fn default() -> Self {
+    Self(&THIS_DECODER_OPS)
+  }
+}
+
 /// Internal decoder state
 #[derive(Default)]
 pub(super) struct ImageDecoderInner {
   /// `ImageDecoder::id`
   pub(super) id: u64,
+  /// Owning JS environment (`napi_env as usize`), or 0 in unit tests
+  pub(super) env: usize,
+  /// Owning module copy's JS-thread promise, track-list, and stream-cancel ops
+  pub(super) ops: ModuleOps,
   /// The decoder itself
   pub(super) this: Weak<Mutex<ImageDecoderInner>>,
   /// What V8 knows of its memory. Weak, because only the JS thread may drop it.
@@ -181,7 +222,7 @@ impl ImageDecoderInner {
       && !self.busy()
       // Page code that runs while one of them is rejected can call decode() again, which then waits
       // for its turn.
-      && !has_calls(self.id)
+      && !(self.ops.0.has_calls)(self.id)
   }
 
   /// Something changed that a decode() may wait for: their work goes on, and looks

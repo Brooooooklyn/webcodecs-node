@@ -359,10 +359,11 @@ impl Track {
   }
 
   /// Why the chunk with this timestamp cannot be written.
-  fn time_error(&self, timestamp: i64, error: TimeError) -> Error {
+  fn time_error(&self, target: Target, timestamp: i64, error: TimeError) -> Error {
     let kind = self.kind.name();
+    let container = target.format.name();
     let limit = format!(
-      "the time scale of the MP4 track, which goes up to {} s",
+      "the time scale of the {container} track, which goes up to {} s",
       self.times.limit() / 1_000_000
     );
     failed(match error {
@@ -562,6 +563,12 @@ impl VideoTrack {
     if let Some(hvc1) = hvc1.as_ref().or(self.hvc1.as_ref())
       && let Some(stripped) = hvc1.strip(packet.as_slice()).map_err(failed)?
     {
+      if stripped.is_empty() {
+        return Err(failed(format!(
+          "The video chunk with timestamp {} has only parameter sets, leaving no sample data for 'hvc1'",
+          chunk.pts
+        )));
+      }
       packet = packet.with_data(&stripped).map_err(codec_error)?;
     }
     if track.codec_id == AVCodecID::Av1 && !av1::is_well_formed(packet.as_slice()) {
@@ -610,7 +617,7 @@ impl VideoTrack {
     } else {
       times.push(timed)
     };
-    let (times, ready) = pushed.map_err(|error| track.time_error(chunk.pts, error))?;
+    let (times, ready) = pushed.map_err(|error| track.time_error(target, chunk.pts, error))?;
     Ok(VideoStep {
       hvc1,
       color: config
@@ -731,9 +738,11 @@ impl VideoTrack {
       return Hvc1Context::select(self.sample_entry, hvcc).map_err(failed);
     }
     if self.sample_entry == HevcSampleEntry::Hvc1 {
-      return Err(failed(
-        "hvc1 sample entry requested but neither the track nor its first chunk has a description",
-      ));
+      return Err(failed(if self.track.stream.is_some() && given.is_some() {
+        "hvc1 sample entry requested, but the video header was already written before a description arrived. Pass the description in the track config"
+      } else {
+        "hvc1 sample entry requested but neither the track nor its first chunk has a description"
+      }));
     }
     Ok(None)
   }
@@ -955,7 +964,14 @@ impl AudioTrack {
     if track.codec_id == AVCodecID::Aac {
       let data = packet.as_slice();
       if let Some(header_len) = adts_header_len(data) {
-        packet = packet.with_data(&data[header_len..]).map_err(codec_error)?;
+        let payload = &data[header_len..];
+        if payload.is_empty() {
+          return Err(failed(format!(
+            "The audio chunk with timestamp {} is an ADTS frame with no payload",
+            chunk.pts
+          )));
+        }
+        packet = packet.with_data(payload).map_err(codec_error)?;
       } else if data.starts_with(&[0xFF]) && data.get(1).is_some_and(|byte| byte >> 4 == 0xF) {
         return Err(failed(format!(
           "The audio chunk with timestamp {} starts like an ADTS frame, but that has another length",
@@ -981,7 +997,7 @@ impl AudioTrack {
     chunk.dts = Some(chunk.pts);
     let (times, ready) = times
       .push(chunk)
-      .map_err(|error| track.time_error(timestamp, error))?;
+      .map_err(|error| track.time_error(target, timestamp, error))?;
 
     // A file may ask for more than there is, which FFmpeg's MP4 muxer does not take
     let samples = i64::from(audio_frame_size(track.codec_id).unwrap_or(0))
@@ -1152,5 +1168,154 @@ mod tests {
         "{codec_id:?} {timestamp} {delay:?}"
       );
     }
+  }
+
+  #[test]
+  fn time_error_names_the_container() {
+    for (format, expected) in [
+      (ContainerFormat::Mp4, "the MP4 track"),
+      (ContainerFormat::WebM, "the WebM track"),
+      (ContainerFormat::Mkv, "the Matroska track"),
+    ] {
+      let target = Target {
+        format,
+        fragmented: false,
+      };
+      let config = AudioTrackConfig {
+        codec: "opus".to_string(),
+        sample_rate: 48_000,
+        number_of_channels: 2,
+        description: None,
+      };
+      let audio = AudioTrack::new(target, AVCodecID::Opus, config);
+      let error = audio.track.time_error(target, 0, TimeError::Duration);
+      assert!(
+        error.reason.contains(expected),
+        "{format:?}: {}",
+        error.reason
+      );
+    }
+  }
+
+  #[test]
+  fn stripping_to_empty_payload_is_rejected() {
+    let target = Target {
+      format: ContainerFormat::Mp4,
+      fragmented: false,
+    };
+    let aac_config = AudioTrackConfig {
+      codec: "mp4a.40.2".to_string(),
+      sample_rate: 44_100,
+      number_of_channels: 2,
+      description: None,
+    };
+    let audio = AudioTrack::new(target, AVCodecID::Aac, aac_config);
+    let chunk = ChunkTimes {
+      pts: 0,
+      dts: None,
+      duration: 23_220,
+    };
+    // 7-byte header-only ADTS, 9-byte CRC header-only ADTS, and 7/8-byte truncated CRC ADTS
+    for (bytes, expected) in [
+      (
+        &[0xFF, 0xF1, 0x50, 0x80, 0x00, 0xFF, 0xFC][..],
+        "no payload",
+      ),
+      (
+        &[0xFF, 0xF0, 0x50, 0x80, 0x01, 0x3F, 0xFC, 0x00, 0x00],
+        "no payload",
+      ),
+      (
+        &[0xFF, 0xF0, 0x50, 0x80, 0x00, 0xFF, 0xFC],
+        "another length",
+      ),
+      (
+        &[0xFF, 0xF0, 0x50, 0x80, 0x01, 0x1F, 0xFC, 0x00],
+        "another length",
+      ),
+    ] {
+      let mut packet = Packet::new().unwrap();
+      packet.copy_data_from(bytes).unwrap();
+      let err = audio
+        .step(target, packet, chunk, None, None)
+        .err()
+        .expect("empty/truncated ADTS must fail");
+      assert!(err.reason.contains(expected), "{}", err.reason);
+    }
+
+    // Minimal complete hvcC (1 VPS, 1 SPS, 1 PPS, 4-byte NAL length prefixes)
+    let (vps, sps, pps) = (
+      &[0x40u8, 0x01, 0xAA][..],
+      &[0x42, 0x01, 0xBB],
+      &[0x44, 0x01, 0xCC],
+    );
+    let mut hvcc = vec![0u8; 23];
+    hvcc[0] = 1;
+    hvcc[1] = 1;
+    hvcc[21] = 0xFF;
+    hvcc[22] = 3;
+    for (nal_type, nal) in [(32u8, vps), (33, sps), (34, pps)] {
+      hvcc.push(0x80 | nal_type);
+      hvcc.extend_from_slice(&1u16.to_be_bytes());
+      hvcc.extend_from_slice(&(nal.len() as u16).to_be_bytes());
+      hvcc.extend_from_slice(nal);
+    }
+    let video = VideoTrack::new(
+      target,
+      AVCodecID::Hevc,
+      VideoTrackConfig {
+        codec: "hvc1.1.6.L93.B0".to_string(),
+        width: 128,
+        height: 128,
+        framerate: Some(30.0),
+        description: Some(hvcc.clone()),
+        alpha: false,
+        hevc_sample_entry: HevcSampleEntry::Hvc1,
+      },
+    )
+    .unwrap();
+    let mut ps_only = Vec::new();
+    for nal in [vps, sps, pps] {
+      ps_only.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+      ps_only.extend_from_slice(nal);
+    }
+    let mut packet = Packet::new().unwrap();
+    packet.copy_data_from(&ps_only).unwrap();
+    let err = video
+      .step(target, packet, chunk, None)
+      .err()
+      .expect("parameter-set-only hvc1 sample must fail");
+    assert!(
+      err.reason.contains("leaving no sample data"),
+      "{}",
+      err.reason
+    );
+
+    // Late header before first video chunk with hvc1 requested and chunk description present
+    let mut late = VideoTrack::new(
+      target,
+      AVCodecID::Hevc,
+      VideoTrackConfig {
+        codec: "hvc1.1.6.L93.B0".to_string(),
+        width: 128,
+        height: 128,
+        framerate: Some(30.0),
+        description: None,
+        alpha: false,
+        hevc_sample_entry: HevcSampleEntry::Hvc1,
+      },
+    )
+    .unwrap();
+    late.track.stream = Some(Stream {
+      index: 0,
+      shift: 0,
+      lead: 0,
+    });
+    let err = late.hvc1_for(target, Some(&hvcc)).unwrap_err();
+    assert!(
+      err.reason.contains("video header was already written"),
+      "{}",
+      err.reason
+    );
   }
 }

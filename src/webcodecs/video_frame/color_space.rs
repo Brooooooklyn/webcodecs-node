@@ -127,6 +127,10 @@ pub struct VideoColorSpace {
   transfer: Option<VideoTransferCharacteristics>,
   matrix: Option<VideoMatrixCoefficients>,
   full_range: Option<bool>,
+  /// True when derived from an AVFrame (`color_space_from_frame`), so unspecified WebCodecs
+  /// members still fall back to the AVFrame's own H.273 tags even when every tag falls outside
+  /// WebCodecs' enum subset. False for explicit `{}` or `colorSpaceConversion: "none"`.
+  from_frame: bool,
 }
 
 #[napi]
@@ -145,6 +149,7 @@ impl VideoColorSpace {
         transfer: init.transfer,
         matrix: init.matrix,
         full_range: init.full_range,
+        from_frame: false,
       },
       None => VideoColorSpace::default(),
     }
@@ -161,7 +166,13 @@ impl VideoColorSpace {
       transfer,
       matrix,
       full_range,
+      from_frame: false,
     }
+  }
+
+  /// Whether unspecified WebCodecs members fall back to the underlying `AVFrame`'s own H.273 tags.
+  pub(crate) fn uses_frame_tags(&self) -> bool {
+    self.from_frame
   }
 
   /// https://w3c.github.io/webcodecs/#srgb-color-space
@@ -221,7 +232,11 @@ impl VideoColorSpace {
   /// Convert to JSON-compatible object (W3C spec uses toJSON)
   ///
   /// Per W3C spec, toJSON() returns explicit null for unset fields.
-  #[napi(catch_unwind, js_name = "toJSON")]
+  #[napi(
+    catch_unwind,
+    js_name = "toJSON",
+    ts_return_type = "VideoColorSpaceInit"
+  )]
   pub fn to_json(&self, env: Env) -> Result<Object<'_>> {
     unsafe {
       let object = VideoColorSpaceInit::to_napi_value(env.raw(), self.to_init())?;
@@ -320,37 +335,95 @@ pub(crate) fn color_range(full: bool) -> AVColorRange {
   }
 }
 
-/// AVCOL_* tags [primaries, trc, matrix, range] for the copyTo RGB path. A member the
-/// VideoFrame lacks is -1 ("use the AVFrame's own tag"): decoders set values the
-/// VideoColorSpace enums cannot hold (e.g. Display P3). A VideoFrame with no colour space at
-/// all (`colorSpace: {}`, ImageDecoder `colorSpaceConversion: "none"`) stays fully unspecified.
+/// AVCOL_* tags [primaries, trc, matrix, range] for the copyTo RGB path. For a VideoColorSpace
+/// derived from an AVFrame, a missing member is -1 ("use the AVFrame's own tag"), because decoders
+/// can set H.273 values outside WebCodecs' enum subset (even all four at once). A VideoColorSpace
+/// constructed explicitly (`colorSpace: {}`, ImageDecoder `colorSpaceConversion: "none"`) keeps
+/// missing members unspecified.
 pub(super) fn rgb_copy_tags(cs: &VideoColorSpace) -> [i32; 4] {
-  if cs.primaries.is_none()
-    && cs.transfer.is_none()
-    && cs.matrix.is_none()
-    && cs.full_range.is_none()
-  {
-    return [
-      AVColorPrimaries::Unspecified as i32,
-      AVColorTransferCharacteristic::Unspecified as i32,
-      AVColorSpace::Unspecified as i32,
-      AVColorRange::Unspecified as i32,
-    ];
+  if cs.from_frame {
+    [
+      cs.primaries.map_or(-1, |value| value.to_av() as i32),
+      cs.transfer.map_or(-1, |value| value.to_av() as i32),
+      cs.matrix.map_or(-1, |value| value.to_av() as i32),
+      cs.full_range.map_or(-1, |full| color_range(full) as i32),
+    ]
+  } else {
+    [
+      cs.primaries
+        .map_or(AVColorPrimaries::Unspecified, VideoColorPrimaries::to_av) as i32,
+      cs.transfer.map_or(
+        AVColorTransferCharacteristic::Unspecified,
+        VideoTransferCharacteristics::to_av,
+      ) as i32,
+      cs.matrix
+        .map_or(AVColorSpace::Unspecified, VideoMatrixCoefficients::to_av) as i32,
+      cs.full_range.map_or(AVColorRange::Unspecified, color_range) as i32,
+    ]
   }
-  [
-    cs.primaries.map_or(-1, |value| value.to_av() as i32),
-    cs.transfer.map_or(-1, |value| value.to_av() as i32),
-    cs.matrix.map_or(-1, |value| value.to_av() as i32),
-    cs.full_range.map_or(-1, |full| color_range(full) as i32),
-  ]
 }
 
-/// The colour space an AVFrame is tagged with. A value WebCodecs has no name for is missing.
+/// The colour space an AVFrame is tagged with. A value WebCodecs has no name for is missing,
+/// while `from_frame` stays true so encode and RGB `copyTo` still honour the frame's H.273 tags.
 pub fn color_space_from_frame(frame: &Frame) -> VideoColorSpace {
-  VideoColorSpace::from_components(
-    VideoColorPrimaries::from_av(frame.color_primaries()),
-    VideoTransferCharacteristics::from_av(frame.color_trc()),
-    VideoMatrixCoefficients::from_av(frame.colorspace()),
-    full_range_from_av(frame.color_range()),
-  )
+  VideoColorSpace {
+    primaries: VideoColorPrimaries::from_av(frame.color_primaries()),
+    transfer: VideoTransferCharacteristics::from_av(frame.color_trc()),
+    matrix: VideoMatrixCoefficients::from_av(frame.colorspace()),
+    full_range: full_range_from_av(frame.color_range()),
+    from_frame: true,
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::ffi::AVPixelFormat;
+
+  #[test]
+  fn frame_derived_out_of_enum_tags_are_not_erased_on_rgb_copy() {
+    let mut frame = Frame::new_video(4, 4, AVPixelFormat::Yuv420p).unwrap();
+    frame.set_color_primaries(AVColorPrimaries::Smpte431);
+    frame.set_color_trc(AVColorTransferCharacteristic::Gamma22);
+    frame.set_colorspace(AVColorSpace::Fcc);
+    frame.set_color_range(AVColorRange::Unspecified);
+
+    let from_frame = color_space_from_frame(&frame);
+    assert_eq!(from_frame.primaries(), None);
+    assert_eq!(from_frame.transfer(), None);
+    assert_eq!(from_frame.matrix(), None);
+    assert_eq!(from_frame.full_range(), None);
+    assert!(from_frame.uses_frame_tags());
+    assert_eq!(rgb_copy_tags(&from_frame), [-1, -1, -1, -1]);
+
+    let empty = VideoColorSpace::from_init(Some(VideoColorSpaceInit::default()));
+    assert!(!empty.uses_frame_tags());
+    assert_eq!(
+      rgb_copy_tags(&empty),
+      [
+        AVColorPrimaries::Unspecified as i32,
+        AVColorTransferCharacteristic::Unspecified as i32,
+        AVColorSpace::Unspecified as i32,
+        AVColorRange::Unspecified as i32,
+      ]
+    );
+    assert_eq!(
+      rgb_copy_tags(&VideoColorSpace::default()),
+      rgb_copy_tags(&empty)
+    );
+
+    let partial = VideoColorSpace::from_init(Some(VideoColorSpaceInit {
+      primaries: Some(VideoColorPrimaries::Bt709),
+      ..Default::default()
+    }));
+    assert_eq!(
+      rgb_copy_tags(&partial),
+      [
+        AVColorPrimaries::Bt709 as i32,
+        AVColorTransferCharacteristic::Unspecified as i32,
+        AVColorSpace::Unspecified as i32,
+        AVColorRange::Unspecified as i32,
+      ]
+    );
+  }
 }

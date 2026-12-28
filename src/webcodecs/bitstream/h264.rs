@@ -14,9 +14,9 @@ pub const NAL_AUD: u8 = 9;
 /// The most frames that FFmpeg can hold back when it has to find out itself (H264_MAX_DPB_FRAMES - 1).
 pub const MAX_REORDER_DEPTH: u8 = 15;
 
-/// nal_unit_type of a NAL unit, which is not empty.
+/// nal_unit_type of a NAL unit, or 0 if empty.
 pub fn nal_type(nal: &[u8]) -> u8 {
-  nal[0] & 0x1f
+  nal.first().map_or(0, |byte| byte & 0x1f)
 }
 
 /// The type and the id of a parameter set. A later one with the same replaces it.
@@ -513,10 +513,10 @@ fn sei_has_immediate_recovery(payload: &[u8]) -> bool {
   let sei = unescape(&payload[..payload.len().min(4096)]);
   let mut bytes = Bytes(&sei);
   let coded_value = |bytes: &mut Bytes| -> Option<usize> {
-    let mut value = 0;
+    let mut value = 0usize;
     loop {
       let byte = bytes.u8()?;
-      value += usize::from(byte);
+      value = value.checked_add(usize::from(byte))?;
       if byte != 0xff {
         return Some(value);
       }
@@ -769,5 +769,6 @@ mod tests {
     let mut three = avcc;
     three[4] = 0xfe;
     assert_eq!(Avcc::parse(&three), None);
+    assert_eq!(nal_type(&[]), 0);
   }
 }

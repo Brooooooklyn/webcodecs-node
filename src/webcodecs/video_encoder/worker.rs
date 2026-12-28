@@ -7,10 +7,10 @@ use napi::bindgen_prelude::FnArgs;
 use crate::codec::encoder::{EncodedPacket, EncoderSession, FrameParams, VideoCodec};
 use crate::codec::{CodecResult, Frame, Sink};
 use crate::ffi::AVPixelFormat;
-use crate::webcodecs::VideoColorSpaceInit;
 use crate::webcodecs::codec_core::{CodecWork, unsupported};
 use crate::webcodecs::codec_queue::Output;
 use crate::webcodecs::external_memory::Reporting;
+use crate::webcodecs::video_frame::VideoColorSpace;
 
 use super::config::ResolvedConfig;
 use super::hardware;
@@ -30,7 +30,7 @@ pub(super) struct EncodeRequest {
   pub duration: Option<i64>,
   pub options: VideoEncoderEncodeOptions,
   pub orientation: Orientation,
-  pub color_space: VideoColorSpaceInit,
+  pub color_space: VideoColorSpace,
 }
 
 /// The encoder of a configured codec.

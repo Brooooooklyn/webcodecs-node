@@ -447,7 +447,7 @@ export interface AudioDataInit {
   /** Timestamp in microseconds */
   timestamp: number
   /** Audio data */
-  data: BufferSource
+  data: AllowSharedBufferSource
   /** ArrayBuffers to detach: the AudioData copies its data, and these buffers become unusable */
   transfer?: ArrayBuffer[]
 }

@@ -152,8 +152,8 @@ impl MuxerInner {
 
   /// Add a video track to the muxer
   pub fn add_video_track(&mut self, config: VideoTrackConfig) -> Result<()> {
-    let codec_id = video_codec_id(self.target.format, &config.codec)?;
     self.check_accepts_tracks()?;
+    let codec_id = video_codec_id(self.target.format, &config.codec)?;
     if self.video.is_some() {
       return Err(failed("Video track already added"));
     }
@@ -163,8 +163,8 @@ impl MuxerInner {
 
   /// Add an audio track to the muxer
   pub fn add_audio_track(&mut self, config: AudioTrackConfig) -> Result<()> {
-    let codec_id = audio_codec_id(self.target.format, &config.codec)?;
     self.check_accepts_tracks()?;
+    let codec_id = audio_codec_id(self.target.format, &config.codec)?;
     if self.audio.is_some() {
       return Err(failed("Audio track already added"));
     }

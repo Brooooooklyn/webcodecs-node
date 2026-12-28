@@ -49,7 +49,7 @@ archives do not have them.
 | compiler-rt of LLVM             | All                | As above: `llvm-compiler-rt-LICENSE.txt`                                                                        |
 | Start files of GCC and glibc    | Linux with glibc   | GPL-3.0 with the GCC Runtime Library Exception, and LGPL-2.1 with an unlimited permission to link               |
 | C++ library of Microsoft        | Windows            | Apache-2.0 WITH LLVM-exception, with the notices in `msvc-stl-NOTICE.txt`                                       |
-| C run-time library of Microsoft | Windows x64        | The terms of Visual Studio. Its mathematical functions of AMD, MIT: `amd-win-libm-notices.txt`                  |
+| C run-time library of Microsoft | Windows            | The terms of Visual Studio. Its mathematical functions of AMD (x64), MIT: `amd-win-libm-notices.txt`            |
 
 All other run-time libraries are those of the system.
 

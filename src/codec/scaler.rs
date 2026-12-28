@@ -172,6 +172,7 @@ impl Scaler {
   }
 
   /// Create a scaler for format conversion only (no scaling)
+  #[cfg(test)]
   pub fn new_converter(
     width: u32,
     height: u32,

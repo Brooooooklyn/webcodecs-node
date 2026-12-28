@@ -66,7 +66,7 @@ pub struct EncodedVideoChunkMetadataJs {
   pub svc: Option<SvcOutputMetadataJs>,
   /// The encoded alpha plane of a VP8 or VP9 chunk, which WebM and MKV files
   /// have next to the picture (BlockAdditions).
-  #[napi(ts_type = "Uint8Array")]
+  #[napi(ts_type = "AllowSharedBufferSource")]
   pub alpha_side_data: Option<Vec<u8>>,
 }
 
