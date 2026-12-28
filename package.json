@@ -95,7 +95,7 @@
     "lint-staged": "^17.5.1",
     "mediabunny": "1.66.8",
     "npm-run-all2": "^9.0.3",
-    "oxfmt": "^0.84.0",
+    "oxfmt": "^0.85.0",
     "oxlint": "^1.83.0",
     "oxlint-tsgolint": "^7.0.2001",
     "prettier": "^3.9.6",
